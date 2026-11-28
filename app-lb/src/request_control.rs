@@ -106,10 +106,66 @@ impl OwnedRequestInfo {
     fn borrowed(&self) -> RequestInfo<'_> { RequestInfo { host: &self.host, path: &self.path, query: self.query.as_deref(), cookies: self.cookies.clone(), secure: self.secure, wants_html: self.wants_html, fronts_admin_api: self.fronts_admin_api, bearer: self.bearer.clone(), client: self.client } }
 }
 
-/// Split `APP_LB_STRIP_COOKIES` into cookie names: comma-separated, trimmed,
-/// empties dropped.
+/// Split `APP_LB_STRIP_COOKIES` into its entries: comma-separated, trimmed,
+/// empties dropped. Each entry is a cookie name, optionally followed by
+/// `@<issuer host>` (see [`StrippedCookie`]).
 pub fn parse_cookie_names(raw: &str) -> Vec<String> {
     raw.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
+}
+
+/// A cookie app-lb removes before forwarding, and the hosts that issued it.
+///
+/// Stripping a sign-in cookie everywhere also strips it from the service that
+/// set it, when that service is itself a deployment behind this app-lb: the
+/// Heyo auth service reads `heyo_token` back on `/oauth/authorize` to know who
+/// is signed in, and without it every sign-in lands on `/login` again. So an
+/// entry may name its issuer, `heyo_token@auth.heyo.computer`, and the cookie
+/// is then forwarded on requests for that host alone. Repeat the entry for a
+/// second issuer. The exemption holds only when the deployment serving the
+/// host is in the operator's `default` namespace, so a tenant who manages to
+/// route a path on that host still never receives the cookie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrippedCookie {
+    name: String,
+    issuers: Vec<String>,
+}
+
+impl StrippedCookie {
+    /// Group entries by cookie name. An entry with an empty name, or an empty
+    /// host after `@`, is ignored with a warning rather than stripping nothing
+    /// or everything by accident.
+    pub fn from_entries(entries: &[String]) -> Vec<StrippedCookie> {
+        let mut out: Vec<StrippedCookie> = Vec::new();
+        for entry in entries {
+            let (name, issuer) = match entry.split_once('@') {
+                Some((n, h)) => (n.trim(), Some(h.trim().trim_end_matches('.').to_ascii_lowercase())),
+                None => (entry.trim(), None),
+            };
+            if name.is_empty() || issuer.as_deref() == Some("") {
+                tracing::warn!(entry = %entry, "ignoring an APP_LB_STRIP_COOKIES entry with no cookie name or no issuer host");
+                continue;
+            }
+            let rule = match out.iter_mut().position(|r| r.name == name) {
+                Some(i) => &mut out[i],
+                None => { out.push(StrippedCookie { name: name.to_string(), issuers: Vec::new() }); out.last_mut().unwrap() }
+            };
+            if let Some(host) = issuer { if !rule.issuers.contains(&host) { rule.issuers.push(host); } }
+        }
+        out
+    }
+
+    /// Whether a request for `host`, served by a deployment in `namespace`,
+    /// keeps this cookie: only on its issuer, and only for the operator.
+    fn kept_for(&self, host: Option<&str>, namespace: &str) -> bool {
+        namespace == crate::config::DEFAULT_NAMESPACE
+            && host.is_some_and(|h| self.issuers.iter().any(|i| i == h))
+    }
+}
+
+/// The cookie names to strip from a request for `host` served by a deployment
+/// in `namespace`.
+fn cookies_to_strip<'a>(rules: &'a [StrippedCookie], host: Option<&str>, namespace: &str) -> Vec<&'a str> {
+    rules.iter().filter(|r| !r.kept_for(host, namespace)).map(|r| r.name.as_str()).collect()
 }
 
 /// The `Cookie` header to forward with `names` removed, or `None` when nothing
@@ -119,7 +175,7 @@ pub fn parse_cookie_names(raw: &str) -> Vec<String> {
 /// cookie survives and the header should go. A header that is not valid
 /// visible ASCII cannot be parsed into pairs, so it is dropped whole rather
 /// than forwarded with a named cookie possibly still inside it.
-fn strip_cookies(headers: &http::HeaderMap, names: &[String]) -> Option<Option<http::HeaderValue>> {
+fn strip_cookies(headers: &http::HeaderMap, names: &[&str]) -> Option<Option<http::HeaderValue>> {
     if names.is_empty() || !headers.contains_key(http::header::COOKIE) {
         return None;
     }
@@ -132,7 +188,7 @@ fn strip_cookies(headers: &http::HeaderMap, names: &[String]) -> Option<Option<h
         };
         for pair in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
             let name = pair.split_once('=').map_or(pair, |(n, _)| n).trim();
-            if names.iter().any(|n| n == name) {
+            if names.contains(&name) {
                 changed = true;
             } else {
                 kept.push(pair);
@@ -156,7 +212,7 @@ pub struct RequestControl {
     registry: Arc<Registry>, metrics: Arc<Metrics>, challenges: Arc<ChallengeTable>, auth: Arc<Authenticator>,
     guard: Arc<Guard>, feed: Arc<Feed>, auth_providers: Arc<crate::auth_providers::AuthProviderStore>,
     secrets: Arc<crate::secrets::SecretStore>,
-    strip_cookies: Arc<[String]>,
+    strip_cookies: Arc<[StrippedCookie]>,
     /// In fleet mode: admitting hops from peers, and forwarding requests for
     /// deployments placed on another host (`fleet_hop`).
     hop: Option<Arc<crate::fleet_hop::FleetHop>>,
@@ -563,9 +619,10 @@ impl RequestControl {
         self
     }
 
-    /// Remove these cookies from every forwarded request (`APP_LB_STRIP_COOKIES`).
-    pub fn with_stripped_cookies(mut self, names: Vec<String>) -> Self {
-        self.strip_cookies = names.into();
+    /// Remove these cookies from every forwarded request (`APP_LB_STRIP_COOKIES`
+    /// entries), except on their issuers' hosts (see [`StrippedCookie`]).
+    pub fn with_stripped_cookies(mut self, entries: Vec<String>) -> Self {
+        self.strip_cookies = StrippedCookie::from_entries(&entries).into();
         self
     }
 
@@ -703,7 +760,7 @@ impl RequestControl {
         state.route_prefix = matched_strip_prefix(&deployment, host.as_deref(), &path);
         state.upstream_host = matched_upstream_host(&deployment, host.as_deref(), &path)
             .map(|upstream| (upstream, host.clone()));
-        state.cookie_rewrite = strip_cookies(&head.headers, &self.strip_cookies);
+        state.cookie_rewrite = strip_cookies(&head.headers, &cookies_to_strip(&self.strip_cookies, host.as_deref(), &deployment.spec.namespace));
         if let Some(mut gate) = deployment.spec.auth.clone() {
             if let Some(name) = gate.provider_ref.as_deref() {
                 match self.auth_providers.get(&deployment.spec.namespace, name) {
@@ -1491,7 +1548,7 @@ mod tests {
 
     #[test]
     fn strip_cookies_removes_only_named_cookies_across_headers() {
-        let names = vec!["heyo_token".to_string()];
+        let names = vec!["heyo_token"];
         let out = strip_cookies(&cookies(&["a=1; heyo_token=secret", "b=2"]), &names);
         assert_eq!(out, Some(Some(http::HeaderValue::from_static("a=1; b=2"))));
         // Exact, case-sensitive names: neither a prefix nor a different case matches.
@@ -1503,14 +1560,14 @@ mod tests {
 
     #[test]
     fn strip_cookies_removes_the_header_when_nothing_survives() {
-        let names = vec!["heyo_token".to_string()];
+        let names = vec!["heyo_token"];
         assert_eq!(strip_cookies(&cookies(&["heyo_token=secret"]), &names), Some(None));
         assert_eq!(strip_cookies(&cookies(&[" heyo_token=a ;heyo_token=b;"]), &names), Some(None));
     }
 
     #[test]
     fn strip_cookies_leaves_requests_alone_without_a_match_or_a_list() {
-        let names = vec!["heyo_token".to_string()];
+        let names = vec!["heyo_token"];
         assert_eq!(strip_cookies(&cookies(&["a=1"]), &names), None);
         assert_eq!(strip_cookies(&http::HeaderMap::new(), &names), None);
         assert_eq!(strip_cookies(&cookies(&["heyo_token=secret"]), &[]), None);
@@ -1518,7 +1575,7 @@ mod tests {
 
     #[test]
     fn strip_cookies_drops_an_unparseable_header_rather_than_forwarding_it() {
-        let names = vec!["heyo_token".to_string()];
+        let names = vec!["heyo_token"];
         let mut headers = cookies(&["a=1"]);
         headers.append(http::header::COOKIE, http::HeaderValue::from_bytes(b"heyo_token=\xff").unwrap());
         assert_eq!(strip_cookies(&headers, &names), Some(Some(http::HeaderValue::from_static("a=1"))));
@@ -1559,5 +1616,58 @@ mod tests {
         let mut state = RequestState::default();
         assert!(matches!(control.decide(&head(&["a=1"]), &mut state).await, RequestDecision::Proxy));
         assert!(cookie_mods(&state).is_empty());
+    }
+
+    #[test]
+    fn stripped_cookie_entries_group_issuers_by_name() {
+        let rules = StrippedCookie::from_entries(&parse_cookie_names(
+            "heyo_token@Auth.Heyo.Computer., applb_session, heyo_token@auth2.example, heyo_token@auth.heyo.computer, @x.example, y@",
+        ));
+        assert_eq!(rules, [
+            StrippedCookie { name: "heyo_token".into(), issuers: vec!["auth.heyo.computer".into(), "auth2.example".into()] },
+            StrippedCookie { name: "applb_session".into(), issuers: vec![] },
+        ]);
+    }
+
+    #[test]
+    fn an_issuer_keeps_its_cookie_only_for_an_operator_deployment() {
+        let rules = StrippedCookie::from_entries(&["heyo_token@auth.heyo.computer".into(), "other".into()]);
+        assert_eq!(cookies_to_strip(&rules, Some("auth.heyo.computer"), "default"), ["other"]);
+        // Any other host, a tenant serving the issuer's host, or no host at all: stripped.
+        assert_eq!(cookies_to_strip(&rules, Some("crm.heyo.work"), "default"), ["heyo_token", "other"]);
+        assert_eq!(cookies_to_strip(&rules, Some("auth.heyo.computer"), "marketing"), ["heyo_token", "other"]);
+        assert_eq!(cookies_to_strip(&rules, None, "default"), ["heyo_token", "other"]);
+    }
+
+    /// The auth service behind this app-lb reads its own session cookie back on
+    /// `/oauth/authorize`; stripping it there loops every sign-in to `/login`.
+    #[tokio::test]
+    async fn the_issuer_receives_its_own_cookie_and_nobody_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::new(dir.path().join("state.json")));
+        let secrets = Arc::new(crate::secrets::SecretStore::new(dir.path().join("secrets"), None));
+        let control = RequestControl::new(
+            registry.clone(), Arc::new(Metrics::new()), Arc::new(ChallengeTable::new()),
+            Arc::new(Authenticator::new(vec![7; 32], secrets.clone(), None, None)),
+            Arc::new(Guard::new(dir.path().join("guard"), true)), Arc::new(Feed::new()),
+            Arc::new(crate::auth_providers::AuthProviderStore::new(dir.path().join("providers"))),
+            secrets,
+        ).with_stripped_cookies(vec!["heyo_token@auth.example".into()]);
+        registry.upsert(serde_json::from_value(serde_json::json!({
+            "id":"auth", "routes":[{"host":"auth.example"}], "upstreams":["127.0.0.1:8000"]
+        })).unwrap());
+        registry.upsert(serde_json::from_value(serde_json::json!({
+            "id":"app", "namespace":"tenant", "routes":[{"host":"app.example"}], "upstreams":["127.0.0.1:8001"]
+        })).unwrap());
+        let cookie_mods = |state: &RequestState, uri: &http::Uri| state.forwarding_modifications(uri).unwrap().into_iter()
+            .filter(|m| matches!(m, HeaderModification::Remove(n) | HeaderModification::Set(n, _) if n == http::header::COOKIE))
+            .count();
+        for (url, stripped) in [("http://auth.example/oauth/authorize", 0), ("http://app.example/", 1)] {
+            let uri: http::Uri = url.parse().unwrap();
+            let head = RequestHead { method: http::Method::GET, uri: uri.clone(), headers: cookies(&["heyo_token=secret"]), peer: None, tls_terminated: false };
+            let mut state = RequestState::default();
+            assert!(matches!(control.decide(&head, &mut state).await, RequestDecision::Proxy), "{url}");
+            assert_eq!(cookie_mods(&state, &uri), stripped, "{url}");
+        }
     }
 }

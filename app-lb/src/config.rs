@@ -232,6 +232,12 @@ pub struct LbConfig {
     /// app-lb: gates still read it, since they run before forwarding, and the
     /// deployment's code never sees it. Names match exactly (cookie names are
     /// case-sensitive).
+    ///
+    /// An entry may name the host that issued the cookie,
+    /// `heyo_token@auth.heyo.computer`, when that issuer is itself a deployment
+    /// here: the cookie is forwarded on requests for that host (served by a
+    /// `default`-namespace deployment) and nowhere else. See
+    /// [`crate::request_control::StrippedCookie`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strip_cookies: Vec<String>,
     /// Shell that a static deployment's `update.commands` run through. They are
