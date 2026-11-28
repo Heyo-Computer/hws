@@ -269,6 +269,15 @@ service). app-lb then removes it from every forwarded request, on every
 deployment. Gates still read it, because they run before forwarding, but no
 deployment's code ever sees it.
 
+That includes the issuer, if the sign-in service is itself a deployment behind
+this app-lb. The Heyo auth service reads `heyo_token` back on
+`/oauth/authorize` to learn who is signed in, so stripping it there sends every
+sign-in back to `/login`. Name the issuer's host after `@`:
+`APP_LB_STRIP_COOKIES=heyo_token@auth.heyo.computer`. The cookie is then
+forwarded on requests for that host, and only when a `default`-namespace
+deployment serves it, and it is stripped from every other deployment as before.
+Repeat the entry for a second issuer.
+
 That is the entire contract. The Heyo auth service implements it at `GET /login`
 (see `auth/src/routes/login.routes.ts`, configured by `LOGIN_COOKIE_NAME`,
 `LOGIN_COOKIE_DOMAIN` and `LOGIN_ALLOWED_REDIRECT_HOSTS` — the return URL
