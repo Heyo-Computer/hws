@@ -2144,7 +2144,7 @@ async fn metrics_snapshot(
         fleet,
         global,
         obs: if confined_caller { None } else { state.obs.as_ref().map(|o| o.snapshot()) },
-        security: security_summary(&state),
+        security: security_summary(&state, scope, q.namespace.as_deref()),
         daemon: if confined_caller { Default::default() } else { state.metrics.daemon_snapshot() },
         deployments: views,
         matched,
@@ -2212,21 +2212,76 @@ fn visible_host_sandboxes(
         .collect()
 }
 
-/// The alert tile's numbers. Fleet-wide regardless of any deployment filter, as
+/// The alert tile's numbers. Fleet-wide regardless of a search filter, as
 /// `host`/`fleet`/`global` are — a filter narrows the table, not the system.
-fn security_summary(state: &AdminState) -> Option<SecuritySummary> {
+///
+/// But not regardless of who is asking or which namespace the page is about.
+/// The tile has to count what the Security card beside it lists, which is
+/// `/security` narrowed to the caller's `scope` and to `namespace`; otherwise a
+/// brand-new namespace's dashboard shows the fleet's alert count over an empty
+/// list, and a namespace admin learns how much the rest of the fleet is being
+/// attacked. Narrowed the same way: an alert counts only when it names a
+/// deployment in both, so an unattributed alert is nobody's but the operator's.
+/// A scoped caller also gets no pipeline counters, as `/security` withholds
+/// `stats`, and only the block rules it may see.
+fn security_summary(
+    state: &AdminState,
+    scope: Option<&[String]>,
+    namespace: Option<&str>,
+) -> Option<SecuritySummary> {
     let (ring, stats) = (state.alerts.as_ref()?, state.siem.as_ref()?);
-    let totals = ring.totals();
-    let s = stats.snapshot();
-    let g = state.guard.stats(now_secs());
-    Some(SecuritySummary {
-        open: ring.len(),
-        urgent: totals.high + totals.critical,
-        dropped: s.dropped,
-        clients_at_capacity: s.clients_at_capacity,
-        rules: g.rules,
-        blocked: g.blocked,
-    })
+    let now = now_secs();
+    let g = state.guard.stats(now);
+    if scope.is_none() && namespace.is_none() {
+        let totals = ring.totals();
+        let s = stats.snapshot();
+        return Some(SecuritySummary {
+            open: ring.len(),
+            urgent: totals.high + totals.critical,
+            dropped: s.dropped,
+            clients_at_capacity: s.clients_at_capacity,
+            rules: g.rules,
+            blocked: g.blocked,
+        });
+    }
+    let ns_ids: Option<Vec<String>> = namespace.map(|ns| {
+        state
+            .registry
+            .deployments()
+            .values()
+            .filter(|d| d.spec.namespace == ns)
+            .map(|d| d.spec.id.clone())
+            .collect()
+    });
+    let (open, urgent) = count_visible_alerts(&ring.recent(usize::MAX), scope, ns_ids.as_deref());
+    let (dropped, clients_at_capacity, rules, blocked) = if scope.is_some() {
+        (0, false, visible_rules(state, scope, now).len(), 0)
+    } else {
+        let s = stats.snapshot();
+        (s.dropped, s.clients_at_capacity, g.rules, g.blocked)
+    };
+    Some(SecuritySummary { open, urgent, dropped, clients_at_capacity, rules, blocked })
+}
+
+/// `(open, urgent)` over the alerts that name a deployment in both `scope` and
+/// `ns_ids` (`None` is no limit); urgent is high or critical.
+fn count_visible_alerts(
+    alerts: &[crate::siem::Alert],
+    scope: Option<&[String]>,
+    ns_ids: Option<&[String]>,
+) -> (usize, u64) {
+    let within = |ids: Option<&[String]>, d: &str| ids.is_none_or(|ids| ids.iter().any(|id| id == d));
+    let (mut open, mut urgent) = (0, 0);
+    for a in alerts {
+        let Some(d) = a.deployment.as_deref() else { continue };
+        if within(scope, d) && within(ns_ids, d) {
+            open += 1;
+            if a.severity >= crate::siem::Severity::High {
+                urgent += 1;
+            }
+        }
+    }
+    (open, urgent)
 }
 
 /// The rules a caller may see.
@@ -16827,6 +16882,34 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(!ct_eq(b"ab", b"abc"));
+    }
+
+    #[test]
+    fn the_alert_tile_counts_only_the_alerts_the_caller_and_namespace_can_see() {
+        let alert = |deployment: Option<&str>, severity: crate::siem::Severity| crate::siem::Alert {
+            id: 0, ts: 0, last_ts: 0, rule: "auth.bruteforce", severity, title: String::new(),
+            client: None, deployment: deployment.map(str::to_string), path: None, technique: None,
+            count: 1, ecs: None, bot: None,
+        };
+        use crate::siem::Severity::{Critical, High, Low};
+        let alerts = [
+            alert(Some("other-app"), Critical),
+            alert(Some("other-app"), Low),
+            alert(None, High),
+            alert(Some("mine"), High),
+            alert(Some("mine-too"), Low),
+        ];
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // No limits: every attributed alert. (The unfiltered operator tile does
+        // not come here; it reads the ring's own totals, unattributed included.)
+        assert_eq!(count_visible_alerts(&alerts, None, None), (4, 2));
+        // A brand-new namespace with no deployments sees nothing at all.
+        assert_eq!(count_visible_alerts(&alerts, None, Some(&[])), (0, 0));
+        assert_eq!(count_visible_alerts(&alerts, Some(&[]), None), (0, 0));
+        // A namespace sees its own deployments' alerts, never another's or the unattributed.
+        let mine = ids(&["mine", "mine-too"]);
+        assert_eq!(count_visible_alerts(&alerts, Some(&mine), Some(&mine)), (2, 1));
+        assert_eq!(count_visible_alerts(&alerts, Some(&ids(&["mine"])), Some(&mine)), (1, 1));
     }
 }
 
