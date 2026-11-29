@@ -1735,6 +1735,55 @@ mod repo_workflow {
         assert!(!text.contains("apt-get install"), "tools are baked into the image");
     }
 
+    /// heyo's own regional-release.yml pins staging runners on network
+    /// `default`, which ci.us2 refuses at admission. This entry is the one
+    /// production chain ci.us2 runs for it: merge, then roll heyo-auth.
+    #[test]
+    fn us2_production_policy_rolls_heyo_auth_after_the_merge() {
+        let raw = include_str!("../../.ci/release-policies/us2-production.yml");
+        // The submit client sends heyo's SSH remote; it must select the same entry.
+        let policy = crate::release_policy::select(Some(raw), "git@github.com:Heyo-Computer/heyo.git").unwrap()
+            .expect("the policy names the heyo repository");
+        assert_eq!(policy.submission_mode, crate::release_policy::SubmissionMode::MergeAndDeploy);
+        assert_eq!(policy.workflow_path, ".ci/workflows/regional-release.yml");
+        let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
+        assert_eq!(wf.on, ["release"]);
+        let plan = crate::plan::Plan::build(&wf).unwrap();
+        crate::submission::validate_release_plan(&plan).unwrap();
+        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth"]);
+        // Nothing pinned to a runner: unpinned jobs take this controller's network.
+        assert!(plan.jobs.iter().all(|j| j.target.node.is_none()));
+        assert!(!policy.workflow.contains("uses: default/"));
+        let auth = &plan.jobs[1];
+        assert_eq!(auth.needs, ["merge"]);
+        let step = &auth.steps[0];
+        assert_eq!(step.uses.as_deref(), Some("ci/rollout-service"));
+        assert_eq!(step.with["target"], "auth-prod-fleet");
+        assert_eq!(step.with["token"], "${{ secrets.APP_LB_PROD_FLEET_TOKEN }}");
+        assert_eq!(step.with["workflow"], ".ci/workflows/auth.yml");
+        assert_eq!(step.with["artifact"], "auth");
+        let target = &policy.service_targets["auth-prod-fleet"];
+        assert_eq!((target.url.as_str(), target.deployment.as_str(), target.namespace.as_str()),
+            ("https://admin.us5.heyo.work", "heyo-auth", "default"));
+        assert_eq!(target.mount_path, "/opt/auth-release");
+        assert_eq!(target.revision_env, "HEYO_AUTH_DEPLOYMENT_GIT_SHA");
+        crate::service_rollout::validate_target(target).unwrap();
+        // The rollout runs on exactly the paths heyo's auth.yml builds on
+        // (its `on: submit: paths:` as of heyo 6a0fc50a), never on others.
+        let auth_yml_builds = ["auth/**", ".ci/workflows/auth.yml", ".ci/workflows/preview-submit.yml",
+            ".ci/preview-validation*", ".ci/package-service-archive.sh", ".ci/test-service-archives.sh", ".ci/image/bun/**"];
+        for (path, rolls) in [("auth/src/routes/login.routes.ts", true), (".ci/workflows/auth.yml", true),
+            (".ci/image/bun/Dockerfile", true), (".ci/package-service-archive.sh", true),
+            (".ci/workflows/regional-release.yml", false), ("cloud/src/main.rs", false), ("retail/src/App.tsx", false)] {
+            let mut ctx = crate::expr::Context::new();
+            ctx.set("ci", serde_json::json!({"changes_known": true, "changed_files": [path]}));
+            assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), rolls, "{path}");
+            if rolls {
+                assert!(auth_yml_builds.iter().any(|p| crate::paths::matches(p, path)), "{path} rolls but auth.yml would not build it");
+            }
+        }
+    }
+
     #[test]
     fn us2_production_policy_publishes_to_the_hub_then_rolls_us4_before_us5() {
         const REPO: &str = "https://github.com/Heyo-Computer/heyo-public.git";
