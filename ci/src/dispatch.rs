@@ -3084,8 +3084,12 @@ impl Dispatcher {
                 if let Some(policy) = &plan.release_policy {
                     crate::release_policy::check_targets(self, policy).await
                         .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
-                    if policy.token_expressions.iter().any(|expression| ctx.substitute(expression).trim().is_empty()) {
-                        return Err(DispatchError::StepFailed("operator release policy has an unresolved credential; merge refused".into()));
+                    let unresolved: Vec<&str> = policy.token_expressions.iter().map(String::as_str)
+                        .filter(|expression| ctx.substitute(expression).trim().is_empty()).collect();
+                    if !unresolved.is_empty() {
+                        let workflow = self.store.get_run(&msg.run_id).await.ok().flatten()
+                            .map(|run| run.workflow_id).unwrap_or_default();
+                        return Err(DispatchError::StepFailed(unresolved_credentials_message(&unresolved, &workflow)));
                     }
                 }
                 let manifests: Vec<String> = serde_json::from_str(&required("manifests")?)
@@ -5578,8 +5582,36 @@ mod guest_push_tests {
     }
 }
 
+
+/// Why a release merge was refused for credentials, naming each policy
+/// expression that resolved to nothing and where its secrets are looked up.
+/// The expressions are policy text and safe to print; their values never are.
+fn unresolved_credentials_message(unresolved: &[&str], workflow_id: &str) -> String {
+    let place = if workflow_id.is_empty() {
+        "this workflow's secrets".to_string()
+    } else {
+        format!("{}/", crate::secrets::Secrets::prefix(workflow_id, "default"))
+    };
+    format!(
+        "operator release policy has an unresolved credential; merge refused. \
+         Nothing resolved for: {}. Set each named secret under {place} \
+         (a merge needs every credential the release's later jobs use, so it \
+         refuses before publishing anything).",
+        unresolved.join(", ")
+    )
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unresolved_credential_refusal_names_the_expression_and_where_to_set_it() {
+        let msg = super::unresolved_credentials_message(
+            &["${{ secrets.APP_LB_PROD_FLEET_TOKEN }}"], "Heyo-Mono");
+        assert!(msg.starts_with("operator release policy has an unresolved credential; merge refused"));
+        assert!(msg.contains("${{ secrets.APP_LB_PROD_FLEET_TOKEN }}"));
+        assert!(msg.contains("ci/Heyo-Mono/default/"));
+        assert!(super::unresolved_credentials_message(&["${{ secrets.X }}"], "").contains("this workflow's secrets"));
+    }
+
     use super::*;
     use crate::workflow::Step;
     use std::collections::BTreeMap;
