@@ -30,6 +30,21 @@ pub enum SubmissionMode {
     MergeOnly,
     /// Publish validated candidates; environment policy owns every deployment.
     PublishCandidates,
+    /// Build, store, tag and deploy the validated submission, then fast-forward
+    /// trunk last. Any branch based on trunk can deploy; trunk only ever moves to
+    /// a revision whose rollout succeeded. See
+    /// [`crate::submission::validate_deploy_then_merge_plan`].
+    DeployThenMerge,
+}
+
+impl SubmissionMode {
+    /// Check `plan` against the lifecycle this mode promises.
+    pub fn validate(self, plan: &Plan) -> std::result::Result<(), String> {
+        match self {
+            SubmissionMode::DeployThenMerge => crate::submission::validate_deploy_then_merge_plan(plan),
+            _ => crate::submission::validate_release_plan(plan),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -70,6 +85,28 @@ pub struct Snapshot {
     pub ci_application: Option<CiApplicationTarget>,
     /// Expressions only; credential values are never persisted here.
     pub token_expressions: Vec<String>,
+    /// `submission_mode: deploy_then_merge`: deployments run from the validated
+    /// submission before trunk is published. Frozen here so every job of the run
+    /// keeps the lifecycle it was admitted with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deploy_before_merge: bool,
+    /// The merge step's credential expression, for a deploy_then_merge run: its
+    /// rollouts verify against trunk before installing anything, which needs the
+    /// same read access the merge uses. An expression, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_token: Option<String>,
+}
+
+/// Validate a release plan against the lifecycle its frozen policy names: the
+/// deploy-then-merge shape for a run admitted under that mode, merge-first for
+/// every other plan, including repository-defined release workflows.
+pub fn validate_frozen_release_plan(plan: &Plan) -> std::result::Result<(), String> {
+    let deploy_first = plan.jobs.iter().any(|j| j.release_policy.as_ref().is_some_and(|p| p.deploy_before_merge));
+    if deploy_first {
+        crate::submission::validate_deploy_then_merge_plan(plan)
+    } else {
+        crate::submission::validate_release_plan(plan)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -97,7 +134,7 @@ pub fn select(raw: Option<&str>, repository: &str) -> Result<Option<Policy>> {
             ensure!(workflow.on == ["release"], "operator policy must use only on: release");
             ensure!(!policy.workflow_path.trim().is_empty(), "operator policy needs a workflow path");
             let plan = Plan::build(&workflow)?;
-            crate::submission::validate_release_plan(&plan).map_err(anyhow::Error::msg)?;
+            policy.submission_mode.validate(&plan).map_err(anyhow::Error::msg)?;
             validate_service_deployments(&plan, &policy.service_deployments)?;
             selected = Some(policy);
         }
@@ -164,7 +201,7 @@ pub(crate) fn validate_service_deployments(plan: &Plan, scopes: &[ServiceDeploym
 pub async fn prepare(d: &Dispatcher, repository: &str, policy: &Policy) -> Result<Plan> {
     let plan = submission_plan(policy)?;
     let plan = prepare_plan(d, repository, policy, plan).await?;
-    crate::submission::validate_release_plan(&plan).map_err(anyhow::Error::msg)?;
+    policy.submission_mode.validate(&plan).map_err(anyhow::Error::msg)?;
     Ok(plan)
 }
 
@@ -177,7 +214,16 @@ pub(crate) async fn prepare_plan(d: &Dispatcher, repository: &str, policy: &Poli
     if effective.service_deployments.is_empty() && policy.submission_mode == SubmissionMode::MergeAndDeploy {
         tracing::warn!(repository, "release policy has no service_deployments: declare environment/service obligations with stable job keys and zero-based step indices; this run cannot establish scoped ordinary deployment history");
     }
-    let mut snapshot = Snapshot { digest: String::new(), candidates: BTreeMap::new(), service_deployments: effective.service_deployments.clone(), maintenance: BTreeMap::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, token_expressions: Vec::new() };
+    let mut snapshot = Snapshot { digest: String::new(), candidates: BTreeMap::new(), service_deployments: effective.service_deployments.clone(), maintenance: BTreeMap::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, token_expressions: Vec::new(),
+        deploy_before_merge: policy.submission_mode == SubmissionMode::DeployThenMerge, merge_token: None };
+    if policy.submission_mode == SubmissionMode::DeployThenMerge {
+        ensure!(effective.service_deployments.is_empty(),
+            "deploy_then_merge deploys only through ci/rollout-host-app-lb; it cannot declare service_deployments");
+        snapshot.merge_token = plan.jobs.iter().flat_map(|j| &j.steps)
+            .find(|s| s.uses.as_deref() == Some("ci/merge-release"))
+            .and_then(|s| s.with.get("token").cloned());
+        ensure!(snapshot.merge_token.is_some(), "deploy_then_merge needs the merge step's token");
+    }
     if policy.submission_mode == SubmissionMode::PublishCandidates {
         ensure!(d.config.release_service_environments_enabled, "enable service environments before candidate publication");
         let builds = crate::release_build::policies(d.config.release_builds.as_deref())?;
@@ -230,7 +276,7 @@ pub(crate) async fn prepare_plan(d: &Dispatcher, repository: &str, policy: &Poli
 
 fn submission_plan(policy: &Policy) -> Result<Plan> {
     let mut plan = Plan::build(&Workflow::parse(&policy.workflow_path, &policy.workflow)?)?;
-    crate::submission::validate_release_plan(&plan).map_err(anyhow::Error::msg)?;
+    policy.submission_mode.validate(&plan).map_err(anyhow::Error::msg)?;
     // Validate placements before filtering so typos still fail admission.
     ensure!(policy.placements.keys().all(|id| plan.jobs.iter().any(|j| &j.base_id == id)),
         "release placement names an unknown job");
@@ -469,7 +515,7 @@ mod tests {
     }
 
     fn snapshot() -> Snapshot {
-        Snapshot { digest: "frozen-policy".into(), candidates: BTreeMap::new(), service_deployments: Vec::new(), token_expressions: Vec::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, maintenance: BTreeMap::from([
+        Snapshot { digest: "frozen-policy".into(), candidates: BTreeMap::new(), service_deployments: Vec::new(), token_expressions: Vec::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, deploy_before_merge: false, merge_token: None, maintenance: BTreeMap::from([
             ("us3".into(), host_maintenance::Target { repository: REPO.into(), runner_hd_id: "us-runner".into(),
                 backend_server_id: "us-backend".into(), cloud_url: "https://cloud.eu.example".into(),
                 orchestrator_url: "https://archive.eu.example".into(), artifact_user_id: "archive-owner".into(),

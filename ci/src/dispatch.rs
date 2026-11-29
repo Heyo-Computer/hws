@@ -502,7 +502,7 @@ impl Dispatcher {
                         .map_err(|e| DispatchError::Workflow(e.to_string()))?,
                 };
                 if is_release {
-                    crate::submission::validate_release_plan(&plan)
+                    crate::release_policy::validate_frozen_release_plan(&plan)
                         .map_err(DispatchError::Workflow)?;
                 }
 
@@ -3229,6 +3229,16 @@ impl Dispatcher {
                     .map(|note| (note, json!({}))).map_err(DispatchError::StepFailed)
             }
             "ci/rollout-host-app-lb" => {
+                if let Some(policy) = plan.release_policy.as_ref().filter(|p| p.deploy_before_merge) {
+                    let expression = policy.merge_token.as_deref().ok_or_else(|| DispatchError::StepFailed(
+                        "deploy_then_merge run has no frozen merge credential; resubmit".into()))?;
+                    let token = ctx.substitute(expression);
+                    if token.trim().is_empty() {
+                        return Err(DispatchError::StepFailed("operator release policy has an unresolved merge credential; deploy refused".into()));
+                    }
+                    crate::release::verify_deploy_source(&self.store, &msg.run_id, &token).await
+                        .map_err(DispatchError::StepFailed)?;
+                }
                 crate::host_app_lb::deploy(self, msg, plan, sid, &required("target")?, &required("token")?,
                     &required("workflow")?, &required("artifact")?, step_timeout(step, plan), masker).await
                     .map(|note| (note, json!({}))).map_err(|e| DispatchError::StepFailed(e.to_string()))

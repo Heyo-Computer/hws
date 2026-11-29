@@ -1926,6 +1926,35 @@ This option does not defer validation builds or create a daily build scheduler.
 Do not enable it until operators are ready for automatic per-submit deployment
 to stop. Update all regional CI apps before changing shared policy.
 
+`submission_mode: deploy_then_merge` reverses the order: build, store, tag and
+deploy the validated submission, and fast-forward trunk last. Any branch that
+contains current trunk can then be deployed with `git submit`. Trunk only
+moves to a revision whose rollout succeeded, and `git submit --submit-empty`
+from trunk redeploys what is already there. Admission
+(`validate_deploy_then_merge_plan`) requires:
+
+- exactly one unconditional, single-step `ci/merge-release` (`manifests: '[]'`,
+  no tags), as merge-first does;
+- every job that deploys must be a transitive dependency of that merge, so a
+  failed rollout skips the merge and leaves trunk untouched. Jobs after the
+  merge, such as moving a `latest` tag, may not deploy;
+- `ci/rollout-host-app-lb` is the only deploying action. It installs the exact
+  validated artifact of the submitted commit. Actions that read a published
+  release or a release checkout are refused at admission;
+- no `service_deployments`.
+
+Before each rollout installs anything, ci materializes the source with the
+merge step's credential (frozen as an expression in the policy snapshot). It
+then refuses the rollout if trunk moved since submission, if the submission
+does not contain trunk, or if its change set omits part of the real diff. A
+deploy can therefore never drop trunk commits. If trunk moves *during* the
+rollout, the merge refuses and the hosts keep running the submission until a
+rebased resubmission or trunk's next release. Release retry needs a published
+merge, so it does not apply before one: fix and resubmit. The mode is frozen
+into each admitted run, so changing it never rewrites a run in flight. A
+repository's own `on: release` file cannot use this shape; only operator policy
+can select it.
+
 ### Environment-owned deployment
 
 Set the operator repository policy to `submission_mode: publish_candidates`
