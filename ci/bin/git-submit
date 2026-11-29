@@ -2,14 +2,14 @@
 # git-submit: send a pinned, fetchable revision plus the exact patch to build.
 set -euo pipefail
 
-GIT_SUBMIT_VERSION="0.6.2"
+GIT_SUBMIT_VERSION="0.6.3"
 me="$(basename "$0")"
 cmd="git ${me#git-}"
 die() { printf '%s: %s\n' "$cmd" "$*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Usage: $cmd [pr<number>] [--dirty] [--ref <rev>] [--only <workflow>] [--workflow <id>] [--dry-run] [--submit-empty]
+Usage: $cmd [pr<number>] [--dirty] [--ref <rev>] [--since <rev>] [--only <workflow>] [--workflow <id>] [--dry-run] [--submit-empty]
 
 Submits an exact Git revision and patch to the CI orchestrator. The runner
 checks out the fetchable base revision from repository.url, then applies the
@@ -21,6 +21,11 @@ Options:
   --submit-empty   submit even when the target tree equals the default branch
   --archive        removed: full-repository archive uploads are not supported
   --ref <rev>      submit another commit (default HEAD)
+  --since <rev>    declare every path changed since <rev> (an ancestor of the
+                   submitted commit), not just this branch's diff. Redeploys
+                   what is already on the default branch: from main,
+                   `--submit-empty --since <revision production runs>` runs
+                   every validation and deployment step those paths select
   --only <workflow> run only this workflow (repeatable)
   --workflow <id> name the workflow object this run belongs to
   --dry-run        inspect the submission without sending it
@@ -37,7 +42,7 @@ Configuration (environment wins over git config):
 EOF
 }
 
-rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=()
+rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dirty) dirty=1; shift ;;
@@ -46,6 +51,7 @@ while [ $# -gt 0 ]; do
     --dry-run) dry_run=1; shift ;;
     --ref) [ $# -ge 2 ] || die "--ref needs a revision"; rev="$2"; ref_selected=1; shift 2 ;;
     --workflow) [ $# -ge 2 ] || die "--workflow needs an id"; workflow="$2"; shift 2 ;;
+    --since) [ $# -ge 2 ] || die "--since needs a revision"; since="$2"; shift 2 ;;
     --only) [ $# -ge 2 ] || die "--only needs a workflow name"; only+=("$2"); shift 2 ;;
     --upgrade)
       installer="${GIT_SUBMIT_INSTALL_URL:-https://heyo.computer/git-submit/install.sh}"
@@ -178,6 +184,20 @@ if [ -n "${CI_WORKFLOW_PATHS:-}" ]; then printf '%s\n' "$CI_WORKFLOW_PATHS" | tr
 # so a failed deployment can still request validation of that revision.
 if [ -n "$release_base" ] && [ "$release_base" != "$target_commit" ]; then
   before="$release_base"
+fi
+# --since starts the declared range at <rev>: the change set, and `before` with
+# it, exactly as a branch's range starts at the release base above. The base
+# revision, the patch and the target are unchanged, and CI accepts a change set
+# that over-covers the diff (never one that omits part of it). <rev> must be an
+# ancestor of the target, or "changed since" would describe another history.
+if [ -n "$since" ]; then
+  since_commit="$(git rev-parse --verify --quiet "${since}^{commit}" 2>/dev/null || true)"
+  [ -n "$since_commit" ] || die "--since $since is not a commit in this repository (fetch it first)"
+  git merge-base --is-ancestor "$since_commit" "$target_commit" 2>/dev/null \
+    || die "--since $since is not an ancestor of the submitted commit"
+  git --git-dir="$pack" cat-file -e "$since_commit^{commit}" 2>/dev/null \
+    || die "--since $since is not in the published history; push it to origin first"
+  before="$since_commit"
 fi
 # Unrepresentable or very large path sets are explicitly unknown, not truncated.
 if [ -n "$before" ] && git --git-dir="$pack" cat-file -e "$before^{commit}" 2>/dev/null; then
