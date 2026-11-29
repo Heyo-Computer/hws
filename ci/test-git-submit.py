@@ -208,6 +208,47 @@ class GitSubmitTest(unittest.TestCase):
                 self.assertEqual(self.git("status", "--porcelain").stdout, "")
                 self.assertEqual(self.git("for-each-ref", "refs/git-submit").stdout, "")
 
+    def test_since_declares_every_path_changed_since_an_ancestor(self):
+        # Trunk with two commits: one touches auth/, the next only docs/. A plain
+        # --submit-empty from main declares just the last commit's paths.
+        self.git("switch", "-q", "main")
+        (self.repo / "auth").mkdir()
+        (self.repo / "auth" / "login.ts").write_text("v2\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "auth change")
+        (self.repo / "docs.md").write_text("docs\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "docs change")
+        self.git("push", "-q", "origin", "main")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        env = {"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}
+
+        def changes(*args):
+            self.run_client("--submit-empty", *args, env=env)
+            payload = json.loads(SubmitHandler.requests.pop()[2])
+            descriptor = json.loads(base64.b64decode(payload["source"]["contentBase64"]))
+            self.assertEqual(payload["after"], head)
+            self.assertEqual(descriptor["baseRevision"], head)
+            return payload, descriptor["changes"]
+
+        _payload, plain = changes()
+        self.assertEqual(plain, {"kind": "known", "paths": ["docs.md"]})
+        payload, since = changes("--since", self.main_sha)
+        self.assertEqual(since, {"kind": "known", "paths": ["auth/login.ts", "docs.md"]})
+        self.assertEqual(payload["before"], self.main_sha)
+
+    def test_since_refuses_a_non_ancestor_or_unknown_revision(self):
+        env = {"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}
+        for rev, message in [(self.pr_sha, "not an ancestor"), ("does-not-exist", "not a commit")]:
+            with self.subTest(rev=rev):
+                result = self.run_client("--since", rev, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(SubmitHandler.requests, [])
+        result = self.run_client("--since", env=env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--since needs a revision", result.stderr)
+
     def test_pr_selector_rejects_malformed_and_conflicting_selectors(self):
         for args in (("pr0",), ("prx",), ("pr59x",), ("pr59", "--ref", "HEAD"),
                      ("pr59", "--dirty"), ("pr59", "pr60")):

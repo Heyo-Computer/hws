@@ -1930,7 +1930,16 @@ to stop. Update all regional CI apps before changing shared policy.
 deploy the validated submission, and fast-forward trunk last. Any branch that
 contains current trunk can then be deployed with `git submit`. Trunk only
 moves to a revision whose rollout succeeded, and `git submit --submit-empty`
-from trunk redeploys what is already there. Admission
+from trunk redeploys what is already there.
+
+From trunk, `--submit-empty` alone declares only the last commit's paths, so a
+component whose change landed earlier is not selected again. Add
+`--since <rev>`, the revision production runs, to declare every path changed
+since then: `git submit --submit-empty --since 281539f7`. `<rev>` must be an
+ancestor of the submitted commit. It widens the declared change set (and
+`before`) only. CI accepts a change set that over-covers the diff and refuses
+one that omits part of it, so `--since` can make a release do more, never
+skip a check. Admission
 (`validate_deploy_then_merge_plan`) requires:
 
 - exactly one unconditional, single-step `ci/merge-release` (`manifests: '[]'`,
