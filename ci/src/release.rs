@@ -298,6 +298,69 @@ pub async fn merge(
 
 /// Deployment provenance is either a real Git publication or an admitted
 /// retained-bundle promotion. Never synthesize a publication receipt.
+/// The source a `deploy_then_merge` run deploys: the validated submission
+/// itself, before trunk is published. Only once every validation of the frozen
+/// submission passed, and never for a cancelled run.
+pub async fn submission_source(store: &Store, run_id: &str) -> Result<(String, String), String> {
+    crate::submission::authorize_publication(store, run_id).await?;
+    match crate::submission::gate(store, run_id).await? {
+        crate::submission::Gate::Ready => {}
+        crate::submission::Gate::Waiting => return Err("submission validations are still running".into()),
+        crate::submission::Gate::Rejected(reason) => return Err(reason),
+        crate::submission::Gate::Unmanaged => return Err("deploy_then_merge requires a coordinated git submit".into()),
+    }
+    let run = store.get_run(run_id).await.map_err(|e| e.to_string())?.ok_or("run not found")?;
+    if run.status == "cancelled" {
+        return Err("cancelled run cannot deploy".into());
+    }
+    Ok((run.sha, run.git_ref))
+}
+
+/// Before a `deploy_then_merge` run deploys anything: prove that what it is
+/// about to install is current trunk plus the submission, as the merge that
+/// follows will require.
+///
+/// Trunk must still be exactly the base the client recorded, and that base must
+/// be an ancestor of the submitted commit. Otherwise production would run a
+/// revision missing commits already on trunk, a silent rollback that the merge
+/// would only refuse after the fact. The submitted change set must also cover
+/// the real diff, so a path-filtered validation cannot have skipped part of it.
+pub async fn verify_deploy_source(store: &Store, run_id: &str, token: &str) -> Result<(), String> {
+    let run = store.get_run(run_id).await.map_err(|e| e.to_string())?.ok_or("run not found")?;
+    let default_branch = run.default_branch.as_deref()
+        .ok_or("deploy requires a validated repository default branch")?;
+    let base = run.release_base_sha.as_deref()
+        .ok_or("deploy requires the submitted target-trunk base; update the public git-submit client")?;
+    let descriptor = store.source_descriptor(run_id).await
+        .map_err(|e| format!("read release source descriptor: {e}"))?;
+    let checkout = release_git::materialize(&run.repo_url, &descriptor, token).await?;
+    let git = |args: Vec<String>| {
+        let dir = checkout.path().to_path_buf();
+        async move {
+            tokio::process::Command::new("git").args(&args).current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output().await.map_err(|e| format!("git {}: {e}", args.first().map(String::as_str).unwrap_or("")))
+        }
+    };
+    let tip = git(vec!["rev-parse".into(), format!("refs/remotes/origin/{default_branch}^{{commit}}")]).await?;
+    if !tip.status.success() {
+        return Err(format!("could not read the current {default_branch} tip"));
+    }
+    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_lowercase();
+    if tip != base {
+        return Err(format!("{default_branch} moved since submission ({base} -> {tip}); rebase and resubmit so the deploy includes it"));
+    }
+    let ancestor = git(vec!["merge-base".into(), "--is-ancestor".into(), base.into(), run.sha.clone()]).await?;
+    if !ancestor.status.success() {
+        return Err(format!("the submitted revision does not contain {default_branch} at {base}; rebase and resubmit"));
+    }
+    let diff = git(vec!["diff".into(), "--no-renames".into(), "--name-only".into(), "-z".into(), base.into(), run.sha.clone(), "--".into()]).await?;
+    if !diff.status.success() {
+        return Err("could not verify submission change coverage against target trunk".into());
+    }
+    verify_change_coverage(&run.changes, &diff.stdout)
+}
+
 pub async fn deployment_source(store: &Store, run_id: &str) -> Result<(String, String), String> {
     if let Some(bundle) = crate::release_environment::bundle_for_run(store, run_id).await.map_err(|e| e.to_string())? {
         return Ok((bundle["manifest"]["revision"].as_str().ok_or("missing bundle revision")?.into(),
@@ -415,6 +478,85 @@ mod tests {
         assert_eq!(ctx.substitute(&build.outputs["archive_id"]), "finalized-123");
         let deploy = plan.jobs.iter().find(|j| j.base_id == "deploy").unwrap();
         assert_eq!(deploy.needs, ["build"]);
+    }
+
+    /// deploy_then_merge installs before trunk moves, so the pre-deploy check is
+    /// what stops a branch that lacks trunk commits from reaching production.
+    #[tokio::test]
+    #[ignore = "needs CI_TEST_DATABASE_URL and local git"]
+    async fn deploy_first_source_must_be_current_trunk_plus_the_submission() {
+        use crate::store::RunRequest;
+        use std::process::Command;
+        use std::time::Duration;
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().into()
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        let source = root.path().join("source");
+        std::fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "--initial-branch=main"]);
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "--initial-branch=main"]);
+        git(&source, &["config", "user.name", "Test"]);
+        git(&source, &["config", "user.email", "test@example.test"]);
+        std::fs::write(source.join("base.txt"), "base\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "chore: base"]);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&source, &["push", "origin", "main"]);
+        git(&source, &["checkout", "-b", "feature"]);
+        std::fs::write(source.join("code.txt"), "feature\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "feat: change"]);
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["push", "origin", "feature"]);
+
+        let store = Store::connect(&std::env::var("CI_TEST_DATABASE_URL").unwrap(),
+            root.path().join("logs"), Duration::from_secs(30)).await.unwrap();
+        store.migrate().await.unwrap();
+        let plan = crate::plan::Plan::build(&crate::workflow::Workflow::parse("release.yml",
+            "on: release\njobs:\n  us4:\n    steps: [{run: echo deploy}]\n").unwrap()).unwrap();
+        let make_run = |changes: Vec<String>| {
+            let (store, plan, remote, base, head) = (&store, &plan, &remote, &base, &head);
+            async move {
+                let run = crate::vm::new_id();
+                store.create_run(&run, &RunRequest {
+                    repo_url: remote.to_string_lossy().into(), git_ref: "refs/heads/feature".into(),
+                    sha: head.clone(), before_sha: base.clone(), default_branch: Some("main".into()),
+                    release_base_sha: Some(base.clone()), changes: crate::paths::Changes::known(changes),
+                    ..Default::default()
+                }, plan).await.unwrap();
+                let descriptor = serde_json::to_vec(&json!({
+                    "baseRevision": head, "targetTree": git(remote, &["rev-parse", &format!("{head}^{{tree}}")]),
+                    "patchBase64": "", "workflows": {}
+                })).unwrap();
+                let mut tx = store.pool().begin().await.unwrap();
+                Store::record_source_in(&mut tx, &run, &descriptor).await.unwrap();
+                tx.commit().await.unwrap();
+                run
+            }
+        };
+
+        let run = make_run(vec!["code.txt".into()]).await;
+        verify_deploy_source(&store, &run, "test").await.unwrap();
+
+        // A change set that leaves out part of the diff could have skipped the
+        // validation that builds it.
+        let partial = make_run(vec!["other.txt".into()]).await;
+        assert!(verify_deploy_source(&store, &partial, "test").await.is_err());
+
+        // Trunk moves after submission: deploying now would drop that commit.
+        git(&source, &["checkout", "main"]);
+        std::fs::write(source.join("hotfix.txt"), "hotfix\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "fix: hotfix"]);
+        git(&source, &["push", "origin", "main"]);
+        let err = verify_deploy_source(&store, &run, "test").await.unwrap_err();
+        assert!(err.contains("moved since submission"), "{err}");
     }
 
     #[tokio::test]

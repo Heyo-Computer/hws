@@ -78,6 +78,71 @@ pub fn validate_release_plan(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
+/// Actions that change a running system. Merge-first plans may use any of them;
+/// a deploy-then-merge plan admits only those whose source check understands
+/// an unpublished submission (see [`crate::release::deployment_source_for`]).
+const DEPLOY_ACTIONS: &[&str] = &[
+    "ci/deploy-service", "ci/deploy-app-lb", "ci/deploy-controller", "ci/host-heyvm-maintenance",
+    "ci/bootstrap-host-heyvm", "ci/rollout-host-heyvmd", "ci/rollout-service", "ci/rollout-host-app-lb",
+    "ci/rollout-pooler", "ci/rollout-site", "ci/rollout-stateful-service", "ci/promote-service-archive",
+    "ci/publish-service-archive", "ci/publish-rootfs", "ci/checkout-release",
+];
+const DEPLOY_BEFORE_MERGE_ACTIONS: &[&str] = &["ci/rollout-host-app-lb"];
+
+/// The `submission_mode: deploy_then_merge` shape: build, store, tag and deploy
+/// the validated submission, and fast-forward trunk only once every deployment
+/// succeeded.
+///
+/// Exactly one merge, unconditional and alone in its job, as in
+/// [`validate_release_plan`]. Every job that deploys must be a transitive
+/// dependency of the merge, so a failed rollout leaves trunk where it was; jobs
+/// after the merge (moving a `latest` tag, say) may not deploy. The only
+/// deploying action admitted is `ci/rollout-host-app-lb`: it installs the
+/// validated artifact of the exact submitted commit, which needs no published
+/// release. The others read a published release or a release checkout, so they
+/// are refused here rather than failing mid-rollout.
+pub fn validate_deploy_then_merge_plan(plan: &Plan) -> Result<(), String> {
+    let merges: Vec<_> = plan.jobs.iter().flat_map(|job| job.steps.iter()
+        .filter(|step| step.uses.as_deref() == Some("ci/merge-release"))
+        .map(move |step| (job, step))).collect();
+    let [(merge, step)] = merges.as_slice() else {
+        return Err("release workflow requires exactly one ci/merge-release step".into());
+    };
+    if merge.condition.is_some() || step.condition.is_some() || merge.steps.len() != 1
+        || step.with.get("manifests").and_then(|v| serde_json::from_str::<Vec<String>>(v).ok()) != Some(vec![])
+        || step.with.contains_key("tags")
+    {
+        return Err("submission merge must be its job's only step, unconditional, with manifests: '[]', and no tags".into());
+    }
+    let mut before_merge = HashSet::new();
+    let mut pending = merge.needs.clone();
+    while let Some(id) = pending.pop() {
+        if before_merge.insert(id.clone()) {
+            for job in plan.jobs.iter().filter(|j| j.base_id == id) {
+                pending.extend(job.needs.iter().cloned());
+            }
+        }
+    }
+    for job in &plan.jobs {
+        if job.continue_on_error || job.steps.iter().any(|s| s.continue_on_error) {
+            return Err("release jobs may not tolerate errors".into());
+        }
+        for uses in job.steps.iter().filter_map(|s| s.uses.as_deref()) {
+            if !DEPLOY_ACTIONS.contains(&uses) {
+                continue;
+            }
+            if !DEPLOY_BEFORE_MERGE_ACTIONS.contains(&uses) {
+                return Err(format!("{uses} needs a published release; deploy_then_merge admits only {}",
+                    DEPLOY_BEFORE_MERGE_ACTIONS.join(", ")));
+            }
+            if !before_merge.contains(&job.base_id) {
+                return Err(format!("release job {:?} deploys, so the merge must depend on it", job.base_id));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Freeze submission membership.  The caller owns the transaction so run
 /// creation and admission become visible (or roll back) together.
 pub async fn record(
@@ -818,4 +883,43 @@ jobs:
             matches!(gate(&store,"release").await.unwrap(),Gate::Rejected(r) if r.contains("source identity"))
         );
     }
+
+    fn dtm_plan(yaml: &str) -> Plan {
+        Plan::build(&crate::workflow::Workflow::parse("release.yml", yaml).unwrap()).unwrap()
+    }
+
+    const MERGE: &str = "    steps:\n      - uses: ci/merge-release\n        with: {manifests: '[]', token: '${{ secrets.T }}'}\n";
+    const ROLL: &str = "    steps:\n      - uses: ci/rollout-host-app-lb\n        with: {target: a, token: t, workflow: w.yml, artifact: app-lb}\n";
+
+    #[test]
+    fn deploy_then_merge_puts_every_deployment_before_the_merge() {
+        let good = dtm_plan(&format!(
+            "on: release\njobs:\n  tag:\n    steps: [{{run: echo tag}}]\n  us4:\n    needs: [tag]\n{ROLL}  us5:\n    needs: [us4]\n{ROLL}  merge:\n    needs: [us5]\n{MERGE}  latest:\n    needs: [merge]\n    steps: [{{run: echo latest}}]\n"));
+        validate_deploy_then_merge_plan(&good).unwrap();
+        // The merge-first rule refuses it, so a repository-defined release
+        // workflow cannot take this shape without the operator policy mode.
+        assert!(validate_release_plan(&good).is_err());
+
+        // A rollout after the merge, or beside it, could run unmerged-and-failed
+        // code past the point trunk moved.
+        let after = dtm_plan(&format!(
+            "on: release\njobs:\n  merge:\n{MERGE}  us4:\n    needs: [merge]\n{ROLL}"));
+        assert!(validate_deploy_then_merge_plan(&after).unwrap_err().contains("merge must depend on it"));
+        let beside = dtm_plan(&format!(
+            "on: release\njobs:\n  us4:\n{ROLL}  merge:\n{MERGE}"));
+        assert!(validate_deploy_then_merge_plan(&beside).is_err());
+
+        // Deploy actions that need a published release are refused up front.
+        let service = dtm_plan(&format!(
+            "on: release\njobs:\n  svc:\n    steps:\n      - uses: ci/rollout-service\n        with: {{target: a, token: t}}\n  merge:\n    needs: [svc]\n{MERGE}"));
+        assert!(validate_deploy_then_merge_plan(&service).unwrap_err().contains("needs a published release"));
+
+        // Still exactly one unconditional, single-step merge.
+        let conditional = dtm_plan(&format!(
+            "on: release\njobs:\n  us4:\n{ROLL}  merge:\n    needs: [us4]\n    if: \"${{ false }}\"\n{MERGE}"));
+        assert!(validate_deploy_then_merge_plan(&conditional).is_err());
+        let none = dtm_plan(&format!("on: release\njobs:\n  us4:\n{ROLL}"));
+        assert!(validate_deploy_then_merge_plan(&none).is_err());
+    }
+
 }

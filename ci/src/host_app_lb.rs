@@ -74,7 +74,14 @@ pub async fn deploy(d: &Dispatcher, msg: &JobMessage, plan: &crate::plan::JobPla
     }
     let run = d.store.get_run(&msg.run_id).await?.ok_or_else(|| anyhow::anyhow!("missing run"))?;
     ensure!(crate::repos::same_repo(&target.repository, &run.repo_url), "repository is not authorized for this host");
-    let (release_sha, git_ref) = crate::release::deployment_source(&d.store, &msg.run_id).await.map_err(anyhow::Error::msg)?;
+    // A deploy_then_merge run installs the validated submission before trunk is
+    // published; every other run, only what a merge or promotion published.
+    let deploy_first = plan.release_policy.as_ref().is_some_and(|p| p.deploy_before_merge);
+    let (release_sha, git_ref) = if deploy_first {
+        crate::release::submission_source(&d.store, &msg.run_id).await
+    } else {
+        crate::release::deployment_source(&d.store, &msg.run_id).await
+    }.map_err(anyhow::Error::msg)?;
     ensure!(release_sha == run.sha, "artifact must match exact merged revision");
     let artifact = crate::submission::artifact(&d.store, &msg.run_id, workflow, artifact, None).await.map_err(anyhow::Error::msg)?;
     ensure!(artifact.sink == "artifacts" && artifact.size_bytes <= bundle::LIMIT, "host rollout requires a bounded HTTP artifact");

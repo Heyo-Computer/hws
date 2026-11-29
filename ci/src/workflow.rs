@@ -1752,13 +1752,19 @@ mod repo_workflow {
         let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
         assert_eq!(wf.on, ["release"]);
         let plan = crate::plan::Plan::build(&wf).unwrap();
-        crate::submission::validate_release_plan(&plan).unwrap();
-        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "hub", "us4", "us5", "us1"]);
+        // Build, store, tag, deploy, then merge: the deploy-then-merge shape,
+        // which the merge-first rule refuses.
+        assert_eq!(policy.submission_mode, crate::release_policy::SubmissionMode::DeployThenMerge);
+        policy.submission_mode.validate(&plan).unwrap();
+        assert!(crate::submission::validate_release_plan(&plan).is_err());
+        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["hub", "us4", "us5", "us1", "merge", "latest"]);
         let job = |id: &str| plan.jobs.iter().find(|j| j.base_id == id).unwrap();
-        for (id, predecessor) in [("hub", "merge"), ("us4", "hub"), ("us5", "us4"), ("us1", "us5")] {
+        assert!(job("hub").needs.is_empty());
+        for (id, predecessor) in [("us4", "hub"), ("us5", "us4"), ("us1", "us5"), ("merge", "us1"), ("latest", "merge")] {
             assert_eq!(job(id).needs, [predecessor], "{id}");
             assert!(job(id).condition.is_none(), "do not skip a dependency stage");
         }
+        assert_eq!(job("merge").steps[0].uses.as_deref(), Some("ci/merge-release"));
         // hub names the validated artifact by digest: no transfer into the VM
         // and no checkout, so it depends on neither the runner's copy path nor
         // the VM reaching GitHub.
@@ -1773,7 +1779,14 @@ mod repo_workflow {
         assert_eq!(hub[1].env["DIGEST"], "${{ steps.artifact.outputs.digest }}");
         assert_eq!(hub[1].env["REVISION"], "${{ ci.sha }}");
         let script = hub[1].run.as_deref().unwrap();
-        assert!(script.contains("/manifests") && script.contains("\"latest\""), "tags by manifest, including latest");
+        assert!(script.contains("/manifests") && !script.contains("latest\""), "tags the revision by manifest, never latest");
+        assert!(!script.contains("${{"), "values reach the script through env, not interpolation");
+        // latest moves only after the merge, to the manifest hub tagged.
+        let latest = &job("latest").steps;
+        assert_eq!(latest[0].uses.as_deref(), Some("ci/download-artifact"));
+        assert_eq!(latest[0].with["transfer"], "false");
+        let script = latest[1].run.as_deref().unwrap();
+        assert!(script.contains(":latest") && script.contains("refusing to move latest"));
         assert!(!script.contains("${{"), "values reach the script through env, not interpolation");
         for region in ["us4", "us5", "us1"] {
             let step = &job(region).steps[0];
@@ -1794,7 +1807,7 @@ mod repo_workflow {
             let mut ctx = crate::expr::Context::new();
             ctx.set("ci", serde_json::json!({"changes_known":true,"changed_files":[path]}));
             let builds = validation.on_submit.admits("feature", &changes).is_ok();
-            for step in plan.jobs.iter().skip(1).flat_map(|j| &j.steps) {
+            for step in plan.jobs.iter().filter(|j| j.base_id != "merge").flat_map(|j| &j.steps) {
                 assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), builds, "{path}");
             }
         }
