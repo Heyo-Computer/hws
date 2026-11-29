@@ -234,3 +234,72 @@ https://github.com/Heyo-Computer/heyo-public.git:
               if st >= 300: sys.exit(f"tagging {repo}:latest answered {st}: {body[:300]!r}")
               print(f"{repo}:latest -> {mdigest} ({rev[:7]})")
               PY
+
+# The private heyo repository: production auth on the US fleet.
+#
+# heyo's own .ci/workflows/regional-release.yml is the staging graph (us3/eu1
+# cloud, heyvm, heyvmd) and pins jobs to runners on network `default`, which
+# this controller does not serve, so ci.us2 refuses that submission at admission.
+# This policy replaces it here with the one production chain ci.us2 owns:
+#
+#   merge  ci/merge-release fast-forwards main to the validated source
+#          (a no-op for `git submit --submit-empty` from main).
+#   auth   ci/rollout-service swaps heyo-auth's /opt/auth-release mount to the
+#          validated `auth` artifact on the fleet (one spread deployment
+#          across us1/us4/us5), waits for health, and drains the predecessor.
+#          It runs only when the submission changes what auth.yml builds.
+#
+# Needs, under this repository's workflow secrets in sec2.us2 (the names
+# heyo's own release and infra/environments/prod-fleet already use, e.g.
+# ci/Heyo-Mono/default/…; a missing one fails with its exact path):
+#   CI_GIT_AUTH_TOKEN or GITHUB_TOKEN   push access to Heyo-Computer/heyo main
+#   APP_LB_PROD_FLEET_TOKEN             app-lb admin token that can roll out
+#                                       heyo-auth in namespace default
+https://github.com/Heyo-Computer/heyo.git:
+  workflow_path: .ci/workflows/regional-release.yml
+  service_targets:
+    auth-prod-fleet:
+      url: https://admin.us5.heyo.work
+      deployment: heyo-auth
+      namespace: default
+      mount_path: /opt/auth-release
+      revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
+      start_command: /opt/auth-release/start.sh
+      working_directory: /opt/auth-release
+  workflow: |
+    name: production-auth-release
+    on: release
+
+    jobs:
+      merge:
+        vm: &release_vm
+          driver: firecracker
+          build:
+            dockerfile: .ci/image/bun/Dockerfile
+            context: .ci/image/bun
+            size_mb: 4096
+          size_class: small
+          disk_size_gb: 10
+          ttl_seconds: 3600
+        steps:
+          - uses: ci/merge-release
+            with:
+              manifests: '[]'
+              token: ${{ secrets.CI_GIT_AUTH_TOKEN || secrets.GITHUB_TOKEN }}
+
+      auth:
+        needs: [merge]
+        vm: *release_vm
+        timeout-minutes: 40
+        steps:
+          - name: Roll heyo-auth on the US fleet
+            # Only paths that make heyo's auth.yml build the `auth` artifact, so
+            # a release never asks for one that validation did not produce.
+            if: ${{ changed('auth/**', '.ci/workflows/auth.yml', '.ci/package-service-archive.sh', '.ci/image/bun/**') }}
+            uses: ci/rollout-service
+            timeout-minutes: 30
+            with:
+              target: auth-prod-fleet
+              token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+              workflow: .ci/workflows/auth.yml
+              artifact: auth
