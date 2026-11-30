@@ -244,6 +244,13 @@ pub struct Config {
     /// Bound on every statement, so a database that accepts a connection and
     /// then answers nothing cannot hang a consumer silently. `0` disables it.
     pub db_statement_timeout: Duration,
+    /// Most Postgres connections this instance holds (`CI_DB_MAX_CONNECTIONS`,
+    /// default 10). Lower it where ci shares a small database with other
+    /// services: pg-vm-pool admits a fixed number of clients per database VM
+    /// (16 on a `micro` VM), and a ci holding 10 can starve its neighbour. On
+    /// us2 that neighbour was HeyoSecret, whose starvation failed every job
+    /// that needed a secret.
+    pub db_max_connections: u32,
     /// Where step logs are appended. Postgres holds the path and byte length;
     /// multi-megabyte log blobs in a row would be a mistake.
     pub log_dir: PathBuf,
@@ -661,6 +668,7 @@ impl Config {
             // and far short of the ~5 minutes a suspended database instance
             // can take to wake, which is the stall this is here to cut.
             db_statement_timeout: secs("CI_DB_STATEMENT_TIMEOUT_SECS", 30)?,
+            db_max_connections: positive_u32("CI_DB_MAX_CONNECTIONS", 10)?,
             log_dir,
             workspace_dir,
             migrations_dir: opt("CI_MIGRATIONS_DIR").map(PathBuf::from),
@@ -849,6 +857,18 @@ fn days(var: &'static str, default: u64) -> Result<Option<Duration>, ConfigError
     Ok((n > 0).then(|| Duration::from_secs(n * 86_400)))
 }
 
+/// A positive integer from the environment, or `default` when unset.
+fn positive_u32(var: &'static str, default: u32) -> Result<u32, ConfigError> {
+    match opt(var) {
+        None => Ok(default),
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(n) if n > 0 => Ok(n),
+            Ok(_) => Err(ConfigError::BadValue { var, value: raw, reason: "must be greater than zero".to_string() }),
+            Err(e) => Err(ConfigError::BadValue { var, value: raw.clone(), reason: e.to_string() }),
+        },
+    }
+}
+
 fn secs(var: &'static str, default: u64) -> Result<Duration, ConfigError> {
     match opt(var) {
         None => Ok(Duration::from_secs(default)),
@@ -986,6 +1006,23 @@ mod tests {
         assert!(!named.includes("net-2", "lab"));
 
         assert!(ServedNetworks::All.includes("net-2", "lab"));
+    }
+
+    /// `CI_DB_MAX_CONNECTIONS`: unset keeps 10; zero or junk is a startup error,
+    /// never a silently tiny or unbounded pool.
+    #[test]
+    fn the_database_pool_size_is_a_positive_integer_defaulting_to_ten() {
+        const VAR: &str = "CI_TEST_ONLY_DB_MAX_CONNECTIONS";
+        unsafe { std::env::remove_var(VAR) };
+        assert_eq!(positive_u32(VAR, 10).unwrap(), 10);
+        unsafe { std::env::set_var(VAR, "4") };
+        assert_eq!(positive_u32(VAR, 10).unwrap(), 4);
+        for bad in ["0", "-1", "ten", ""] {
+            unsafe { std::env::set_var(VAR, bad) };
+            if bad.is_empty() { continue; } // `opt` treats empty as unset
+            assert!(positive_u32(VAR, 10).is_err(), "{bad:?} must be refused");
+        }
+        unsafe { std::env::remove_var(VAR) };
     }
 
     /// The first entry is the default, because it is the one somebody wrote
