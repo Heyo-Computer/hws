@@ -1008,6 +1008,16 @@ mod tests {
         assert!(ServedNetworks::All.includes("net-2", "lab"));
     }
 
+    /// Every entry point in `main.rs`, the server first, must build its store
+    /// through `connect_with_pool`. The first version of this setting missed the
+    /// server's own call, so `CI_DB_MAX_CONNECTIONS` did nothing where it mattered.
+    #[test]
+    fn every_main_entry_point_sizes_its_pool_from_config() {
+        let main = include_str!("main.rs");
+        assert!(!main.contains("Store::connect("), "main.rs must use Store::connect_with_pool");
+        assert!(main.matches("config.db_max_connections").count() >= 4, "server and CLI entry points");
+    }
+
     /// `CI_DB_MAX_CONNECTIONS`: unset keeps 10; zero or junk is a startup error,
     /// never a silently tiny or unbounded pool.
     #[test]

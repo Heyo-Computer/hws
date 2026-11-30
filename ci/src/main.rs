@@ -279,10 +279,11 @@ async fn main() {
     // Postgres before NATS: a bad connection string is far more common than a
     // bad NATS one, and failing on the likelier cause first makes the message
     // people actually see the useful one.
-    let store = match Store::connect(
+    let store = match Store::connect_with_pool(
         &config.database_url,
         config.log_dir.clone(),
         config.db_statement_timeout,
+        config.db_max_connections,
     )
     .await
     {
