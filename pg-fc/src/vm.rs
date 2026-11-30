@@ -2892,6 +2892,80 @@ pub(crate) async fn probe_pg(pool: &Pool) -> PgProbe {
     }
 }
 
+/// What heyvmd says about the VM behind a warm entry whose probe stalled.
+#[derive(Debug)]
+pub(crate) enum Backing {
+    /// Still there as far as the daemon can tell, or the daemon didn't answer.
+    /// Either way there is no evidence it is gone, so the stall rule stands.
+    Present,
+    /// The daemon says this entry's VM is not serving where we splice: the
+    /// sandbox is deleted, settled in a non-running state, or answers at a
+    /// different guest IP. Connects there are black-holed, not slow.
+    Gone(String),
+}
+
+/// How long the warm path waits on heyvmd for that answer. An unanswered
+/// lookup is `Present`: a struggling daemon is not evidence the VM is gone.
+const BACKING_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask heyvmd whether a stalled warm entry's VM still exists where its
+/// splice target points.
+///
+/// A stalled probe alone never evicts (see `probe_pg`), because a loaded VM
+/// stalls too. But a VM that heyvmd stopped, deleted or re-addressed also
+/// stalls (its guest IP has no tap left, so the SYN goes nowhere instead of
+/// being refused), and without this check the registry kept routing every
+/// client to it until pg-vm-pool restarted. Evicting on the daemon's own
+/// answer is not a power-cycle: the re-init `start()`s a stopped VM, no-ops a
+/// running one, and reconnects at whatever address the daemon now reports.
+pub(crate) async fn warm_backing(sandbox: &Sandbox, target: SocketAddr, tunneled: bool) -> Backing {
+    match tokio::time::timeout(BACKING_LOOKUP_TIMEOUT, sandbox.get()).await {
+        Ok(Ok(info)) => classify_backing(&info, target, tunneled),
+        Ok(Err(HeyoError::NotFound(_))) => {
+            Backing::Gone(format!("heyvmd no longer knows sandbox {}", sandbox.sandbox_id()))
+        }
+        Ok(Err(e)) => {
+            warn!("sandbox {}: status lookup failed ({e:#}); keeping the entry", sandbox.sandbox_id());
+            Backing::Present
+        }
+        Err(_) => {
+            warn!(
+                "sandbox {}: no status from heyvmd within {BACKING_LOOKUP_TIMEOUT:?}; keeping the entry",
+                sandbox.sandbox_id()
+            );
+            Backing::Present
+        }
+    }
+}
+
+fn classify_backing(info: &SandboxInfo, target: SocketAddr, tunneled: bool) -> Backing {
+    use heyo_sdk::SandboxStatus;
+    match info.status {
+        // Settled and not running: nothing will ever answer at the old address.
+        // Paused is left out on purpose: a pause is somebody's deliberate,
+        // resumable hold, and resuming it is not this path's call.
+        SandboxStatus::Stopped | SandboxStatus::Failed | SandboxStatus::ColdStored => {
+            return Backing::Gone(format!("heyvmd reports sandbox {} {:?}", info.id, info.status));
+        }
+        SandboxStatus::Running => {}
+        _ => return Backing::Present,
+    }
+    // A direct splice dials the guest IP the entry was built with. If the
+    // daemon now reports another one, the VM was rebuilt under the same id.
+    if !tunneled {
+        if let Some(ip) = info.guest_ip.as_deref().filter(|s| !s.is_empty()) {
+            if ip.parse::<IpAddr>().is_ok_and(|ip| ip != target.ip()) {
+                return Backing::Gone(format!(
+                    "sandbox {} now answers at {ip}, not {}",
+                    info.id,
+                    target.ip()
+                ));
+            }
+        }
+    }
+    Backing::Present
+}
+
 /// A SQLSTATE means the *server* composed an error message — the postmaster is
 /// alive whatever the code says. No SQLSTATE means we never got a protocol
 /// reply (io error, refused, EOF): nothing is listening.
@@ -4683,6 +4757,79 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A daemon stub that answers `GET /deployed-sandboxes/:id` with `body`
+    /// (or a 404 when it is `None`), for the warm-path backing check.
+    async fn info_stub(body: Option<serde_json::Value>) -> String {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/deployed-sandboxes/{id}",
+            axum::routing::get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let body = body.clone();
+                async move {
+                    match body {
+                        Some(mut b) => {
+                            b["id"] = serde_json::json!(id);
+                            b["status_changed_at"] = serde_json::json!("2026-11-30T00:00:00Z");
+                            axum::Json(b).into_response()
+                        }
+                        None => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            format!("Sandbox not found: {id}"),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app).into_future());
+        base
+    }
+
+    async fn backing_for(body: Option<serde_json::Value>, target: &str, tunneled: bool) -> Backing {
+        let sb = stub_sandbox(&info_stub(body).await);
+        warm_backing(&sb, target.parse().unwrap(), tunneled).await
+    }
+
+    /// The 2026-11-30 us2 outage: a schema's VM was stopped under a warm
+    /// entry, its guest IP lost its tap, and connects there hung instead of
+    /// being refused. A stall alone keeps the entry; the daemon saying the VM
+    /// is stopped, deleted or re-addressed is what evicts it.
+    #[tokio::test]
+    async fn a_stalled_entry_is_evicted_only_on_the_daemons_word() {
+        let gone = |b: &Backing| matches!(b, Backing::Gone(_));
+        let at = "172.20.84.46:5432";
+        for status in ["stopped", "failed", "cold-stored"] {
+            let b = backing_for(Some(serde_json::json!({"status": status})), at, false).await;
+            assert!(gone(&b), "{status} must evict, got {b:?}");
+        }
+        assert!(gone(&backing_for(None, at, false).await), "a deleted sandbox must evict");
+        let moved = serde_json::json!({"status": "running", "guest_ip": "172.20.9.9"});
+        assert!(gone(&backing_for(Some(moved.clone()), at, false).await), "a re-addressed VM must evict");
+
+        // Everything else is a busy VM until proven otherwise.
+        let same = serde_json::json!({"status": "running", "guest_ip": "172.20.84.46"});
+        assert!(!gone(&backing_for(Some(same), at, false).await), "running at the same IP stays");
+        assert!(!gone(&backing_for(Some(moved), "127.0.0.1:40000", true).await), "a tunnel's local end is not the guest IP");
+        for status in ["running", "paused", "provisioning"] {
+            let b = backing_for(Some(serde_json::json!({"status": status})), at, false).await;
+            assert!(!gone(&b), "{status} must not evict, got {b:?}");
+        }
+    }
+
+    /// No answer from heyvmd is not evidence the VM is gone.
+    #[tokio::test]
+    async fn an_unreachable_daemon_keeps_the_entry() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let sb = stub_sandbox(&format!("http://127.0.0.1:{port}"));
+        let b = warm_backing(&sb, "172.20.84.46:5432".parse().unwrap(), false).await;
+        assert!(matches!(b, Backing::Present), "got {b:?}");
     }
 
     /// A sandbox id heyvmd has permanently forgotten (its restart dropped the

@@ -2170,11 +2170,26 @@ impl SchemaRegistry {
     /// VMs with an unclean kill and takes any in-flight ingest with it. A
     /// stalled probe in particular is the *expected* reading of a VM under a
     /// heavy load, so the old check reliably killed VMs for being busy.
+    ///
+    /// A stall is the one ambiguous reading: it is also what a VM that heyvmd
+    /// stopped, deleted or re-addressed looks like, since its guest IP no
+    /// longer has a tap and connects to it are black-holed rather than
+    /// refused. So a stall asks the daemon, and only the daemon's own answer
+    /// (see [`crate::vm::warm_backing`]) can evict on it.
     async fn entry_alive(&self, entry: &SchemaEntry) -> bool {
-        !matches!(
-            crate::vm::probe_pg(&entry.pool).await,
-            crate::vm::PgProbe::Unreachable(_)
-        )
+        match crate::vm::probe_pg(&entry.pool).await {
+            crate::vm::PgProbe::Unreachable(_) => false,
+            crate::vm::PgProbe::Stalled(msg) => {
+                match crate::vm::warm_backing(&entry.sandbox, entry.target, entry.is_tunneled()).await {
+                    crate::vm::Backing::Present => true,
+                    crate::vm::Backing::Gone(why) => {
+                        warn!("cached VM {} stalled ({msg}) and {why}", entry.sandbox_id());
+                        false
+                    }
+                }
+            }
+            _ => true,
+        }
     }
 
     /// Spawn the registry-store flush loop: activity bumps (`touch`/`put` on
