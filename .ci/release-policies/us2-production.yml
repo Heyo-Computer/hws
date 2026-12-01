@@ -264,7 +264,8 @@ https://github.com/Heyo-Computer/heyo-public.git:
 # `site_targets.retail-prod-fleet.config_sha256` is app-lb's configuration
 # fingerprint of heyo-retail's live spec (artifact.ref blanked; app-lb's
 # deployment_config_fingerprint). It was computed from heyo's
-# infra/environments/prod-fleet/deployments/heyo-retail.json; if the live spec
+# infra/environments/prod-fleet/deployments/heyo-retail.json at heyo 313c86b7
+# (with the llms.txt `markdown`/`link` fields); if the live spec
 # differs, the rollout refuses with "site source configuration changed before
 # publication" and touches nothing. Recompute it after any change to that spec.
 https://github.com/Heyo-Computer/heyo.git:
@@ -283,7 +284,7 @@ https://github.com/Heyo-Computer/heyo.git:
       url: https://admin.us5.heyo.work
       deployment: heyo-retail
       namespace: default
-      config_sha256: 7a631ff32290081cc955d30b44b6694f81da601616cb752ed0967f48eb07ddbc
+      config_sha256: 482e2da5f9b017f139c45a442435248a63c2b94bbaf486b9681d536d0032b389
   workflow: |
     name: production-auth-release
     on: release
