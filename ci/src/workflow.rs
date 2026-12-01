@@ -1750,7 +1750,7 @@ mod repo_workflow {
         assert_eq!(wf.on, ["release"]);
         let plan = crate::plan::Plan::build(&wf).unwrap();
         crate::submission::validate_release_plan(&plan).unwrap();
-        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth"]);
+        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth", "retail"]);
         // Nothing pinned to a runner: unpinned jobs take this controller's network.
         assert!(plan.jobs.iter().all(|j| j.target.node.is_none()));
         assert!(!policy.workflow.contains("uses: default/"));
@@ -1781,6 +1781,41 @@ mod repo_workflow {
             if rolls {
                 assert!(auth_yml_builds.iter().any(|p| crate::paths::matches(p, path)), "{path} rolls but auth.yml would not build it");
             }
+        }
+    }
+
+    /// The retail site rolls after the merge, by digest, on exactly the paths
+    /// heyo's retail-prod-fleet.yml builds on (as of heyo ci/retail-prod-fleet-release).
+    #[test]
+    fn us2_production_policy_rolls_heyo_retail_site_after_the_merge() {
+        let raw = include_str!("../../.ci/release-policies/us2-production.yml");
+        let policy = crate::release_policy::select(Some(raw), "git@github.com:Heyo-Computer/heyo.git").unwrap()
+            .expect("the policy names the heyo repository");
+        let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
+        let plan = crate::plan::Plan::build(&wf).unwrap();
+        let retail = plan.jobs.iter().find(|j| j.base_id == "retail").expect("retail job");
+        assert_eq!(retail.needs, ["merge"]);
+        assert!(retail.target.node.is_none());
+        let step = &retail.steps[0];
+        assert_eq!(step.uses.as_deref(), Some("ci/rollout-site"));
+        assert_eq!(step.with["target"], "retail-prod-fleet");
+        assert_eq!(step.with["token"], "${{ secrets.APP_LB_PROD_FLEET_TOKEN }}");
+        assert_eq!(step.with["workflow"], ".ci/workflows/retail-prod-fleet.yml");
+        assert_eq!(step.with["artifact"], "retail-prod");
+        let target = &policy.site_targets["retail-prod-fleet"];
+        assert_eq!((target.url.as_str(), target.deployment.as_str(), target.namespace.as_str()),
+            ("https://admin.us5.heyo.work", "heyo-retail", "default"));
+        crate::site_rollout::validate_target(target).unwrap();
+        let builds = ["retail/**", ".ci/workflows/retail-prod-fleet.yml", ".ci/image/bun/**",
+            "infra/environments/prod-fleet/environment.toml"];
+        for (path, rolls) in [("retail/src/App.tsx", true), (".ci/workflows/retail-prod-fleet.yml", true),
+            (".ci/image/bun/Dockerfile", true), ("infra/environments/prod-fleet/environment.toml", true),
+            ("auth/src/server.ts", false), (".ci/workflows/retail.yml", false),
+            ("infra/environments/prod-fleet/deployments/heyo-retail.json", false)] {
+            let mut ctx = crate::expr::Context::new();
+            ctx.set("ci", serde_json::json!({"changes_known": true, "changed_files": [path]}));
+            assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), rolls, "{path}");
+            assert_eq!(builds.iter().any(|p| crate::paths::matches(p, path)), rolls, "{path}");
         }
     }
 
