@@ -255,14 +255,25 @@ https://github.com/Heyo-Computer/heyo-public.git:
 #          database (PlanetScale, max 50 connections) at the same time.
 #          heyo's own graph calls this job cloud-prod-fleet; the regional
 #          us3/eu1 Cloud jobs stay with the staging controller.
+#   retail ci/rollout-site pulls the heyo-retail site to the validated
+#          `retail-prod` artifact by digest and waits for app-lb's verified
+#          receipt. It runs only when the submission changes what heyo's
+#          retail-prod-fleet.yml builds. Parallel to `auth`: both need `merge`.
 #
 # Needs, under this repository's workflow secrets in sec2.us2 (the names
 # heyo's own release and infra/environments/prod-fleet already use, e.g.
 # ci/Heyo-Mono/default/…; a missing one fails with its exact path):
 #   CI_GIT_AUTH_TOKEN or GITHUB_TOKEN   push access to Heyo-Computer/heyo main
 #   APP_LB_PROD_FLEET_TOKEN             app-lb admin token that can roll out
-#                                       heyo-auth and heyo-cloud in
-#                                       namespace default
+#                                       heyo-auth and heyo-cloud and pull
+#                                       heyo-retail in namespace default
+#
+# `site_targets.retail-prod-fleet.config_sha256` is app-lb's configuration
+# fingerprint of heyo-retail's live spec (artifact.ref blanked; app-lb's
+# deployment_config_fingerprint). It was computed from heyo's
+# infra/environments/prod-fleet/deployments/heyo-retail.json; if the live spec
+# differs, the rollout refuses with "site source configuration changed before
+# publication" and touches nothing. Recompute it after any change to that spec.
 https://github.com/Heyo-Computer/heyo.git:
   workflow_path: .ci/workflows/regional-release.yml
   service_targets:
@@ -282,6 +293,12 @@ https://github.com/Heyo-Computer/heyo.git:
       revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
       start_command: /opt/cloud-release/start.sh
       working_directory: /opt/cloud-release
+  site_targets:
+    retail-prod-fleet:
+      url: https://admin.us5.heyo.work
+      deployment: heyo-retail
+      namespace: default
+      config_sha256: 7a631ff32290081cc955d30b44b6694f81da601616cb752ed0967f48eb07ddbc
   workflow: |
     name: production-auth-release
     on: release
@@ -336,3 +353,20 @@ https://github.com/Heyo-Computer/heyo.git:
               token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
               workflow: .ci/workflows/cloud.yml
               artifact: cloud
+
+      retail:
+        needs: [merge]
+        vm: *release_vm
+        timeout-minutes: 30
+        steps:
+          - name: Roll the heyo-retail site on the US fleet
+            # Exactly heyo's retail-prod-fleet.yml submit paths, so a release
+            # never asks for a `retail-prod` artifact validation did not build.
+            if: ${{ changed('retail/**', '.ci/workflows/retail-prod-fleet.yml', '.ci/image/bun/**', 'infra/environments/prod-fleet/environment.toml') }}
+            uses: ci/rollout-site
+            timeout-minutes: 20
+            with:
+              target: retail-prod-fleet
+              token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+              workflow: .ci/workflows/retail-prod-fleet.yml
+              artifact: retail-prod
