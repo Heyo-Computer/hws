@@ -92,7 +92,7 @@ async fn main() {
             let result: anyhow::Result<()> = async {
                 let entries = serde_json::from_slice(&std::fs::read(&args[1])?)?;
                 let config = Config::from_env()?;
-                let store = Store::connect(&config.database_url, config.log_dir.clone(), config.db_statement_timeout).await?;
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
                 release_history::import(&store, entries).await
             }.await;
             match result {
@@ -111,7 +111,7 @@ async fn main() {
         if args[0] == "--inspect-executor" && args.len() == 1 {
             let result: anyhow::Result<serde_json::Value> = async {
                 let config = Config::from_env()?;
-                let store = Store::connect(&config.database_url, config.log_dir.clone(), config.db_statement_timeout).await?;
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
                 let boots: Vec<serde_json::Value> = sqlx::query_scalar("SELECT jsonb_build_object('bootId',boot_id,'deployment',deployment_id,'registeredAt',registered_at,'readyAt',ready_at,'retired',retired) FROM ci_executor_boot ORDER BY registered_at DESC,boot_id")
                     .fetch_all(store.pool()).await?;
                 Ok(serde_json::json!({"boots":boots}))
@@ -125,7 +125,7 @@ async fn main() {
         if args[0] == "--reconcile-service-rollout" && args.len() == 3 {
             let result: anyhow::Result<()> = async {
                 let config = Config::from_env()?;
-                let store = Store::connect(&config.database_url, config.log_dir.clone(), config.db_statement_timeout).await?;
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
                 service_rollout::recover(&store, &secrets::Secrets::new(&config), &args[1], &args[2]).await
             }.await;
             match result {
@@ -279,10 +279,11 @@ async fn main() {
     // Postgres before NATS: a bad connection string is far more common than a
     // bad NATS one, and failing on the likelier cause first makes the message
     // people actually see the useful one.
-    let store = match Store::connect(
+    let store = match Store::connect_with_pool(
         &config.database_url,
         config.log_dir.clone(),
         config.db_statement_timeout,
+        config.db_max_connections,
     )
     .await
     {

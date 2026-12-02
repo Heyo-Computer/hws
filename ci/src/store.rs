@@ -687,12 +687,22 @@ impl Store {
         log_dir: PathBuf,
         statement_timeout: Duration,
     ) -> Result<Self, StoreError> {
+        Self::connect_with_pool(database_url, log_dir, statement_timeout, 10).await
+    }
+
+    /// [`Store::connect`] holding at most `max_connections` (`CI_DB_MAX_CONNECTIONS`).
+    pub async fn connect_with_pool(
+        database_url: &str,
+        log_dir: PathBuf,
+        statement_timeout: Duration,
+        max_connections: u32,
+    ) -> Result<Self, StoreError> {
         // Every connection, not the DSN: `options=-c statement_timeout=…` is
         // silently dropped by some poolers, and this has to hold on the
         // connection actually executing the query.
         let setting = format!("SET statement_timeout = {}", statement_timeout.as_millis());
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_connections.max(1))
             // Fail fast at startup rather than after the default 30s: a wrong
             // `CI_DATABASE_URL` should look like a configuration error, not a
             // hang.
