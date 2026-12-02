@@ -5012,9 +5012,12 @@ the placement controller splits a `spread` deployment's replicas (by total
 memory, when every eligible host has reported; evenly otherwise; a host at
 capacity gets no new share). A `POST /deployments` (or a creating `PUT`) of a **VM
 pool with no `placement`** is pinned to the live, `active` member that says it
-boots the spec's `vm.driver` (`firecracker` when unset), is not at capacity,
-and has the most free memory, then the most idle vCPUs, then the first name; the call is forwarded
-there and registered by that host. A member that publishes no facts (an older
+boots the spec's `vm.driver` (`firecracker` when unset) and is not at capacity,
+drawn at random in proportion to its free memory divided by one more than the
+VMs its daemon runs (counting homes this host chose in the last 2 minutes), so
+new pools spread out before any host fills up. If no such host has reported
+its capacity, the one with the most idle vCPUs (then the first name) is taken.
+The call is forwarded there and registered by that host. A member that publishes no facts (an older
 binary, a daemon that will not say) is never chosen automatically; when no
 member is known capable the receiving host keeps it, as before, unless it
 knows it cannot boot that driver (409 `no_capable_host`).

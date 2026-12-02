@@ -66,6 +66,8 @@ const FULL_BELOW_FREE_MB: u64 = 1024;
 /// The latest host sample from this daemon's `/system/usage`, fed by the
 /// autoscaler's usage poll: `(cpus, memory total, memory available)` in bytes.
 static HOST_USAGE: Mutex<Option<(u32, u64, u64)>> = Mutex::new(None);
+/// How many VMs this host's daemon runs, from the same usage sample.
+static HOST_VMS: Mutex<Option<u32>> = Mutex::new(None);
 /// When this host's daemon last refused a create for capacity.
 static CAPACITY_REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -74,6 +76,16 @@ static CAPACITY_REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn note_host_usage(cpus: u32, memory_total_bytes: u64, memory_available_bytes: u64) {
     *HOST_USAGE.lock().unwrap_or_else(|e| e.into_inner()) =
         Some((cpus, memory_total_bytes, memory_available_bytes));
+}
+
+/// Record how many VMs this host's daemon runs. Harmless outside a fleet.
+pub fn note_host_vms(count: u32) {
+    *HOST_VMS.lock().unwrap_or_else(|e| e.into_inner()) = Some(count);
+}
+
+/// The latest VM count [`note_host_vms`] recorded.
+pub fn host_vms() -> Option<u32> {
+    *HOST_VMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether a refused create's error says the daemon is out of capacity, as
