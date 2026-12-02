@@ -506,8 +506,13 @@ async fn wire_fixtures_are_recorded() {
     f.plugin.tick_at(t0).await;
     api.backends()[0].set_healthy(true);
     f.plugin.tick_at(t0 + 15).await;
+    // The receiver records a webhook when it arrives, but the deliverer
+    // marks it delivered only after the response comes back. Wait for both,
+    // or a loaded runner reads the record in between as still `queued`.
     for _ in 0..300 {
-        if rx.seen.lock().unwrap().len() >= 3 { break; }
+        let settled = f.plugin.deliverer.log("team-a").iter()
+            .all(|d| !matches!(d.status, DeliveryStatus::Queued | DeliveryStatus::Retrying));
+        if rx.seen.lock().unwrap().len() >= 3 && settled { break; }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(rx.seen.lock().unwrap().len(), 3, "{:#?}", f.plugin.deliverer.log("team-a"));
