@@ -1360,18 +1360,29 @@ fn main() {
                     external_tls: external_tls.clone(),
                 };
                 match &fleet_stores {
-                    Some(fs) => AcmeManager::with_documents(
-                        registry.clone(),
-                        certs.clone(),
-                        challenges.clone(),
-                        config,
-                        fs.acme_account.clone(),
-                        fs.acme_backoff.clone(),
-                    )
-                    .with_lease(fs.fleet.lease(fleet_sync::acme_lease(&fs.host)))
-                    .with_shared_challenges(
-                        shared_challenges.clone().expect("a fleet shares its challenges"),
-                    ),
+                    Some(fs) => {
+                        let has_wildcards = !config.wildcards.is_empty();
+                        let manager = AcmeManager::with_documents(
+                            registry.clone(),
+                            certs.clone(),
+                            challenges.clone(),
+                            config,
+                            fs.acme_account.clone(),
+                            fs.acme_backoff.clone(),
+                        )
+                        .with_lease(fs.fleet.lease(fleet_sync::acme_lease(&fs.host)))
+                        .with_shared_challenges(
+                            shared_challenges.clone().expect("a fleet shares its challenges"),
+                        );
+                        // Asked for only here, so a host that cannot order
+                        // wildcards never holds the lease and starves one
+                        // that can.
+                        if has_wildcards {
+                            manager.with_wildcard_lease(fs.fleet.lease(fleet_sync::LEASE_ACME_WILDCARD))
+                        } else {
+                            manager
+                        }
+                    }
                     None => AcmeManager::new(registry.clone(), certs.clone(), challenges.clone(), config),
                 }
             },

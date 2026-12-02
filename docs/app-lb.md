@@ -135,7 +135,7 @@ These are summarized here. The details are in [app-lb-auth](app-lb-auth.md).
 | `APP_LB_ACME_EMAIL` | unset | Enables Let's Encrypt. app-lb issues a certificate for every exact `host` route and renews it 30 days before expiry. |
 | `APP_LB_ACME_DIR` | `/var/lib/app-lb/acme` | Account key, certificates and backoff state. Should be `0700`. |
 | `APP_LB_ACME_DIRECTORY` | Let's Encrypt production | ACME directory URL. Point it at staging while testing. |
-| `APP_LB_ACME_WILDCARD` | unset | Comma-separated domains to cover with a wildcard over DNS-01 (`sb.example.com` also covers `*.sb.example.com`). |
+| `APP_LB_ACME_WILDCARD` | unset | Comma-separated domains to cover with a wildcard over DNS-01 (`sb.example.com` also covers `*.sb.example.com`). In a fleet, set it (with the same Route 53 access) on every host that may issue: one at a time holds the fleet-wide `acme-wildcard` lease and orders, and every host serves the result. |
 | `APP_LB_ROUTE53_ZONE_ID` | unset | Route 53 zone for DNS-01 challenge records. |
 | `APP_LB_AWS_BIN` | `aws` | AWS CLI, used for DNS-01, disk archives and S3 workspaces. |
 | `APP_LB_PUBLIC_IPS` | unset | Comma-separated public IPs, reported by `GET /ingress` so clients can show the A/AAAA records to create. app-lb never writes DNS for routes. |

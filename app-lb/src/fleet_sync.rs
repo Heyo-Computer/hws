@@ -63,6 +63,14 @@ pub const LEASE_ACME: &str = "acme";
 pub fn acme_lease(host: &str) -> &'static str {
     Box::leak(format!("{LEASE_ACME}:{host}").into_boxed_str())
 }
+/// The fleet-wide right to order and renew `APP_LB_ACME_WILDCARD`
+/// certificates. Unlike [`acme_lease`] it is one lease for the whole fleet:
+/// a DNS-01 order publishes its digests at one shared Route 53 name
+/// (`_acme-challenge.<domain>`), so two hosts ordering at once overwrite each
+/// other's TXT values and both fail — and each failure counts against Let's
+/// Encrypt's failed-validation limit. Only hosts configured with wildcards
+/// ask for it, so a host that could not issue never holds it.
+pub const LEASE_ACME_WILDCARD: &str = "acme-wildcard";
 pub const LEASE_TOKEN_SWEEP: &str = "token-sweep";
 pub const LEASE_TOMBSTONES: &str = "tombstone-gc";
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
@@ -1378,6 +1386,19 @@ impl Lease {
             Some((epoch, deadline)) if Instant::now() < deadline => Some(epoch),
             _ => None,
         }
+    }
+
+    /// A lease for a unit test, held with epoch `epoch` or not held.
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str, epoch: Option<u64>) -> Self {
+        let lease = Self::new(name);
+        lease.set_for_test(epoch);
+        lease
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, epoch: Option<u64>) {
+        *lock(&self.state) = epoch.map(|e| (e, Instant::now() + LEASE_TTL));
     }
 
     fn lost(&self) {

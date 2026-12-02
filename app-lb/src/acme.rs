@@ -60,6 +60,11 @@ use tokio::sync::Notify;
 /// while keeping the CA traffic negligible.
 const TICK: Duration = Duration::from_secs(12 * 60 * 60);
 
+/// How often a wildcard-configured fleet host checks whether it has just taken
+/// the fleet wildcard lease. A lease lasts `fleet_sync::LEASE_TTL`, so this
+/// notices a takeover within about one lease term.
+const WILDCARD_LEASE_CHECK: Duration = Duration::from_secs(15);
+
 /// First retry delay after a failed issuance, doubling up to [`BACKOFF_MAX`].
 /// Let's Encrypt's failed-validation limit is low enough that a tight retry loop
 /// gets the account throttled for an hour, which would block *every* hostname —
@@ -551,6 +556,10 @@ pub struct AcmeManager {
     /// In a fleet, only the holder of this lease issues and renews; every
     /// other host serves what the holder wrote. `None` on a single server.
     lease: Option<Arc<crate::fleet_sync::Lease>>,
+    /// In a fleet, only the holder of this fleet-wide lease orders and renews
+    /// wildcards (`fleet_sync::LEASE_ACME_WILDCARD`). `None` on a single
+    /// server, or on a fleet host with no wildcards configured.
+    wildcard_lease: Option<Arc<crate::fleet_sync::Lease>>,
     /// In a fleet, where challenge responses are shared.
     shared: Option<Arc<SharedChallenges>>,
 }
@@ -595,6 +604,7 @@ impl AcmeManager {
             backoff_file,
             warned: Mutex::new(HashSet::new()),
             lease: None,
+            wildcard_lease: None,
             shared: None,
             config,
         }
@@ -606,6 +616,13 @@ impl AcmeManager {
         self
     }
 
+    /// Order and renew wildcards only while holding `lease`, which every
+    /// wildcard-configured host in the fleet shares.
+    pub fn with_wildcard_lease(mut self, lease: Arc<crate::fleet_sync::Lease>) -> Self {
+        self.wildcard_lease = Some(lease);
+        self
+    }
+
     /// Share challenge responses through the fleet.
     pub fn with_shared_challenges(mut self, shared: Arc<SharedChallenges>) -> Self {
         self.shared = Some(shared);
@@ -614,6 +631,13 @@ impl AcmeManager {
 
     fn may_issue(&self) -> bool {
         match &self.lease {
+            None => true,
+            Some(lease) => lease.held().is_some(),
+        }
+    }
+
+    fn may_issue_wildcards(&self) -> bool {
+        match &self.wildcard_lease {
             None => true,
             Some(lease) => lease.held().is_some(),
         }
@@ -898,6 +922,24 @@ impl AcmeManager {
         }
     }
 
+    /// The configured wildcards due for an order now. In a fleet, only the
+    /// wildcard lease holder orders them: two hosts' orders would share one
+    /// challenge record and break each other. The others serve what the
+    /// holder writes to the fleet.
+    fn wildcards_due(&self) -> Vec<String> {
+        if !self.may_issue_wildcards() {
+            if !self.config.wildcards.is_empty() {
+                tracing::debug!("another fleet host holds the wildcard lease; not ordering wildcards");
+            }
+            return Vec::new();
+        }
+        self.certs
+            .needing_renewal(self.config.wildcards.iter().map(String::as_str))
+            .into_iter()
+            .filter(|d| self.may_attempt(d))
+            .collect()
+    }
+
     /// Issue or renew every hostname that needs it, one at a time.
     ///
     /// Sequential on purpose: orders against one account share rate limits, and
@@ -911,12 +953,7 @@ impl AcmeManager {
         // from what is registered, so one has to be issued before the first
         // sandbox that needs it exists — otherwise the first request to a new
         // hostname is served the fallback certificate.
-        let wildcards: Vec<String> = self
-            .certs
-            .needing_renewal(self.config.wildcards.iter().map(String::as_str))
-            .into_iter()
-            .filter(|d| self.may_attempt(d))
-            .collect();
+        let wildcards = self.wildcards_due();
 
         let wanted = self.desired_hosts();
         let due: Vec<String> = self
@@ -944,6 +981,12 @@ impl AcmeManager {
         };
 
         for domain in wildcards {
+            // An order can outlast a lease that stopped renewing; never start
+            // one after another host may have taken over.
+            if !self.may_issue_wildcards() {
+                tracing::warn!(domain = %domain, "wildcard lease lost; leaving the order to its new holder");
+                break;
+            }
             tracing::info!(domain = %domain, "issuing a wildcard certificate");
             match self.issue_wildcard(&account, &domain).await {
                 Ok(()) => {
@@ -1202,6 +1245,13 @@ impl BackgroundService for AcmeManager {
             );
         }
 
+        // Taking over the wildcard lease — at startup, or from a holder that
+        // went away — sweeps at once rather than at the next 12-hour tick.
+        let mut lease_check = tokio::time::interval(WILDCARD_LEASE_CHECK);
+        lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut held_wildcards = self.may_issue_wildcards();
+        let watch_wildcard_lease = self.wildcard_lease.is_some();
+
         loop {
             let retry = self.next_retry_in();
             let retry_due = async {
@@ -1214,6 +1264,14 @@ impl BackgroundService for AcmeManager {
                 _ = ticker.tick() => self.reconcile().await,
                 _ = self.signal.notified() => self.reconcile().await,
                 _ = retry_due => self.reconcile().await,
+                _ = lease_check.tick(), if watch_wildcard_lease => {
+                    let held = self.may_issue_wildcards();
+                    if held && !held_wildcards {
+                        tracing::info!("holding the fleet wildcard lease; checking wildcard certificates");
+                        self.reconcile().await;
+                    }
+                    held_wildcards = held;
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         tracing::info!("ACME manager shutting down");
@@ -1291,6 +1349,27 @@ mod tests {
                 external_tls: Default::default(),
             },
         )
+    }
+
+    /// In a fleet, a wildcard-configured host orders its wildcards only while
+    /// it holds the fleet-wide wildcard lease; a single server always may.
+    #[test]
+    fn wildcards_are_ordered_only_by_the_wildcard_lease_holder() {
+        let wanted = vec!["sb.example.com".to_string()];
+
+        let single = manager_with_wildcards(&tmpdir("wl-single"), registry_with(Vec::new()), wanted.clone());
+        assert_eq!(single.wildcards_due(), wanted);
+
+        let lease = Arc::new(crate::fleet_sync::Lease::for_test("acme-wildcard", None));
+        let member = manager_with_wildcards(&tmpdir("wl-member"), registry_with(Vec::new()), wanted.clone())
+            .with_wildcard_lease(lease.clone());
+        assert!(member.wildcards_due().is_empty(), "a host without the lease must not order");
+
+        lease.set_for_test(Some(7));
+        assert_eq!(member.wildcards_due(), wanted, "the holder orders");
+
+        lease.set_for_test(None);
+        assert!(member.wildcards_due().is_empty(), "a lost lease stops ordering");
     }
 
     fn manager(tag: &str, registry: Arc<Registry>) -> AcmeManager {
