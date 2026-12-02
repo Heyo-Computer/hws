@@ -186,6 +186,10 @@ pub struct FleetAdmin {
     /// itself without waiting for its own heartbeat to come back.
     local_facts: Mutex<Option<HostFacts>>,
     local_capacity: Mutex<Option<crate::fleet_pg::Capacity>>,
+    /// Homes this host chose in the last [`PLACED_WINDOW`], counted as VMs
+    /// on those hosts until their own reports catch up, so a burst of
+    /// registrations does not pile onto the host that looked emptiest.
+    placed: Mutex<Vec<(String, std::time::Instant)>>,
 }
 
 impl std::fmt::Debug for FleetAdmin {
@@ -240,6 +244,7 @@ impl FleetAdmin {
             clients: Mutex::new(HashMap::new()),
             local_facts: Mutex::new(None),
             local_capacity: Mutex::new(None),
+            placed: Mutex::new(Vec::new()),
         }
     }
 
@@ -478,8 +483,9 @@ impl FleetAdmin {
         };
         let members = self.members_with_me();
         let decision = match spec.get("placement").filter(|p| !p.is_null()) {
-            None => match choose_home(&self.host, &members, &driver) {
+            None => match choose_home_with(&self.host, &members, &driver, &self.recent_placements(), random_unit()) {
                 Ok(home) => {
+                    self.placed.lock().unwrap().push((home.clone(), std::time::Instant::now()));
                     spec["placement"] = json!({ "mode": "pinned", "home": home });
                     tracing::info!(deployment = ?id, %home, %driver, "placed a new deployment by driver and capacity");
                     Ok(home)
@@ -500,6 +506,17 @@ impl FleetAdmin {
         } else {
             self.forward(&home, rebuilt(parts, bytes)).await
         }
+    }
+
+    /// Homes chosen here in the last [`PLACED_WINDOW`], per host.
+    fn recent_placements(&self) -> HashMap<String, u32> {
+        let mut placed = self.placed.lock().unwrap();
+        placed.retain(|(_, at)| at.elapsed() < PLACED_WINDOW);
+        let mut counts = HashMap::new();
+        for (host, _) in placed.iter() {
+            *counts.entry(host.clone()).or_insert(0) += 1;
+        }
+        counts
     }
 
     /// Every member's row, with this host's own facts as freshly computed.
@@ -873,16 +890,57 @@ fn spec_driver(spec: &Value) -> Option<String> {
     Some(vm.get("driver").and_then(Value::as_str).unwrap_or(DEFAULT_DRIVER).to_string())
 }
 
-/// Where a new VM pool that names no placement runs: the live, `active`
-/// member that says it boots `driver`, is not full, and has the most free
-/// memory (then idle vCPUs, then the first name). Free memory and `full` are
-/// the host's [`crate::fleet_pg::Capacity`], the same numbers the spread
-/// split weighs; a host is full for a while after its daemon refuses a
-/// create for capacity, or while it has almost no memory left. Members that
-/// publish no facts — an older binary, a daemon that would not say — are not
-/// chosen automatically; with none known capable, the receiving host keeps
-/// it, as before, unless it knows it cannot boot `driver`.
+/// How long a home this host chose counts as one more VM there: long enough
+/// for the pool's first replica to boot and show up in that host's report.
+const PLACED_WINDOW: Duration = Duration::from_secs(120);
+
+/// A uniform draw in `[0, 1)`.
+fn random_unit() -> f64 {
+    let mut b = [0u8; 8];
+    if openssl::rand::rand_bytes(&mut b).is_err() {
+        return 0.0;
+    }
+    (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// How strongly a capable host attracts a new pool: its free memory, divided
+/// by one more than the VMs it already runs (plus those just placed on it).
+/// Free memory alone sends every pool to the biggest host until it is nearly
+/// full; dividing by the VM count spreads pools out while every host still
+/// has room. Zero when its capacity is unknown.
+fn placement_weight(m: &HostRow, recent: &HashMap<String, u32>) -> f64 {
+    let Some(capacity) = m.capacity else { return 0.0 };
+    let vms = m.facts.as_ref().and_then(|f| f.vm_count).unwrap_or(0)
+        + recent.get(&m.host).copied().unwrap_or(0);
+    capacity.mem_free_mb as f64 / (1.0 + f64::from(vms))
+}
+
+/// Where a new VM pool that names no placement runs, with a fresh random draw
+/// and nothing placed recently. See [`choose_home_with`].
 pub fn choose_home(me: &str, members: &[HostRow], driver: &str) -> Result<String, String> {
+    choose_home_with(me, members, driver, &HashMap::new(), random_unit())
+}
+
+/// Where a new VM pool that names no placement runs: a live, `active`
+/// member that says it boots `driver` and is not full, drawn at random with
+/// probability in proportion to [`placement_weight`] (`pick` is the draw, in
+/// `[0, 1)`). Free memory and `full` are the host's
+/// [`crate::fleet_pg::Capacity`], the same numbers the spread split weighs;
+/// a host is full for a while after its daemon refuses a create for
+/// capacity, or while it has almost no memory left. A capable host whose
+/// capacity is unknown is drawn only when no capable host's is known, and
+/// then the one with the most idle vCPUs (then the first name) is taken.
+/// Members that publish no facts — an older binary, a daemon that would not
+/// say — are not chosen automatically; with none known capable, the
+/// receiving host keeps it, as before, unless it knows it cannot boot
+/// `driver`.
+pub fn choose_home_with(
+    me: &str,
+    members: &[HostRow],
+    driver: &str,
+    recent: &HashMap<String, u32>,
+    pick: f64,
+) -> Result<String, String> {
     let mut capable: Vec<&HostRow> = members
         .iter()
         .filter(|m| m.state == crate::fleet_placement::ACTIVE)
@@ -890,15 +948,27 @@ pub fn choose_home(me: &str, members: &[HostRow], driver: &str) -> Result<String
         .filter(|m| m.facts.as_ref().and_then(|f| f.supports(driver)) == Some(true))
         .filter(|m| !m.capacity.is_some_and(|c| c.full))
         .collect();
-    capable.sort_by(|a, b| {
-        let free = |m: &HostRow| m.capacity.map_or(0, |c| c.mem_free_mb);
-        let cpu = |m: &HostRow| m.facts.as_ref().and_then(|f| f.vcpus_free).unwrap_or(0.0);
-        free(b)
-            .cmp(&free(a))
-            .then(cpu(b).partial_cmp(&cpu(a)).unwrap_or(std::cmp::Ordering::Equal))
-            .then(a.host.cmp(&b.host))
-    });
-    if let Some(best) = capable.first() {
+    capable.sort_by(|a, b| a.host.cmp(&b.host));
+    let weights: Vec<f64> = capable.iter().map(|m| placement_weight(m, recent)).collect();
+    let total: f64 = weights.iter().sum();
+    if total > 0.0 {
+        let mut target = pick.clamp(0.0, 1.0) * total;
+        for (m, w) in capable.iter().zip(&weights) {
+            if *w > 0.0 && target < *w {
+                return Ok(m.host.clone());
+            }
+            target -= w;
+        }
+        // Rounding at the top of the range: the last host with any weight.
+        if let Some((m, _)) = capable.iter().zip(&weights).rev().find(|(_, w)| **w > 0.0) {
+            return Ok(m.host.clone());
+        }
+    }
+    let cpu = |m: &HostRow| m.facts.as_ref().and_then(|f| f.vcpus_free).unwrap_or(0.0);
+    if let Some(best) = capable
+        .iter()
+        .max_by(|a, b| cpu(a).partial_cmp(&cpu(b)).unwrap_or(std::cmp::Ordering::Equal).then(b.host.cmp(&a.host)))
+    {
         return Ok(best.host.clone());
     }
     let me_row = members.iter().find(|m| m.host == me);
@@ -1224,6 +1294,7 @@ pub fn facts(registry: &Registry, usage: &crate::metrics::HostUsageSnapshot, dri
         vcpus_free: (usage.available && usage.cpu_count > 0)
             .then(|| usage.cpu_count as f64 * (1.0 - (usage.cpu_percent / 100.0).clamp(0.0, 1.0))),
         vms,
+        vm_count: crate::fleet_placement::host_vms(),
     }
 }
 
