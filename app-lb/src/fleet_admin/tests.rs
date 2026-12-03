@@ -78,20 +78,49 @@ fn scoped_ids_name_their_host_and_old_ones_name_none() {
     assert_eq!(scoped("op_1".into()), "op_1");
 }
 
+/// `choose_home_with` at `n` evenly spaced draws: how often each host wins.
+fn draws(
+    me: &str,
+    members: &[HostRow],
+    driver: &str,
+    recent: &HashMap<String, u32>,
+    n: u32,
+) -> std::collections::BTreeMap<String, u32> {
+    let mut wins = std::collections::BTreeMap::new();
+    for i in 0..n {
+        let pick = (f64::from(i) + 0.5) / f64::from(n);
+        let home = choose_home_with(me, members, driver, recent, pick).unwrap();
+        *wins.entry(home).or_insert(0) += 1;
+    }
+    wins
+}
+
+fn with_vms(mut r: Option<Report>, vms: u32) -> Option<Report> {
+    if let Some((f, _)) = r.as_mut() {
+        f.vm_count = Some(vms);
+    }
+    r
+}
+
 #[test]
-fn placement_picks_the_capable_host_with_most_room_and_never_an_incapable_one() {
+fn placement_draws_capable_hosts_by_room_and_never_an_incapable_one() {
+    let none = HashMap::new();
     let members = vec![
         row("us1", "active", facts(&["libvirt"], 900)),
         row("us4", "active", facts(&["firecracker", "kvm"], 10)),
         row("us5", "active", facts(&["firecracker", "kvm"], 50)),
         row("us6", "active", None),
     ];
-    assert_eq!(choose_home("us4", &members, "firecracker").unwrap(), "us5");
-    assert_eq!(choose_home("us4", &members, "libvirt").unwrap(), "us1");
+    // In proportion to free memory: us4 10 of 60, us5 50 of 60.
+    let wins = draws("us4", &members, "firecracker", &none, 600);
+    assert_eq!(wins.get("us4"), Some(&100), "{wins:?}");
+    assert_eq!(wins.get("us5"), Some(&500), "{wins:?}");
+    assert_eq!(wins.len(), 2, "never us1 (libvirt only) or us6 (no facts): {wins:?}");
+    assert_eq!(draws("us4", &members, "libvirt", &none, 50).keys().collect::<Vec<_>>(), ["us1"]);
     // A draining host is never chosen, however roomy.
     let mut draining = members.clone();
     draining[2].state = "draining".into();
-    assert_eq!(choose_home("us4", &draining, "firecracker").unwrap(), "us4");
+    assert_eq!(draws("us4", &draining, "firecracker", &none, 50).keys().collect::<Vec<_>>(), ["us4"]);
     // Nobody says lxc; the receiving host says it cannot either.
     assert!(choose_home("us4", &members, "lxc").is_err());
     // A host with no facts keeps today's rule: it takes what nobody claims.
@@ -99,7 +128,46 @@ fn placement_picks_the_capable_host_with_most_room_and_never_an_incapable_one() 
     // A member with no address takes no hops, so is not chosen for others.
     let mut unreachable = members.clone();
     unreachable[2].address = None;
-    assert_eq!(choose_home("us4", &unreachable, "firecracker").unwrap(), "us4");
+    assert_eq!(draws("us4", &unreachable, "firecracker", &none, 50).keys().collect::<Vec<_>>(), ["us4"]);
+    // The draw's edges stay on capable hosts.
+    for pick in [0.0, 1.0, -3.0, 7.0] {
+        let home = choose_home_with("us4", &members, "firecracker", &none, pick).unwrap();
+        assert!(home == "us4" || home == "us5", "{pick}: {home}");
+    }
+}
+
+/// The fleet as it stood when this rule was written: the biggest host
+/// already runs most VMs. Free memory alone would keep sending it more;
+/// dividing by its VM count sends new pools to the emptier hosts first, but
+/// never shuts the big one out.
+#[test]
+fn placement_spreads_pools_away_from_a_host_that_already_runs_many_vms() {
+    let fc = &["firecracker"];
+    let members = vec![
+        row("us1", "active", with_vms(facts(fc, 50_000), 6)),
+        row("us4", "active", with_vms(facts(fc, 80_000), 4)),
+        row("us5", "active", with_vms(facts(fc, 100_000), 70)),
+    ];
+    let wins = draws("us5", &members, "firecracker", &HashMap::new(), 1000);
+    let (us1, us4, us5) = (wins["us1"], wins["us4"], wins["us5"]);
+    assert!(us4 > us1 && us1 > us5 && us5 > 0, "{wins:?}");
+    assert!(us5 < 100, "the busy host takes few new pools: {wins:?}");
+}
+
+/// Homes chosen moments ago count as VMs there until the hosts' own reports
+/// catch up, so a burst of registrations spreads out.
+#[test]
+fn recent_placements_weigh_like_running_vms() {
+    let fc = &["firecracker"];
+    let members = vec![
+        row("us1", "active", with_vms(facts(fc, 1_000), 0)),
+        row("us4", "active", with_vms(facts(fc, 1_000), 0)),
+    ];
+    let even = draws("us4", &members, "firecracker", &HashMap::new(), 100);
+    assert_eq!((even["us1"], even["us4"]), (50, 50));
+    let recent = HashMap::from([("us4".to_string(), 3)]);
+    let after = draws("us4", &members, "firecracker", &recent, 100);
+    assert_eq!((after["us1"], after["us4"]), (80, 20), "1000/1 against 1000/4");
 }
 
 #[test]
@@ -129,7 +197,9 @@ fn a_full_host_is_not_chosen_as_a_home() {
         row("us1", "active", facts(&["firecracker"], 900)),
         row("us4", "active", facts(&["firecracker"], 100)),
     ];
-    assert_eq!(choose_home("us4", &members, "firecracker").unwrap(), "us1");
+    let none = HashMap::new();
+    let wins = draws("us4", &members, "firecracker", &none, 100);
+    assert_eq!((wins["us1"], wins["us4"]), (90, 10));
     members[0].capacity.as_mut().unwrap().full = true;
     assert_eq!(choose_home("us4", &members, "firecracker").unwrap(), "us4");
     // A capable host whose capacity is unknown ranks after every known one,

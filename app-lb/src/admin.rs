@@ -13957,7 +13957,7 @@ mod tests {
                 let a_url = format!("http://{}", la.local_addr().unwrap());
                 let b_url = format!("http://{}", lb.local_addr().unwrap());
                 let members = vec![
-                    row("us4", 0.0, facts(&["firecracker"], 10)),
+                    row("us4", 0.0, facts(&["firecracker"], 0)),
                     row("us5", if us5_live { 0.0 } else { 100.0 }, facts(&["firecracker", "kvm"], 50).map(|mut f| {
                         f.0.vms.insert("sb-b".into(), "s".into());
                         f
@@ -14127,7 +14127,7 @@ mod tests {
                     "scaling": {"min_replicas": 0, "warm_pool": 0}});
                 let (status, h, body) = send(&p.a_url, "POST", "/deployments", &[], Some(new)).await;
                 assert!(status.is_success(), "{status} {body}");
-                assert_eq!(served_by(&h), Some("us5"), "us5 has more free memory");
+                assert_eq!(served_by(&h), Some("us5"), "us5 is the only capable host with free memory");
                 let placed = p.b.registry.get("placed").expect("registered on us5");
                 assert_eq!(placed.spec.placement.as_ref().and_then(|p| p.home.as_deref()), Some("us5"));
                 assert!(p.a.registry.get("placed").is_none());
