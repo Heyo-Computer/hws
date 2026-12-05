@@ -89,13 +89,25 @@ fn inspect_component(bytes:&[u8],component:&str)->Result<(String,String,String)>
     flate2::read::GzDecoder::new(bytes).take((LIMIT+1) as u64).read_to_end(&mut unpacked)?;
     ensure!(unpacked.len()<=LIMIT,"decompressed bootstrap artifact exceeds bound");
     let mut outer=tar::Archive::new(std::io::Cursor::new(unpacked));
-    let mut found=None;
+    let mut found: BTreeMap<bool, (String, Vec<u8>)> = BTreeMap::new();
     for entry in outer.entries()? { let e=entry?; let p=e.path()?.into_owned();
         ensure!(p.components().all(|c|matches!(c,std::path::Component::Normal(_)|std::path::Component::CurDir)),"unsafe artifact path");
         let name=p.file_name().and_then(|v|v.to_str()).unwrap_or("");
-        if name == "heyvm-linux-x86_64.tar.gz" || (name.starts_with("heyvm-") && name.ends_with("-unknown-linux-gnu-x86_64.tar.gz")) { ensure!(found.is_none()&&e.header().entry_type().is_file(),"ambiguous inner heyvm archive"); let mut b=Vec::new(); e.take((LIMIT+1) as u64).read_to_end(&mut b)?; ensure!(b.len()<=LIMIT,"inner archive exceeds bound"); found=Some((p.to_string_lossy().into_owned(),b)); }
+        let stable = name == "heyvm-linux-x86_64.tar.gz";
+        if stable || (name.starts_with("heyvm-") && name.ends_with("-unknown-linux-gnu-x86_64.tar.gz")) {
+            ensure!(!found.contains_key(&stable) && e.header().entry_type().is_file(), "ambiguous inner heyvm archive");
+            let mut b = Vec::new();
+            e.take((LIMIT+1) as u64).read_to_end(&mut b)?;
+            ensure!(b.len()<=LIMIT,"inner archive exceeds bound");
+            if let Some((other_path, other_bytes)) = found.values().next() {
+                ensure!(std::path::Path::new(other_path).parent() == p.parent() && *other_bytes == b,
+                    "conflicting inner heyvm archives");
+            }
+            found.insert(stable, (p.to_string_lossy().into_owned(), b));
+        }
     }
-    let (path,inner)=found.ok_or_else(||anyhow::anyhow!("exactly one inner heyvm tarball is required"))?;
+    // Prefer the stable alias, but only after verifying both copies agree.
+    let (_, (path,inner))=found.pop_last().ok_or_else(||anyhow::anyhow!("an inner heyvm tarball is required"))?;
     let elf=crate::host_maintenance::component_executable_digest(&inner,component)?;
     Ok((path,sha(&inner),elf))
 }
@@ -564,22 +576,43 @@ mod tests {
         assert_eq!(inspect_component(&outer,"heyvmd").unwrap().2,sha(b"\x7fELFnetwork-daemon"));
         }
 
+        let versioned = "heyvm-0.48.1-unknown-linux-gnu-x86_64.tar.gz";
+        let stable = "heyvm-linux-x86_64.tar.gz";
+        for (names, different_bytes, accepted) in [
+            ([versioned, stable], false, true),
+            ([stable, versioned], false, true),
+            ([versioned, stable], true, false),
+            ([stable, versioned], true, false),
+            ([stable, stable], false, false),
+            ([versioned, versioned], false, false),
+            ([versioned, "heyvm-0.48.2-unknown-linux-gnu-x86_64.tar.gz"], false, false),
+        ] {
         let mut ambiguous_tar=Vec::new();
         {
             let mut archive=tar::Builder::new(&mut ambiguous_tar);
-            for name in ["heyvm-0.48.1-unknown-linux-gnu-x86_64.tar.gz", "heyvm-linux-x86_64.tar.gz"] {
+            for (index, name) in names.into_iter().enumerate() {
+                let mut bytes = inner.clone();
+                if different_bytes && index == 1 { bytes.push(0); }
                 let mut header=tar::Header::new_gnu();
-                header.set_size(inner.len() as u64);
+                header.set_size(bytes.len() as u64);
                 header.set_mode(0o644);
                 header.set_cksum();
-                archive.append_data(&mut header,format!("dist/{name}"),&inner[..]).unwrap();
+                archive.append_data(&mut header,format!("dist/{name}"),&bytes[..]).unwrap();
             }
             archive.finish().unwrap();
         }
         let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
         std::io::Write::write_all(&mut encoder,&ambiguous_tar).unwrap();
         let ambiguous=encoder.finish().unwrap();
-        assert!(inspect_component(&ambiguous,"heyvm").is_err());
+        for (component, binary) in [("heyvm", &b"\x7fELFbootstrap"[..]), ("heyvmd", &b"\x7fELFnetwork-daemon"[..])] {
+            let result = inspect_component(&ambiguous, component);
+            if accepted {
+                assert_eq!(result.unwrap(), (format!("dist/{stable}"), sha(&inner), sha(binary)));
+            } else {
+                assert!(result.is_err(), "accepted ambiguous archives {names:?}");
+            }
+        }
+        }
     }
 
     #[test]
