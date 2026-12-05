@@ -286,6 +286,7 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
                             | "ci/rollout-stateful-service"
                             | "ci/rollout-host-app-lb"
                             | "ci/rollout-host-heyvmd"
+                            | "ci/rollout-host-heyvm"
                             | "ci/promote-service-archive"
                             | "ci/host-heyvm-maintenance"
                             | "ci/deploy-controller"
@@ -1360,6 +1361,11 @@ mod tests {
             ..valid.clone()
         };
         assert_eq!(plan("stage", &daemon).unwrap().jobs.len(), 2);
+        let runtime = Policy {
+            workflow: daemon.workflow.replace("ci/rollout-host-heyvmd", "ci/rollout-host-heyvm"),
+            ..valid.clone()
+        };
+        assert_eq!(plan("production", &runtime).unwrap().jobs.len(), 2);
         let bootstrap = Policy {
             workflow: daemon
                 .workflow

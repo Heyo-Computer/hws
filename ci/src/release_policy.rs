@@ -250,7 +250,7 @@ pub(crate) async fn prepare_plan(d: &Dispatcher, repository: &str, policy: &Poli
                     snapshot.app_lbs.insert(alias, target);
                 }
                 Some("ci/host-heyvm-maintenance" | "ci/promote-service-archive") => aliases.push(input(step, "target")?),
-                Some("ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd") => {
+                Some("ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm") => {
                     let alias = input(step, "target")?;
                     ensure!(d.config.heyvm.local_runner.is_none(), "host rollout requires a real runner tunnel");
                     if !snapshot.hosts.contains_key(&alias) {
@@ -377,10 +377,10 @@ fn bind(plan: &mut Plan, repository: &str, policy: &Policy, snapshot: &Snapshot)
                         step.with.insert("user-id".into(), target.artifact_user_id.clone());
                     }
                 }
-                Some("ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd") => {
+                Some("ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm") => {
                     let alias = input(step, "target")?;
                     let target = snapshot.hosts.get(&alias).ok_or_else(|| anyhow::anyhow!("unknown host target"))?;
-                    target.validate_admission(repository, job.target.node.as_deref(), step.uses.as_deref() == Some("ci/rollout-host-heyvmd"))?;
+                    target.validate_admission(repository, job.target.node.as_deref(), step.uses.as_deref().unwrap())?;
                 }
                 _ => {}
             }

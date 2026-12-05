@@ -88,7 +88,9 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             target=self.target(pathlib.Path(td)); raw=json.dumps({"eu1":target})
             self.assertEqual(b.mapping(raw,"eu1"),target)
-            for edit in ({"extra":"x"},{"repository":"public"},{"unit":"heyvmd"},{"executable":"../bad"},{"app_lb_admin_url":"http://admin"},{"local_health_url":"http://example/health"}):
+            pinned=dict(target, fleet_host="host-a")
+            self.assertEqual(b.mapping(json.dumps({"eu1":pinned}),"eu1"),pinned)
+            for edit in ({"extra":"x"},{"repository":"public"},{"unit":"heyvmd"},{"executable":"../bad"},{"app_lb_admin_url":"http://admin"},{"local_health_url":"http://example/health"},{"fleet_host":""},{"fleet_host":"bad/host"},{"fleet_host":None}):
                 bad=target.copy(); bad.update(edit)
                 with self.assertRaises(ValueError): b.mapping(json.dumps({"eu1":bad}),"eu1")
             with self.assertRaises(ValueError): b.mapping(raw,"unknown")
@@ -396,6 +398,58 @@ class Tests(unittest.TestCase):
                     result=b.install(target,req,new,host); self.assertEqual(result["status"],"rolled_back"); self.assertEqual(exe.read_bytes(),old)
                 finally: b.exact_regular=original_regular; b.secure_file=original_secure
 
+
+    def test_runtime_rollout_preserves_children_and_recovers_the_predecessor(self):
+        from unittest.mock import patch
+        class RuntimeHost(FakeHost):
+            child_alive = True
+            kill_mode = "control-group"
+            def proc_exe(self, pid):
+                name = super().proc_exe(pid)
+                return name + (" (deleted)" if self.current != pathlib.Path(self.target["executable"]).read_bytes() else "")
+            def command(self, argv):
+                if argv[:2] == ["supervisorctl", "pid"]:
+                    return str(self.pid)
+                if argv[:2] == ["supervisorctl", "restart"]:
+                    self.child_alive = False
+                    raise AssertionError("group-wide restart")
+                if argv[:3] == ["supervisorctl", "signal", "TERM"]:
+                    return super().command(["supervisorctl", "restart", argv[3]])
+                if argv[:2] == ["systemctl", "daemon-reload"]:
+                    path = pathlib.Path(self.target["systemd_drop_in_path"])
+                    self.kill_mode = "process" if path.exists() and b"KillMode=process" in path.read_bytes() else "control-group"
+                if argv[:2] == ["systemctl", "restart"] and self.kill_mode != "process":
+                    self.child_alive = False
+                    raise AssertionError("group-wide restart")
+                result = super().command(argv)
+                if argv[:2] == ["systemctl", "show"]:
+                    result = result.replace("KillMode=process", "KillMode=" + self.kill_mode)
+                    result = result.replace("path=" + self.target["executable"], "path=heyvm")
+                return result
+        def snapshot(path, limit, **opts):
+            p = pathlib.Path(path)
+            if not p.exists(): return {"present": False}
+            return {"present": True, "mode": stat.S_IMODE(p.stat().st_mode), "bytes": b.base64.b64encode(p.read_bytes()).decode()}
+        for manager in ("systemd", "supervisor"):
+            for failure in (None, "health"):
+                with self.subTest(manager=manager, failure=failure), tempfile.TemporaryDirectory() as td:
+                    target = self.target(pathlib.Path(td)); target["process_manager"] = manager
+                    if manager == "supervisor": target["unit"] = "heyvmd"
+                    old, new = b"\x7fELFpredecessor", b"\x7fELFtested-artifact"
+                    exe = pathlib.Path(target["executable"]); exe.parent.mkdir(); exe.write_bytes(old); exe.chmod(0o755)
+                    host = RuntimeHost(target, old, new, fail=failure)
+                    req = dict(self.req(new), component="heyvm")
+                    with patch.object(b, "secure_file", snapshot), patch.object(b, "exact_regular", lambda p, m: stat.S_IMODE(pathlib.Path(p).stat().st_mode) == m):
+                        result = b.install(target, req, new, host)
+                        self.assertEqual(result["status"], "rolled_back" if failure else "succeeded")
+                        self.assertEqual(exe.read_bytes(), old if failure else new)
+                        self.assertEqual(host.current, old if failure else new)
+                        self.assertTrue(host.child_alive)
+                        self.assertFalse(pathlib.Path(target["config_json_path"]).exists())
+                        self.assertEqual(b.install(target, req, new, host), result)
+                        self.assertEqual(b.verify_existing(target, req, host), result)
+                        host.current = b"unrelated runtime"
+                        with self.assertRaises(ValueError): b.verify_existing(target, req, host)
 
     def test_listener_startup_wait_is_bounded_and_does_not_hide_bad_identity(self):
         from unittest.mock import patch

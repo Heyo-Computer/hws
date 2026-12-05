@@ -897,7 +897,7 @@ impl Dispatcher {
               WHERE j.run_id=$1 AND j.status<>'success' AND s.status='success'
                 AND s.uses IN ('ci/deploy-service','ci/deploy-app-lb','ci/deploy-controller',
                                'ci/host-heyvm-maintenance','ci/bootstrap-host-heyvm',
-                               'ci/rollout-host-heyvmd','ci/rollout-service','ci/rollout-host-app-lb')
+                               'ci/rollout-host-heyvmd','ci/rollout-host-heyvm','ci/rollout-service','ci/rollout-host-app-lb')
                 AND NOT (s.uses IN ('ci/rollout-service','ci/rollout-host-app-lb')
                     AND COALESCE(j.plan->'native_labels','[]'::jsonb)='[]'::jsonb
                     AND (EXISTS(SELECT 1 FROM ci_service_deployment d WHERE d.step_id=s.id AND d.status='passed')
@@ -3052,7 +3052,7 @@ impl Dispatcher {
             .ok_or_else(|| DispatchError::StepFailed(format!("{action} requires with.{key}")));
 
         if matches!(action, "ci/merge-release" | "ci/publish-service-archive" |
-            "ci/promote-service-archive" | "ci/deploy-service" | "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-service" | "ci/rollout-host-app-lb") {
+            "ci/promote-service-archive" | "ci/deploy-service" | "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm" | "ci/rollout-service" | "ci/rollout-host-app-lb") {
             crate::submission::authorize_publication(&self.store, &msg.run_id).await
                 .map_err(DispatchError::StepFailed)?;
         }
@@ -3072,7 +3072,7 @@ impl Dispatcher {
 
         if matches!(action, "ci/rollout-service" | "ci/rollout-host-app-lb" |
             "ci/rollout-pooler" | "ci/rollout-site" | "ci/rollout-stateful-service" |
-            "ci/deploy-controller" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd")
+            "ci/deploy-controller" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm")
             && !(action == "ci/deploy-controller" && self.config.managed_deployment.is_some()) {
             crate::release_build::retain_submission(&self.store, self.artifacts.as_ref(), &msg.run_id, sid,
                 &with("workflow").unwrap_or_default(), &required("artifact")?).await
@@ -3316,9 +3316,13 @@ impl Dispatcher {
                     &required("archive-id")?, &secret, step_timeout(step, plan)).await
                     .map(|note| (note, json!({}))).map_err(|e| DispatchError::StepFailed(e.to_string()))
             }
-            "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" => {
+            "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm" => {
                 required("token")?;
-                let component=if step.uses.as_deref()==Some("ci/rollout-host-heyvmd"){"heyvmd"}else{"heyvm"};
+                let component=match step.uses.as_deref() {
+                    Some("ci/rollout-host-heyvmd") => "heyvmd",
+                    Some("ci/rollout-host-heyvm") => "heyvm-rollout",
+                    _ => "heyvm",
+                };
                 crate::host_heyvm_bootstrap_coordinator::request(self,msg,plan,sid,&required("target")?,
                     step.with.get("token").map(String::as_str).unwrap_or(""),&required("workflow")?,&required("artifact")?,step_timeout(step,plan),component).await
                     .map(|note|(note,json!({}))).map_err(|e|DispatchError::StepFailed(e.to_string()))

@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, io::Read, sync::Arc, time::Duration};
 
 pub const ACTION: &str = "ci/bootstrap-host-heyvm";
 pub const HEYVMD_ACTION: &str = "ci/rollout-host-heyvmd";
+pub const HEYVM_ACTION: &str = "ci/rollout-host-heyvm";
 const REPOSITORY: &str = "https://github.com/Heyo-Computer/heyo.git";
 const LIMIT: usize = 512 * 1024 * 1024;
 
@@ -21,6 +22,8 @@ pub struct Target {
     config_json_path: String, systemd_drop_in_path: String, local_health_url: String, target_alias: String, region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     process_manager: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet_host: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -41,22 +44,31 @@ async fn reconnect_daemon(d:&Dispatcher,req:&Request)->Result<()> {
 }
 
 impl Target {
-    pub(crate) fn validate_admission(&self, repository: &str, coordinator: Option<&str>, heyvmd: bool) -> Result<()> {
+    pub(crate) fn validate_admission(&self, repository: &str, coordinator: Option<&str>, action: &str) -> Result<()> {
         ensure!(crate::repos::same_repo(repository, &self.repository), "host target is not authorized for this repository");
         ensure!(coordinator.is_some_and(|runner| runner != self.runner_hd_id),
             "host replacement requires a mapped coordinator on a different runner");
-        if heyvmd {
+        if matches!(action, HEYVMD_ACTION | HEYVM_ACTION) {
             ensure!(matches!(self.process_manager.as_deref(), Some("systemd" | "supervisor")),
-                "heyvmd target requires an explicit process manager");
-            ensure!(std::path::Path::new(&self.executable).file_name().is_some_and(|name| name == "heyvmd"),
-                "daemon rollout target must name heyvmd");
+                "host rollout target requires an explicit process manager");
+            let component = if action == HEYVMD_ACTION { "heyvmd" } else { "heyvm" };
+            ensure!(std::path::Path::new(&self.executable).file_name().is_some_and(|name| name == component),
+                "host rollout target must name {component}");
+        }
+        if action == HEYVM_ACTION {
+            ensure!(self.fleet_host.as_deref().is_some_and(valid_fleet_host),
+                "runtime rollout requires an explicit fleet host");
         }
         Ok(())
     }
 }
 
+fn valid_fleet_host(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 128 && host.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
 pub fn validate_plan(plan: &JobPlan) -> Result<()> {
-    for (i, step) in plan.steps.iter().enumerate().filter(|(_,s)| matches!(s.uses.as_deref(),Some(ACTION|HEYVMD_ACTION))) {
+    for (i, step) in plan.steps.iter().enumerate().filter(|(_,s)| matches!(s.uses.as_deref(),Some(ACTION|HEYVMD_ACTION|HEYVM_ACTION))) {
         ensure!(i+1==plan.steps.len() && !step.continue_on_error && !plan.continue_on_error,
             "host heyvm bootstrap must be the final job step and may not tolerate errors");
         ensure!(!plan.target.is_existing_vm() && plan.native_labels.is_empty(), "host heyvm bootstrap requires a CI-owned VM");
@@ -74,6 +86,7 @@ fn mapping(raw: &str, alias: &str) -> Result<Target> {
     crate::cd::app_lb_endpoint(&t.app_lb_admin_url).map_err(anyhow::Error::msg)?;
     ensure!(t.app_lb_admin_url.starts_with("https://") || cfg!(test)&&t.app_lb_admin_url.starts_with("http://127.0.0.1:"), "bootstrap launcher requires HTTPS");
     ensure!([&t.runner_hd_id,&t.backend_server_id,&t.app_lb_deployment,&t.app_lb_namespace,&t.region].iter().all(|v|!v.is_empty()), "bootstrap target identity is empty");
+    ensure!(t.fleet_host.as_deref().is_none_or(valid_fleet_host), "invalid fleet host");
     Ok(t)
 }
 
@@ -114,14 +127,21 @@ fn inspect_component(bytes:&[u8],component:&str)->Result<(String,String,String)>
 
 fn expected_files(t:&Target,component:&str)->(String,String){
     if component=="heyvmd" { return (sha(b""),sha(b"")); }
+    if component=="heyvm-rollout" {
+        return (sha(b""),sha(if t.process_manager.as_deref()==Some("systemd") { b"[Service]\nKillMode=process\n" } else { b"" }));
+    }
     let config=(serde_json::to_string(&json!({"executable":t.executable,"maintenanceStateDirectory":t.state_dir,"systemdUnit":t.unit,"target":t.target_alias})).unwrap()+"\n").into_bytes();
     let drop=format!("[Service]\nEnvironment=HEYVM_HOST_UPDATE_CONFIG={}\n",t.config_json_path);
     (sha(&config),sha(drop.as_bytes()))
 }
 
-fn launcher_spec(id:&str, namespace:&str, command:String)->Value { json!({"id":id,"namespace":namespace,
+fn launcher_spec(id:&str, namespace:&str, host:Option<&str>, command:String)->Value {
+    let mut spec=json!({"id":id,"namespace":namespace,
     "routes":[{"host":format!("{id}.invalid")}],"maintenance":true,"upstreams":["bootstrap-unreachable.invalid:1"],
-    "health":{"path":null,"timeout_secs":2},"update":{"working_dir":"/","commands":[command],"timeout_secs":600,"verify_timeout_secs":0}}) }
+    "health":{"path":null,"timeout_secs":2},"update":{"working_dir":"/","commands":[command],"timeout_secs":600,"verify_timeout_secs":0}});
+    if let Some(host)=host { spec["placement"]=json!({"mode":"pinned","home":host}); }
+    spec
+}
 
 pub async fn request(d:&Dispatcher,msg:&JobMessage,plan:&JobPlan,step:&str,alias:&str,token_expression:&str,workflow:&str,name:&str,timeout:Duration,component:&str)->Result<String>{
     validate_plan(plan)?; crate::submission::authorize_publication(&d.store,&msg.run_id).await.map_err(anyhow::Error::msg)?;
@@ -137,22 +157,28 @@ pub async fn request(d:&Dispatcher,msg:&JobMessage,plan:&JobPlan,step:&str,alias
     ensure!(stored.sink=="artifacts"&&stored.size_bytes as usize<=LIMIT,"bootstrap requires a bounded CI HTTP artifact");
     let digest=stored.digest.clone().ok_or_else(||anyhow::anyhow!("artifact digest missing"))?;
     let bytes=d.artifacts.get(&stored).await.map_err(|e|anyhow::anyhow!(e.to_string()))?; ensure!(sha(&bytes)==digest,"artifact digest mismatch");
-    ensure!(matches!(component,"heyvm"|"heyvmd"),"unsupported host component");
+    ensure!(matches!(component,"heyvm"|"heyvmd"|"heyvm-rollout"),"unsupported host component");
+    if component=="heyvm-rollout" {
+        ensure!(matches!(target.process_manager.as_deref(),Some("systemd"|"supervisor")),"runtime rollout requires an explicit process manager");
+        ensure!(std::path::Path::new(&target.executable).file_name().is_some_and(|name|name=="heyvm"),"runtime rollout target must name heyvm");
+        ensure!(target.fleet_host.as_deref().is_some_and(valid_fleet_host),"runtime rollout requires an explicit fleet host");
+    }
     if component=="heyvmd" {
         ensure!(matches!(target.process_manager.as_deref(),Some("systemd"|"supervisor")),"heyvmd target requires an explicit process manager");
         ensure!(d.config.heyvm.local_runner.is_none(),"daemon rollout requires a real runner tunnel, not local-runner mode");
         ensure!(std::path::Path::new(&target.executable).file_name().is_some_and(|name|name=="heyvmd"),"daemon rollout target must name heyvmd");
     }
-    let (inner_path,inner_archive_sha256,heyvm_sha256)=inspect_component(&bytes,component)?;
+    let executable_component=if component=="heyvm-rollout" {"heyvm"} else {component};
+    let (inner_path,inner_archive_sha256,heyvm_sha256)=inspect_component(&bytes,executable_component)?;
     let id=format!("ci-heyvm-{}",sha(step.as_bytes())); let launcher=format!("heyvm-bootstrap-{}",sha(id.as_bytes())[..32].to_string());
     let base=d.config.public_url.trim_end_matches('/');
     crate::cd::app_lb_endpoint(base).map_err(anyhow::Error::msg)?;
     ensure!(base.starts_with("https://"),"host artifact delivery requires HTTPS");
-    let artifact=Artifact{operation_id:id.clone(),artifact_url:format!("{base}/api/host-artifacts/{id}"),artifact_sha256:digest,artifact_size:stored.size_bytes,inner_path,inner_archive_sha256,heyvm_sha256,download_token:Some(download_token(&d.config.webhook_secret,&id)),component:(component=="heyvmd").then(||component.into())};
+    let artifact=Artifact{operation_id:id.clone(),artifact_url:format!("{base}/api/host-artifacts/{id}"),artifact_sha256:digest,artifact_size:stored.size_bytes,inner_path,inner_archive_sha256,heyvm_sha256,download_token:Some(download_token(&d.config.webhook_secret,&id)),component:(component!="heyvm").then(||executable_component.into())};
     let request_hash=sha(&serde_json::to_vec(&canonical(&serde_json::to_value(&artifact)?))?); let (config_sha256,systemd_drop_in_sha256)=expected_files(&target,component);
     let req=Request{alias:alias.into(),target:target.clone(),token_secret:secret,artifact,request_sha256:request_hash,config_sha256,systemd_drop_in_sha256};
     let command=crate::host_heyvm_bootstrap::recipe(&serde_json::to_string(&BTreeMap::from([(alias.to_string(),target.clone())]))?,alias,&req.artifact)?;
-    let spec=launcher_spec(&launcher,&target.app_lb_namespace,command); let value=serde_json::to_value(&req)?;
+    let spec=launcher_spec(&launcher,&target.app_lb_namespace,target.fleet_host.as_deref(),command); let value=serde_json::to_value(&req)?;
     let runner:Option<String>=sqlx::query_scalar("SELECT runner_hd_id FROM ci_job WHERE id=$1").bind(&msg.job_id).fetch_one(d.store.pool()).await?;
     ensure!(runner.as_deref()!=Some(&target.runner_hd_id),"bootstrap coordinator must run on a different runner");
     let mut tx=d.store.pool().begin().await?;
@@ -339,7 +365,7 @@ pub async fn recover(d:&Dispatcher,run_id:&str,id:&str)->Result<Value> {
     let verifier=format!("heyvm-verify-{}",uuid::Uuid::new_v4().simple());
     let mapping=serde_json::to_string(&BTreeMap::from([(req.alias.clone(),req.target.clone())]))?;
     let command=crate::host_heyvm_bootstrap::verification_recipe(&mapping,&req.alias,&req.artifact)?;
-    let mut spec=launcher_spec(&verifier,&req.target.app_lb_namespace,command);
+    let mut spec=launcher_spec(&verifier,&req.target.app_lb_namespace,req.target.fleet_host.as_deref(),command);
     spec["update"]["timeout_secs"]=json!(90);
     body(http.post(format!("{base}/deployments")).bearer_auth(token).json(&spec).send().await?).await?;
     let actual=body(http.get(format!("{base}/deployments/{verifier}")).bearer_auth(token).send().await?).await?;
@@ -376,6 +402,25 @@ pub fn spawn(d:Arc<Dispatcher>){tokio::spawn(async move{let mut tick=tokio::time
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_admission_requires_host_manager_and_separate_coordinator() {
+        let target:Target=serde_json::from_value(json!({
+            "repository":REPOSITORY,"app_lb_admin_url":"https://admin.example","app_lb_deployment":"host","app_lb_namespace":"default",
+            "runner_hd_id":"target-runner","backend_server_id":"backend","executable":"/usr/local/bin/heyvm","unit":"heyvm.service","state_dir":"/state",
+            "config_json_path":"/config","systemd_drop_in_path":"/drop","local_health_url":"http://127.0.0.1/health","target_alias":"runtime","region":"US",
+            "process_manager":"systemd","fleet_host":"host-a"
+        })).unwrap();
+        assert!(target.validate_admission(REPOSITORY,Some("coordinator"),HEYVM_ACTION).is_ok());
+        assert!(target.validate_admission(REPOSITORY,Some("target-runner"),HEYVM_ACTION).is_err());
+        assert!(target.validate_admission(REPOSITORY,None,HEYVM_ACTION).is_err());
+        assert!(target.validate_admission(REPOSITORY,Some("coordinator"),HEYVMD_ACTION).is_err());
+        let mut missing=target.clone();missing.fleet_host=None;
+        assert!(missing.validate_admission(REPOSITORY,Some("coordinator"),HEYVM_ACTION).is_err());
+        let mut missing=target.clone();missing.process_manager=None;
+        assert!(missing.validate_admission(REPOSITORY,Some("coordinator"),HEYVM_ACTION).is_err());
+        assert!(missing.validate_admission(REPOSITORY,Some("coordinator"),ACTION).is_ok());
+    }
 
     #[tokio::test]
     #[ignore = "requires disposable CI_TEST_DATABASE_URL"]
@@ -524,7 +569,7 @@ mod tests {
 
     #[test]
     fn plan_and_receipt_are_closed() {
-        for action in [ACTION,HEYVMD_ACTION] {
+        for action in [ACTION,HEYVMD_ACTION,HEYVM_ACTION] {
             let yaml="jobs:\n  x:\n    vm: {driver: firecracker}\n    steps:\n      - uses: ACTION\n        with: {target: eu1, token: '${{ secrets.ADMIN }}', workflow: build.yml, artifact: heyvm}\n".replace("ACTION",action);
             let wf=crate::workflow::Workflow::parse("x.yml",&yaml).unwrap();
             let plan=crate::plan::Plan::build(&wf).unwrap();
@@ -617,10 +662,16 @@ mod tests {
 
     #[test]
     fn deployment_readback_allows_only_materialized_defaults() {
-        let want=launcher_spec("launcher","default","echo ok".into());
+        let want=launcher_spec("launcher","default",None,"echo ok".into());
         let mut actual=want.clone();actual.as_object_mut().unwrap().remove("namespace");actual["scaling"]=json!({"min_replicas":0,"max_replicas":5,"warm_pool":0,"target_concurrency":10,"scale_to_zero_after_secs":300,"cold_start_timeout_secs":120,"drain_timeout_secs":30,"boot_timeout_secs":300,"idle_action":"destroy"});actual["observed"]=Value::Null;
         assert!(same_spec(&json!({"spec":actual}),&want));
         let mut extra=want.clone();extra["public_paths"]=json!(["/"]);assert!(!same_spec(&extra,&want));
         let mut behavior=want.clone();behavior["scaling"]=json!({"min_replicas":1});assert!(!same_spec(&behavior,&want));
+        let pinned=launcher_spec("launcher","default",Some("host-a"),"echo ok".into());
+        assert_eq!(pinned["placement"],json!({"mode":"pinned","home":"host-a"}));
+        assert!(same_spec(&json!({"spec":pinned}),&pinned));
+        assert!(!same_spec(&want,&pinned));
+        let mut wrong_host=pinned.clone();wrong_host["placement"]["home"]=json!("host-b");
+        assert!(!same_spec(&wrong_host,&pinned));
     }
 }

@@ -68,8 +68,10 @@ def mapping(raw, alias):
     if not isinstance(values, dict) or alias not in values:
         raise ValueError("unknown target alias")
     target = values[alias]
-    if not isinstance(target, dict) or set(target) not in (TARGET_FIELDS, DAEMON_TARGET_FIELDS):
+    if not isinstance(target, dict) or set(target) - {"fleet_host"} not in (TARGET_FIELDS, DAEMON_TARGET_FIELDS):
         raise ValueError("target fields differ from closed schema")
+    if "fleet_host" in target and (not isinstance(target["fleet_host"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", target["fleet_host"])):
+        raise ValueError("invalid fleet host")
     if target["target_alias"] != alias or target["repository"] != REPOSITORY:
         raise ValueError("target identity mismatch")
     endpoint(target["app_lb_admin_url"])
@@ -182,9 +184,13 @@ def service(host, target, component="heyvm"):
 def observe_service(host, target, component, observed):
     if target.get("process_manager", "systemd") == "supervisor":
         text = host.command(["supervisorctl", "pid", target["unit"]]).strip()
+        if text == "0" and component == "heyvm-rollout":
+            raise ServiceStarting("runtime process is starting")
         if not text.isdigit() or int(text) <= 1: raise ValueError("unsafe Supervisor process state")
         pid = int(text)
         observed.update(pid=pid, actual_executable=host.proc_exe(pid))
+        if component == "heyvm-rollout-transition":
+            observed["actual_executable"] = observed["actual_executable"].removesuffix(" (deleted)")
         if observed["actual_executable"] != os.path.realpath(target["executable"]): raise ValueError("service executable differs")
         return {"boot_id": host.boot_id(), "pid": pid, "starttime": host.starttime(pid), "disk_sha256": sha(pathlib.Path(target["executable"]).read_bytes()), "running_sha256": host.proc_digest(pid)}
     keys = "LoadState ActiveState KillMode MainPID ExecStart ControlGroup".split()
@@ -202,16 +208,20 @@ def observe_service(host, target, component, observed):
     # bootstrap /proc resolves that symlink to its versioned release; after the
     # atomic replacement both names are the stable path. Require both identities
     # rather than incorrectly requiring their string representations to match.
-    if pid > 1 and len(paths) == 1 and paths[0] == target["executable"]:
+    executable_matches = len(paths) == 1 and (paths[0] == target["executable"] or (
+        component.startswith("heyvm-rollout") and paths[0] == pathlib.Path(target["executable"]).name))
+    if pid > 1 and executable_matches:
         observed["actual_executable"] = host.proc_exe(pid)
+        if component == "heyvm-rollout-transition":
+            observed["actual_executable"] = observed["actual_executable"].removesuffix(" (deleted)")
         # Type=simple may report active before systemd's executor execs the
         # configured binary. This is not a verified service: retry the strict
         # identity and isolation checks within wait_for_service's deadline.
         if observed["actual_executable"] == "/usr/lib/systemd/systemd-executor":
             raise ServiceStarting("systemd executor has not execed the service")
-    if pid <= 1 or len(paths) != 1 or paths[0] != target["executable"] or observed.get("actual_executable") != observed["resolved_executable"]:
+    if pid <= 1 or not executable_matches or observed.get("actual_executable") != observed["resolved_executable"]:
         raise ValueError("service executable differs")
-    if values.get("KillMode") != "process":
+    if values.get("KillMode") != "process" and component != "heyvm-rollout-preflight":
         if component != "heyvmd" or values.get("KillMode") != "control-group":
             raise ValueError("unsafe service process group")
         members = host.cgroup_pids(values.get("ControlGroup", ""))
@@ -335,6 +345,140 @@ def restart(host, target):
     else: host.command(["systemctl", "restart", target["unit"]])
 
 
+def runtime_drop(target):
+    return b"[Service]\nKillMode=process\n" if target.get("process_manager") == "systemd" else b""
+
+
+def restart_runtime(host, target, before):
+    # Supervisor's restart honors stopasgroup/killasgroup and can kill VMs.
+    # signalProcess addresses only the parent PID. Start an EXITED process if
+    # autorestart is disabled; never stop its process group, even on timeout.
+    if target["process_manager"] == "systemd":
+        state = host.command(["systemctl", "show", target["unit"], "--property=KillMode"])
+        if "KillMode=process" not in state.splitlines():
+            raise ValueError("unsafe runtime stop semantics")
+        host.command(["systemctl", "restart", target["unit"]])
+    else:
+        host.command(["supervisorctl", "signal", "TERM", target["unit"]])
+    deadline = time.monotonic() + 30
+    while True:
+        if target["process_manager"] == "supervisor":
+            pid = host.command(["supervisorctl", "pid", target["unit"]]).strip()
+            if pid == str(before["pid"]):
+                if time.monotonic() >= deadline:
+                    raise ValueError("runtime generation did not change")
+                time.sleep(0.1)
+                continue
+            if pid == "0":
+                try:
+                    host.command(["supervisorctl", "start", target["unit"]])
+                except subprocess.CalledProcessError:
+                    # Autorestart may have won. The live identity check below
+                    # still requires the expected new generation and digest.
+                    pass
+        try:
+            now = service(host, target, "heyvm-rollout")
+            if now["boot_id"] != before["boot_id"]:
+                raise ValueError("host rebooted during runtime rollout")
+            if now["pid"] != before["pid"] and now["starttime"] != before["starttime"]:
+                return now
+        except ServiceStarting:
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError("runtime generation did not change")
+        time.sleep(0.1)
+
+
+def runtime_health(host, target):
+    health = wait_for_health(host, target["local_health_url"])
+    if health.get("backendId", health.get("backend_id")) != target["backend_server_id"] or health.get("backendRegion", health.get("backend_region")) != target["region"] or health.get("status") not in ("ok", "healthy", "running"):
+        raise ValueError("runtime health identity differs")
+
+
+def runtime_receipt(target, req, status):
+    return {"protocol": "host-heyvm-bootstrap-v1", "operation_id": req["operation_id"],
+            "request_sha256": sha(json.dumps(req, sort_keys=True, separators=(",", ":")).encode()),
+            "target_alias": target["target_alias"], "status": status,
+            "heyvm_sha256": req["heyvm_sha256"], "config_sha256": sha(b""),
+            "systemd_drop_in_sha256": sha(runtime_drop(target)),
+            "backend_server_id": target["backend_server_id"], "region": target["region"]}
+
+
+def install_runtime(target, req, binary, host=None):
+    """Replace an existing runtime; do not bootstrap its Cloud maintenance API."""
+    host = host or Host()
+    if target.get("process_manager") not in ("systemd", "supervisor"):
+        raise ValueError("runtime rollout requires an explicit process manager")
+    path = pathlib.Path(target["state_dir"]) / (req["operation_id"] + ".json")
+    expected = runtime_receipt(target, req, "succeeded")
+    if path.exists():
+        old = json.loads(path.read_bytes())
+        if old.get("request_sha256") != expected["request_sha256"]:
+            raise ValueError("operation ID request conflict")
+        if old.get("status") in TERMINAL:
+            return old["result"]
+        raise ValueError("operation is nonterminal; operator reconciliation required")
+    before = service(host, target, "heyvm-rollout-preflight")
+    if before["disk_sha256"] != before["running_sha256"]:
+        raise ValueError("predecessor executable drift")
+    files = {"executable": secure_file(target["executable"], MAX_HEYVM, allow_symlink=True)}
+    drop = runtime_drop(target)
+    if drop:
+        files["drop_in"] = secure_file(target["systemd_drop_in_path"], MAX_SMALL_BACKUP)
+    journal = {"version": 1, "component": "heyvm", "operation_id": req["operation_id"],
+               "request_sha256": expected["request_sha256"], "status": "prepared", "service": before, "predecessors": files}
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    save_journal(path, journal)
+    try:
+        if drop:
+            atomic(target["systemd_drop_in_path"], drop, 0o644)
+            host.command(["systemctl", "daemon-reload"])
+        service(host, target, "heyvm-rollout")  # Verify safe stop semantics before replacement.
+        atomic(target["executable"], binary, 0o755)
+        now = restart_runtime(host, target, before)
+        if now["running_sha256"] != req["heyvm_sha256"] or now["disk_sha256"] != req["heyvm_sha256"]:
+            raise ValueError("runtime executable verification failed")
+        runtime_health(host, target)
+        if service(host, target, "heyvm-rollout") != now:
+            raise ValueError("runtime changed during health verification")
+        journal.update(status="succeeded", result=expected)
+        save_journal(path, journal)
+        return expected
+    except Exception as error:
+        journal["failure"] = failure_record(error)
+        save_journal(path, journal)
+        try:
+            old = files["executable"]
+            if old.get("link_target") is not None:
+                atomic_symlink(target["executable"], old["link_target"])
+            else:
+                atomic(target["executable"], base64.b64decode(old["bytes"], validate=True), old["mode"])
+            now = service(host, target, "heyvm-rollout-transition")
+            if now["running_sha256"] not in (before["running_sha256"], req["heyvm_sha256"]):
+                raise ValueError("runtime changed outside this rollout")
+            if now["running_sha256"] != before["running_sha256"]:
+                # Keep KillMode=process until the predecessor is running again.
+                now = restart_runtime(host, target, now)
+            if now["running_sha256"] != before["running_sha256"] or now["disk_sha256"] != before["disk_sha256"]:
+                raise ValueError("runtime rollback executable differs")
+            runtime_health(host, target)
+            if drop:
+                old = files["drop_in"]
+                if old["present"]:
+                    atomic(target["systemd_drop_in_path"], base64.b64decode(old["bytes"], validate=True), old["mode"])
+                else:
+                    pathlib.Path(target["systemd_drop_in_path"]).unlink(missing_ok=True)
+                    fsync_dir(pathlib.Path(target["systemd_drop_in_path"]).parent)
+                host.command(["systemctl", "daemon-reload"])
+            result = runtime_receipt(target, req, "rolled_back")
+        except Exception as rollback_error:
+            journal["rollback_failure"] = failure_record(rollback_error)
+            result = runtime_receipt(target, req, "rollback_failed")
+        journal.update(status=result["status"], result=result)
+        save_journal(path, journal)
+        return result
+
+
 def restore(host, target, journal):
     daemon = journal.get("component") == "heyvmd"
     files = (("executable", target["executable"]),) if daemon else (("executable", target["executable"]), ("config", target["config_json_path"]), ("drop_in", target["systemd_drop_in_path"]))
@@ -352,6 +496,8 @@ def restore(host, target, journal):
 
 
 def install(target, req, binary, host=None):
+    if req.get("component") == "heyvm":
+        return install_runtime(target, req, binary, host)
     host = host or Host(); operation_hash = sha(json.dumps(req, sort_keys=True, separators=(",", ":")).encode())
     journal_path = str(pathlib.Path(target["state_dir"]) / (req["operation_id"] + ".json"))
     if pathlib.Path(journal_path).exists():
@@ -417,6 +563,29 @@ def verify_existing(target, req, host=None):
     operation_hash = sha(json.dumps(req, sort_keys=True, separators=(",", ":")).encode())
     if old.get("status") not in ("succeeded", "rolled_back", "rollback_failed") or old.get("request_sha256") != operation_hash:
         raise ValueError("no matching terminal bootstrap journal")
+    if req.get("component") == "heyvm":
+        if old.get("result") != runtime_receipt(target, req, old["status"]):
+            raise ValueError("saved runtime receipt differs")
+        succeeded = old["status"] == "succeeded"
+        now = service(host, target, "heyvm-rollout" if succeeded else "heyvm-rollout-preflight")
+        digest = req["heyvm_sha256"] if succeeded else old["service"]["running_sha256"]
+        if now["disk_sha256"] != digest or now["running_sha256"] != digest:
+            raise ValueError("current runtime executable differs")
+        if succeeded:
+            if not exact_regular(target["executable"], 0o755):
+                raise ValueError("runtime executable ownership or mode differs")
+            if runtime_drop(target) and (pathlib.Path(target["systemd_drop_in_path"]).read_bytes() != runtime_drop(target)
+                    or not exact_regular(target["systemd_drop_in_path"], 0o644)):
+                raise ValueError("runtime drop-in differs")
+        else:
+            for key, filename, limit in [("executable", target["executable"], MAX_HEYVM),
+                                         ("drop_in", target["systemd_drop_in_path"], MAX_SMALL_BACKUP)]:
+                if key in old["predecessors"] and secure_file(filename, limit, allow_symlink=key == "executable") != old["predecessors"][key]:
+                    raise ValueError("runtime rollback file differs")
+        runtime_health(host, target)
+        if service(host, target, "heyvm-rollout" if succeeded else "heyvm-rollout-preflight") != now:
+            raise ValueError("runtime changed during recovery verification")
+        return runtime_receipt(target, req, "succeeded" if succeeded else "rolled_back")
     config, drop = exact_files(target); daemon=req.get("component", "heyvm") == "heyvmd"
     if old["status"] in ("rolled_back", "rollback_failed"):
         expected = {"protocol": "host-heyvm-bootstrap-v1", "operation_id": req["operation_id"], "request_sha256": operation_hash,
