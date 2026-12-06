@@ -2629,8 +2629,11 @@ never recycles the pool; dropping it withdraws every bind and the URL.
 
 A deployment scaled to zero, or whose replicas are still booting, has no
 member behind the URL and the cloud answers 503 (a retrying page, for a
-browser) until the first replica is ready. `GET /deployments/{id}` shows each
-VM's bind as `vms[].subdomain` while it is in place.
+browser) until a ready replica's bind reaches the cloud. VM health alone
+does not establish public URL readiness. Missing binds and pending withdrawals
+remain reconciliation work even when the pool is healthy and at its desired
+size, so fast-promoted replicas are bound and failed bind operations are retried.
+`GET /deployments/{id}` shows each VM's bind as `vms[].subdomain` while it is in place.
 
 Only a managed (`vm`) deployment can have one — a static deployment's
 upstreams and a site's files are on no daemon to bind — and the spec is
