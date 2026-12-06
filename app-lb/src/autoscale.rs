@@ -3470,6 +3470,12 @@ fn at_rest(
     if !d.pending().is_empty() || backends.iter().any(|b| b.is_draining() || !b.is_healthy()) {
         return false;
     }
+    // Fast promotion makes a VM healthy before its Cloud bind exists. Failed
+    // binds and withdrawals also need another reconcile, even at desired size.
+    let wants_cloud = IngressSpec::wants_cloud(d.spec.ingress.as_ref());
+    if backends.iter().any(|b| b.bind().is_some() != wants_cloud) {
+        return false;
+    }
     if backends.len() + adopted_out_of_pool(d) != d.desired_replicas() as usize {
         return false;
     }
@@ -3999,10 +4005,19 @@ mod tests {
         struct FakeDaemon {
             binds: Arc<Mutex<Vec<Value>>>,
             posts: Arc<AtomicUsize>,
+            fail_next_create: Arc<std::sync::atomic::AtomicBool>,
         }
 
         async fn serve(daemon: FakeDaemon) -> String {
             let app = Router::new()
+                .route("/healthz", get(|| async { "ok" }))
+                .route("/deployed-sandboxes", get(|| async {
+                    Json(json!([{
+                        "id": "sb-1", "name": "applb-demo-000000000001",
+                        "status": "running", "image": "img", "guest_ip": "127.0.0.1",
+                        "uptime_secs": 0, "is_deployed": true, "status_changed_at": "", "urls": []
+                    }]))
+                }))
                 .route("/sandboxes/:id/proxy", get(list).post(create).delete(remove))
                 .with_state(daemon);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4030,6 +4045,9 @@ mod tests {
             Path(id): Path<String>,
             Json(body): Json<Value>,
         ) -> (StatusCode, Json<Value>) {
+            if d.fail_next_create.swap(false, Ordering::Relaxed) {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "temporary bind failure"})));
+            }
             let n = d.posts.fetch_add(1, Ordering::Relaxed);
             let bind = json!({
                 "sandbox_id": id,
@@ -4067,6 +4085,41 @@ mod tests {
             let mut s = spec();
             s.ingress = Some(IngressSpec { cloud: true, public });
             s
+        }
+
+        #[tokio::test]
+        async fn fast_promoted_replica_retries_cloud_binding_until_registered() {
+            let daemon = FakeDaemon::default();
+            daemon.fail_next_create.store(true, Ordering::Relaxed);
+            let url = serve(daemon.clone()).await;
+            let mut s = cloud_spec(true);
+            s.scaling.min_replicas = 1;
+            s.scaling.max_replicas = 1;
+            s.health.path = Some("/healthz".into());
+            s.vm.as_mut().unwrap().port = url.rsplit(':').next().unwrap().parse().unwrap();
+            let (a, reg) = autoscaler_against(&url, s);
+            let d = reg.get("demo").unwrap();
+            d.set_pending(vec![PendingVm::new("sb-1".into())]);
+
+            a.promote_booting().await;
+            assert!(d.pending().is_empty());
+            assert_eq!(d.backends().len(), 1);
+            a.reconcile().await;
+            assert!(daemon.binds.lock().unwrap().is_empty(), "first bind failed");
+            a.reconcile().await;
+            let binds = daemon.binds.lock().unwrap().clone();
+            assert_eq!(binds.len(), 1, "healthy capacity must still reconcile its missing Cloud bind");
+            assert_eq!(binds[0]["deployment"], json!({"namespace": "default", "id": "demo"}));
+            a.reconcile().await;
+            assert_eq!(*daemon.binds.lock().unwrap(), binds, "settled replicas keep their existing bind");
+
+            let mut disabled = d.spec.clone();
+            disabled.ingress = None;
+            let replacement = reg.upsert(disabled);
+            replacement.set_backends(d.backends().as_ref().clone());
+            a.reconcile().await;
+            assert!(daemon.binds.lock().unwrap().is_empty(), "disabling Cloud ingress withdraws the bind even at desired capacity");
+            assert_eq!(replacement.backends().len(), 1, "withdrawal preserves the healthy VM");
         }
 
         #[tokio::test]
