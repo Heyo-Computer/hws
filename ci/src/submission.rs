@@ -25,7 +25,7 @@ pub fn validate_validation_plan(plan: &Plan) -> Result<(), String> {
         }
         if job.steps.iter().any(|s| matches!(s.uses.as_deref(),
             Some("ci/merge-release" | "ci/checkout-release" | "ci/deploy-service" |
-                 "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-service" | "ci/rollout-host-app-lb" | "ci/rollout-pooler" | "ci/rollout-site" | "ci/rollout-stateful-service"))) {
+                 "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm" | "ci/rollout-service" | "ci/rollout-host-app-lb" | "ci/rollout-pooler" | "ci/rollout-site" | "ci/rollout-stateful-service"))) {
             return Err(format!("{}: move publication/deployment into the on: release workflow", plan.workflow_path));
         }
     }
@@ -83,7 +83,7 @@ pub fn validate_release_plan(plan: &Plan) -> Result<(), String> {
 /// an unpublished submission (see [`crate::release::deployment_source_for`]).
 const DEPLOY_ACTIONS: &[&str] = &[
     "ci/deploy-service", "ci/deploy-app-lb", "ci/deploy-controller", "ci/host-heyvm-maintenance",
-    "ci/bootstrap-host-heyvm", "ci/rollout-host-heyvmd", "ci/rollout-service", "ci/rollout-host-app-lb",
+    "ci/bootstrap-host-heyvm", "ci/rollout-host-heyvmd", "ci/rollout-host-heyvm", "ci/rollout-service", "ci/rollout-host-app-lb",
     "ci/rollout-pooler", "ci/rollout-site", "ci/rollout-stateful-service", "ci/promote-service-archive",
     "ci/publish-service-archive", "ci/publish-rootfs", "ci/checkout-release",
 ];

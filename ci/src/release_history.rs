@@ -374,6 +374,7 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
                             | "ci/host-heyvm-maintenance"
                             | "ci/bootstrap-host-heyvm"
                             | "ci/rollout-host-heyvmd"
+                            | "ci/rollout-host-heyvm"
                     )
                 }) || s.get::<bool, _>("has_receipt"))
         })

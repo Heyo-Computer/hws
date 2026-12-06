@@ -2634,6 +2634,39 @@ with `target: eu1`, verify its deployment event reaches `passed`, then use norma
 `ci/host-heyvm-maintenance` for subsequent upgrades. Do not rerun bootstrap to
 repair a retained fence; reconcile the persisted operation and launcher job.
 
+### Existing host runtime promotion
+
+`ci/rollout-host-heyvm` promotes the exact `heyvm` executable in a retained
+validation artifact. It does not rebuild the runtime or bootstrap a Cloud
+maintenance endpoint. It uses the existing host coordinator, private artifact
+grant, frozen target mapping, runner fence, receipts and explicit recovery.
+Inputs are `target`, a direct `${{ secrets.NAME }}` app-lb `token`, and the
+retained `workflow` and `artifact`. Promotion policies may use this action;
+validation plans and deploy-before-merge plans may not.
+
+The operator target requires an explicit `process_manager` (`systemd` or
+`supervisor`), `fleet_host` (the app-lb fleet host name), and an existing `heyvm`
+executable. Both the update and recovery launchers are pinned to `fleet_host`;
+the ingress receiving the request does not choose the installation host.
+The target runner must belong to the controller's authoritative scheduling state
+so its fence prevents new jobs; a runner name from another controller is not a
+safe substitute. A Supervisor program named
+`heyvmd` may actually run `heyvm`: the live executable, not the program's name,
+must match the configured runtime. Supervisor rollout signals only that parent
+process and waits for its replacement; it never invokes a group-wide stop or
+restart. Systemd rollout journals the dedicated `systemd_drop_in_path`, writes
+`KillMode=process`, reloads and verifies that effective setting before restarting.
+Choose a dedicated drop-in for this action, not another service's configuration.
+The compatibility `config_json_path` is not written by this action.
+
+The installer verifies predecessor identity, changed process generation, exact
+disk/running hashes and backend health identity. Failed health or identity checks
+restore the predecessor binary. Systemd rollback retains the safe stop setting
+until the predecessor is running, then restores the previous drop-in. An uncertain
+rollback keeps the operation failed and fenced. Promotion remains manual and
+sequential; configure its prerequisite to require the same bundle's staging
+success. Post-deployment functional smoke checks are still required.
+
 ### Managed heyvmd rollout
 
 `ci/rollout-host-heyvmd` uses the same durable coordinator, runner fence, drain,
