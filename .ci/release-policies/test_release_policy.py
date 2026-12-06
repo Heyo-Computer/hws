@@ -1,5 +1,6 @@
 """Release contract checks. No service access or configuration changes."""
 from pathlib import Path
+import json
 import unittest
 
 import yaml
@@ -16,9 +17,24 @@ def load(text):
 
 class StagingFirstPolicy(unittest.TestCase):
     def setUp(self):
-        self.submissions = load((ROOT / "us2-production.yml").read_text())
+        self.submissions = load((ROOT / "production-submission.yml").read_text())
         self.config = load((ROOT / "regional-environments.yml").read_text())
         self.environments = self.config["CI_RELEASE_ENVIRONMENTS"]
+
+    def test_ci_ingress_discovers_the_application_instead_of_a_host(self):
+        deploy = ROOT.parent.parent / "ci" / "deploy"
+        spec = json.loads((deploy / "ci.json").read_text())
+        self.assertEqual(spec["discovery"]["service_id"], "ci")
+        self.assertTrue(spec["discovery"]["source"]["url"].endswith(
+            "/orchestration/services/ci/discovery"))
+        self.assertNotIn("region", spec["discovery"])
+        self.assertNotIn("upstreams", spec)
+        self.assertNotIn("update", spec)
+        self.assertNotIn("placement", spec)
+        self.assertNotIn("cookie_domain", spec["auth"])
+        config = (deploy / "supervisor" / "ci.conf").read_text()
+        for name in ["CI_PUBLIC_URL", "CI_DATABASE_URL", "CI_NATS_URL"]:
+            self.assertIn(f'{name}="%(ENV_{name})s"', config)
 
     def test_submissions_only_publish_candidates(self):
         self.assertEqual(set(self.submissions), {PRIVATE, PUBLIC})

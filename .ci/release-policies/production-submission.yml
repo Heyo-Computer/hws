@@ -1,5 +1,4 @@
 # Submission policy for the production CI service, not a host deployment plan.
-# The filename is retained for the existing operator installation reference.
 # All controllers serving that service must use the same policy and catalog.
 # Install through managed configuration after README.md's activation gates.
 # Submission validates, merges and retains candidates. Environment promotion

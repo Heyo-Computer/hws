@@ -7,15 +7,17 @@ production. A successful merge is not proof that staging succeeded.
 
 ## Reviewed operator inputs, not an activated deployment
 
-`us2-production.yml` supplies `CI_RELEASE_POLICIES` for both monorepos. Its
-legacy filename does not restrict it to US2. Both entries publish candidates;
+`production-submission.yml` supplies `CI_RELEASE_POLICIES` for both monorepos.
+It replaces the old `us2-production.yml` operator input; update installation
+references when activating, not by creating a second deployment owner.
+Both entries publish candidates;
 neither contains deployment or mutable `latest` publication steps. The public
 app-lb deploy-before-merge chain is now a manual environment promotion.
 
 `regional-environments.yml` preserves the existing regional deployment owner,
 build selections, target identities, secret references and maintenance
 placements from the December 5 operator configuration. It is not a second
-deployment controller to install on US2. Install its top-level values as the
+deployment controller to install on a submission host. Install its top-level values as the
 corresponding settings on the existing deployment owner, preserving unrelated
 configuration. Keep `CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED=true`.
 
@@ -38,6 +40,28 @@ The historical `heyo-public.git` identity is retained because current catalogs
 and registrations use it. GitHub redirects to `hws` do not make those two names
 equal in CI's repository comparison. Migrate repository identities and retained
 catalog provenance deliberately, not by replacing strings in this file.
+
+## Production CI uses application discovery, not a host address
+
+`ci/deploy/ci.json` is an ingress template for the managed `ci` service. Its
+explicit Orchestrator discovery source supplies the serving instances, without
+a host-local upstream, regional restriction or build/restart hook. Replace the
+example route/authority and bind the discovery reader secret through managed
+configuration. The platform owns instance registration and readiness; CI owns
+executor registration and durable job state. The supervisor example requires
+the public URL, shared database and queue endpoints from its environment rather
+than choosing US2 or a private queue on every host.
+
+Set each instance's `CI_PUBLIC_URL` to the canonical production application URL;
+the repository onboarding API then emits that URL for `git submit`. Do not
+invent or publish a new hostname until its routing, machine authentication,
+shared state and failover are verified. The example domains are not live routes.
+The namespace CI plugin must likewise use the application endpoint rather than
+assuming that every app-lb host runs CI on loopback.
+
+The observed production US5 deployment still has a pinned loopback CI upstream.
+Changing these templates does not migrate that installation or prove a shared
+production CI authority. That remains an activation gate, not a completed step.
 
 ## Post-deployment verification
 
@@ -157,9 +181,30 @@ shared configuration with these files before completing these gates.
 This checklist is incomplete: no fleet cutover, policy activation, persisted
 override update, repository endpoint migration or production rollout is claimed.
 
+### Staging fixture check, December 6
+
+Two dedicated staging probe accounts authenticate through the Cloud API at
+`https://stage.heyo.computer/cloud`. Runtime verification now accepts that
+path-prefixed API base; it still rejects HTTP, credentials, queries and fragments.
+
+A disposable shared-pool smoke fixture was placed on US3. Creation, command
+execution and cross-account denial passed. The file written before stop/start
+was missing afterward, including on a later explicit shell read. Deletion
+returned HTTP 502 with backend status 403. The fixture
+`dep-0f0b392fd33afbd04f1a7c132c29` was stopped through its owner's API; deletion
+is not confirmed and its remaining storage needs cleanup. EU was not attempted.
+Do not treat its TTL as a deletion receipt.
+
+This scratch smoke test did not execute a managed verification job and did not
+use the dedicated daemon required by the committed runtime suite. It is a
+failed staging acceptance check, not evidence that the gates are operational.
+Resolve persistence and backend delete authorization, complete cleanup, and
+bind the dedicated daemon before repeating acceptance. No shared configuration
+or production deployment was changed by this check.
+
 ## Offline checks
 
-Run `python3 -B .ci/release-policies/test_us2_policy.py -v` with PyYAML.
+Run `python3 -B .ci/release-policies/test_release_policy.py -v` with PyYAML.
 The `release-policy` submit workflow runs it. Native CI workflow tests check
 submission policy admission; environment policy tests check promotion parsing.
 These checks cannot replace the live acceptance checklist above.

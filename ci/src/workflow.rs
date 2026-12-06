@@ -1737,7 +1737,7 @@ mod repo_workflow {
 
     #[test]
     fn production_submission_policies_publish_without_deploying() {
-        let raw = include_str!("../../.ci/release-policies/us2-production.yml");
+        let raw = include_str!("../../.ci/release-policies/production-submission.yml");
         for repository in [
             "git@github.com:Heyo-Computer/heyo.git",
             "https://github.com/Heyo-Computer/heyo-public.git",

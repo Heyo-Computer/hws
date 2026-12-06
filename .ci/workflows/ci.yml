@@ -1,9 +1,9 @@
 # Validate and package CI. regional-release.yml owns merge and deployment.
 #
 # This is the orchestrator building itself. The process that reads this file,
-# plans the run and drives the VM is the program the run compiles — it serves
-# ci.us2.heyo.work, and since the subtree merge its source is `ci/` here rather
-# than a repository of its own.
+# plans the run and drives the VM is the program the run compiles. Its public
+# application route is configured independently of executor placement; its
+# source is `ci/` here rather than a repository of its own.
 #
 # This workflow cannot publish or deploy on its own. The submission coordinator
 # waits for every selected validation before merging the exact source, and

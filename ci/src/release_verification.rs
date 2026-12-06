@@ -81,12 +81,11 @@ impl Suite {
             ensure!(
                 url.scheme() == "https"
                     && url.host_str().is_some()
-                    && url.path() == "/"
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
                     && url.fragment().is_none(),
-                "runtime verification needs an HTTPS origin"
+                "runtime verification needs an HTTPS base URL without credentials, query or fragment"
             );
             ensure!(
                 !runtime.region.is_empty()
@@ -401,6 +400,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_supports_prefixed_https_api_bases() {
+        for (url, valid) in [
+            ("https://cloud.example", true),
+            ("https://stage.example/cloud", true),
+            ("https://stage.example/cloud/", true),
+            ("http://stage.example/cloud", false),
+            ("https://user:password@stage.example/cloud", false),
+            ("https://stage.example/cloud?token=value", false),
+            ("https://stage.example/cloud#fragment", false),
+        ] {
+            let suite: Suite = serde_json::from_value(json!({"runtime": {
+                "url":url, "region":"test", "image":"test-image",
+                "daemon_id":"test-daemon", "owner_secret":"OWNER",
+                "other_account_secret":"OTHER"
+            }}))
+            .unwrap();
+            assert_eq!(suite.validate().is_ok(), valid, "{url}");
+        }
+    }
+
+    #[test]
     fn probes_cannot_run_as_submission_validation_or_before_merge() {
         let validation = crate::workflow::Workflow::parse(
             "test.yml",
@@ -456,7 +476,15 @@ mod tests {
                 Json(json!({"exit_code":if s.fault == "exec" { 1 } else { 0 },"stdout":s.marker})),
             )
         }
-        for fault in ["", "exec", "isolation", "persistence", "cleanup"] {
+        for (fault, prefix) in [
+            ("", ""),
+            ("", "/cloud"),
+            ("", "/cloud/"),
+            ("exec", "/cloud"),
+            ("isolation", "/cloud"),
+            ("persistence", "/cloud"),
+            ("cleanup", "/cloud"),
+        ] {
             let state = Arc::new(Mutex::new(Fixture {
                 fault,
                 ..Default::default()
@@ -480,8 +508,13 @@ mod tests {
                     let mut s = s.lock().unwrap(); s.deleted = true;
                     Json(json!({"status":if s.fault == "cleanup" {"pending"} else {"deleted"}}))
                 })).with_state(state.clone());
+            let app = if prefix.is_empty() {
+                app
+            } else {
+                axum::Router::new().nest(prefix.trim_end_matches('/'), app)
+            };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
+            let url = format!("http://{}{prefix}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let config: Runtime =
                 serde_json::from_value(json!({"url":url,"region":"test","image":"test-image",
