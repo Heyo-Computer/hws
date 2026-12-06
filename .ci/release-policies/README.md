@@ -195,18 +195,31 @@ execution and cross-account denial passed. The initial root-file persistence
 check was invalid: ordinary Firecracker stop/start discards the root filesystem.
 A follow-up confirmed `/dev/vdb` mounted at `/var/lib/heyo-data`; a flushed
 marker on that disk survived stop/start with an exact matching value. The
-committed probe now checks this persistent disk rather than the root. Deletion
-returned HTTP 502 with backend status 403. The fixture
-`dep-0f0b392fd33afbd04f1a7c132c29` was stopped through its owner's API; deletion
-is not confirmed and its remaining storage needs cleanup. EU was not attempted.
-Do not treat its TTL as a deletion receipt.
+committed probe now checks this persistent disk rather than the root.
 
-This scratch smoke test did not execute a managed verification job and did not
-use the dedicated daemon required by the committed runtime suite. It is a
-failed staging acceptance check, not evidence that the gates are operational.
-Resolve backend delete authorization, complete cleanup, and
-bind the dedicated daemon before repeating acceptance. No shared configuration
-or production deployment was changed by this check.
+Deletion initially returned HTTP 502 with backend status 403. The separate
+[Cloud fix #736](https://github.com/Heyo-Computer/heyo/pull/736) corrected shared
+backend authentication. Its exact revision
+`4dfb7a82c0ff6205b4c9966e271655c7776a6a58` passed the production CI namespace's
+Cloud build and validation, was published through `git submit`, and automatically
+promoted its retained artifact to staging without rebuilding. Both `cloud-us3`
+and `cloud-eu1` report this revision, ready with no pending replicas. Promotion
+`01a249fa994c-00000000-65d253586005403689b028b00ba27af9` succeeded with no
+recovery required or automation hold. No production deployment was requested.
+
+The old stuck fixture was deleted and confirmed absent. A fresh US fixture
+passed creation, exec, cross-account exec/delete denial, stop/start data-disk
+persistence and owner deletion with confirmed absence. The direct EU Cloud API
+also rejected cross-account deletion and completed owner deletion of a US-hosted
+fixture. All created VM fixtures were cleaned up. EU Firecracker placement
+returned HTTP 503, `No available backend in region EU supports firecracker`;
+no EU VM lifecycle success is claimed.
+
+These scratch smoke tests did not execute a managed verification job and did
+not use the dedicated daemon required by the committed runtime suite. Bind
+that daemon and resolve EU placement before claiming full runtime acceptance.
+The successful Cloud deployment used the existing release path; it did not
+activate #370's verification gates or prove production-CI fleet failover.
 
 ## Offline checks
 
