@@ -1,24 +1,16 @@
 {
   "id": "ci",
   "routes": [
-    { "host": "ci.us2.heyo.work" }
+    { "host": "ci.example.com" }
   ],
-  "upstreams": ["127.0.0.1:9500"],
-  "health": { "path": "/healthz", "timeout_secs": 2 },
-
-  "update": {
-    "working_dir": "/home/sarocu/Projects",
-    "commands": [
-      "test -d heyo-public/.git || git clone https://github.com/Heyo-Computer/heyo-public.git heyo-public",
-      "git -C heyo-public pull --ff-only",
-      "cargo build --release --locked --manifest-path heyo-public/ci/Cargo.toml",
-      "install -m 0755 heyo-public/ci/target/release/ci /usr/local/bin/ci",
-      "supervisorctl restart ci"
-    ],
-    "env": { "CARGO_TERM_COLOR": "never" },
-    "timeout_secs": 1800,
-    "verify_timeout_secs": 60
+  "discovery": {
+    "service_id": "ci",
+    "source": {
+      "url": "https://orchestrator.example.com/orchestration/services/ci/discovery",
+      "auth": { "secret": "ci-discovery", "key": "token" }
+    }
   },
+  "health": { "path": "/healthz", "timeout_secs": 2 },
 
   "auth": {
     "provider": ["google", "app-token"],
@@ -34,7 +26,6 @@
       { "path": "/__ui/", "scope": "public" }
     ],
     "base_path": "/__applb/auth",
-    "cookie_domain": "us2.heyo.work",
     "session_ttl_secs": 43200,
     "forward_identity": true
   }

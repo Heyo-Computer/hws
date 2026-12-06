@@ -1,0 +1,25 @@
+# Validate operator configuration without loading it or deploying any service.
+name: release-policy
+on:
+  submit:
+    paths:
+      - '.ci/release-policies/**'
+      - '.ci/workflows/release-policy.yml'
+      - 'ci/deploy/**'
+jobs:
+  test:
+    vm:
+      driver: firecracker
+      build:
+        dockerfile: .ci/image/ci/Dockerfile
+        context: .ci/image/ci
+        size_mb: 6144
+      size_class: small
+      disk_size_gb: 10
+      ttl_seconds: 1800
+    timeout-minutes: 10
+    steps:
+      - name: Install YAML parser in disposable runner
+        run: apt-get update && apt-get install -y --no-install-recommends python3-yaml
+      - name: Check staging-first release policy
+        run: python3 -B .ci/release-policies/test_release_policy.py -v

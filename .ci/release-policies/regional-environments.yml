@@ -1,0 +1,866 @@
+# Regional deployment-owner configuration, based on the 2026-12-05 live policy.
+# Defaults match the effective service modes, including the standalone daemon
+# hold. Install through managed configuration only after the activation gates.
+# Secret references only; no credential values. Not automatically installed.
+CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED: true
+CI_RELEASE_BUILDS:
+  https://github.com/Heyo-Computer/heyo-public.git:
+    workflow_id: heyo-public
+    git_ref: refs/heads/main
+    network: default
+    components:
+      orchestrator:
+        workflow: .ci/workflows/orchestrator.yml
+        job: release
+        artifact: orchestrator-linux
+      heyosecret:
+        workflow: .ci/workflows/heyosecret.yml
+        job: release
+        artifact: heyosecret
+      app-lb:
+        workflow: .ci/workflows/app-lb.yml
+        job: release
+        artifact: app-lb
+      pg-fc:
+        workflow: .ci/workflows/pg-fc.yml
+        job: release
+        artifact: pg-fc
+      ci:
+        workflow: .ci/workflows/ci.yml
+        job: release
+        artifact: ci
+  https://github.com/Heyo-Computer/heyo.git:
+    workflow_id: heyo
+    git_ref: refs/heads/main
+    network: default
+    components:
+      auth:
+        workflow: .ci/workflows/auth.yml
+        job: build
+        artifact: auth
+      cloud:
+        workflow: .ci/workflows/cloud.yml
+        job: build
+        artifact: cloud
+      retail:
+        workflow: .ci/workflows/retail.yml
+        job: build
+        artifact: retail
+      heyvmd:
+        workflow: .ci/workflows/mvm-ctrl.yml
+        job: build
+        artifact: heyvm
+      heyvm:
+        workflow: .ci/workflows/mvm-ctrl.yml
+        job: build
+        artifact: heyvm
+CI_RELEASE_ENVIRONMENTS:
+  stage:
+    mode: automatic
+    # Supply per-service verification suites keyed by deployment job before
+    # activation. Missing suites refuse promotion before any target changes.
+    require_verification: true
+    network: default
+    services:
+      orchestrator:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/orchestrator.yml
+                  artifact: orchestrator-linux
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: orchestrator-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/orchestrator.yml
+                  artifact: orchestrator-linux
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  target: orchestrator-eu1
+              needs:
+              - us3
+        service_targets:
+          orchestrator-us3:
+            url: https://admin.us3.heyo.work
+            deployment: orchestrator-us3
+            namespace: default
+            mount_path: /opt/orchestrator-release
+            revision_env: HEYO_ORCHESTRATOR_DEPLOYMENT_GIT_SHA
+            start_command: /opt/orchestrator-release/start.sh
+            working_directory: /opt/orchestrator-release
+          orchestrator-eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: orchestrator-eu1
+            namespace: default
+            mount_path: /opt/orchestrator-release
+            revision_env: HEYO_ORCHESTRATOR_DEPLOYMENT_GIT_SHA
+            start_command: /opt/orchestrator-release/start.sh
+            working_directory: /opt/orchestrator-release
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+      heyosecret:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/heyosecret.yml
+                  artifact: heyosecret
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: heyosecret-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/heyosecret.yml
+                  artifact: heyosecret
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  target: heyosecret-eu1
+              needs:
+              - us3
+        service_targets:
+          heyosecret-us3:
+            url: https://admin.us3.heyo.work
+            deployment: heyosecret-us3
+            namespace: default
+            mount_path: /opt/heyosecret-release
+            revision_env: HEYOSECRET_REVISION
+            start_command: /opt/heyosecret-release/start.sh
+            working_directory: /opt/heyosecret-release
+          heyosecret-eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: heyosecret-eu1
+            namespace: default
+            mount_path: /opt/heyosecret-release
+            revision_env: HEYOSECRET_REVISION
+            start_command: /opt/heyosecret-release/start.sh
+            working_directory: /opt/heyosecret-release
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+      app-lb:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-app-lb
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/app-lb.yml
+                  artifact: app-lb
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: app-lb-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-app-lb
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/app-lb.yml
+                  artifact: app-lb
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  target: app-lb-eu1
+              needs:
+              - us3
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+      pg-fc:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-pooler
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/pg-fc.yml
+                  artifact: pg-fc
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: pg-fc-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-pooler
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/pg-fc.yml
+                  artifact: pg-fc
+                  token: ${{ secrets.POOLER_APP_LB_EU1_TOKEN }}
+                  target: pg-fc-eu1
+              needs:
+              - us3
+        pooler_targets:
+          pg-fc-us3:
+            env_from:
+            - as: ART_API_KEY
+              key: api-key
+              namespace: default
+              secret: artifacts
+            - as: CICD_DATABASE_URL
+              key: CICD_DATABASE_URL
+              namespace: default
+              secret: pg-fc-rollout-probes
+            - as: AUTH_DATABASE_URL
+              key: DATABASE_URL
+              namespace: default
+              secret: auth-shared
+            - as: SECRET_DATABASE_URL
+              key: database-url
+              namespace: default
+              secret: heyosecret-us3
+            - as: ORCH_DATABASE_URL
+              key: database-url
+              namespace: default
+              secret: orchestrator-us3
+            name: us3
+            namespace: default
+            pooler:
+              config_files:
+              - /etc/supervisor/conf.d/pg-fc-staging.conf
+              - /opt/pg-fc-staging/start
+              - /etc/pg-fc-staging.env
+              - /etc/pg-fc-staging-public.env
+              executable: /opt/pg-fc-staging/pg-vm-pool
+              manager: supervisor
+              port: 6432
+              registry: /var/lib/pg-fc-staging/registry.tsv
+              service: pg-fc-staging
+              sql_url_envs:
+              - CICD_DATABASE_URL
+              - AUTH_DATABASE_URL
+              - SECRET_DATABASE_URL
+              - ORCH_DATABASE_URL
+              tls_server_name: pg.us3.heyo.work
+              update_state: /var/lib/pg-fc-updates
+            url: https://admin.us3.heyo.work
+          pg-fc-eu1:
+            env_from:
+            - as: ART_API_KEY
+              key: api-key
+              namespace: default
+              secret: artifacts
+            - as: CICD_DATABASE_URL
+              key: CICD_DATABASE_URL
+              namespace: default
+              secret: pg-fc-rollout-probes
+            - as: AUTH_DATABASE_URL
+              key: DATABASE_URL
+              namespace: default
+              secret: auth-shared
+            - as: SECRET_DATABASE_URL
+              key: heyosecret-database-url
+              namespace: default
+              secret: heyo-shared-control
+            - as: ORCH_DATABASE_URL
+              key: orchestrator-database-url
+              namespace: default
+              secret: heyo-shared-control
+            name: eu1
+            namespace: default
+            pooler:
+              config_files:
+              - /etc/systemd/system/pg-fc@.service
+              - /etc/pg-fc/eu1.env
+              - /etc/pg-fc/eu1.secrets.env
+              executable: /usr/local/bin/pg-vm-pool
+              manager: systemd
+              port: 6432
+              registry: /var/lib/pg-fc-eu1/registry.tsv
+              service: pg-fc@eu1.service
+              sql_url_envs:
+              - CICD_DATABASE_URL
+              - AUTH_DATABASE_URL
+              - SECRET_DATABASE_URL
+              - ORCH_DATABASE_URL
+              tls_server_name: admin.eu1.heyo.work
+              update_state: /var/lib/pg-fc-updates
+            url: https://admin.eu1.heyo.work
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+      ci:
+        workflow: |
+          'on': promotion
+          jobs:
+            application:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/deploy-controller
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/ci.yml
+                  artifact: ci
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+      auth:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/auth.yml
+                  artifact: auth
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: auth-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/auth.yml
+                  artifact: auth
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  target: auth-eu1
+              needs:
+              - us3
+        service_targets:
+          auth-us3:
+            url: https://admin.us3.heyo.work
+            deployment: auth-us3
+            namespace: default
+            mount_path: /opt/auth-release
+            revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
+            start_command: /opt/auth-release/start.sh
+            working_directory: /opt/auth-release
+          auth-eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: auth-eu1-staged
+            namespace: default
+            mount_path: /opt/auth-release
+            revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
+            start_command: /opt/auth-release/start.sh
+            working_directory: /opt/auth-release
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+      cloud:
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/cloud.yml
+                  artifact: cloud
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  target: cloud-us3
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-service
+                timeout-minutes: 50
+                with:
+                  workflow: .ci/workflows/cloud.yml
+                  artifact: cloud
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  target: cloud-eu1
+              needs:
+              - us3
+        service_targets:
+          cloud-us3:
+            url: https://admin.us3.heyo.work
+            deployment: cloud-us3
+            namespace: default
+            mount_path: /opt/cloud-release
+            revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
+            start_command: /opt/cloud-release/start.sh
+            working_directory: /opt/cloud-release
+          cloud-eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: cloud-eu1
+            namespace: default
+            mount_path: /opt/cloud-release
+            revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
+            start_command: /opt/cloud-release/start.sh
+            working_directory: /opt/cloud-release
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+      heyvmd:
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+        mode: manual
+        placements:
+          eu1: us3
+          us3: eu1
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-heyvmd
+                timeout-minutes: 50
+                with:
+                  target: heyvmd-us3
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+              needs: []
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-heyvmd
+                timeout-minutes: 50
+                with:
+                  target: heyvmd-eu1
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+              needs:
+              - us3
+      retail:
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+        mode: automatic
+        site_targets:
+          us3:
+            url: https://admin.us3.heyo.work
+            deployment: retail-stage
+            namespace: default
+            config_sha256: a76e3f478fdb3e8f7ca0fc611c753da6543c25cb0df25dced66edeff268ec262
+          eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: retail-stage
+            namespace: default
+            config_sha256: a76e3f478fdb3e8f7ca0fc611c753da6543c25cb0df25dced66edeff268ec262
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 30
+              steps:
+              - uses: ci/rollout-site
+                with:
+                  target: us3
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  workflow: .ci/workflows/retail.yml
+                  artifact: retail
+            eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 30
+              steps:
+              - uses: ci/rollout-site
+                with:
+                  target: eu1
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  workflow: .ci/workflows/retail.yml
+                  artifact: retail
+              needs:
+              - us3
+      heyvm:
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+        mode: automatic
+        workflow: |
+          'on': promotion
+          jobs:
+            heyvm-us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - id: publish
+                uses: ci/promote-service-archive
+                with:
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+                  path: dist/heyvm-linux-x86_64.tar.gz
+                  target: us3
+                  token: ${{ secrets.ORCHESTRATOR_TOKEN }}
+                  name: host-heyvm-us3
+              - uses: ci/host-heyvm-maintenance
+                timeout-minutes: 50
+                with:
+                  target: us3
+                  token: ${{ secrets.CLOUD_TOKEN }}
+                  archive-id: ${{ steps.publish.outputs.archive-id }}
+              needs: []
+            heyvmd-us3:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-heyvmd
+                timeout-minutes: 50
+                with:
+                  target: heyvmd-us3
+                  token: ${{ secrets.APP_LB_US3_TOKEN }}
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+              needs:
+              - heyvm-us3
+            heyvm-eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - id: publish
+                uses: ci/promote-service-archive
+                with:
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+                  path: dist/heyvm-linux-x86_64.tar.gz
+                  target: eu1
+                  token: ${{ secrets.ORCHESTRATOR_TOKEN }}
+                  name: host-heyvm-eu1
+              - uses: ci/host-heyvm-maintenance
+                timeout-minutes: 50
+                with:
+                  target: eu1
+                  token: ${{ secrets.CLOUD_TOKEN }}
+                  archive-id: ${{ steps.publish.outputs.archive-id }}
+              needs:
+              - heyvmd-us3
+            heyvmd-eu1:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+                working_directory: /var/cache/ci/workspace
+              timeout-minutes: 60
+              steps:
+              - uses: ci/rollout-host-heyvmd
+                timeout-minutes: 50
+                with:
+                  target: heyvmd-eu1
+                  token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                  workflow: .ci/workflows/mvm-ctrl.yml
+                  artifact: heyvm
+              needs:
+              - heyvm-eu1
+        placements:
+          heyvm-us3: eu1
+          heyvmd-us3: eu1
+          heyvm-eu1: us3
+          heyvmd-eu1: us3
+  production:
+    mode: manual
+    require_verification: true
+    requires: [stage]
+    network: default
+    services:
+      auth:
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+        service_targets:
+          auth-prod-fleet:
+            url: https://admin.us5.heyo.work
+            deployment: heyo-auth
+            namespace: default
+            mount_path: /opt/auth-release
+            revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
+            start_command: /opt/auth-release/start.sh
+            working_directory: /opt/auth-release
+        workflow: |
+          on: promotion
+          jobs:
+            fleet:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 40
+              steps:
+                - uses: ci/rollout-service
+                  timeout-minutes: 30
+                  with:
+                    target: auth-prod-fleet
+                    token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+                    workflow: .ci/workflows/auth.yml
+                    artifact: auth
+      cloud:
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: heyo
+        service_targets:
+          cloud-prod-fleet:
+            url: https://admin.us5.heyo.work
+            deployment: heyo-cloud
+            namespace: default
+            mount_path: /opt/cloud-release
+            revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
+            start_command: /opt/cloud-release/start.sh
+            working_directory: /opt/cloud-release
+        workflow: |
+          on: promotion
+          jobs:
+            fleet:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 40
+              steps:
+                - uses: ci/rollout-service
+                  timeout-minutes: 30
+                  with:
+                    target: cloud-prod-fleet
+                    token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+                    workflow: .ci/workflows/cloud.yml
+                    artifact: cloud
+      app-lb:
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+        workflow: |
+          on: promotion
+          jobs:
+            us4:
+              vm: &runner
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us4
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb
+            us5:
+              needs: [us4]
+              vm: *runner
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us5
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb
+            us1:
+              needs: [us5]
+              vm: *runner
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us1
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb

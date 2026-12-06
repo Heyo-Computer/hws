@@ -54,6 +54,7 @@ mod release_history;
 mod release_git;
 mod release_import;
 mod release_policy;
+mod release_verification;
 mod repos;
 mod runners;
 mod secrets;

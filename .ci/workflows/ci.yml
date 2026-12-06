@@ -1,9 +1,9 @@
 # Validate and package CI. regional-release.yml owns merge and deployment.
 #
 # This is the orchestrator building itself. The process that reads this file,
-# plans the run and drives the VM is the program the run compiles — it serves
-# ci.us2.heyo.work, and since the subtree merge its source is `ci/` here rather
-# than a repository of its own.
+# plans the run and drives the VM is the program the run compiles. Its public
+# application route is configured independently of executor placement; its
+# source is `ci/` here rather than a repository of its own.
 #
 # This workflow cannot publish or deploy on its own. The submission coordinator
 # waits for every selected validation before merging the exact source, and
@@ -57,6 +57,8 @@ on:
       - '.ci/rust-cache.sh'
       - '.ci/image/ci/**'
       - '.ci/workflows/regional-release.yml'
+      # Native admission tests parse the checked-in operator policies.
+      - '.ci/release-policies/**'
 
 jobs:
   release:
@@ -70,7 +72,7 @@ jobs:
     # runs the same glob matcher as `paths:`, so the guard and the filter cannot
     # disagree about what a pattern covers — including the case that matters, an
     # unknown change set, where both are true.
-    if: ${{ changed('ci/**', 'app-lb/src/host_bundle.rs', 'pg-fc/deploy/replace_pooler.py', '.ci/workflows/ci.yml', '.ci/rust-cache.sh', '.ci/image/ci/**', '.ci/workflows/regional-release.yml') }}
+    if: ${{ changed('ci/**', 'app-lb/src/host_bundle.rs', 'pg-fc/deploy/replace_pooler.py', '.ci/workflows/ci.yml', '.ci/rust-cache.sh', '.ci/image/ci/**', '.ci/workflows/regional-release.yml', '.ci/release-policies/**') }}
     # Unpinned: the controller chooses an eligible host in the runner network.
     vm: &ci_vm
       driver: firecracker

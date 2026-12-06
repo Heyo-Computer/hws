@@ -1,6 +1,6 @@
 # CI for this monorepo
 
-Workflows for [`ci`](https://ci.us2.heyo.work), the heyvm-backed orchestrator.
+Workflows for the [`ci` application](../ci/README.md), using heyvm-backed runners.
 Each file under `.ci/workflows/` is an independent run and an independent answer
 to "did this commit pass"; every file here holds one job. See
 [One file or two?](#one-file-or-two) below for why.
@@ -30,10 +30,10 @@ change to each of their binaries even though the lockfile cannot see it. Only
 of each back out of the store and installs it. See
 [Installing what these build](#installing-what-these-build).
 
-`ci.yml` builds the orchestrator that reads these files. It only builds — the
-artifact is deployed by hand or by `ci/deploy/ci.json`'s `update` block, never by
-the run itself — and a restart mid-run is redelivered off the JetStream work
-queue, so the self-reference costs less than it looks like it should.
+`ci.yml` builds the CI application that reads these files. It only builds;
+environment promotion deploys the retained artifact through the managed
+application lifecycle. `ci/deploy/ci.json` configures discovery-backed ingress,
+not compilation or process restarts on an ingress host.
 
 ## Shared Rust compiler cache
 

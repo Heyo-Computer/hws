@@ -31,6 +31,11 @@ pub struct Policy {
     #[serde(default)]
     pub mode: Mode,
     pub network: Option<String>,
+    /// Migration switch: old policies remain readable, new admissions fail closed.
+    #[serde(default)]
+    pub require_verification: bool,
+    #[serde(default)]
+    pub verification: BTreeMap<String, crate::release_verification::Suite>,
     #[serde(default)]
     pub workflow: String,
     #[serde(default)]
@@ -61,6 +66,8 @@ pub struct Rollout {
     pub workflow_id: String,
     pub workflow: String,
     #[serde(default)]
+    pub verification: BTreeMap<String, crate::release_verification::Suite>,
+    #[serde(default)]
     pub service_targets: BTreeMap<String, crate::service_rollout::Target>,
     #[serde(default)]
     pub pooler_targets: BTreeMap<String, crate::pooler_rollout::Target>,
@@ -79,7 +86,7 @@ fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
         let p = plan("legacy", policy)?;
         let mut inputs = std::collections::BTreeSet::new();
         for step in p.jobs.iter().flat_map(|j| &j.steps) {
-            if step.uses.as_deref() != Some("ci/host-heyvm-maintenance") {
+            if !matches!(step.uses.as_deref(), Some("ci/host-heyvm-maintenance" | "ci/verify-deployment")) {
                 inputs.insert((
                     step.with.get("workflow"),
                     step.with.get("artifact"),
@@ -117,6 +124,7 @@ fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
         resolved.workflow_id = rollout.workflow_id.clone();
     }
     resolved.workflow = rollout.workflow.clone();
+    resolved.verification = rollout.verification.clone();
     resolved.service_targets = rollout.service_targets.clone();
     resolved.pooler_targets = rollout.pooler_targets.clone();
     resolved.site_targets = rollout.site_targets.clone();
@@ -193,6 +201,7 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
                     && policy.pooler_targets.is_empty()
                     && policy.site_targets.is_empty()
                     && policy.stateful_targets.is_empty()
+                    && policy.verification.is_empty()
                     && policy.placements.is_empty(),
                 "do not mix legacy rollout and services"
             );
@@ -255,7 +264,7 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
         wf.on == ["promotion"],
         "environment workflow must use only on: promotion"
     );
-    let plan = Plan::build(&wf)?;
+    let mut plan = Plan::build(&wf)?;
     ensure!(!plan.jobs.is_empty(), "promotion needs deployment jobs");
     let mut previous = None;
     for job in &plan.jobs {
@@ -303,7 +312,42 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
             .all(|id| plan.jobs.iter().any(|j| &j.base_id == id)),
         "unknown promotion placement job"
     );
+    ensure!(policy.verification.keys().all(|key| plan.jobs.iter().any(|j| &j.key == key)),
+        "verification names an unknown deployment job");
+    // Separate jobs are necessary: host maintenance hands its whole job to a
+    // reconciler, so appending a step there would silently skip verification.
+    let mut jobs = Vec::new();
+    let mut previous = None;
+    for mut job in plan.jobs {
+        job.needs = previous.into_iter().collect();
+        previous = Some(job.key.clone());
+        let suite = policy.verification.get(&job.key);
+        jobs.push(job.clone());
+        if let Some(suite) = suite {
+            suite.validate()?;
+            job.key = format!("verify-{}", job.key);
+            ensure!(!wf.jobs.iter().any(|(key, _)| key == &job.key), "verification job name collides with deployment job");
+            job.base_id = job.key.clone();
+            job.display = job.key.clone();
+            job.needs = previous.into_iter().collect();
+            previous = Some(job.key.clone());
+            job.outputs.clear();
+            job.steps = vec![serde_json::from_value(json!({
+                "uses":"ci/verify-deployment", "with":{"suite":serde_json::to_string(suite)?}
+            }))?];
+            jobs.push(job);
+        }
+    }
+    plan.jobs = jobs;
     Ok(plan)
+}
+
+fn verification_ready(policy: &Policy, plan: &Plan) -> Result<()> {
+    ensure!(!policy.require_verification || plan.jobs.iter()
+        .filter(|j| j.steps[0].uses.as_deref() != Some("ci/verify-deployment"))
+        .all(|j| policy.verification.contains_key(&j.key)),
+        "post-deployment verification must be configured for every deployment job before promotion");
+    Ok(())
 }
 
 async fn bundle(store: &Store, id: &str) -> Result<Value> {
@@ -455,10 +499,11 @@ pub async fn admit(
         "release repository does not own this environment"
     );
     let mut plan = plan(&request.environment, &policy)?;
+    verification_ready(&policy, &plan)?;
     // Prove every input exists before admitting any deployment job.
     for job in &plan.jobs {
         for step in &job.steps {
-            if step.uses.as_deref() != Some("ci/host-heyvm-maintenance") {
+            if !matches!(step.uses.as_deref(), Some("ci/host-heyvm-maintenance" | "ci/verify-deployment")) {
                 let field = |key: &str| {
                     step.with
                         .get(key)
@@ -615,8 +660,12 @@ async fn persist(
         );
     } else {
         for prerequisite in &policy.requires {
-            let passed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release_service_deployment WHERE environment=$1 AND bundle_id=$2 AND service=$3 AND status='success') OR EXISTS(SELECT 1 FROM ci_release_service_promotion p JOIN ci_run r ON r.id=p.run_id WHERE p.environment=$1 AND p.bundle_id=$2 AND p.service=$3 AND p.completed_at IS NOT NULL AND r.status='success' AND NOT EXISTS(SELECT 1 FROM ci_release_service_deployment h WHERE h.run_id=p.run_id AND h.environment=p.environment AND h.service=p.service))")
-                .bind(prerequisite).bind(&request.bundle_id).bind(&service).fetch_one(&mut *tx).await?;
+            let passed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release_service_deployment h WHERE environment=$1 AND bundle_id=$2 AND service=$3 AND status='success'
+                AND (NOT $4 OR EXISTS(SELECT 1 FROM ci_release_service_promotion p WHERE p.run_id=h.run_id
+                    AND p.policy->>'require_verification'='true'
+                    AND EXISTS(SELECT 1 FROM ci_release_verification v WHERE v.run_id=h.run_id))))
+                OR (NOT $4 AND EXISTS(SELECT 1 FROM ci_release_service_promotion p JOIN ci_run r ON r.id=p.run_id WHERE p.environment=$1 AND p.bundle_id=$2 AND p.service=$3 AND p.completed_at IS NOT NULL AND r.status='success' AND NOT EXISTS(SELECT 1 FROM ci_release_service_deployment h WHERE h.run_id=p.run_id AND h.environment=p.environment AND h.service=p.service)))")
+                .bind(prerequisite).bind(&request.bundle_id).bind(&service).bind(policy.require_verification).fetch_one(&mut *tx).await?;
             ensure!(
                 passed,
                 "release must first succeed in prerequisite {prerequisite}"
@@ -684,7 +733,7 @@ fn service_names(d: &Dispatcher, policy: &Policy) -> Result<Vec<String>> {
             if p.jobs
                 .iter()
                 .flat_map(|j| &j.steps)
-                .filter(|s| s.uses.as_deref() != Some("ci/host-heyvm-maintenance"))
+                .filter(|s| !matches!(s.uses.as_deref(), Some("ci/host-heyvm-maintenance" | "ci/verify-deployment")))
                 .all(|s| {
                     s.with.get("workflow") == Some(&component.workflow)
                         && s.with.get("artifact") == Some(&component.artifact)
@@ -1186,6 +1235,7 @@ mod tests {
             requires: None,
             workflow_id: "scope".into(),
             workflow: policy().workflow,
+            verification: BTreeMap::new(),
             service_targets: BTreeMap::new(),
             pooler_targets: BTreeMap::new(),
             site_targets: BTreeMap::new(),
@@ -1241,6 +1291,35 @@ mod tests {
             .is_ok(),
             "multi-component historical policy must not prevent startup or settlement"
         );
+    }
+
+    #[test]
+    fn regional_environment_policy_requires_operator_verification_bindings() {
+        let config: BTreeMap<String, serde_yaml::Value> = serde_yaml::from_str(
+            include_str!("../../.ci/release-policies/regional-environments.yml"),
+        ).unwrap();
+        let raw = serde_yaml::to_string(&config["CI_RELEASE_ENVIRONMENTS"]).unwrap();
+        let configured = policies(Some(&raw)).unwrap();
+        assert_eq!(configured["stage"].mode, Mode::Automatic);
+        assert_eq!(configured["production"].mode, Mode::Manual);
+        assert_eq!(configured["production"].requires, ["stage"]);
+        for (environment, policy) in &configured {
+            for service in policy.services.keys() {
+                let (_, resolved) = select(policy, Some(service)).unwrap();
+                let deployment = plan(environment, &resolved).unwrap();
+                assert!(!deployment.jobs.is_empty());
+                assert!(resolved.require_verification);
+                assert!(verification_ready(&resolved, &deployment).is_err());
+                assert_eq!(resolved.mode, if environment == "production" || service == "heyvmd" {
+                    Mode::Manual
+                } else {
+                    Mode::Automatic
+                });
+                for target in resolved.service_targets.values() {
+                    crate::service_rollout::validate_target(target).unwrap();
+                }
+            }
+        }
     }
 
     #[test]
@@ -1303,6 +1382,8 @@ mod tests {
             requires: Vec::new(),
             mode: Mode::Manual,
             network: None,
+            require_verification: false,
+            verification: BTreeMap::new(),
             workflow: "on: promotion\njobs:\n  first:\n    steps: [{uses: ci/rollout-service}]\n  second:\n    needs: [first]\n    steps: [{uses: ci/rollout-service}]\n".into(),
             service_targets: BTreeMap::new(),
             pooler_targets: BTreeMap::new(),
@@ -1310,6 +1391,34 @@ mod tests {
             stateful_targets: BTreeMap::new(),
             placements: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn verification_is_frozen_between_deployment_targets() {
+        let mut policy = policy();
+        policy.require_verification = true;
+        assert!(verification_ready(&policy, &plan("stage", &policy).unwrap()).is_err());
+        let suite = || serde_json::from_value(json!({"probes":[{
+            "name":"functional", "url":"https://service.example/api", "status":200,
+            "json":{"/ready":true}
+        }]})).unwrap();
+        policy.verification.insert("first".into(), suite());
+        assert!(verification_ready(&policy, &plan("stage", &policy).unwrap()).is_err());
+        policy.verification.insert("second".into(), suite());
+        let planned = plan("stage", &policy).unwrap();
+        verification_ready(&policy, &planned).unwrap();
+        assert_eq!(planned.jobs.iter().map(|j| j.key.as_str()).collect::<Vec<_>>(),
+            ["first", "verify-first", "second", "verify-second"]);
+        for pair in planned.jobs.windows(2) {
+            assert_eq!(pair[1].needs, [pair[0].key.clone()]);
+        }
+        assert_eq!(planned.jobs[1].steps[0].uses.as_deref(), Some("ci/verify-deployment"));
+        assert!(planned.jobs[1].steps[0].with["suite"].contains("https://service.example/api"));
+        policy.verification.insert("missing".into(), suite());
+        assert!(plan("stage", &policy).is_err());
+        policy.verification.remove("missing");
+        policy.verification.get_mut("first").unwrap().probes.clear();
+        assert!(plan("stage", &policy).is_err());
     }
 
     #[test]
@@ -1871,6 +1980,10 @@ mod tests {
             assert!(error.to_string().contains("prerequisite stage"));
         }
         gated_request.bundle_id = "new".into();
+        let strict = Policy { require_verification: true, ..gated.clone() };
+        let error = persist(&store, &gated_request, &strict, &bundle, &plan, &source, "operator", false)
+            .await.unwrap_err();
+        assert!(error.to_string().contains("prerequisite stage"), "legacy success must not pass a verified promotion gate");
         persist(
             &store,
             &gated_request,

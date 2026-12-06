@@ -417,8 +417,9 @@ the external update, and the cancelled run stays cancelled after reconciliation.
 # or, without a checkout:
 # curl -fsSL https://heyo.computer/git-submit/install.sh | bash
 
-# From the dashboard's /repos page, which mints these two lines for you:
-git config ci.endpoint https://ci.us2.heyo.work
+# From the production CI application's /repos page, which mints these lines:
+# ci.example.com stands for the configured application route, not an executor.
+git config ci.endpoint https://ci.example.com
 git config ci.token    cis_019fca648a6e-00000002.…
 
 git submit --dry-run    # show what would be sent
@@ -427,6 +428,22 @@ git submit pr59         # fetch and submit the exact head commit of GitHub PR #5
 git submit --dirty      # include uncommitted tracked changes
 git submit --only apps  # run one workflow file, skip the rest
 ```
+
+Production CI must run as a managed application, not a particular runner or host. Its
+canonical URL belongs in `CI_PUBLIC_URL`; repository onboarding advertises that
+URL to `git submit`. app-lb discovers serving backends from the application's
+Orchestrator service identity. The example in `deploy/ci.json` uses that discovery
+API, not a loopback upstream or an SSH/build/restart command. Replace its example
+route and discovery authority with the reviewed production service configuration
+and provision its reader secret before applying it. Omitting a region filter
+allows the authority to advertise the full service membership.
+
+The platform creates and registers the managed instances; CI registers executor
+ownership in its database. Those are different registrations. Discovery alone
+does not share runs, queues, artifacts or rollout ownership between independent
+installations. All instances behind the route must share those authorities and
+pass drain/failover acceptance before clients move to it. Do not point DNS at
+unrelated host-local CI installations and treat them as one application.
 
 The positional `pr<number>` selector fetches `refs/pull/<number>/head` from
 `origin` into a temporary object store and submits that exact commit via
@@ -2207,6 +2224,28 @@ each prerequisite, and its prerequisite graph must be acyclic. A service overrid
 replaces the environment's prerequisite list; `requires: []` explicitly clears it.
 This records that a release passed stage; it does not assert
 that stage still runs that release or that the environment is currently healthy.
+
+Set `require_verification: true` on an environment to require post-deployment
+smoke checks. Each service supplies a `verification` map keyed by deployment
+job name. Admission refuses missing suites before starting any deployment.
+CI inserts a separate `ci/verify-deployment` job after each deployment, blocking
+the next target until its probes pass. This includes maintenance jobs completed
+by a reconciler. Submitted validation workflows cannot run this action.
+
+Suites support bounded HTTPS status, revision-header and JSON-pointer assertions,
+plus a Cloud lifecycle probe using a dedicated daemon and two probe-account
+credentials. They are frozen with the operator plan, not loaded from the
+submitted checkout. Successful receipts bind the step, run, revision and suite;
+a successful step without matching evidence cannot advance deployment history.
+When verification is required, historical unverified staging successes cannot
+satisfy a production prerequisite. Production runs their own checks as well.
+
+The field defaults to false for compatibility with existing admitted policies;
+the checked-in staging-first templates explicitly enable it. Deploy the new
+binary to every executor and configure real service endpoints and dedicated
+probe fixtures before activating those templates. Missing bindings fail closed,
+not as a successful smoke check. See [operator configuration](../.ci/release-policies/README.md)
+for suite examples, cleanup limitations and activation acceptance gates.
 
 The embedded workflow uses `on: promotion`, with unconditional non-matrix jobs
 forming one sequential `needs` chain. Supported actions are `ci/rollout-service`,
