@@ -63,6 +63,55 @@ The observed production US5 deployment still has a pinned loopback CI upstream.
 Changing these templates does not migrate that installation or prove a shared
 production CI authority. That remains an activation gate, not a completed step.
 
+## Administrator access and promotion authority are separate gates
+
+The ingress template accepts a production Heyo administrator JWT in addition
+to the existing Google and app-token providers. It uses the canonical
+`heyo-auth-prod/JWT_SECRET` reference, validates issuer, audience and admin role,
+and forwards the verified `userId` and email. Bind the existing environment's
+secret reference; do not copy a production key to staging. App-tokens remain
+machine credentials, not human identities. Preserve the public machine paths;
+their handlers still authenticate repository tokens or signed requests.
+
+Supply a nonempty, reviewed `CI_ADMIN_EMAILS` on every executor. The supervisor
+template now requires this operator input. CI seeds its own persistent admin
+role from this list; an authenticated Heyo administrator can otherwise become
+a CI viewer. Removing an email from the seed list does not revoke an existing
+database role. Reconcile role changes explicitly against verified subjects.
+
+For the app-lb release console, configure `APP_LB_RELEASE_CI_URL` on each
+gateway to the authenticated CI application origin. This belongs to app-lb,
+not CI's supervisor environment. The console forwards the Heyo credential; an
+app-token-only CI gate cannot authenticate it. Direct CI API access can be
+verified before enabling the optional console.
+
+Successful login and HTTP 200 are insufficient for promotion readiness. Read
+`/release-environments`, `/release-builds` and `/releases` from the actual
+deployment owner. Require the intended manual production service, reviewed
+targets, exact staged candidate, no conflicting active run, and a verified
+retained rollback artifact. Empty lists are an unconfigured controller, not
+permission to deploy. Do not rebuild an artifact or activate automation to
+work around missing catalog provenance.
+
+### December 6 production access repair, separate from activation
+
+During #373 preparation, the live US5 CI gate accepted only app-tokens and
+rejected a valid Heyo admin login. A scoped configuration repair added JWT
+verification using the existing production Auth secret, restricted to
+`gary@heyo.computer` with the admin role. The machine paths, existing app-token
+provider, upstream, placement and update commands were preserved. CI had this
+authenticated subject recorded as a viewer; an authorized, single-record role
+repair granted CI admin without restarting it. Subsequent release API reads
+returned 200; anonymous, invalid and staging tokens returned 401.
+
+The live controller returned empty release environments, builds and releases;
+its process had no `CI_RELEASE_ENVIRONMENTS` configured. The app-lb console
+also returned 503 because `APP_LB_RELEASE_CI_URL` was unset. Neither setting
+was activated by the access repair. The temporary maintenance deployment was
+removed. These observations do not establish candidate handoff, rollback
+retention, or a production promotion path. Neither #373 nor #735 was deployed
+to production; #370 was not submitted or activated.
+
 ## Post-deployment verification
 
 Every promotion job ends in a managed action that must verify its effect:
@@ -160,6 +209,15 @@ shared configuration with these files before completing these gates.
 - [ ] Establish a canonical production submission route and repository-scoped
   authentication. Confirm machine submit/status routes work without Google
   login and reject invalid credentials. Do not migrate local endpoints yet.
+- [ ] Verify the operator's Heyo login reaches CI with its real identity and
+  has CI admin authorization. Confirm anonymous, invalid and wrong-environment
+  tokens cannot read release management, while machine routes still work.
+  Supply nonempty `CI_ADMIN_EMAILS` consistently and, when using the app-lb
+  console, its `APP_LB_RELEASE_CI_URL`; test the console as well as direct APIs.
+- [ ] Require nonempty, intended promotion configuration and retained catalog
+  entries on the actual deployment owner. Verify both the tested candidate and
+  rollback artifact before any production admission; do not infer them from
+  a successful login, an empty 200 response or another controller's catalog.
 - [ ] Connect production candidate publication to the existing deployment
   owner. Verify retained artifact digest, source revision and merge provenance
   across the handoff. Existing US5 preview imports do not prove US2 handoff.

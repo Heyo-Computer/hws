@@ -13,10 +13,20 @@
   "health": { "path": "/healthz", "timeout_secs": 2 },
 
   "auth": {
-    "provider": ["google", "app-token"],
+    "provider": ["google", "app-token", "jwt"],
     "client_id": "REPLACE-ME.apps.googleusercontent.com",
     "client_secret": { "secret": "google", "key": "client_secret" },
     "allowed_domains": ["heyo.computer", "sarocu.com"],
+    "jwt": {
+      "secret": { "secret": "heyo-auth-prod", "key": "JWT_SECRET", "namespace": "default" },
+      "algorithms": ["HS256"],
+      "issuer": "auth-service",
+      "audience": "heyo-app",
+      "require": { "role": "admin" },
+      "subject_claim": "userId",
+      "email_claim": "email",
+      "name_claim": "username"
+    },
     "public_paths": [
       { "path": "/healthz", "scope": "public" },
       { "path": "/api/submit", "scope": "public" },

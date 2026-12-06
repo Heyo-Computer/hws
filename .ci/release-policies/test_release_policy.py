@@ -33,8 +33,25 @@ class StagingFirstPolicy(unittest.TestCase):
         self.assertNotIn("placement", spec)
         self.assertNotIn("cookie_domain", spec["auth"])
         config = (deploy / "supervisor" / "ci.conf").read_text()
-        for name in ["CI_PUBLIC_URL", "CI_DATABASE_URL", "CI_NATS_URL"]:
+        for name in ["CI_PUBLIC_URL", "CI_DATABASE_URL", "CI_NATS_URL", "CI_ADMIN_EMAILS"]:
             self.assertIn(f'{name}="%(ENV_{name})s"', config)
+
+    def test_ci_gate_preserves_machine_access_and_forwards_heyo_admin_identity(self):
+        spec = json.loads((ROOT.parent.parent / "ci/deploy/ci.json").read_text())
+        gate = spec["auth"]
+        self.assertTrue({"google", "app-token", "jwt"}.issubset(gate["provider"]))
+        self.assertTrue(gate["forward_identity"])
+        jwt = gate["jwt"]
+        self.assertEqual(jwt["secret"], {
+            "secret": "heyo-auth-prod", "key": "JWT_SECRET", "namespace": "default"})
+        self.assertEqual(jwt["algorithms"], ["HS256"])
+        self.assertEqual((jwt["issuer"], jwt["audience"]), ("auth-service", "heyo-app"))
+        self.assertEqual(jwt["require"], {"role": "admin"})
+        self.assertEqual((jwt["subject_claim"], jwt["email_claim"]), ("userId", "email"))
+        public = {entry["path"] for entry in gate["public_paths"] if entry["scope"] == "public"}
+        self.assertTrue({"/api/submit", "/api/native/", "/api/stream/", "/api/runs/"}.issubset(public))
+        for path in ["/release-environments", "/release-builds", "/release-promotions"]:
+            self.assertFalse(any(path.startswith(prefix) for prefix in public), path)
 
     def test_submissions_only_publish_candidates(self):
         self.assertEqual(set(self.submissions), {PRIVATE, PUBLIC})
