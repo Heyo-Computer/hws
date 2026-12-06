@@ -1,85 +1,165 @@
-# US2 submission and staging promotion
+# Submission, staging and production promotion
 
-US2 is a CI controller, not an environment. The endpoint can remain
-`https://ci.us2.heyo.work` while its operator policy sends deployments to stage.
-These files are reviewed operator inputs, **not automatically installed by
-merging this repository or running `git submit`**.
+The required flow is production CI validation and candidate publication,
+automatic staging with verification, then explicit production promotion of
+the same retained bundle with verification. Submission must not deploy to
+production. A successful merge is not proof that staging succeeded.
 
-## Scope and ordering
+## Reviewed operator inputs, not an activated deployment
 
-For `Heyo-Computer/heyo`, `us2-production.yml` changes submission from direct
-production deployment to `publish_candidates`:
+`us2-production.yml` supplies `CI_RELEASE_POLICIES` for both monorepos. Its
+legacy filename does not restrict it to US2. Both entries publish candidates;
+neither contains deployment or mutable `latest` publication steps. The public
+app-lb deploy-before-merge chain is now a manual environment promotion.
 
-1. Validate the submitted revision using the applicable repository workflows.
-2. Merge the validated source and retain the selected artifacts as candidates.
-3. Automatically promote each candidate to stage, US3 followed by EU1.
-4. Permit an explicit production Auth promotion only for that exact bundle
-   after its successful staging deployment. Do not rebuild for promotion.
+`regional-environments.yml` preserves the existing regional deployment owner,
+build selections, target identities, secret references and maintenance
+placements from the December 5 operator configuration. It is not a second
+deployment controller to install on US2. Install its top-level values as the
+corresponding settings on the existing deployment owner, preserving unrelated
+configuration. Keep `CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED=true`.
 
-Merge still happens **before** staging deployment. A staging failure blocks
-production, not the already completed merge. A successful submission alone is
-not proof of successful staging; follow the separate environment promotion run.
+Stage defaults are automatic for app-lb, Auth, CI, Cloud, HeyoSecret,
+Orchestrator, pg-fc, Retail and the combined heyvm/heyvmd chain. Standalone
+heyvmd remains manual; preserve its persisted automation hold. The combined
+chain remains US3 heyvm → US3 heyvmd → EU1 heyvm → EU1 heyvmd, with maintenance
+coordinated from the opposite region.
 
-`us2-heyo-environments.yml` covers Auth and the runtime (`heyvm` and `heyvmd`
-from one `heyvm` artifact). It preserves the existing production Auth target.
-It deliberately does not invent production runtime targets. Cloud, Retail and
-other services are outside this migration and receive no new deployment policy.
-Path-filtered workflows produce no new candidate for an unchanged service.
-The **public `heyo-public` app-lb production policy is unchanged**; this is not
-a fleet-wide migration of every repository.
+Production Auth, Cloud and app-lb require explicit promotion and successful
+staging of the exact same bundle. Auth and Cloud target the existing spread
+fleet deployments through its admin API; app-lb visits US4 → US5 → US1.
+These entries require the deployment owner to receive the existing canonical
+production credentials and host target mappings before activation. No new
+credentials or host mappings are embedded here. Other production services
+remain unavailable until their managed targets are verified and configured;
+this file does not claim full production coverage.
 
-## Activation gates — do not apply the submission policy alone
+The historical `heyo-public.git` identity is retained because current catalogs
+and registrations use it. GitHub redirects to `hws` do not make those two names
+equal in CI's repository comparison. Migrate repository identities and retained
+catalog provenance deliberately, not by replacing strings in this file.
 
-- Inspect the current live values and merge these entries into them; never
-  replace unrelated repository or environment policies with this partial file.
-  Install each companion top-level value as the correspondingly named setting.
-- Confirm the controller supports candidate publication, retained service
-  bundles, environment promotions and the actions used here. Use durable artifact
-  storage accessible from the staging runners. Preserve existing artifact and
-  catalog state; this change does not migrate databases or catalogs.
-- Establish **one deployment owner** for these services/environments. US3
-  already has staging policies. Do not enable a second independent controller
-  against the same targets. Controllers may cooperate only when their durable
-  rollout state and coordination are proven shared. Otherwise explicitly hand
-  ownership over, drain existing promotions and hold the former owner's
-  automation/manual admissions. Do not assume two NATS URLs share a catalog.
-- Verify US2 can dispatch to the staging coordinator runners. Its network is
-  `ci-runners`, not US3's `default`. The existing `us3` and `eu1` maintenance
-  aliases must resolve to eligible runner IDs in that controller's network.
-  Runtime maintenance runs from the **opposite** region. Merely changing the
-  network string does not enroll runners or make these placements work.
-- Through the canonical HeyoSecret configuration, provision the existing
-  maintenance/bootstrap target maps, Orchestrator archive target mappings and
-  workflow secrets under `ci/Heyo-Mono/default/`: `APP_LB_US3_TOKEN`,
-  `APP_LB_EU1_TOKEN`, `ORCHESTRATOR_TOKEN`, `CLOUD_TOKEN`, plus the existing
-  production and Git credentials. Reuse the canonical service identities; do
-  not create new region-specific credentials. Check their scope and username.
-- Verify the two-region platform's shared rollout state, disposable application
-  failover, drain, health, rollback and controller-restart acceptance before
-  enabling CI-driven host maintenance. These config checks do not prove them.
-- Inspect persisted per-service mode overrides. They override YAML defaults:
-  Auth and heyvm stage must be automatic; production Auth must be manual, with
-  the `stage` prerequisite intact. Enabling automation may immediately deploy
-  an older eligible candidate, so review/hold existing candidates first.
-- Finish or explicitly resolve already-admitted direct-production submissions.
-  They retain their old policy snapshot; applying this file cannot make an
-  in-flight submission staging-only. Record their outcomes before activation.
-- Once the above gates pass and activation is approved, install the companion
-  values and the private-repository submission policy through managed service
-  configuration. Verify a new submission's retained candidate, successful
-  staging receipt and unchanged production revision. Verify production remains
-  unchanged until explicit promotion, and rejects a bundle that failed stage.
+## Post-deployment verification
 
-The US2 status-route drift is separate: its live CI deployment must include
-`/api/runs/` in `auth.public_paths`, as `ci/deploy/ci.json` already does. CI still
-authenticates repository tokens. Preserve the dashboard login gate; verify
-valid-token reads work and missing/invalid tokens fail. No Google session is
-required for submission or machine status reads.
+Every promotion job ends in a managed action that must verify its effect:
 
-## Offline validation
+- Service rollouts require revision-aware HTTP readiness, matching rollout
+  identity/configuration and retirement of the old generation.
+- Host app-lb rollouts additionally require the public health endpoint to
+  report the exact intended revision.
+- Site rollouts check the retained artifact and deployment receipt.
+- Pooler updates verify executable/configuration identity and SQL probes.
+- Runtime maintenance and daemon updates retain their drain/replacement/
+  reconnection checks. CI updates use the managed application rollout.
 
-Run `python3 -B .ci/release-policies/test_us2_policy.py -v` with PyYAML installed.
-The `release-policy` submit workflow runs the same contract tests. The tests
-assert candidate-only submission, artifact selections, sequential stage targets,
-opposite-region maintenance placement and manual stage-gated production Auth.
-They do not contact services, install policy, or establish rollout readiness.
+An accepted deployment request or a passing build is not verification. These
+checks do not claim complete functional coverage of login, billing, VM
+lifecycle or public ingress. Functional smoke checks must be exercised during
+the acceptance run as well as the managed rollout checks.
+
+`require_verification: true` is now the default in both environment templates.
+Before admitting a promotion, CI requires a `verification` suite for every
+deployment job. It inserts a separate `ci/verify-deployment` job after each
+target and before the next target. This also works for runtime maintenance,
+whose reconciler completes the whole deployment job. Suites and obligations
+are frozen with the promotion, not read from the submitted repository.
+
+The action supports bounded HTTPS GET probes with exact status, revision-header
+and JSON-pointer assertions, and a typed Cloud runtime lifecycle probe. It
+does not follow redirects or accept arbitrary shell steps. Runtime probes
+create a disposable Firecracker VM on an explicitly configured probe-owned
+daemon, verify exec output, reject exec by a second authenticated account,
+check root persistence through stop/start, and require deletion confirmation.
+Cleanup runs after assertion failures and the probe deadline; the fixture also
+requests a ten-minute TTL. A process crash or ambiguous create response still
+requires checking the idempotency key/fixture; this is not a durable cleanup
+reconciler and a TTL is not proof of deletion.
+
+Successful verification receipts bind the persisted step, run, source revision
+and exact suite, and retain probe results without response bodies or credentials.
+History cannot mark a required verification step successful without that receipt.
+Failures retain the existing automation hold and block the verified staging
+prerequisite. Historical staging successes without verification cannot satisfy
+the new production gate. Manual production runs execute their own probes too.
+
+**The templates are not activation-ready:** verification fixtures and endpoint
+assertions must be configured per service. Missing suites refuse promotion
+before deployment; they are not silently treated as passing. Do not install
+these defaults expecting automatic staging until those bindings are supplied
+and exercised. No customer account, image or daemon is chosen implicitly.
+
+For example, an operator can add this shape under a service (the example
+endpoint and expected response must be replaced with the service's contract):
+
+```yaml
+verification:
+  us3: # must match a deployment job key; also configure eu1/fleet as applicable
+    probes:
+      - name: revision
+        url: https://service.example/health
+        status: 200
+        revision_header: x-heyo-revision
+      - name: functional
+        url: https://service.example/api/self
+        token_secret: CI_PROBE_TOKEN
+        status: 200
+        json:
+          /account/id: dedicated-probe-account
+```
+
+A runtime suite instead supplies `runtime: {url, region, image, daemon_id,
+owner_secret, other_account_secret}`. Secret fields name existing canonical
+HeyoSecret entries; they contain no tokens. Both accounts must authenticate
+successfully before the ownership check. Bind the probe daemon to the host
+being verified and use a retained test image. Configure runtime checks for
+each heyvm/heyvmd job and Cloud as appropriate. App-lb suites must probe the
+application ingress as well as its control endpoint. CI suites should exercise
+its machine API. These checks do not claim full billing coverage or continuous
+availability during replacement; those remain separate acceptance exercises.
+
+## Activation acceptance checklist
+
+Do not point every checkout at another host-specific endpoint or replace
+shared configuration with these files before completing these gates.
+
+- [ ] Prove shared authoritative rollout state with a disposable application
+  on US3/EU1: identical immutable revision, regional identity responses,
+  continuous traffic, withdrawal, in-flight drain, upgrade, readiness,
+  restoration and bake with no failed requests. Exercise unhealthy candidate,
+  controller restart and rollback. Test infrastructure maintenance separately.
+- [ ] Establish the production CI service's shared catalog, job ownership,
+  artifact storage and failover through managed configuration. A fleet plugin
+  pointing at `127.0.0.1:9555` is not proof of fleet-wide CI.
+- [ ] Establish a canonical production submission route and repository-scoped
+  authentication. Confirm machine submit/status routes work without Google
+  login and reject invalid credentials. Do not migrate local endpoints yet.
+- [ ] Connect production candidate publication to the existing deployment
+  owner. Verify retained artifact digest, source revision and merge provenance
+  across the handoff. Existing US5 preview imports do not prove US2 handoff.
+- [ ] Reconcile loaded policy and persisted per-service overrides: stage
+  automatic, production manual, exact-bundle stage prerequisite preserved,
+  standalone heyvmd held. Review pending candidates before enabling automation.
+- [ ] Finish or resolve in-flight submissions admitted under old policies;
+  changing YAML cannot change their frozen deployment instructions.
+- [ ] Submit a disposable change through production CI. Observe automatic
+  staging, exact-revision verification and unchanged production. A failing
+  stage verification must prevent production promotion.
+- [ ] With explicit approval, promote the verified bundle to production and
+  observe verification. Prove another repository/service or an unstaged bundle
+  cannot satisfy the prerequisite.
+- [ ] Move marketing from direct preview updates into retained-artifact
+  promotion. Register its stage/production sites and verification contract.
+- [ ] Complete internal-stack customer-facing onboarding/deployment support;
+  discovering `.heyo/workflows` alone does not establish deploy-action support.
+- [ ] Register remaining standalone repositories or explicitly retire their
+  standalone submission paths in favor of the monorepo. Do not invent endpoints.
+
+This checklist is incomplete: no fleet cutover, policy activation, persisted
+override update, repository endpoint migration or production rollout is claimed.
+
+## Offline checks
+
+Run `python3 -B .ci/release-policies/test_us2_policy.py -v` with PyYAML.
+The `release-policy` submit workflow runs it. Native CI workflow tests check
+submission policy admission; environment policy tests check promotion parsing.
+These checks cannot replace the live acceptance checklist above.

@@ -3052,7 +3052,7 @@ impl Dispatcher {
             .ok_or_else(|| DispatchError::StepFailed(format!("{action} requires with.{key}")));
 
         if matches!(action, "ci/merge-release" | "ci/publish-service-archive" |
-            "ci/promote-service-archive" | "ci/deploy-service" | "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm" | "ci/rollout-service" | "ci/rollout-host-app-lb") {
+            "ci/promote-service-archive" | "ci/deploy-service" | "ci/deploy-app-lb" | "ci/deploy-controller" | "ci/host-heyvm-maintenance" | "ci/bootstrap-host-heyvm" | "ci/rollout-host-heyvmd" | "ci/rollout-host-heyvm" | "ci/rollout-service" | "ci/rollout-host-app-lb" | "ci/verify-deployment") {
             crate::submission::authorize_publication(&self.store, &msg.run_id).await
                 .map_err(DispatchError::StepFailed)?;
         }
@@ -3080,6 +3080,19 @@ impl Dispatcher {
         }
 
         match action {
+            "ci/verify-deployment" => {
+                if plan.release_policy.is_none() {
+                    return Err(DispatchError::StepFailed("verification requires frozen operator policy".into()));
+                }
+                let suite: crate::release_verification::Suite = serde_json::from_str(
+                    step.with.get("suite").ok_or_else(|| DispatchError::StepFailed("missing verification suite".into()))?
+                ).map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+                let secrets = suite.secret_names()
+                    .map(|name| (name.clone(), ctx.substitute(&format!("${{{{ secrets.{name} }}}}"))))
+                    .collect();
+                crate::release_verification::execute(self, msg, sid, &suite, &secrets).await
+                    .map(|note| (note, json!({}))).map_err(|e| DispatchError::StepFailed(e.to_string()))
+            }
             "ci/merge-release" => {
                 if let Some(policy) = &plan.release_policy {
                     crate::release_policy::check_targets(self, policy).await

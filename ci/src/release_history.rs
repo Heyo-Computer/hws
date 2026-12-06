@@ -306,7 +306,11 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
     }
     let obligations: Value = attempt.get("obligations");
     let steps = sqlx::query(&format!("{EFFECTIVE_STEPS} SELECT o.*,
-        EXISTS(SELECT 1 FROM ci_service_deployment d WHERE d.step_id=o.step_id OR d.id=o.deployment_id) AS has_receipt
+        EXISTS(SELECT 1 FROM ci_service_deployment d WHERE d.step_id=o.step_id OR d.id=o.deployment_id) AS has_receipt,
+        EXISTS(SELECT 1 FROM ci_release_verification v JOIN ci_job j ON j.id=o.job_id
+            JOIN ci_run r ON r.id=j.run_id JOIN ci_step s ON s.id=o.step_id
+            WHERE v.step_id=o.step_id AND v.run_id=j.run_id AND v.revision=r.sha
+            AND v.suite=(j.plan->'steps'->s.idx->'with'->>'suite')::jsonb) AS has_verification
         FROM obligations o"))
         .bind(run).bind(&obligations).fetch_all(&mut *tx).await?;
     ensure!(
@@ -360,6 +364,8 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
     let success = !receipts.is_empty()
         && steps.iter().all(|s| {
             s.get::<Option<&str>, _>("step_status") == Some("success")
+                && (s.get::<Option<&str>, _>("action") != Some("ci/verify-deployment")
+                    || s.get::<bool, _>("has_verification"))
                 && (!s.get::<Option<&str>, _>("action").is_some_and(|a| {
                     matches!(
                         a,
@@ -1102,6 +1108,42 @@ mod tests {
         assert_eq!(maintained["current_deployment"]["bundle_id"], "runtime");
         assert_eq!(maintained["previous_deployment"]["run_id"], "later");
         assert!(maintained["state"]["active_run"].is_null());
+
+        // A successful step is not verification evidence. Missing, stale and
+        // differently configured receipts cannot advance the deployed version.
+        for (run, evidence) in [("unverified", None), ("stale-probe", Some("stale")),
+            ("wrong-suite", Some("wrong-suite")), ("wrong-run", Some("wrong-run")),
+            ("verified", Some("valid"))] {
+            seed(&store, run, &"6".repeat(40), &"5".repeat(64)).await;
+            let id = format!("{run}.unrelated");
+            let suite = json!({"probes":[{"name":"smoke"}]});
+            sqlx::query("UPDATE ci_job SET status='success',plan=$2 WHERE id=$1")
+                .bind(&id).bind(json!({"steps":[{"uses":"ci/verify-deployment","with":{"suite":suite.to_string()}}]}))
+                .execute(store.pool()).await.unwrap();
+            sqlx::query("UPDATE ci_step SET status='success',uses='ci/verify-deployment' WHERE id=$1")
+                .bind(&id).execute(store.pool()).await.unwrap();
+            if let Some(evidence) = evidence {
+                sqlx::query("INSERT INTO ci_release_verification(step_id,run_id,revision,suite,results) VALUES($1,$2,$3,$4,'[]')")
+                    .bind(&id).bind(if evidence == "wrong-run" { "old" } else { run })
+                    .bind(if evidence == "stale" { "7".repeat(40) } else { "6".repeat(40) })
+                    .bind(if evidence == "wrong-suite" { json!({}) } else { suite })
+                    .execute(store.pool()).await.unwrap();
+            }
+            let mut scope = cloud();
+            scope.obligations.push(ServiceDeploymentObligation { job:"unrelated".into(), step:0 });
+            let mut tx = store.pool().begin().await.unwrap();
+            enroll(&mut tx, run, "repo", &[scope], "ordinary", None, true).await.unwrap();
+            tx.commit().await.unwrap();
+            settle(&store).await.unwrap();
+            let status: String = sqlx::query_scalar("SELECT status FROM ci_release_service_deployment WHERE run_id=$1")
+                .bind(run).fetch_one(store.pool()).await.unwrap();
+            assert_eq!(status, if run == "verified" { "success" } else { "failure" });
+            if run != "verified" {
+                let held: bool = sqlx::query_scalar("SELECT automation_held FROM ci_release_service_environment WHERE name='stage' AND service='cloud'")
+                    .fetch_one(store.pool()).await.unwrap();
+                assert!(held);
+            }
+        }
 
         store.pool().close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

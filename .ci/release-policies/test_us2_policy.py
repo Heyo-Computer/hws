@@ -1,7 +1,4 @@
-"""Operator contract: private heyo stages candidates before production promotion.
-
-Run with Python 3 and PyYAML. These checks never contact or change a server.
-"""
+"""Release contract checks. No service access or configuration changes."""
 from pathlib import Path
 import unittest
 
@@ -9,101 +6,91 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parent
-REPO = "https://github.com/Heyo-Computer/heyo.git"
+PRIVATE = "https://github.com/Heyo-Computer/heyo.git"
+PUBLIC = "https://github.com/Heyo-Computer/heyo-public.git"
 
 
-def load(name):
-    # BaseLoader preserves workflow keys such as `on` (YAML 1.1 treats it as bool).
-    return yaml.load((ROOT / name).read_text(), Loader=yaml.BaseLoader)
-
-
-def workflow(value):
-    return yaml.load(value, Loader=yaml.BaseLoader)
+def load(text):
+    return yaml.load(text, Loader=yaml.BaseLoader)
 
 
 class StagingFirstPolicy(unittest.TestCase):
     def setUp(self):
-        self.submission = load("us2-production.yml")[REPO]
-        self.config = load("us2-heyo-environments.yml")
+        self.submissions = load((ROOT / "us2-production.yml").read_text())
+        self.config = load((ROOT / "regional-environments.yml").read_text())
         self.environments = self.config["CI_RELEASE_ENVIRONMENTS"]
 
-    def test_submission_only_publishes_validated_candidates(self):
-        self.assertEqual(self.submission["submission_mode"], "publish_candidates")
-        plan = workflow(self.submission["workflow"])
-        self.assertEqual(plan["on"], "release")
-        self.assertEqual(set(plan["jobs"]), {"merge"})
-        steps = plan["jobs"]["merge"]["steps"]
-        self.assertEqual([s["uses"] for s in steps], ["ci/merge-release"])
-        self.assertEqual(steps[0]["with"]["manifests"], "[]")
-        self.assertNotIn("service_deployments", self.submission)
+    def test_submissions_only_publish_candidates(self):
+        self.assertEqual(set(self.submissions), {PRIVATE, PUBLIC})
+        for repo, policy in self.submissions.items():
+            with self.subTest(repository=repo):
+                self.assertEqual(policy["submission_mode"], "publish_candidates")
+                plan = load(policy["workflow"])
+                self.assertEqual(plan["on"], "release")
+                self.assertEqual(set(plan["jobs"]), {"merge"})
+                steps = plan["jobs"]["merge"]["steps"]
+                self.assertEqual([s["uses"] for s in steps], ["ci/merge-release"])
+                self.assertEqual(steps[0]["with"]["manifests"], "[]")
 
-    def test_stage_uses_retained_artifacts_in_region_order(self):
-        builds = self.config["CI_RELEASE_BUILDS"][REPO]
+    def test_stage_defaults_preserve_combined_runtime_ownership(self):
         stage = self.environments["stage"]
         self.assertEqual(stage["mode"], "automatic")
-        self.assertEqual(builds["components"], {
-            "auth": {"workflow": ".ci/workflows/auth.yml", "job": "build", "artifact": "auth"},
-            "heyvm": {"workflow": ".ci/workflows/mvm-ctrl.yml", "job": "build", "artifact": "heyvm"},
-        })
-        self.assertEqual(stage["network"], builds["network"])
-        self.assertEqual(set(stage["services"]), set(builds["components"]))
-        expected = {"auth": ["us3", "eu1"],
-                    "heyvm": ["heyvm-us3", "heyvmd-us3", "heyvm-eu1", "heyvmd-eu1"]}
-        for service, order in expected.items():
-            with self.subTest(service=service):
-                policy = stage["services"][service]
-                self.assertEqual(policy["repository"], REPO)
-                self.assertNotIn("mode", policy)
-                self.assertEqual(policy["workflow_id"], builds["workflow_id"])
-                plan = workflow(policy["workflow"])
-                self.assertEqual(plan["on"], "promotion")
-                self.assertEqual(list(plan["jobs"]), order)
-                for i, name in enumerate(order):
-                    job = plan["jobs"][name]
-                    self.assertEqual(job.get("needs", []), order[i-1:i] if i else [])
-                    self.assertNotIn("if", job)
-                    for step in job["steps"]:
-                        self.assertNotIn("run", step)
-                        self.assertNotIn("if", step)
-                        self.assertNotIn("continue-on-error", step)
-                        selection = step["with"]
-                        target = ("auth-" + name if service == "auth"
-                                  else name.removeprefix("heyvm-"))
-                        self.assertEqual(selection["target"], target)
-                        if step["uses"] == "ci/host-heyvm-maintenance":
-                            self.assertEqual(selection["archive-id"],
-                                             "${{ steps.publish.outputs.archive-id }}")
-                        else:
-                            for key in ("workflow", "artifact"):
-                                self.assertEqual(selection[key], builds["components"][service][key])
-                if service == "heyvm":
-                    self.assertEqual(policy["placements"], {
-                        "heyvm-us3": "eu1", "heyvmd-us3": "eu1",
-                        "heyvm-eu1": "us3", "heyvmd-eu1": "us3"})
-                else:
-                    targets = policy["service_targets"]
-                    self.assertEqual({v["url"] for v in targets.values()}, {
-                        "https://admin.us3.heyo.work", "https://admin.eu1.heyo.work"})
+        self.assertEqual(set(stage["services"]), {
+            "orchestrator", "heyosecret", "app-lb", "pg-fc", "ci",
+            "auth", "cloud", "retail", "heyvm", "heyvmd"})
+        for name, service in stage["services"].items():
+            self.assertEqual(service.get("mode", stage["mode"]),
+                             "manual" if name == "heyvmd" else "automatic", name)
+        runtime = stage["services"]["heyvm"]
+        jobs = load(runtime["workflow"])["jobs"]
+        self.assertEqual(list(jobs), ["heyvm-us3", "heyvmd-us3", "heyvm-eu1", "heyvmd-eu1"])
+        self.assertEqual(runtime["placements"], {
+            "heyvm-us3": "eu1", "heyvmd-us3": "eu1",
+            "heyvm-eu1": "us3", "heyvmd-eu1": "us3"})
 
-    def test_production_requires_explicit_promotion_of_staged_auth(self):
+    def test_promotions_consume_retained_artifacts_and_require_verification(self):
+        verified_actions = {
+            "ci/rollout-service", "ci/rollout-site", "ci/rollout-pooler",
+            "ci/rollout-host-app-lb", "ci/rollout-host-heyvmd",
+            "ci/host-heyvm-maintenance", "ci/deploy-controller"}
+        for environment, policy in self.environments.items():
+            self.assertEqual(policy["require_verification"], "true")
+            for name, service in policy["services"].items():
+                with self.subTest(environment=environment, service=name):
+                    build = self.config["CI_RELEASE_BUILDS"][service["repository"]]
+                    selection = build["components"][name]
+                    self.assertEqual(service["workflow_id"], build["workflow_id"])
+                    plan = load(service["workflow"])
+                    self.assertEqual(plan["on"], "promotion")
+                    previous = []
+                    for job_name, job in plan["jobs"].items():
+                        self.assertEqual(job.get("needs", []), previous)
+                        previous = [job_name]
+                        self.assertNotIn("if", job)
+                        self.assertNotIn("continue-on-error", job)
+                        self.assertIn(job["steps"][-1]["uses"], verified_actions)
+                        for step in job["steps"]:
+                            self.assertNotIn("if", step)
+                            self.assertNotIn("run", step)
+                            self.assertNotIn("continue-on-error", step)
+                            self.assertIn(step["uses"], verified_actions | {"ci/promote-service-archive"})
+                            if step["uses"] != "ci/host-heyvm-maintenance":
+                                for key in ("workflow", "artifact"):
+                                    self.assertEqual(step["with"][key], selection[key])
+
+    def test_production_requires_manual_promotion_of_the_staged_bundle(self):
         production = self.environments["production"]
         self.assertEqual(production["mode"], "manual")
         self.assertEqual(production["requires"], ["stage"])
-        self.assertEqual(set(production["services"]), {"auth"})
-        auth = production["services"]["auth"]
-        self.assertNotIn("mode", auth)
-        self.assertNotIn("requires", auth)
-        self.assertEqual(auth["repository"], REPO)
-        plan = workflow(auth["workflow"])
-        self.assertEqual(plan["on"], "promotion")
-        steps = plan["jobs"]["auth"]["steps"]
-        self.assertEqual([s["uses"] for s in steps], ["ci/rollout-service"])
-        selection = self.config["CI_RELEASE_BUILDS"][REPO]["components"]["auth"]
-        for key in ("workflow", "artifact"):
-            self.assertEqual(steps[0]["with"][key], selection[key])
-        target = auth["service_targets"][steps[0]["with"]["target"]]
-        self.assertEqual(target["url"], "https://admin.us5.heyo.work")
-        self.assertEqual(target["deployment"], "heyo-auth")
+        self.assertEqual(set(production["services"]), {"auth", "cloud", "app-lb"})
+        for name, service in production["services"].items():
+            self.assertNotIn("mode", service)
+            self.assertNotIn("requires", service)
+            self.assertEqual(service["repository"], self.environments["stage"]["services"][name]["repository"])
+        jobs = load(production["services"]["app-lb"]["workflow"])["jobs"]
+        self.assertEqual(list(jobs), ["us4", "us5", "us1"])
+        for region, job in jobs.items():
+            self.assertEqual(job["steps"][0]["with"]["target"], "app-lb-" + region)
 
 
 if __name__ == "__main__":

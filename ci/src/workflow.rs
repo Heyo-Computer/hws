@@ -1735,131 +1735,28 @@ mod repo_workflow {
         assert!(!text.contains("apt-get install"), "tools are baked into the image");
     }
 
-    /// heyo's own regional-release.yml pins staging runners on network
-    /// `default`, which ci.us2 refuses at admission. This entry is the one
-    /// production chain ci.us2 runs for it: merge, then roll heyo-auth.
     #[test]
-    fn us2_production_policy_rolls_heyo_auth_after_the_merge() {
+    fn production_submission_policies_publish_without_deploying() {
         let raw = include_str!("../../.ci/release-policies/us2-production.yml");
-        // The submit client sends heyo's SSH remote; it must select the same entry.
-        let policy = crate::release_policy::select(Some(raw), "git@github.com:Heyo-Computer/heyo.git").unwrap()
-            .expect("the policy names the heyo repository");
-        assert_eq!(policy.submission_mode, crate::release_policy::SubmissionMode::MergeAndDeploy);
-        assert_eq!(policy.workflow_path, ".ci/workflows/regional-release.yml");
-        let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
-        assert_eq!(wf.on, ["release"]);
-        let plan = crate::plan::Plan::build(&wf).unwrap();
-        crate::submission::validate_release_plan(&plan).unwrap();
-        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth"]);
-        // Nothing pinned to a runner: unpinned jobs take this controller's network.
-        assert!(plan.jobs.iter().all(|j| j.target.node.is_none()));
-        assert!(!policy.workflow.contains("uses: default/"));
-        let auth = &plan.jobs[1];
-        assert_eq!(auth.needs, ["merge"]);
-        let step = &auth.steps[0];
-        assert_eq!(step.uses.as_deref(), Some("ci/rollout-service"));
-        assert_eq!(step.with["target"], "auth-prod-fleet");
-        assert_eq!(step.with["token"], "${{ secrets.APP_LB_PROD_FLEET_TOKEN }}");
-        assert_eq!(step.with["workflow"], ".ci/workflows/auth.yml");
-        assert_eq!(step.with["artifact"], "auth");
-        let target = &policy.service_targets["auth-prod-fleet"];
-        assert_eq!((target.url.as_str(), target.deployment.as_str(), target.namespace.as_str()),
-            ("https://admin.us5.heyo.work", "heyo-auth", "default"));
-        assert_eq!(target.mount_path, "/opt/auth-release");
-        assert_eq!(target.revision_env, "HEYO_AUTH_DEPLOYMENT_GIT_SHA");
-        crate::service_rollout::validate_target(target).unwrap();
-        // The rollout runs on exactly the paths heyo's auth.yml builds on
-        // (its `on: submit: paths:` as of heyo 6a0fc50a), never on others.
-        let auth_yml_builds = ["auth/**", ".ci/workflows/auth.yml", ".ci/workflows/preview-submit.yml",
-            ".ci/preview-validation*", ".ci/package-service-archive.sh", ".ci/test-service-archives.sh", ".ci/image/bun/**"];
-        for (path, rolls) in [("auth/src/routes/login.routes.ts", true), (".ci/workflows/auth.yml", true),
-            (".ci/image/bun/Dockerfile", true), (".ci/package-service-archive.sh", true),
-            (".ci/workflows/regional-release.yml", false), ("cloud/src/main.rs", false), ("retail/src/App.tsx", false)] {
-            let mut ctx = crate::expr::Context::new();
-            ctx.set("ci", serde_json::json!({"changes_known": true, "changed_files": [path]}));
-            assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), rolls, "{path}");
-            if rolls {
-                assert!(auth_yml_builds.iter().any(|p| crate::paths::matches(p, path)), "{path} rolls but auth.yml would not build it");
-            }
+        for repository in [
+            "git@github.com:Heyo-Computer/heyo.git",
+            "https://github.com/Heyo-Computer/heyo-public.git",
+        ] {
+            let policy = crate::release_policy::select(Some(raw), repository).unwrap().unwrap();
+            assert_eq!(policy.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates);
+            assert_eq!(policy.workflow_path, ".ci/workflows/regional-release.yml");
+            let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
+            let plan = crate::plan::Plan::build(&wf).unwrap();
+            policy.submission_mode.validate(&plan).unwrap();
+            assert_eq!(plan.jobs.len(), 1);
+            assert!(plan.jobs[0].target.node.is_none());
+            assert_eq!(plan.jobs[0].steps.len(), 1);
+            assert_eq!(plan.jobs[0].steps[0].uses.as_deref(), Some("ci/merge-release"));
+            assert_eq!(plan.jobs[0].steps[0].with["manifests"], "[]");
+            assert!(policy.service_targets.is_empty());
+            assert!(policy.service_deployments.is_empty());
         }
-    }
-
-    #[test]
-    fn us2_production_policy_publishes_to_the_hub_then_rolls_us4_before_us5() {
-        const REPO: &str = "https://github.com/Heyo-Computer/heyo-public.git";
-        let raw = include_str!("../../.ci/release-policies/us2-production.yml");
-        // The same admission ci applies to CI_RELEASE_POLICIES.
-        let policy = crate::release_policy::select(Some(raw), REPO).unwrap().expect("the policy names this repository");
         assert!(crate::release_policy::select(Some(raw), "https://github.com/Heyo-Computer/other.git").unwrap().is_none());
-        // Checkout finds the planned workflow in the submitted source
-        // descriptor, which holds only files the client sends from
-        // .ci/workflows/. A path outside it fails every release job at checkout.
-        assert!(policy.workflow_path.starts_with(".ci/workflows/") && policy.workflow_path.ends_with(".yml"),
-            "workflow_path {} is not a submitted workflow file", policy.workflow_path);
-        assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(&policy.workflow_path).is_file(),
-            "workflow_path {} does not exist in the repository", policy.workflow_path);
-        let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
-        assert_eq!(wf.on, ["release"]);
-        let plan = crate::plan::Plan::build(&wf).unwrap();
-        // Build, store, tag, deploy, then merge: the deploy-then-merge shape,
-        // which the merge-first rule refuses.
-        assert_eq!(policy.submission_mode, crate::release_policy::SubmissionMode::DeployThenMerge);
-        policy.submission_mode.validate(&plan).unwrap();
-        assert!(crate::submission::validate_release_plan(&plan).is_err());
-        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["hub", "us4", "us5", "us1", "merge", "latest"]);
-        let job = |id: &str| plan.jobs.iter().find(|j| j.base_id == id).unwrap();
-        assert!(job("hub").needs.is_empty());
-        for (id, predecessor) in [("us4", "hub"), ("us5", "us4"), ("us1", "us5"), ("merge", "us1"), ("latest", "merge")] {
-            assert_eq!(job(id).needs, [predecessor], "{id}");
-            assert!(job(id).condition.is_none(), "do not skip a dependency stage");
-        }
-        assert_eq!(job("merge").steps[0].uses.as_deref(), Some("ci/merge-release"));
-        // hub names the validated artifact by digest: no transfer into the VM
-        // and no checkout, so it depends on neither the runner's copy path nor
-        // the VM reaching GitHub.
-        let hub = &job("hub").steps;
-        assert_eq!(hub.len(), 2);
-        assert!(hub.iter().all(|s| s.uses.as_deref() != Some("ci/checkout-release")));
-        assert_eq!(hub[0].uses.as_deref(), Some("ci/download-artifact"));
-        assert_eq!(hub[0].id.as_deref(), Some("artifact"));
-        assert_eq!(hub[0].with["workflow"], ".ci/workflows/app-lb.yml");
-        assert_eq!(hub[0].with["name"], "app-lb");
-        assert_eq!(hub[0].with["transfer"], "false");
-        assert_eq!(hub[1].env["DIGEST"], "${{ steps.artifact.outputs.digest }}");
-        assert_eq!(hub[1].env["REVISION"], "${{ ci.sha }}");
-        let script = hub[1].run.as_deref().unwrap();
-        assert!(script.contains("/manifests") && !script.contains("latest\""), "tags the revision by manifest, never latest");
-        assert!(!script.contains("${{"), "values reach the script through env, not interpolation");
-        // latest moves only after the merge, to the manifest hub tagged.
-        let latest = &job("latest").steps;
-        assert_eq!(latest[0].uses.as_deref(), Some("ci/download-artifact"));
-        assert_eq!(latest[0].with["transfer"], "false");
-        let script = latest[1].run.as_deref().unwrap();
-        assert!(script.contains(":latest") && script.contains("refusing to move latest"));
-        assert!(!script.contains("${{"), "values reach the script through env, not interpolation");
-        for region in ["us4", "us5", "us1"] {
-            let step = &job(region).steps[0];
-            assert_eq!(step.uses.as_deref(), Some("ci/rollout-host-app-lb"));
-            assert_eq!(step.with["target"], format!("app-lb-{region}"));
-            assert_eq!(step.with["token"], "${{ secrets.APP_LB_US_FLEET_TOKEN }}");
-            assert_eq!(step.with["artifact"], "app-lb");
-        }
-
-        // Every deployment step selects on exactly the changes that make
-        // app-lb.yml build the bundle, so a release never demands an absent one.
-        let yaml = include_str!("../../.ci/workflows/app-lb.yml");
-        let validation = Workflow::parse(".ci/workflows/app-lb.yml", yaml).unwrap();
-        for path in ["app-lb/src/main.rs", "app-lb/heyctl/src/main.rs", "pg-fc/api/src/lib.rs", ".ci/workflows/app-lb.yml",
-            ".ci/rust-cache.sh", ".ci/image/apps/Dockerfile", ".ci/workflows/regional-release.yml",
-            ".ci/publish-hub.py", "ci/src/main.rs", "README.md"] {
-            let changes = crate::paths::Changes::known(vec![path.into()]);
-            let mut ctx = crate::expr::Context::new();
-            ctx.set("ci", serde_json::json!({"changes_known":true,"changed_files":[path]}));
-            let builds = validation.on_submit.admits("feature", &changes).is_ok();
-            for step in plan.jobs.iter().filter(|j| j.base_id != "merge").flat_map(|j| &j.steps) {
-                assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), builds, "{path}");
-            }
-        }
     }
 
     #[test]

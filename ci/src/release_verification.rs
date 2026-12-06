@@ -1,0 +1,558 @@
+//! Bounded, operator-declared post-deployment probes. No submitted shell code.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suite {
+    #[serde(default)]
+    pub probes: Vec<Probe>,
+    pub runtime: Option<Runtime>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    pub url: String,
+    pub region: String,
+    pub image: String,
+    /// Dedicated verification daemon owned by the probe account, not a customer VM.
+    pub daemon_id: String,
+    pub owner_secret: String,
+    pub other_account_secret: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Probe {
+    pub name: String,
+    pub url: String,
+    /// A secret name, never a credential or an expression.
+    pub token_secret: Option<String>,
+    pub revision_header: Option<String>,
+    pub status: u16,
+    /// Exact JSON-pointer assertions; response bodies are not retained.
+    #[serde(default)]
+    pub json: BTreeMap<String, Value>,
+}
+
+impl Suite {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (!self.probes.is_empty() || self.runtime.is_some()) && self.probes.len() <= 32,
+            "verification needs probes or a runtime lifecycle check"
+        );
+        let mut names = std::collections::BTreeSet::new();
+        for probe in &self.probes {
+            ensure!(
+                !probe.name.is_empty() && names.insert(&probe.name),
+                "verification probe names must be unique and nonempty"
+            );
+            let url = reqwest::Url::parse(&probe.url)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.query().is_none()
+                    && !probe.url.contains("${{"),
+                "verification requires a literal HTTPS URL without credentials or query parameters"
+            );
+            ensure!(
+                (200..300).contains(&probe.status) || matches!(probe.status, 401 | 403 | 404),
+                "invalid verification status"
+            );
+            if let Some(header) = &probe.revision_header {
+                reqwest::header::HeaderName::from_bytes(header.as_bytes())?;
+            }
+            ensure!(
+                probe
+                    .json
+                    .keys()
+                    .all(|key| key.is_empty() || key.starts_with('/')),
+                "verification assertions require JSON pointers"
+            );
+        }
+        if let Some(runtime) = &self.runtime {
+            let url = reqwest::Url::parse(&runtime.url)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.path() == "/"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "runtime verification needs an HTTPS origin"
+            );
+            ensure!(
+                !runtime.region.is_empty()
+                    && !runtime.image.is_empty()
+                    && !runtime.daemon_id.is_empty(),
+                "runtime verification requires an image and dedicated daemon placement"
+            );
+            ensure!(
+                runtime.owner_secret != runtime.other_account_secret,
+                "runtime verification requires two account credentials"
+            );
+        }
+        for name in self.secret_names() {
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "invalid verification secret name"
+            );
+        }
+        ensure!(
+            self.runtime.is_some()
+                || self.probes.iter().any(|p| p.revision_header.is_none()
+                    && !p.json.is_empty()
+                    && (200..300).contains(&p.status)),
+            "verification requires a functional response assertion, not only health or denial checks"
+        );
+        Ok(())
+    }
+
+    pub fn secret_names(&self) -> impl Iterator<Item = &String> {
+        self.probes
+            .iter()
+            .filter_map(|p| p.token_secret.as_ref())
+            .chain(
+                self.runtime
+                    .iter()
+                    .flat_map(|r| [&r.owner_secret, &r.other_account_secret]),
+            )
+    }
+}
+
+pub async fn probe(
+    client: &reqwest::Client,
+    probe: &Probe,
+    revision: &str,
+    token: Option<&str>,
+) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut request = client.get(&probe.url).timeout(Duration::from_secs(15));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    // Do not include reqwest errors/response bodies: URLs and bodies may carry
+    // private service data. Names identify the failed assertion in CI history.
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("probe {} transport failure", probe.name))?;
+    ensure!(
+        response.status().as_u16() == probe.status,
+        "probe {} returned HTTP {}, expected {}",
+        probe.name,
+        response.status().as_u16(),
+        probe.status
+    );
+    if let Some(header) = &probe.revision_header {
+        ensure!(
+            response.headers().get(header).and_then(|h| h.to_str().ok()) == Some(revision),
+            "probe {} revision mismatch",
+            probe.name
+        );
+    }
+    if !probe.json.is_empty() {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("probe {} body read failed", probe.name))?
+        {
+            ensure!(
+                bytes.len() + chunk.len() <= 1024 * 1024,
+                "probe {} response too large",
+                probe.name
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("probe {} did not return JSON", probe.name))?;
+        for (pointer, expected) in &probe.json {
+            ensure!(
+                body.pointer(pointer) == Some(expected),
+                "probe {} JSON assertion failed at {}",
+                probe.name,
+                pointer
+            );
+        }
+    }
+    Ok(json!({"name":probe.name,"status":probe.status,"elapsed_ms":started.elapsed().as_millis()}))
+}
+
+pub async fn execute(
+    d: &crate::dispatch::Dispatcher,
+    msg: &crate::bus::JobMessage,
+    sid: &str,
+    suite: &Suite,
+    secrets: &BTreeMap<String, String>,
+) -> Result<String> {
+    suite.validate()?;
+    let bundle = crate::release_environment::bundle_for_run(&d.store, &msg.run_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("verification requires a retained promotion bundle"))?;
+    let revision = bundle["manifest"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing release revision"))?;
+    // Resolve every credential before any probe, and never persist the values.
+    for name in suite.secret_names() {
+        ensure!(
+            secrets
+                .get(name)
+                .is_some_and(|s| !s.is_empty() && !s.contains("${{")),
+            "verification credential {name} is unavailable"
+        );
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut results = Vec::new();
+    for p in &suite.probes {
+        results.push(
+            probe(
+                &client,
+                p,
+                revision,
+                p.token_secret
+                    .as_ref()
+                    .and_then(|s| secrets.get(s))
+                    .map(String::as_str),
+            )
+            .await?,
+        );
+    }
+    if let Some(runtime) = &suite.runtime {
+        results.push(
+            runtime_probe(
+                &client,
+                runtime,
+                sid,
+                &secrets[&runtime.owner_secret],
+                &secrets[&runtime.other_account_secret],
+            )
+            .await?,
+        );
+    }
+    let suite = serde_json::to_value(suite)?;
+    sqlx::query(
+        "INSERT INTO ci_release_verification(step_id,run_id,revision,suite,results)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(step_id) DO UPDATE SET
+        revision=EXCLUDED.revision,suite=EXCLUDED.suite,results=EXCLUDED.results,verified_at=now()",
+    )
+    .bind(sid)
+    .bind(&msg.run_id)
+    .bind(revision)
+    .bind(suite)
+    .bind(json!(results))
+    .execute(d.store.pool())
+    .await?;
+    Ok(format!(
+        "[ci] post-deployment verification passed for {revision}: {} probes\n",
+        results.len()
+    ))
+}
+
+async fn runtime_probe(
+    client: &reqwest::Client,
+    config: &Runtime,
+    attempt: &str,
+    owner: &str,
+    other: &str,
+) -> Result<Value> {
+    ensure!(owner != other, "runtime probe credentials must differ");
+    let base = config.url.trim_end_matches('/');
+    // A 401 must not masquerade as an ownership check: first establish that
+    // both probe accounts have working credentials on this Cloud endpoint.
+    for token in [owner, other] {
+        let response = client
+            .get(format!("{base}/deployed-sandboxes"))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        ensure!(
+            response.status() == 200,
+            "runtime probe account authentication failed"
+        );
+    }
+    let request = json!({"name":format!("ci-verification-{attempt}"), "region":config.region,
+        "image":config.image,"driver":"firecracker","daemonId":config.daemon_id,
+        "size_class":"micro","disk_size_gb":2,"ttl_seconds":600});
+    let response = client
+        .post(format!("{base}/sandbox-deploy"))
+        .bearer_auth(owner)
+        .header("Idempotency-Key", format!("ci-verify-{attempt}"))
+        .json(&request)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "runtime probe creation rejected: {}",
+        response.status()
+    );
+    let body: Value = response.json().await?;
+    let id = body["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .ok_or_else(|| anyhow::anyhow!("runtime probe creation returned no valid identity; inspect idempotency key ci-verify-{attempt}"))?;
+    let result = tokio::time::timeout(Duration::from_secs(240), async {
+        let status_url = format!("{base}/sandbox/{id}/status");
+        let wait = |expected: &'static str| {
+            let url = status_url.clone();
+            async move {
+                loop {
+                    let response = client
+                        .get(&url)
+                        .bearer_auth(owner)
+                        .timeout(Duration::from_secs(15))
+                        .send()
+                        .await?;
+                    if matches!(response.status().as_u16(), 409 | 503) {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    ensure!(response.status().is_success(), "runtime status failed");
+                    let body: Value = response.json().await?;
+                    if body["status"] == expected {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    ensure!(body["status"] != "failed", "runtime entered failed state");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        };
+        wait("running").await?;
+        let marker = format!("ci-{}", uuid::Uuid::new_v4().simple());
+        let exec = |command: String| async move {
+            let response = client
+                .post(format!("{base}/sandbox/{id}/exec"))
+                .bearer_auth(owner)
+                .json(&json!({"command":command}))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await?;
+            ensure!(response.status().is_success(), "runtime exec failed");
+            let body: Value = response.json().await?;
+            ensure!(body["exit_code"] == 0, "runtime exec exited nonzero");
+            Ok::<Value, anyhow::Error>(body)
+        };
+        let body = exec(format!(
+            "printf '%s' '{marker}' > /ci-verification; cat /ci-verification"
+        ))
+        .await?;
+        ensure!(body["stdout"] == marker, "runtime exec output mismatch");
+        let denied = client
+            .post(format!("{base}/sandbox/{id}/exec"))
+            .bearer_auth(other)
+            .json(&json!({"command":"printf forbidden"}))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        ensure!(
+            matches!(denied.status().as_u16(), 403 | 404),
+            "runtime ownership isolation failed"
+        );
+        for (operation, state) in [("stop", "stopped"), ("start", "running")] {
+            let response = client
+                .post(format!("{base}/sandbox/{id}/{operation}"))
+                .bearer_auth(owner)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?;
+            ensure!(response.status().is_success(), "runtime {operation} failed");
+            wait(state).await?;
+        }
+        ensure!(
+            exec("cat /ci-verification".into()).await?["stdout"] == marker,
+            "runtime root persistence failed"
+        );
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    // Cleanup is outside the probe deadline and executes even on an assertion
+    // failure. After a process crash, inspect the fixture/idempotency key; its
+    // requested TTL is a fallback, not a confirmed cleanup receipt.
+    let deleted = client
+        .delete(format!("{base}/deployed-sandboxes/{id}"))
+        .bearer_auth(owner)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    ensure!(
+        deleted.status() == 200 && deleted.json::<Value>().await?["status"] == "deleted",
+        "runtime probe cleanup failed for {id}"
+    );
+    result.map_err(|_| anyhow::anyhow!("runtime verification timed out for {id}"))??;
+    Ok(
+        json!({"name":"runtime-lifecycle","sandbox_id":id,"exec":true,"ownership":true,"persistence":true,"cleanup":true}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_cannot_run_as_submission_validation_or_before_merge() {
+        let validation = crate::workflow::Workflow::parse(
+            "test.yml",
+            "on: submit\njobs:\n  smoke:\n    steps: [{uses: ci/verify-deployment}]\n",
+        )
+        .unwrap();
+        let plan = crate::plan::Plan::build(&validation).unwrap();
+        assert!(crate::submission::validate_validation_plan(&plan).is_err());
+        let release = crate::workflow::Workflow::parse("release.yml",
+            "on: release\njobs:\n  smoke:\n    steps: [{uses: ci/verify-deployment}]\n  merge:\n    needs: [smoke]\n    steps:\n      - uses: ci/merge-release\n        with: {manifests: '[]'}\n").unwrap();
+        let plan = crate::plan::Plan::build(&release).unwrap();
+        assert!(crate::submission::validate_deploy_then_merge_plan(&plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn runtime_lifecycle_detects_regressions_and_cleans_up() {
+        use axum::{
+            Json,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+        };
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Fixture {
+            marker: String,
+            stopped: bool,
+            deleted: bool,
+            fault: &'static str,
+        }
+        type Shared = Arc<Mutex<Fixture>>;
+        async fn exec(
+            State(s): State<Shared>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> (StatusCode, Json<Value>) {
+            let mut s = s.lock().unwrap();
+            if headers.get("authorization").unwrap() == "Bearer other" {
+                return (
+                    if s.fault == "isolation" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    Json(json!({})),
+                );
+            }
+            let command = body["command"].as_str().unwrap();
+            if command.starts_with("printf") {
+                s.marker = command.split('\'').nth(3).unwrap().to_owned();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"exit_code":if s.fault == "exec" { 1 } else { 0 },"stdout":s.marker})),
+            )
+        }
+        for fault in ["", "exec", "isolation", "persistence", "cleanup"] {
+            let state = Arc::new(Mutex::new(Fixture {
+                fault,
+                ..Default::default()
+            }));
+            let app = axum::Router::new()
+                .route("/deployed-sandboxes", axum::routing::get(|| async { Json(json!([])) }))
+                .route("/sandbox-deploy", axum::routing::post(|| async { (StatusCode::ACCEPTED, Json(json!({"id":"fixture"}))) }))
+                .route("/sandbox/fixture/status", axum::routing::get(|State(s): State<Shared>| async move {
+                    Json(json!({"status":if s.lock().unwrap().stopped {"stopped"} else {"running"}}))
+                }))
+                .route("/sandbox/fixture/exec", axum::routing::post(exec))
+                .route("/sandbox/fixture/stop", axum::routing::post(|State(s): State<Shared>| async move {
+                    s.lock().unwrap().stopped = true; StatusCode::OK
+                }))
+                .route("/sandbox/fixture/start", axum::routing::post(|State(s): State<Shared>| async move {
+                    let mut s = s.lock().unwrap(); s.stopped = false;
+                    if s.fault == "persistence" { s.marker.clear(); }
+                    StatusCode::OK
+                }))
+                .route("/deployed-sandboxes/fixture", axum::routing::delete(|State(s): State<Shared>| async move {
+                    let mut s = s.lock().unwrap(); s.deleted = true;
+                    Json(json!({"status":if s.fault == "cleanup" {"pending"} else {"deleted"}}))
+                })).with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let config: Runtime =
+                serde_json::from_value(json!({"url":url,"region":"test","image":"test-image",
+                "daemon_id":"test-daemon","owner_secret":"OWNER","other_account_secret":"OTHER"}))
+                .unwrap();
+            let result =
+                runtime_probe(&reqwest::Client::new(), &config, "test", "owner", "other").await;
+            assert_eq!(result.is_ok(), fault.is_empty(), "{fault}: {result:?}");
+            assert!(state.lock().unwrap().deleted, "cleanup after {fault}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_actual_http_responses_and_rejects_false_success() {
+        let router = axum::Router::new()
+            .route(
+                "/ok",
+                axum::routing::get(|| async {
+                    ([("x-revision", "new")], axum::Json(json!({"ready":true})))
+                }),
+            )
+            .route(
+                "/wrong",
+                axum::routing::get(|| async {
+                    ([("x-revision", "old")], axum::Json(json!({"ready":true})))
+                }),
+            )
+            .route(
+                "/broken",
+                axum::routing::get(|| async { axum::Json(json!({"ready":false})) }),
+            )
+            .route(
+                "/redirect",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/ok") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut p = Probe {
+            name: "fixture".into(),
+            url: format!("{base}/ok"),
+            token_secret: None,
+            revision_header: Some("x-revision".into()),
+            status: 200,
+            json: BTreeMap::from([("/ready".into(), json!(true))]),
+        };
+        assert!(probe(&client, &p, "new", None).await.is_ok());
+        p.url = format!("{base}/wrong");
+        assert!(
+            probe(&client, &p, "new", None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("revision mismatch")
+        );
+        p.revision_header = None;
+        p.url = format!("{base}/broken");
+        assert!(
+            probe(&client, &p, "new", None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("JSON assertion")
+        );
+        p.url = format!("{base}/redirect");
+        assert!(probe(&client, &p, "new", None).await.is_err());
+        server.abort();
+    }
+}

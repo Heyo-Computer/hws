@@ -2208,6 +2208,28 @@ replaces the environment's prerequisite list; `requires: []` explicitly clears i
 This records that a release passed stage; it does not assert
 that stage still runs that release or that the environment is currently healthy.
 
+Set `require_verification: true` on an environment to require post-deployment
+smoke checks. Each service supplies a `verification` map keyed by deployment
+job name. Admission refuses missing suites before starting any deployment.
+CI inserts a separate `ci/verify-deployment` job after each deployment, blocking
+the next target until its probes pass. This includes maintenance jobs completed
+by a reconciler. Submitted validation workflows cannot run this action.
+
+Suites support bounded HTTPS status, revision-header and JSON-pointer assertions,
+plus a Cloud lifecycle probe using a dedicated daemon and two probe-account
+credentials. They are frozen with the operator plan, not loaded from the
+submitted checkout. Successful receipts bind the step, run, revision and suite;
+a successful step without matching evidence cannot advance deployment history.
+When verification is required, historical unverified staging successes cannot
+satisfy a production prerequisite. Production runs their own checks as well.
+
+The field defaults to false for compatibility with existing admitted policies;
+the checked-in staging-first templates explicitly enable it. Deploy the new
+binary to every executor and configure real service endpoints and dedicated
+probe fixtures before activating those templates. Missing bindings fail closed,
+not as a successful smoke check. See [operator configuration](../.ci/release-policies/README.md)
+for suite examples, cleanup limitations and activation acceptance gates.
+
 The embedded workflow uses `on: promotion`, with unconditional non-matrix jobs
 forming one sequential `needs` chain. Supported actions are `ci/rollout-service`,
 `ci/rollout-host-app-lb`, `ci/promote-service-archive`,
