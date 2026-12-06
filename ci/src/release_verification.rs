@@ -334,7 +334,7 @@ async fn runtime_probe(
             let response = client
                 .post(format!("{base}/sandbox/{id}/exec"))
                 .bearer_auth(owner)
-                .json(&json!({"command":command}))
+                .json(&json!({"command":"sh", "args":["-c", command]}))
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await?;
@@ -343,8 +343,11 @@ async fn runtime_probe(
             ensure!(body["exit_code"] == 0, "runtime exec exited nonzero");
             Ok::<Value, anyhow::Error>(body)
         };
+        // Ordinary Firecracker cold starts recreate the root filesystem.
+        // Require the test image's persistent data mount; a directory on the
+        // ephemeral root must not masquerade as a successful durability test.
         let body = exec(format!(
-            "printf '%s' '{marker}' > /ci-verification; cat /ci-verification"
+            "mountpoint -q /var/lib/heyo-data && printf '%s' '{marker}' > /var/lib/heyo-data/ci-verification && sync && cat /var/lib/heyo-data/ci-verification"
         ))
         .await?;
         ensure!(body["stdout"] == marker, "runtime exec output mismatch");
@@ -370,8 +373,8 @@ async fn runtime_probe(
             wait(state).await?;
         }
         ensure!(
-            exec("cat /ci-verification".into()).await?["stdout"] == marker,
-            "runtime root persistence failed"
+            exec("mountpoint -q /var/lib/heyo-data && cat /var/lib/heyo-data/ci-verification".into()).await?["stdout"] == marker,
+            "runtime data disk persistence failed"
         );
         Ok::<(), anyhow::Error>(())
     })
@@ -467,8 +470,8 @@ mod tests {
                     Json(json!({})),
                 );
             }
-            let command = body["command"].as_str().unwrap();
-            if command.starts_with("printf") {
+            let command = body["args"][1].as_str().unwrap();
+            if command.contains("printf") {
                 s.marker = command.split('\'').nth(3).unwrap().to_owned();
             }
             (

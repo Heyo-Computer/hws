@@ -135,7 +135,10 @@ A runtime suite instead supplies `runtime: {url, region, image, daemon_id,
 owner_secret, other_account_secret}`. Secret fields name existing canonical
 HeyoSecret entries; they contain no tokens. Both accounts must authenticate
 successfully before the ownership check. Bind the probe daemon to the host
-being verified and use a retained test image. Configure runtime checks for
+being verified and use a retained test image that mounts its persistent data
+disk at `/var/lib/heyo-data`. The probe requires that mount and checks a flushed
+file across stop/start; it does not require the disposable root to persist.
+Configure runtime checks for
 each heyvm/heyvmd job and Cloud as appropriate. App-lb suites must probe the
 application ingress as well as its control endpoint. CI suites should exercise
 its machine API. These checks do not claim full billing coverage or continuous
@@ -188,8 +191,11 @@ Two dedicated staging probe accounts authenticate through the Cloud API at
 path-prefixed API base; it still rejects HTTP, credentials, queries and fragments.
 
 A disposable shared-pool smoke fixture was placed on US3. Creation, command
-execution and cross-account denial passed. The file written before stop/start
-was missing afterward, including on a later explicit shell read. Deletion
+execution and cross-account denial passed. The initial root-file persistence
+check was invalid: ordinary Firecracker stop/start discards the root filesystem.
+A follow-up confirmed `/dev/vdb` mounted at `/var/lib/heyo-data`; a flushed
+marker on that disk survived stop/start with an exact matching value. The
+committed probe now checks this persistent disk rather than the root. Deletion
 returned HTTP 502 with backend status 403. The fixture
 `dep-0f0b392fd33afbd04f1a7c132c29` was stopped through its owner's API; deletion
 is not confirmed and its remaining storage needs cleanup. EU was not attempted.
@@ -198,7 +204,7 @@ Do not treat its TTL as a deletion receipt.
 This scratch smoke test did not execute a managed verification job and did not
 use the dedicated daemon required by the committed runtime suite. It is a
 failed staging acceptance check, not evidence that the gates are operational.
-Resolve persistence and backend delete authorization, complete cleanup, and
+Resolve backend delete authorization, complete cleanup, and
 bind the dedicated daemon before repeating acceptance. No shared configuration
 or production deployment was changed by this check.
 
