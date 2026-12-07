@@ -235,7 +235,7 @@ https://github.com/Heyo-Computer/heyo-public.git:
               print(f"{repo}:latest -> {mdigest} ({rev[:7]})")
               PY
 
-# The private heyo repository: production auth on the US fleet.
+# The private heyo repository: production auth and Cloud on the US fleet.
 #
 # heyo's own .ci/workflows/regional-release.yml is the staging graph (us3/eu1
 # cloud, heyvm, heyvmd) and pins jobs to runners on network `default`, which
@@ -248,13 +248,21 @@ https://github.com/Heyo-Computer/heyo-public.git:
 #          validated `auth` artifact on the fleet (one spread deployment
 #          across us1/us4/us5), waits for health, and drains the predecessor.
 #          It runs only when the submission changes what auth.yml builds.
+#   cloud  ci/rollout-service swaps heyo-cloud's /opt/cloud-release mount to
+#          the validated `cloud` artifact the same way. It runs only when the
+#          submission changes what cloud.yml builds, and after `auth`, so the
+#          two services never hold rollout candidates on the shared production
+#          database (PlanetScale, max 50 connections) at the same time.
+#          heyo's own graph calls this job cloud-prod-fleet; the regional
+#          us3/eu1 Cloud jobs stay with the staging controller.
 #
 # Needs, under this repository's workflow secrets in sec2.us2 (the names
 # heyo's own release and infra/environments/prod-fleet already use, e.g.
 # ci/Heyo-Mono/default/…; a missing one fails with its exact path):
 #   CI_GIT_AUTH_TOKEN or GITHUB_TOKEN   push access to Heyo-Computer/heyo main
 #   APP_LB_PROD_FLEET_TOKEN             app-lb admin token that can roll out
-#                                       heyo-auth in namespace default
+#                                       heyo-auth and heyo-cloud in
+#                                       namespace default
 https://github.com/Heyo-Computer/heyo.git:
   workflow_path: .ci/workflows/regional-release.yml
   service_targets:
@@ -266,6 +274,14 @@ https://github.com/Heyo-Computer/heyo.git:
       revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
       start_command: /opt/auth-release/start.sh
       working_directory: /opt/auth-release
+    cloud-prod-fleet:
+      url: https://admin.us5.heyo.work
+      deployment: heyo-cloud
+      namespace: default
+      mount_path: /opt/cloud-release
+      revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
+      start_command: /opt/cloud-release/start.sh
+      working_directory: /opt/cloud-release
   workflow: |
     name: production-auth-release
     on: release
@@ -303,3 +319,20 @@ https://github.com/Heyo-Computer/heyo.git:
               token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
               workflow: .ci/workflows/auth.yml
               artifact: auth
+
+      cloud:
+        needs: [auth]
+        vm: *release_vm
+        timeout-minutes: 40
+        steps:
+          - name: Roll heyo-cloud on the US fleet
+            # Exactly heyo's cloud.yml submit paths, so a release never asks
+            # for a `cloud` artifact validation did not build.
+            if: ${{ changed('cloud/**', 'storage/**', 'local-proxy/**', 'rust-toolchain.toml', '.ci/cargo-lock-sync.sh', '.ci/rust-cache.sh', '.ci/package-service-archive.sh', '.ci/workflows/cloud.yml', '.ci/workflows/regional-release.yml', '.ci/image/rust/**') }}
+            uses: ci/rollout-service
+            timeout-minutes: 30
+            with:
+              target: cloud-prod-fleet
+              token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+              workflow: .ci/workflows/cloud.yml
+              artifact: cloud

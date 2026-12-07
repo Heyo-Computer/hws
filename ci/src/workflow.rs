@@ -1737,7 +1737,8 @@ mod repo_workflow {
 
     /// heyo's own regional-release.yml pins staging runners on network
     /// `default`, which ci.us2 refuses at admission. This entry is the one
-    /// production chain ci.us2 runs for it: merge, then roll heyo-auth.
+    /// production chain ci.us2 runs for it: merge, roll heyo-auth, then roll
+    /// heyo-cloud.
     #[test]
     fn us2_production_policy_rolls_heyo_auth_after_the_merge() {
         let raw = include_str!("../../.ci/release-policies/us2-production.yml");
@@ -1750,7 +1751,7 @@ mod repo_workflow {
         assert_eq!(wf.on, ["release"]);
         let plan = crate::plan::Plan::build(&wf).unwrap();
         crate::submission::validate_release_plan(&plan).unwrap();
-        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth"]);
+        assert_eq!(plan.jobs.iter().map(|j| j.base_id.as_str()).collect::<Vec<_>>(), ["merge", "auth", "cloud"]);
         // Nothing pinned to a runner: unpinned jobs take this controller's network.
         assert!(plan.jobs.iter().all(|j| j.target.node.is_none()));
         assert!(!policy.workflow.contains("uses: default/"));
@@ -1781,6 +1782,40 @@ mod repo_workflow {
             if rolls {
                 assert!(auth_yml_builds.iter().any(|p| crate::paths::matches(p, path)), "{path} rolls but auth.yml would not build it");
             }
+        }
+
+        // Cloud rolls after auth, never alongside it: both open pools on the
+        // shared production database, and two rollout candidates at once
+        // exhausted its connection slots before.
+        let cloud = &plan.jobs[2];
+        assert_eq!(cloud.needs, ["auth"]);
+        assert!(cloud.condition.is_none(), "a skipped auth step must not skip cloud");
+        let step = &cloud.steps[0];
+        assert_eq!(step.uses.as_deref(), Some("ci/rollout-service"));
+        assert_eq!(step.with["target"], "cloud-prod-fleet");
+        assert_eq!(step.with["token"], "${{ secrets.APP_LB_PROD_FLEET_TOKEN }}");
+        assert_eq!(step.with["workflow"], ".ci/workflows/cloud.yml");
+        assert_eq!(step.with["artifact"], "cloud");
+        let target = &policy.service_targets["cloud-prod-fleet"];
+        assert_eq!((target.url.as_str(), target.deployment.as_str(), target.namespace.as_str()),
+            ("https://admin.us5.heyo.work", "heyo-cloud", "default"));
+        assert_eq!(target.mount_path, "/opt/cloud-release");
+        assert_eq!(target.revision_env, "HEYO_CLOUD_DEPLOYMENT_GIT_SHA");
+        assert_eq!(target.start_command, "/opt/cloud-release/start.sh");
+        crate::service_rollout::validate_target(target).unwrap();
+        // heyo's cloud.yml `on: submit: paths:` as of heyo 95f91574.
+        let cloud_yml_builds = ["cloud/**", "storage/**", "local-proxy/**", "rust-toolchain.toml",
+            ".ci/cargo-lock-sync.sh", ".ci/rust-cache.sh", ".ci/package-service-archive.sh",
+            ".ci/workflows/cloud.yml", ".ci/workflows/regional-release.yml", ".ci/image/rust/**"];
+        for (path, rolls) in [("cloud/src/config.rs", true), ("storage/src/lib.rs", true), ("local-proxy/Cargo.toml", true),
+            (".ci/workflows/cloud.yml", true), (".ci/image/rust/Dockerfile", true), ("rust-toolchain.toml", true),
+            ("auth/src/routes/login.routes.ts", false), (".ci/workflows/auth.yml", false), ("retail/src/App.tsx", false),
+            ("mvm-ctrl/src/main.rs", false)] {
+            let mut ctx = crate::expr::Context::new();
+            ctx.set("ci", serde_json::json!({"changes_known": true, "changed_files": [path]}));
+            assert_eq!(ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap(), rolls, "{path}");
+            assert_eq!(cloud_yml_builds.iter().any(|p| crate::paths::matches(p, path)), rolls,
+                "{path}: the rollout condition and cloud.yml's build paths disagree");
         }
     }
 
