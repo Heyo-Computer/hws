@@ -427,6 +427,14 @@ serves the result.
    `route53:GetChange` and `route53:TestDNSAnswer`, so an IAM policy limited
    to those three actions on that zone is enough.
 
+   app-lb does not read HeyoSecret for this. The `aws` it runs reads the file
+   on every call, so each host's copy is what counts. To rotate the key,
+   update HeyoSecret, then rewrite the file on every host; no restart is
+   needed. Any host may take the wildcard lease and renew, so a host with a
+   stale copy fails its next renewal. Check that all copies match with
+   `AWS_SHARED_CREDENTIALS_FILE=/etc/app-lb/route53.credentials aws sts get-caller-identity`
+   on each host.
+
 3. Add to app-lb's environment and restart the program:
 
    | Variable | Value |
