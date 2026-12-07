@@ -269,6 +269,19 @@ GET `/deployments/:id/rollouts/:operation_id` reports `operation_id`, `deploymen
 `previous_stopped`, `preparation_stage`, and `error`. Status is `running`, `succeeded`, `failed`, or
 `reconciliation_required`. Admission is not rollout success.
 
+If preparation freezes with `untracked source allocations require reconciliation
+before rollout`, an operator can POST `/deployments/:id/rollouts/:operation_id/resume`
+with `{ "expected_revision": "<source rollout_revision>" }`. This is limited to
+the source-inventory fence before any candidate creation attempt. It rechecks
+the revision, ownership, serving-pool stability and source health. Untracked live
+sources still block recovery; stopped historical sources are recorded
+in `retained_source_ids` and preserved, including across controller restarts.
+They are not adopted, restarted or reclaimed by this rollout. A retained source
+that becomes active before preparation blocks progress again. Unknown creation
+outcomes, unhealthy sources, changed revisions and later rollout phases cannot
+be resumed through this endpoint. A successful resume starts a fresh preparation
+budget; it is not a readiness or deployment-success result.
+
 Preparation uses the remaining persisted `scaling.boot_timeout_secs` rollout
 budget (30–1800 seconds), not a separate two-minute limit. Restart does not reset
 that deadline. The latest preparation stage is persisted while work runs and on

@@ -8745,6 +8745,18 @@ async fn get_rollout(State(state): State<AdminState>, Path((id, operation)): Pat
     }
 }
 
+async fn resume_rollout(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, operation)): Path<(String, String)>,
+    Json(request): Json<crate::rollout::ResumeRequest>) -> Response {
+    if !adoption_authorized(&caller) {
+        return forbidden("source reconciliation needs an unconfined admin credential");
+    }
+    match state.rollouts.resume_sources(&id, &operation, &request.expected_revision).await {
+        Ok(o) => (StatusCode::ACCEPTED, Json(o.view())).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
 // -- adoptions ---------------------------------------------------------------
 //
 // Taking over, in place, a VM something else created: `heyvm create --cloud`,
@@ -9689,6 +9701,7 @@ fn router(state: AdminState) -> Router {
 
     // Unlike legacy CRUD, explicit data recovery is never available ungated.
     let recovery = Router::new()
+        .route("/deployments/:id/rollouts/:operation/resume", post(resume_rollout))
         .route("/deployments/:id/adoptions", get(list_adoptions).post(adopt_vm))
         .route("/deployments/:id/adoptions/:sandbox_id", delete(release_vm))
         .route("/deployments/:id/retirement", get(retirement_status).post(retire_deployment))
@@ -12821,6 +12834,21 @@ mod tests {
                 assert_eq!(call(&f, "POST", "/deployments/legacy/adoptions", body, false).await.0, StatusCode::FORBIDDEN);
                 assert!(f.registry.get("legacy").unwrap().state().adopted.is_empty());
             }
+
+            #[tokio::test]
+            async fn rollout_source_recovery_requires_operator_authentication() {
+                let mut f = fixture_with_backend(true, Router::new(), None).await;
+                legacy(&f);
+                let path = "/deployments/legacy/rollouts/release-1/resume";
+                let body = json!({"expected_revision":"before"});
+                assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::FORBIDDEN);
+                auth(&mut f);
+                assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::UNAUTHORIZED);
+                let (status, response) = call(&f, "POST", path, body, true).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(response["error"], "rollout not found");
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+            }
         }
 
         mod retirement_tests {
@@ -13722,6 +13750,7 @@ mod tests {
                     sandbox_id: Some("sb-retired".into()), attempted: true }],
                 previous: vec!["sb-predecessor".into()], stopped: vec!["sb-predecessor".into()],
                 deadline: 1, drain_deadline: Some(1), reclaimed_candidate_ids: vec![], failure_settled: false,
+                retained_source_ids: vec![],
             };
             d.mutate_state(|s| {s.active_prefix = Some(op.prefix.clone()); s.rollouts = vec![op];});
         }
