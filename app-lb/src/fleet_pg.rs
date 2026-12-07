@@ -335,6 +335,10 @@ pub struct HostFacts {
     /// pools; `None` before the first sample or from an older binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_count: Option<u32>,
+    /// Whether its daemon can build images (a `build` block): heyvmd runs the
+    /// `docker` CLI on its own host. `None` from an older binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds_images: Option<bool>,
 }
 
 impl HostFacts {

@@ -89,7 +89,7 @@ fn draws(
     let mut wins = std::collections::BTreeMap::new();
     for i in 0..n {
         let pick = (f64::from(i) + 0.5) / f64::from(n);
-        let home = choose_home_with(me, members, driver, recent, pick).unwrap();
+        let home = choose_home_with(me, members, driver, false, recent, pick).unwrap();
         *wins.entry(home).or_insert(0) += 1;
     }
     wins
@@ -122,16 +122,16 @@ fn placement_draws_capable_hosts_by_room_and_never_an_incapable_one() {
     draining[2].state = "draining".into();
     assert_eq!(draws("us4", &draining, "firecracker", &none, 50).keys().collect::<Vec<_>>(), ["us4"]);
     // Nobody says lxc; the receiving host says it cannot either.
-    assert!(choose_home("us4", &members, "lxc").is_err());
+    assert!(choose_home("us4", &members, "lxc", false).is_err());
     // A host with no facts keeps today's rule: it takes what nobody claims.
-    assert_eq!(choose_home("us6", &members, "lxc").unwrap(), "us6");
+    assert_eq!(choose_home("us6", &members, "lxc", false).unwrap(), "us6");
     // A member with no address takes no hops, so is not chosen for others.
     let mut unreachable = members.clone();
     unreachable[2].address = None;
     assert_eq!(draws("us4", &unreachable, "firecracker", &none, 50).keys().collect::<Vec<_>>(), ["us4"]);
     // The draw's edges stay on capable hosts.
     for pick in [0.0, 1.0, -3.0, 7.0] {
-        let home = choose_home_with("us4", &members, "firecracker", &none, pick).unwrap();
+        let home = choose_home_with("us4", &members, "firecracker", false, &none, pick).unwrap();
         assert!(home == "us4" || home == "us5", "{pick}: {home}");
     }
 }
@@ -170,6 +170,78 @@ fn recent_placements_weigh_like_running_vms() {
     assert_eq!((after["us1"], after["us4"]), (80, 20), "1000/1 against 1000/4");
 }
 
+fn builder(r: Option<Report>, builds: Option<bool>) -> Option<Report> {
+    let mut r = r;
+    if let Some((f, _)) = r.as_mut() {
+        f.builds_images = builds;
+    }
+    r
+}
+
+/// A spec with a `build` block is never homed on a host that says it cannot
+/// build images, however roomy: every build there would fail at the Docker
+/// check (the csvimport-admin report, 2026-12-04, homed on us1).
+#[test]
+fn a_spec_that_builds_is_homed_only_where_images_can_be_built() {
+    let fc = &["firecracker"];
+    let members = vec![
+        row("us1", "active", builder(with_vms(facts(fc, 900_000), 0), Some(false))),
+        row("us4", "active", builder(with_vms(facts(fc, 1_000), 50), Some(true))),
+        row("us5", "active", builder(with_vms(facts(fc, 1_000), 50), None)),
+    ];
+    let none = HashMap::new();
+    for i in 0..100 {
+        let pick = (f64::from(i) + 0.5) / 100.0;
+        assert_eq!(choose_home_with("us5", &members, "firecracker", true, &none, pick).unwrap(), "us4", "{pick}");
+    }
+    // Without a build block, us1's room wins most draws as before.
+    let wins = draws("us5", &members, "firecracker", &none, 100);
+    assert!(wins["us1"] > 90, "{wins:?}");
+
+    // Nobody says yes: the receiving host keeps it unless it says no.
+    let unknown = vec![
+        row("us1", "active", builder(facts(fc, 900), Some(false))),
+        row("us5", "active", builder(facts(fc, 900), None)),
+    ];
+    assert_eq!(choose_home("us5", &unknown, "firecracker", true).unwrap(), "us5");
+    let e = choose_home("us1", &unknown, "firecracker", true).unwrap_err();
+    assert!(e.contains("build images"), "{e}");
+
+    // An explicit home that cannot build is refused before registration.
+    let pinned = |home: &str| json!({"mode": "pinned", "home": home});
+    let e = check_explicit("us5", &members, &pinned("us1"), "firecracker", true).unwrap_err();
+    assert!(e.contains("us1") && e.contains("Docker"), "{e}");
+    assert_eq!(check_explicit("us5", &members, &pinned("us1"), "firecracker", false).unwrap(), "us1");
+    assert_eq!(check_explicit("us5", &members, &pinned("us5"), "firecracker", true).unwrap(), "us5", "unknown is not no");
+}
+
+#[test]
+fn docker_is_found_on_path_and_only_as_an_executable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("applb-docker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = std::ffi::OsString::from(dir.as_os_str());
+    let system = ["/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker"].iter().any(|p| std::path::Path::new(p).exists());
+    if !system {
+        assert!(!docker_on(Some(&path)), "an empty PATH dir has no docker");
+        std::fs::write(dir.join("docker"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join("docker"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!docker_on(Some(&path)), "not executable");
+    }
+    std::fs::write(dir.join("docker"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(dir.join("docker"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(docker_on(Some(&path)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_a_non_null_build_block_counts_as_building() {
+    assert!(spec_builds(&json!({"build": {"repo": "r"}})));
+    assert!(!spec_builds(&json!({"build": null})));
+    assert!(!spec_builds(&json!({"vm": {}})));
+}
+
 #[test]
 fn an_explicit_placement_is_checked_against_what_members_boot() {
     let members = vec![
@@ -178,14 +250,14 @@ fn an_explicit_placement_is_checked_against_what_members_boot() {
         row("us6", "active", None),
     ];
     let pinned = |home: &str| json!({"mode": "pinned", "home": home});
-    assert_eq!(check_explicit("us4", &members, &pinned("us1"), "libvirt").unwrap(), "us1");
-    assert!(check_explicit("us4", &members, &pinned("us4"), "libvirt").unwrap_err().contains("us4"));
-    assert_eq!(check_explicit("us4", &members, &pinned("us6"), "libvirt").unwrap(), "us6", "unknown is not no");
+    assert_eq!(check_explicit("us4", &members, &pinned("us1"), "libvirt", false).unwrap(), "us1");
+    assert!(check_explicit("us4", &members, &pinned("us4"), "libvirt", false).unwrap_err().contains("us4"));
+    assert_eq!(check_explicit("us4", &members, &pinned("us6"), "libvirt", false).unwrap(), "us6", "unknown is not no");
     let spread = json!({"mode": "spread"});
-    let e = check_explicit("us4", &members, &spread, "firecracker").unwrap_err();
+    let e = check_explicit("us4", &members, &spread, "firecracker", false).unwrap_err();
     assert!(e.contains("us1") && !e.contains("us6"), "{e}");
     let subset = json!({"mode": "spread", "hosts": ["us4", "us6"]});
-    assert_eq!(check_explicit("us4", &members, &subset, "firecracker").unwrap(), "us4");
+    assert_eq!(check_explicit("us4", &members, &subset, "firecracker", false).unwrap(), "us4");
 }
 
 /// A host whose daemon just refused a create for capacity is `full`: it is
@@ -201,11 +273,11 @@ fn a_full_host_is_not_chosen_as_a_home() {
     let wins = draws("us4", &members, "firecracker", &none, 100);
     assert_eq!((wins["us1"], wins["us4"]), (90, 10));
     members[0].capacity.as_mut().unwrap().full = true;
-    assert_eq!(choose_home("us4", &members, "firecracker").unwrap(), "us4");
+    assert_eq!(choose_home("us4", &members, "firecracker", false).unwrap(), "us4");
     // A capable host whose capacity is unknown ranks after every known one,
     // but is still chosen over nobody.
     members[1].capacity = None;
-    assert_eq!(choose_home("us4", &members, "firecracker").unwrap(), "us4");
+    assert_eq!(choose_home("us4", &members, "firecracker", false).unwrap(), "us4");
 }
 
 /// One report steers both decisions: the members' capacity, as read from
@@ -225,7 +297,8 @@ fn one_report_steers_both_the_spread_split_and_the_home() {
         crate::fleet_placement::assign(&policy, &["us1", "us4"], &[], None, Some(&capacity)).into_iter().collect();
     assert_eq!(split["us1"], 3, "weighted by total memory: 3000 vs 1000");
     assert_eq!(split["us4"], 1);
-    assert_eq!(choose_home("us4", &big, "firecracker").unwrap(), "us1", "most free memory");
+    let wins = draws("us4", &big, "firecracker", &HashMap::new(), 100);
+    assert_eq!((wins["us1"], wins["us4"]), (80, 20), "drawn by free memory: 800 vs 200");
     // Without a report from every eligible host, the split is the even one.
     let mut partial = capacity.clone();
     partial.remove("us4");
@@ -307,7 +380,7 @@ fn facts_list_spread_vms_and_room() {
         memory_used_bytes: 40,
         sampled_at_ms: 1,
     };
-    let f = super::facts(&registry, &usage, Some(vec!["firecracker".into()]));
+    let f = super::facts(&registry, &usage, Some(vec!["firecracker".into()]), Some(true));
     assert_eq!(f.vcpus_free, Some(6.0));
     assert_eq!(f.vms.get("sb-9").map(String::as_str), Some("s"));
     assert!(!f.vms.contains_key("sb-1"), "a pinned deployment's VMs are at its home");
@@ -351,7 +424,7 @@ fn a_host_with_incus_publishes_lxc_and_receives_lxc_pools() {
         row("us4", "active", facts(&["firecracker", "lxc"], 10)),
         row("us5", "active", facts(&["firecracker"], 50)),
     ];
-    assert_eq!(choose_home("us4", &members, "lxc").unwrap(), "us4");
+    assert_eq!(choose_home("us4", &members, "lxc", false).unwrap(), "us4");
 }
 
 /// A member's answer is refused as it streams past the cap, whether or not

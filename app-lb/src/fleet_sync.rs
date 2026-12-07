@@ -1682,9 +1682,9 @@ mod tests {
         let us4 = members.iter().find(|m| m.host == "us4").unwrap();
         assert_eq!(us4.facts.as_ref(), Some(&fa));
         assert_eq!(us4.capacity, Some(cap(10)), "capacity rides the same heartbeat");
-        assert_eq!(crate::fleet_admin::choose_home("us5", &members, "firecracker").unwrap(), "us4");
-        assert_eq!(crate::fleet_admin::choose_home("us5", &members, "libvirt").unwrap(), "us5");
-        assert!(crate::fleet_admin::choose_home("us5", &members, "kvm").is_err());
+        assert_eq!(crate::fleet_admin::choose_home("us5", &members, "firecracker", false).unwrap(), "us4");
+        assert_eq!(crate::fleet_admin::choose_home("us5", &members, "libvirt", false).unwrap(), "us5");
+        assert!(crate::fleet_admin::choose_home("us5", &members, "kvm", false).is_err());
     }
 
     #[test]

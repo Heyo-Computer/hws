@@ -4913,6 +4913,7 @@ What follows is how to run one.
 | `APP_LB_FLEET_ADDRESS` | *(unset)* | Where peers reach this host's public ingress (an IP or name; port 443). Without it the host takes no fleet hops, tenant or admin |
 | `APP_LB_FLEET_FORWARD` | `0` | `1` to forward: tenant requests for another host's deployments, and [admin calls](#one-admin-api-across-the-fleet) that belong to another host. Accepting hops needs only fleet mode |
 | `APP_LB_FLEET_ADMIN_HOST` | *(unset)* | The name every host routes to its own admin deployment (e.g. `us.heyo.work`), used for an admin hop when the fleet's registry shows no admin route for the peer |
+| `APP_LB_FLEET_BUILDS_IMAGES` | *(a `docker` CLI on `PATH` or in `/usr/bin`, `/usr/local/bin`, `/bin`)* | `1` or `0`: whether this host's daemon builds images, published for placement. A spec with a `build` block is only homed on hosts that say `1`; set it when the Docker CLI heyvmd uses is somewhere the check cannot see |
 | `APP_LB_FLEET_DRIVERS` | *(daemon's `/capabilities`)* | Comma-separated VM drivers this host boots (`firecracker`, `kvm`, `libvirt`, `lxc`), published for placement. heyvmd lists every driver it was built with, whether or not the host has KVM or libvirt — set this on a host that cannot boot one of them |
 | `APP_LB_FLEET_FANOUT_TIMEOUT_MS` | `3000` | How long a merged admin read waits for each other member |
 | `APP_LB_FLEET_DRAIN_QUIET_SECS` | DNS TTL + margin | How long a draining host must see no direct `spread` traffic before it enters maintenance |
@@ -5003,7 +5004,9 @@ are chosen by the caller and follow their deployment.
 
 Each host also publishes which VM drivers it boots (`APP_LB_FLEET_DRIVERS`, else
 the daemon's `/capabilities`, plus `lxc` when Incus is enabled and its socket
-present — app-lb runs `lxc` itself, so the daemon never lists it), its idle
+present — app-lb runs `lxc` itself, so the daemon never lists it), whether it
+can build images (`APP_LB_FLEET_BUILDS_IMAGES`, else whether a `docker` CLI is
+installed: heyvmd builds by running it on the same host), its idle
 vCPUs, and its capacity: CPUs, total and free memory, and whether it is at
 capacity (its daemon refused a create for capacity in the last 5 minutes, or
 it has under 1 GiB available). All of it rides one heartbeat write, and a
@@ -5012,7 +5015,8 @@ the placement controller splits a `spread` deployment's replicas (by total
 memory, when every eligible host has reported; evenly otherwise; a host at
 capacity gets no new share). A `POST /deployments` (or a creating `PUT`) of a **VM
 pool with no `placement`** is pinned to the live, `active` member that says it
-boots the spec's `vm.driver` (`firecracker` when unset) and is not at capacity,
+boots the spec's `vm.driver` (`firecracker` when unset), can build images when
+the spec has a `build` block (every build runs on the home host), and is not at capacity,
 drawn at random in proportion to its free memory divided by one more than the
 VMs its daemon runs (counting homes this host chose in the last 2 minutes), so
 new pools spread out before any host fills up. If no such host has reported
@@ -5020,7 +5024,9 @@ its capacity, the one with the most idle vCPUs (then the first name) is taken.
 The call is forwarded there and registered by that host. A member that publishes no facts (an older
 binary, a daemon that will not say) is never chosen automatically; when no
 member is known capable the receiving host keeps it, as before, unless it
-knows it cannot boot that driver (409 `no_capable_host`).
+knows it cannot boot that driver, or build an image the spec builds (409
+`no_capable_host`). An explicit `placement.home` that says it cannot build is
+refused (409 `driver_unsupported`) before anything is registered.
 
 An explicit `placement` wins but is checked: a pinned `home` that says it
 cannot boot the driver is refused with 409 `driver_unsupported`, and so is a
