@@ -2059,6 +2059,7 @@ mod tests {
                 drain_deadline: None,
                 reclaimed_candidate_ids: vec![],
                 failure_settled: false,
+                retained_source_ids: vec![],
             })
         });
         let job: JobRecord = serde_json::from_value(serde_json::json!({
