@@ -38,6 +38,8 @@ one host, move one of them (`APP_OBS_INGEST_ADDR` or `CI_LISTEN_ADDR`).
   On AWS, [`app-lb/deploy/ec2`](../app-lb/deploy/ec2/README.md) builds an AMI
   for a single-server app-lb host on a nested-virtualisation instance.
 - Firecracker on `PATH`. `bootstrap-host.sh` installs `v1.16.1` by default.
+- AWS CLI v2 at `/usr/local/bin/aws` if app-lb issues a wildcard certificate
+  ([wildcard certificates](#wildcard-certificates-dns-01)) or archives disks to S3.
 - docker and `e2fsprogs` if the host builds guest images (any deployment with a
   `build` block, or `heyctl build`).
 - `supervisor` if you want to use the shipped program files. Any process manager
@@ -390,6 +392,55 @@ Test against Let's Encrypt staging first with
 If the host builds images, add the service user to the `docker` group, give it
 a real home directory (`sudo install -d -o app-lb -g app-lb /home/app-lb`), and
 restart the program (not just `reread`) so it picks up the group.
+
+#### Wildcard certificates (DNS-01)
+
+HTTP-01 cannot issue a wildcard. With `APP_LB_ACME_WILDCARD` set, app-lb runs
+the AWS CLI to write the DNS-01 challenge records into Route 53. Do this on
+**every** host that should issue or serve the wildcard. In a fleet, one host at
+a time holds the order through the fleet-wide wildcard lease, and every host
+serves the result.
+
+1. Install AWS CLI v2. Pin the version so that every host in a fleet runs the
+   same one:
+
+   ```sh
+   VER=2.42.1
+   curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m)-$VER.zip" -o /tmp/awscliv2.zip
+   unzip -q /tmp/awscliv2.zip -d /tmp/awscli
+   sudo /tmp/awscli/aws/install --update   # installs /usr/local/bin/aws
+   rm -rf /tmp/awscliv2.zip /tmp/awscli
+   /usr/local/bin/aws --version
+   ```
+
+   If the host has no `unzip`, extract the archive with
+   `python3 -m zipfile -e`, then make the files under `aws/dist` executable
+   (the extraction drops file modes). Don't `apt install unzip` on a running
+   fleet host unless needrestart is told to leave `supervisor.service` alone.
+   Otherwise needrestart can restart supervisor, and app-lb and heyvmd with it.
+
+2. Put the Route 53 credential in an AWS shared-credentials file at
+   `/etc/app-lb/route53.credentials`, readable only by the user app-lb runs as
+   (`0600`). Copy it from the one canonical copy in HeyoSecret, rather than
+   minting a separate credential for each host. app-lb calls only
+   `route53:ChangeResourceRecordSets` (on the `_acme-challenge` TXT names),
+   `route53:GetChange` and `route53:TestDNSAnswer`, so an IAM policy limited
+   to those three actions on that zone is enough.
+
+3. Add to app-lb's environment and restart the program:
+
+   | Variable | Value |
+   | --- | --- |
+   | `APP_LB_ACME_WILDCARD` | The domain, e.g. `example.com` (covers `*.example.com`) |
+   | `APP_LB_ROUTE53_ZONE_ID` | The hosted zone id |
+   | `AWS_SHARED_CREDENTIALS_FILE` | `/etc/app-lb/route53.credentials` |
+   | `APP_LB_AWS_BIN` | `/usr/local/bin/aws` |
+
+   If a rollout tracks the env file's hash (`host-update.json` `config_files`),
+   edit it between releases.
+
+Issue the wildcard before you point DNS at the host, and never move a name
+whose ACME backoff is still active: clear the backoff first.
 
 Start it and log in:
 
