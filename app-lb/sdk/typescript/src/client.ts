@@ -42,6 +42,7 @@ import type {
   FileRead,
   FileWritten,
   LifecycleOutcome,
+  WakeResponse,
   Capacity,
   UsageReport,
 } from "./types.js";
@@ -628,6 +629,20 @@ export class Heyctl {
   /** Put back the policy {@link stop} replaced and wait for a VM, resuming the retained one. */
   start(id: string, waitSecs = 30, signal?: AbortSignal): Promise<LifecycleOutcome> {
     return this.lifecycle(id, "start", { wait_secs: waitSecs }, waitSecs, signal);
+  }
+
+  /**
+   * Wake the pool now and hold it awake for `awakeForSecs` (1 to 86400) on
+   * whichever fleet host runs it. Never shortens a longer hold. For a
+   * recurring wake, set `scaling.schedules` instead.
+   */
+  wake(id: string, awakeForSecs: number, signal?: AbortSignal): Promise<WakeResponse> {
+    return this.request("POST", `/deployments/${seg(id)}/wake`, {
+      body: { awake_for_secs: awakeForSecs },
+      kind: "deployment",
+      name: id,
+      signal,
+    });
   }
 
   /** Stop and resume the same sandbox, or with `fresh` boot a new VM with an empty data disk. */

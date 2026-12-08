@@ -3378,6 +3378,34 @@ routes use the deployment CRUD authorization and require a host-local VM pool.
 Leases survive app-lb restart; expiry or release starts the normal idle grace.
 They do not override a stopped deployment's zero replica ceiling.
 
+### Scheduled wakes
+
+`scaling.schedules` turns those leases into a schedule: at each `cron` time
+(in `timezone`, UTC by default) the pool is held awake for `awake_for_secs`,
+starting `lead_secs` early. `POST /deployments/:id/wake {"awake_for_secs":
+900}` does the same once. Both are demand leases (`schedule-<name>`, `wake`),
+so a wake behaves exactly like traffic and `idle_action: suspend` makes it a
+memory restore. See `docs/api/deployments.md`.
+
+One host plans: in a fleet, the holder of the `schedules` lease; alone, this
+host. Every 15 seconds it works out which holds should be in force and sends
+each as a wake. With `APP_LB_NATS_URL` set, wakes go over NATS JetStream
+(stream `<PREFIX>_WAKE`, subject `<prefix>.wake`): each host has a durable
+consumer and holds the wakes for deployments it runs, and `Nats-Msg-Id`
+(deployment, schedule, fire time) collapses a repeat from the next tick or a
+second planner after a lease handover. A hold is an absolute expiry, so a
+duplicate that does get through changes nothing, and a host that was down
+catches up from its consumer. Without NATS, or while it is unreachable, each
+host holds its own deployments' schedules directly, and a manual wake must be
+sent to the host that runs the deployment.
+
+| Variable | Meaning |
+|---|---|
+| `APP_LB_NATS_URL` | NATS servers, comma-separated. Unset: no wake bus. |
+| `APP_LB_NATS_CREDS` | Path to a `.creds` file. |
+| `APP_LB_NATS_TOKEN` | A token, when there is no creds file. |
+| `APP_LB_NATS_PREFIX` | Stream and subject prefix; default `hws`. |
+
 These are controller primitives, not automatic GitHub integration. A GitHub
 controller must independently establish that no job is running or queued and
 that the runner has reconnected after restore before allowing sleep. Expiring

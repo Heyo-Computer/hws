@@ -158,8 +158,59 @@ curl -s -XPATCH $LB/deployments/demo/scaling -H "Authorization: Bearer $TOKEN" \
 | `drain_timeout_secs` | How long a draining VM may finish its requests. |
 | `boot_timeout_secs` | How long a booting VM gets to pass its health check. `0` waits forever. |
 | `idle_action` | `destroy` or `retain`: what becomes of a VM the autoscaler retires. |
+| `schedules` | Scheduled wakes; see [Scheduled and manual wakes](#scheduled-and-manual-wakes). |
 
 Errors: `400` `Api` when the merged policy is invalid (for example `min > max`) or the deployment is not a VM deployment.
+
+## Scheduled and manual wakes
+
+A pool that scales to zero can be woken on a schedule and held awake for a
+while, for agents that run at set times. Each entry in `scaling.schedules`
+holds the pool awake for `awake_for_secs` from each `cron` time, exactly as if
+something were using it; afterwards the usual `scale_to_zero_after_secs` lets
+it go back to sleep.
+
+```json
+"scaling": {
+  "idle_action": "suspend",
+  "schedules": [
+    {"name": "weekday-agents", "cron": "0 9 * * 1-5", "timezone": "America/Denver",
+     "awake_for_secs": 1800, "lead_secs": 60}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | `a-z`, `0-9` and `-`, at most 48 characters; unique in the deployment. |
+| `cron` | Five fields (`minute hour day-of-month month day-of-week`) or a nickname like `@hourly`. |
+| `timezone` | IANA zone the cron is read in. Default UTC. |
+| `awake_for_secs` | 60 to 86400. |
+| `lead_secs` | Wake this many seconds before each cron time (0 to 3600), so a boot is finished by then. |
+
+Schedules need a pinned or host-local VM deployment (not `placement.mode:
+spread`), at most 16 of them. With `idle_action: suspend` a wake restores the
+suspended VM's memory instead of booting a new one, which is what makes a
+wake fast; pair schedules with it where the driver allows.
+
+To wake a deployment once, from anything that needs it:
+
+```sh
+curl -s -XPOST $LB/deployments/agent/wake -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"awake_for_secs": 900}'
+```
+
+It answers `{"deployment", "woken_until", "delivered"}`: `delivered` is
+`nats` when the wake went over the fleet's wake bus (any host can take the
+call, and the one running the deployment holds it) or `local` when the
+answering host holds it itself. A wake never shortens a longer hold; `DELETE
+/deployments/:id/demand/wake` on the host that runs it releases one early.
+`heyctl wake agent --for 15m`, the SDKs' `wake()` and the MCP tool
+`applb_wake` call the same route.
+
+The status (`GET /deployments/:id`) lists `schedules` with each one's
+`next_wake_at` and `holding_until`, and `woken_until` while a manual wake
+holds the pool.
 
 ## Evict a VM
 

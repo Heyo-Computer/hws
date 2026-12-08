@@ -54,6 +54,10 @@ pub struct DeploymentStatus {
     /// The rolling replacement in progress, or the last one. Absent for a
     /// deployment that has never rolled.
     pub rollout: Option<RolloutView>,
+    /// `scaling.schedules` with each one's next wake; empty when none.
+    pub schedules: Vec<ScheduleStatus>,
+    /// When a manual wake holding the pool ends, while one is in force.
+    pub woken_until: Option<u64>,
     /// In a fleet whose admin API merges every member's answer: the host
     /// that answered for this deployment. Absent from a single server.
     pub host: Option<String>,
@@ -1203,6 +1207,56 @@ pub struct ScalingPolicy {
     /// A `String` rather than an enum so a value this build has not heard of
     /// displays as-is instead of failing the whole read.
     pub idle_action: String,
+    /// Scheduled wakes: at each cron time the pool is held awake for
+    /// `awake_for_secs`. Empty when none.
+    pub schedules: Vec<ScheduleSpec>,
+}
+
+/// One `scaling.schedules` entry.
+#[derive(Debug, Default, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScheduleSpec {
+    pub name: String,
+    /// Five-field cron (`minute hour day-of-month month day-of-week`) or a
+    /// nickname such as `@hourly`.
+    pub cron: String,
+    /// IANA zone the cron is read in; UTC when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub awake_for_secs: u64,
+    /// Wake this long before each cron time; 0 when absent.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lead_secs: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A schedule's live state, in [`DeploymentStatus::schedules`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ScheduleStatus {
+    pub name: String,
+    pub cron: String,
+    pub timezone: Option<String>,
+    pub awake_for_secs: u64,
+    /// Seconds since the epoch: the next cron time less `lead_secs`.
+    pub next_wake_at: Option<i64>,
+    /// When the hold in force on the answering host ends, if one is.
+    pub holding_until: Option<u64>,
+}
+
+/// `POST /deployments/:id/wake`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WakeResponse {
+    pub deployment: String,
+    /// When the hold ends, seconds since the epoch.
+    pub woken_until: i64,
+    /// `nats` (any host took it; the one running the deployment holds it) or
+    /// `local` (held on the host that answered).
+    pub delivered: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1424,6 +1478,10 @@ pub struct PoolStatus {
     /// boot-failure backoff holds it off; `None` when it may create one now.
     /// Any spec write clears it.
     pub boot_backoff_secs: Option<u64>,
+    /// `scaling.schedules` with each one's next wake; empty when none.
+    pub schedules: Vec<ScheduleStatus>,
+    /// When a manual wake holding the pool ends, while one is in force.
+    pub woken_until: Option<u64>,
     #[serde(flatten)]
     pub extra: Extra,
 }

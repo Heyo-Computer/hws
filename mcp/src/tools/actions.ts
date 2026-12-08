@@ -882,6 +882,33 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
         ),
     },
     {
+      name: "applb_wake",
+      description:
+        "Wake a deployment's pool now and hold it awake for `awake_for_secs` (1-86400), on " +
+        "whichever host runs it; never shortens a longer hold. For a recurring wake set " +
+        "`scaling.schedules` with applb_scale, e.g. `[{name, cron: \"0 9 * * 1-5\", awake_for_secs}]`.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          awake_for_secs: { type: "integer", minimum: 1, maximum: 86400 },
+        },
+        required: ["id", "awake_for_secs"],
+      },
+      schema: {
+        id: z.string(),
+        awake_for_secs: z.coerce.number().int().min(1).max(86400),
+      },
+      handler: async (a) =>
+        json(
+          await clients.applb({
+            method: "POST",
+            path: `/deployments/${enc(String(a.id))}/wake`,
+            body: { awake_for_secs: a.awake_for_secs },
+          }),
+        ),
+    },
+    {
       name: "applb_build",
       description:
         "Build a managed (`vm`) deployment's image from its `build` block and roll the pool " +

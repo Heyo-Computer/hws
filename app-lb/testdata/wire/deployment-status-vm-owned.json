@@ -56,7 +56,16 @@
       "cold_start_timeout_secs": 120,
       "drain_timeout_secs": 30,
       "boot_timeout_secs": 300,
-      "idle_action": "retain"
+      "idle_action": "retain",
+      "schedules": [
+        {
+          "name": "weekday-agents",
+          "cron": "0 9 * * 1-5",
+          "timezone": "America/Denver",
+          "awake_for_secs": 1800,
+          "lead_secs": 60
+        }
+      ]
     },
     "health": {
       "expected_header": {

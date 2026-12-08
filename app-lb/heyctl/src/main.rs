@@ -171,6 +171,10 @@ enum Command {
     /// Wake a stopped pool; retained guests resume before new VMs are created.
     Start(cmd::write::LifecycleArgs),
 
+    /// Wake a scaled-to-zero pool now and hold it awake for a while, on
+    /// whichever host runs it. For a recurring wake, set `scaling.schedules`.
+    Wake(cmd::write::WakeArgs),
+
     /// Recycle a deployment's VMs, one eviction at a time.
     Restart(cmd::write::RestartArgs),
 
@@ -410,6 +414,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Scale(args) => cmd::write::scale(&Ctx::new(g)?, args),
         Command::Stop(args) => cmd::write::lifecycle(&Ctx::new(g)?, args, false),
         Command::Start(args) => cmd::write::lifecycle(&Ctx::new(g)?, args, true),
+        Command::Wake(args) => cmd::write::wake(&Ctx::new(g)?, args),
         Command::Restart(args) => cmd::write::restart(&Ctx::new(g)?, args),
         Command::Cordon(args) => cmd::write::cordon(&Ctx::new(g)?, args),
         Command::Drain(args) => cmd::write::drain(&Ctx::new(g)?, args),

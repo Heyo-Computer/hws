@@ -451,6 +451,20 @@ impl Client {
             .await
     }
 
+    /// `POST /deployments/:id/wake`: wake the pool now and hold it awake for
+    /// `awake_for_secs` (1 to 86400), on whichever fleet host runs it. Never
+    /// shortens a longer hold; release one early with
+    /// `DELETE /deployments/:id/demand/wake` on that host.
+    pub async fn wake(&self, id: &str, awake_for_secs: u64) -> Result<crate::types::WakeResponse> {
+        self.read(
+            Request::new(Method::Post, format!("/deployments/{}/wake", seg(id)))
+                .json(json!({ "awake_for_secs": awake_for_secs })),
+            "deployment",
+            id,
+        )
+        .await
+    }
+
     /// `POST /deployments/:id/restart`: stop and resume the same sandbox, or
     /// with `fresh` boot a new VM from the image with an empty data disk.
     pub async fn restart(&self, id: &str, fresh: bool, wait_secs: u64) -> Result<LifecycleOutcome> {

@@ -44,6 +44,47 @@ export interface ScalingPolicy {
   /** `destroy` deletes; `retain` keeps disks; `suspend` also saves RAM for same-host resume. */
   idle_action?: "destroy" | "retain" | "suspend";
   boot_timeout_secs?: number;
+  /**
+   * Scheduled wakes: at each cron time the pool is woken (a memory restore
+   * under `idle_action: "suspend"`) and held awake for `awake_for_secs`.
+   * Pinned or host-local VM deployments only.
+   */
+  schedules?: ScheduleSpec[];
+}
+
+/** One scheduled wake in `scaling.schedules`. */
+export interface ScheduleSpec {
+  /** 1-48 lowercase letters, digits or `-`; names the hold. */
+  name: string;
+  /** Five-field cron (`minute hour day-of-month month day-of-week`) or a nickname like `@hourly`. */
+  cron: string;
+  /** IANA zone the cron is read in, e.g. `America/Denver`. Defaults to UTC. */
+  timezone?: string;
+  /** How long the pool stays awake from each cron time, 60 to 86400. */
+  awake_for_secs: number;
+  /** Wake this many seconds before each cron time (0 to 3600) so a cold boot is done by then. */
+  lead_secs?: number;
+}
+
+/** A schedule's live state, in `DeploymentStatus.schedules`. */
+export interface ScheduleStatus {
+  name: string;
+  cron: string;
+  timezone?: string;
+  awake_for_secs: number;
+  /** Seconds since the epoch: the next cron time less `lead_secs`. */
+  next_wake_at?: number;
+  /** When the hold in force on the answering host ends, if one is. */
+  holding_until?: number;
+}
+
+/** What `wake()` answers. */
+export interface WakeResponse {
+  deployment: string;
+  /** When the hold ends, seconds since the epoch. */
+  woken_until: number;
+  /** `nats`: any host took it and the one running the deployment holds it. `local`: held on the host that answered. */
+  delivered: "nats" | "local";
 }
 
 /** A command run inside a replica before it is stopped. */
@@ -605,6 +646,10 @@ export interface DeploymentStatus {
   site?: SiteRootStatus;
   /** The rolling replacement in progress, or the last one; absent if it never rolled. */
   rollout?: RolloutView;
+  /** `scaling.schedules` with each one's next wake; absent when there are none. */
+  schedules?: ScheduleStatus[];
+  /** When a manual wake holding the pool ends, while one is in force. */
+  woken_until?: number;
   /** Fleet mode, merged answers: the host that answered for this deployment. */
   host?: string;
   /** Fleet mode, a `spread` deployment: every host whose VMs are in `vms`. */
@@ -776,6 +821,10 @@ export interface PoolStatus {
    * clears it.
    */
   boot_backoff_secs: number | null;
+  /** `scaling.schedules` with each one's next wake; absent when there are none. */
+  schedules?: ScheduleStatus[];
+  /** When a manual wake holding the pool ends, while one is in force. */
+  woken_until?: number;
 }
 
 export interface VmView {

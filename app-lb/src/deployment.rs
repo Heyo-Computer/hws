@@ -922,6 +922,39 @@ impl Deployment {
         self.scale_signal.notify_one();
     }
 
+    /// Hold the pool awake until `until` (seconds since the epoch) under
+    /// `key`, never shortening a hold already longer. Absolute rather than a
+    /// TTL so the same scheduled wake delivered twice changes nothing.
+    /// Returns whether the lease moved.
+    pub fn hold_demand_until(&self, key: &str, until: u64) -> bool {
+        let now = now_secs();
+        if until <= now {
+            return false;
+        }
+        let mut moved = false;
+        self.mutate_state(|s| {
+            let last = s.demand_leases.values().copied().max().unwrap_or(0).min(now);
+            s.last_demand_at = s.last_demand_at.max(last);
+            s.demand_leases.retain(|_, expires| *expires > now);
+            let current = s.demand_leases.get(key).copied().unwrap_or(0);
+            if until > current {
+                s.demand_leases.insert(key.into(), until);
+                s.last_demand_at = now;
+                moved = true;
+            }
+        });
+        if moved {
+            self.scale_signal.notify_one();
+        }
+        moved
+    }
+
+    /// When the lease `key` runs out, if it is in force.
+    pub fn demand_lease_until(&self, key: &str) -> Option<u64> {
+        let now = now_secs();
+        self.state().demand_leases.get(key).copied().filter(|t| *t > now)
+    }
+
     /// Desired ready-replica count.
     ///
     /// Load term: enough VMs to keep each at `target_concurrency`. The warm pool
@@ -1609,5 +1642,24 @@ mod tests {
         assert_eq!(d.boot_backoff_remaining(now + 31), None);
         assert!(!d.note_boot_success(), "routine promotions stay quiet");
         assert_eq!(d.note_boot_failure(now).0, 1, "the count restarted");
+    }
+
+    #[test]
+    fn an_absolute_hold_only_ever_lengthens() {
+        let d = Deployment::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent", "routes": [], "vm": {"driver": "firecracker", "port": 8080}
+            }))
+            .unwrap(),
+        );
+        let now = now_secs();
+        assert!(!d.hold_demand_until("schedule-am", now), "a hold already over moves nothing");
+        assert!(d.hold_demand_until("schedule-am", now + 600));
+        assert_eq!(d.demand(), 1);
+        assert!(!d.hold_demand_until("schedule-am", now + 600), "the same wake twice is one hold");
+        assert!(!d.hold_demand_until("schedule-am", now + 60), "never shortened");
+        assert!(d.hold_demand_until("schedule-am", now + 900));
+        assert_eq!(d.demand_lease_until("schedule-am"), Some(now + 900));
+        assert_eq!(d.demand_lease_until("other"), None);
     }
 }

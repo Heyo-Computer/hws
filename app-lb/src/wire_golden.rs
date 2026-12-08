@@ -152,6 +152,13 @@ fn vm_spec() -> DeploymentSpec {
             drain_timeout_secs: 30,
             boot_timeout_secs: 300,
             idle_action: crate::config::IdleAction::Retain,
+            schedules: vec![crate::config::ScheduleSpec {
+                name: "weekday-agents".into(),
+                cron: "0 9 * * 1-5".into(),
+                timezone: Some("America/Denver".into()),
+                awake_for_secs: 1800,
+                lead_secs: 60,
+            }],
         },
         health: crate::config::HealthCheck {
             expected_header: Some(crate::config::ExpectedHeader { name: "x-heyo-revision".into(), value: "0123456789abcdef0123456789abcdef01234567".into() }),
@@ -549,6 +556,19 @@ fn deployment_status_is_stable() {
                     last_progress_at: 1_722_400_100,
                 }),
                 rollout_revision: "persisted-opaque-revision".into(),
+                schedules: if name == "deployment-status-vm" {
+                    vec![ScheduleStatus {
+                        name: "weekday-agents".into(),
+                        cron: "0 9 * * 1-5".into(),
+                        timezone: Some("America/Denver".into()),
+                        awake_for_secs: 1800,
+                        next_wake_at: Some(1_796_745_540),
+                        holding_until: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                woken_until: (name == "deployment-status-vm").then_some(1_796_746_000),
                 spec,
                 kind,
                 desired_replicas: if managed { 1 } else { 0 },
@@ -749,6 +769,15 @@ fn metrics_response_is_stable() {
                     cold_start_timeout_secs: 120,
                     boot_failures: 3,
                     boot_backoff_secs: Some(240),
+                    schedules: vec![ScheduleStatus {
+                        name: "weekday-agents".into(),
+                        cron: "0 9 * * 1-5".into(),
+                        timezone: Some("America/Denver".into()),
+                        awake_for_secs: 1800,
+                        next_wake_at: Some(1_796_745_540),
+                        holding_until: Some(1_796_747_400),
+                    }],
+                    woken_until: Some(1_796_746_000),
                 },
                 vms: vec![VmView {
                     sandbox_id: "applb-sandbox-a1b2c3".into(),
@@ -837,6 +866,8 @@ fn a_site_view_carries_its_root_and_spa_flag() {
                 cold_start_timeout_secs: 120,
                 boot_failures: 0,
                 boot_backoff_secs: None,
+                schedules: Vec::new(),
+                woken_until: None,
             },
             vms: vec![],
             pending_vms: vec![],

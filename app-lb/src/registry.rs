@@ -540,6 +540,17 @@ impl Registry {
         self.deployments().get(id).cloned()
     }
 
+    /// Every deployment spec this host knows: its own, and in a fleet those
+    /// placed on other hosts. What a fleet-wide duty (the schedule planner)
+    /// iterates, since it runs on one host for all of them.
+    pub fn all_specs(&self) -> Vec<Arc<DeploymentSpec>> {
+        let mut specs: Vec<Arc<DeploymentSpec>> =
+            self.deployments().values().map(|d| Arc::new(d.spec.clone())).collect();
+        let local: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+        specs.extend(self.foreign.load().values().filter(|s| !local.contains(&s.id)).cloned());
+        specs
+    }
+
     /// Every sandbox a deployment on this host has adopted in place — the set
     /// the daemon boundary refuses to destroy (`VmManager::set_protected`).
     pub fn adopted_ids(&self) -> HashSet<String> {

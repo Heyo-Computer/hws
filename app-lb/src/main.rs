@@ -66,6 +66,7 @@ mod allocation;
 mod retirement;
 mod rollout;
 mod runtime;
+mod schedule;
 mod secrets;
 mod siem;
 mod site;
@@ -77,6 +78,7 @@ mod unpack;
 mod usage;
 mod tunnel_dialer;
 mod vm;
+mod wake_bus;
 mod worker;
 mod worker_rpc;
 mod workspace;
@@ -1505,6 +1507,17 @@ fn main() {
         });
     }
 
+    // Scheduled and manual wakes. In a fleet one host plans (the `schedules`
+    // lease) and NATS, when configured, carries each wake to the host that
+    // runs the deployment; alone, this host does both.
+    let wake_settings = wake_bus::Settings::from_env().unwrap_or_else(|e| panic!("{e}"));
+    let wakes = wake_bus::Wakes::new(
+        wake_settings,
+        registry.clone(),
+        fleet_stores.as_ref().map(|fs| fs.host.clone()),
+        fleet_stores.as_ref().map(|fs| fs.fleet.lease(fleet_sync::LEASE_SCHEDULES)),
+    );
+
     let admin_svc = background_service(
         "admin",
         AdminApi::new(
@@ -1552,6 +1565,7 @@ fn main() {
         ).unwrap_or_else(|error| panic!("invalid view configuration: {error}"))))
         .with_images(image_catalog.clone())
         .with_artifact_store(store_slot.clone())
+        .with_wakes(wakes.clone())
         .with_fleet_store(fleet_stores.as_ref().map(|fs| fs.fleet.clone()))
         .with_fleet_admin(fleet_admin.clone())
         .with_operations(operations.clone())
@@ -1689,6 +1703,7 @@ fn main() {
     // Plugins own their tasks; this only starts the enabled ones and stops
     // them on shutdown. Not a dependency of the proxy, like the others.
     server.add_service(background_service("plugins", plugins::PluginService::new(plugin_host, known_namespaces)));
+    server.add_service(background_service("schedules", wake_bus::Scheduler(wakes)));
     // Offloads idle images one at a time, standing down while pools boot.
     server.add_service(background_service("images", images::ImagePacer::new(image_catalog.clone())));
     // Pulls and holds APP_LB_IMAGE_WARM, so its first VM is never a cold fetch.

@@ -212,7 +212,18 @@
         "boot_timeout_secs": 300,
         "cold_start_timeout_secs": 120,
         "boot_failures": 3,
-        "boot_backoff_secs": 240
+        "boot_backoff_secs": 240,
+        "schedules": [
+          {
+            "name": "weekday-agents",
+            "cron": "0 9 * * 1-5",
+            "timezone": "America/Denver",
+            "awake_for_secs": 1800,
+            "next_wake_at": 1796745540,
+            "holding_until": 1796747400
+          }
+        ],
+        "woken_until": 1796746000
       },
       "vms": [
         {

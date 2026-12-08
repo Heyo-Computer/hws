@@ -2881,6 +2881,63 @@ pub fn lifecycle(ctx: &Ctx, args: &LifecycleArgs, start: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Args, Debug)]
+pub struct WakeArgs {
+    /// The deployment to wake, e.g. `agent` or `deployment/agent`.
+    #[arg(value_name = "RESOURCE")]
+    pub resource: String,
+    /// How long to hold it awake: seconds, or with a unit (`90s`, `30m`, `2h`).
+    #[arg(long = "for", value_name = "DURATION", default_value = "15m", value_parser = parse_duration_secs)]
+    pub awake_for: u64,
+}
+
+/// `90`, `90s`, `30m`, `2h`, `1d` as seconds, 1 to 86400.
+fn parse_duration_secs(s: &str) -> std::result::Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last() {
+        Some('s') => (&s[..s.len() - 1], 1),
+        Some('m') => (&s[..s.len() - 1], 60),
+        Some('h') => (&s[..s.len() - 1], 3600),
+        Some('d') => (&s[..s.len() - 1], 86_400),
+        _ => (s, 1),
+    };
+    let secs = num.parse::<u64>().map_err(|_| format!("{s:?} is not a duration like 900, 15m or 2h"))?.saturating_mul(mult);
+    if !(1..=86_400).contains(&secs) {
+        return Err(format!("{s:?} must be between 1 second and 1 day"));
+    }
+    Ok(secs)
+}
+
+pub fn wake(ctx: &Ctx, args: &WakeArgs) -> Result<()> {
+    let id = deployment_name(&args.resource)?;
+    let woken = ctx.client.wake(&id, args.awake_for)?;
+    if ctx.out.is_machine() {
+        let value = serde_json::json!({
+            "deployment": woken.deployment,
+            "woken_until": woken.woken_until,
+            "delivered": woken.delivered,
+        });
+        return output::emit(&value, ctx.out, &[format!("deployment/{id}")]);
+    }
+    let until = output::timestamp(woken.woken_until.max(0) as u64);
+    println!("deployment/{id} awake until {until} ({})", woken.delivered);
+    Ok(())
+}
+
+#[cfg(test)]
+mod wake_tests {
+    #[test]
+    fn durations_take_units_and_stay_within_a_day() {
+        assert_eq!(super::parse_duration_secs("900"), Ok(900));
+        assert_eq!(super::parse_duration_secs("15m"), Ok(900));
+        assert_eq!(super::parse_duration_secs("2h"), Ok(7200));
+        assert_eq!(super::parse_duration_secs("1d"), Ok(86_400));
+        for bad in ["0", "2d", "abc", "-5m"] {
+            assert!(super::parse_duration_secs(bad).is_err(), "{bad}");
+        }
+    }
+}
+
 // -- restart / rollout status ---------------------------------------------
 
 #[derive(Args, Debug)]

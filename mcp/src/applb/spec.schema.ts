@@ -585,6 +585,13 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
           "default": 300,
           "minimum": 0
         },
+        "schedules": {
+          "description": "Cron wakes; pinned or host-local VM pools only.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduleSpec"
+          }
+        },
         "target_concurrency": {
           "description": "In-flight requests per VM the autoscaler aims for.",
           "type": "integer",
@@ -600,6 +607,11 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
           "minimum": 0
         }
       }
+    },
+    "ScheduleSpec": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Hold the pool awake `awake_for_secs` from each `cron` time. (Call applb_spec_schema with block \"ScheduleSpec\" for the full shape; everything it accepted is still accepted.)"
     },
     "SecretRef": {
       "description": "A pointer to one value inside one secret, as a deployment spec spells it.",
@@ -2009,6 +2021,13 @@ export const DEPLOYMENT_SPEC_FULL = {
           "default": 300,
           "minimum": 0
         },
+        "schedules": {
+          "description": "Cron wakes; pinned or host-local VM pools only.\n\nRequest-driven scaling still applies on top; with `idle_action:\nsuspend` a wake is a memory restore rather than a boot.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScheduleSpec"
+          }
+        },
         "target_concurrency": {
           "description": "In-flight requests per VM the autoscaler aims for.",
           "type": "integer",
@@ -2024,6 +2043,44 @@ export const DEPLOYMENT_SPEC_FULL = {
           "minimum": 0
         }
       }
+    },
+    "ScheduleSpec": {
+      "description": "Hold the pool awake `awake_for_secs` from each `cron` time.\n\nThe hold is a demand lease (`schedule-<name>`) on the hosts that run the\ndeployment, so it wakes the pool exactly as a request would and lets it go\nback to sleep through `scale_to_zero_after_secs` once the hold ends. With\n`idle_action: suspend` that wake is a memory restore rather than a boot.",
+      "type": "object",
+      "properties": {
+        "awake_for_secs": {
+          "description": "60 to 86400.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cron": {
+          "description": "Five-field cron, e.g. `0 9 * * 1-5`, or a nickname like `@hourly`.",
+          "type": "string"
+        },
+        "lead_secs": {
+          "description": "Wake this early, 0 to 3600.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "`a-z`, `0-9` and `-`, at most 48.",
+          "type": "string"
+        },
+        "timezone": {
+          "description": "IANA zone, e.g. `America/Denver`; default UTC.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "cron",
+        "awake_for_secs"
+      ]
     },
     "SecretEnv": {
       "description": "One secret value, exported to the update commands as an environment variable.",
@@ -2100,6 +2157,20 @@ export const DEPLOYMENT_SPEC_FULL = {
           "description": "Served for a request that names a directory. Set to `\"\"` to answer those\nwith a 404 instead of looking for an index.",
           "type": "string",
           "default": "index.html"
+        },
+        "link": {
+          "description": "Link response header on HTML pages and their markdown alternates.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "markdown": {
+          "description": "Markdown alternate for successful HTML pages, relative to `root`.\nGET/HEAD requests explicitly preferring text/markdown receive this file\nwith Vary: Accept. Assets, redirects and 404s are not rewritten.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "not_found": {
           "description": "Body for a 404, relative to `root`. Absent means a plain-text 404.",

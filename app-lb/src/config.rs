@@ -799,6 +799,67 @@ pub struct ScalingPolicy {
     /// [`IdleAction`]; defaults to `destroy`, which is the historical behaviour.
     #[serde(default)]
     pub idle_action: IdleAction,
+    /// Cron wakes; pinned or host-local VM pools only.
+    ///
+    /// Request-driven scaling still applies on top; with `idle_action:
+    /// suspend` a wake is a memory restore rather than a boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<ScheduleSpec>,
+}
+
+/// Hold the pool awake `awake_for_secs` from each `cron` time.
+///
+/// The hold is a demand lease (`schedule-<name>`) on the hosts that run the
+/// deployment, so it wakes the pool exactly as a request would and lets it go
+/// back to sleep through `scale_to_zero_after_secs` once the hold ends. With
+/// `idle_action: suspend` that wake is a memory restore rather than a boot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ScheduleSpec {
+    /// `a-z`, `0-9` and `-`, at most 48.
+    pub name: String,
+    /// Five-field cron, e.g. `0 9 * * 1-5`, or a nickname like `@hourly`.
+    pub cron: String,
+    /// IANA zone, e.g. `America/Denver`; default UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// 60 to 86400.
+    pub awake_for_secs: u64,
+    /// Wake this early, 0 to 3600.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lead_secs: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// At most this many schedules per deployment.
+pub const MAX_SCHEDULES: usize = 16;
+
+impl ScheduleSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        if name.is_empty()
+            || name.len() > 48
+            || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            || name.starts_with('-')
+        {
+            return Err(format!(
+                "schedule name {name:?} must be 1-48 lowercase letters, digits or '-', not starting with '-'"
+            ));
+        }
+        crate::schedule::parse(self).map(|_| ())?;
+        if !(60..=86_400).contains(&self.awake_for_secs) {
+            return Err(format!(
+                "schedule {name:?}: awake_for_secs must be between 60 and 86400, got {}",
+                self.awake_for_secs
+            ));
+        }
+        if self.lead_secs > 3600 {
+            return Err(format!("schedule {name:?}: lead_secs must be at most 3600, got {}", self.lead_secs));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ScalingPolicy {
@@ -813,6 +874,7 @@ impl Default for ScalingPolicy {
             drain_timeout_secs: default_drain_timeout_secs(),
             boot_timeout_secs: default_boot_timeout_secs(),
             idle_action: IdleAction::default(),
+            schedules: Vec::new(),
         }
     }
 }
@@ -4515,6 +4577,9 @@ pub enum SpecError {
     BadLxcId { id: String, why: &'static str },
     BadReplicaRange { min: u32, max: u32 },
     ZeroTargetConcurrency,
+    /// A `scaling.schedules` entry is malformed, or schedules were set where
+    /// they cannot apply.
+    BadSchedule(String),
     ZeroPort,
     /// A `site` with no `root` to serve.
     EmptySiteRoot,
@@ -4920,6 +4985,7 @@ impl std::fmt::Display for SpecError {
                 write!(f, "min_replicas ({min}) exceeds max_replicas ({max})")
             }
             Self::ZeroTargetConcurrency => write!(f, "target_concurrency must be greater than 0"),
+            Self::BadSchedule(detail) => write!(f, "scaling.schedules: {detail}"),
             Self::ZeroPort => write!(f, "vm.port must be greater than 0"),
             Self::BothBackendKinds => write!(
                 f,
@@ -5795,6 +5861,38 @@ impl DeploymentSpec {
         Ok(())
     }
 
+    /// `scaling.schedules`: each well formed, names unique, and only where a
+    /// demand lease can hold the pool — a host-local VM deployment. A `spread`
+    /// deployment's replica count comes from the fleet's placement controller,
+    /// which a per-host lease does not move.
+    fn validate_schedules(&self) -> Result<(), SpecError> {
+        let schedules = &self.scaling.schedules;
+        if schedules.is_empty() {
+            return Ok(());
+        }
+        if schedules.len() > MAX_SCHEDULES {
+            return Err(SpecError::BadSchedule(format!(
+                "at most {MAX_SCHEDULES} schedules, got {}",
+                schedules.len()
+            )));
+        }
+        if self.placement.as_ref().is_some_and(|p| p.mode == PlacementMode::Spread) {
+            return Err(SpecError::BadSchedule(
+                "schedules need a pinned or host-local deployment; a `spread` deployment's \
+                 replicas follow the fleet's placement, which a scheduled wake does not move"
+                    .into(),
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for schedule in schedules {
+            schedule.validate().map_err(SpecError::BadSchedule)?;
+            if !names.insert(schedule.name.as_str()) {
+                return Err(SpecError::BadSchedule(format!("schedule name {:?} is used twice", schedule.name)));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.id.trim().is_empty() {
             return Err(SpecError::EmptyId);
@@ -6017,6 +6115,7 @@ impl DeploymentSpec {
             if self.scaling.target_concurrency == 0 {
                 return Err(SpecError::ZeroTargetConcurrency);
             }
+            self.validate_schedules()?;
             // `build` and `artifact` are the two ways `vm.image` gets rewritten,
             // and each has its own explicit trigger. Two of them on one
             // deployment would make the running image depend on which job ran
@@ -8702,6 +8801,37 @@ mod tests {
         let mut s = spec();
         s.vm.as_mut().unwrap().port = 0;
         assert_eq!(s.validate(), Err(SpecError::ZeroPort));
+    }
+
+    #[test]
+    fn schedules_are_checked_and_refused_on_spread_deployments() {
+        let base = |schedules: serde_json::Value, placement: serde_json::Value| -> DeploymentSpec {
+            let mut v = serde_json::json!({
+                "id": "agent", "routes": [],
+                "vm": {"driver": "firecracker", "port": 8080},
+                "scaling": {"schedules": schedules}
+            });
+            if !placement.is_null() {
+                v["placement"] = placement;
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let one = |name: &str, cron: &str, awake: u64| serde_json::json!({"name": name, "cron": cron, "awake_for_secs": awake});
+        assert_eq!(base(serde_json::json!([one("am", "0 9 * * 1-5", 1800)]), serde_json::Value::Null).validate(), Ok(()));
+        for (schedules, needle) in [
+            (serde_json::json!([one("am", "0 9 * * 1-5", 30)]), "awake_for_secs"),
+            (serde_json::json!([one("am", "0 9 * * 1-5", 86_401)]), "awake_for_secs"),
+            (serde_json::json!([one("AM", "0 9 * * 1-5", 600)]), "lowercase"),
+            (serde_json::json!([one("am", "nonsense", 600)]), "cron"),
+            (serde_json::json!([one("am", "0 9 * * *", 600), one("am", "0 17 * * *", 600)]), "used twice"),
+            (serde_json::json!([{"name": "am", "cron": "0 9 * * *", "awake_for_secs": 600, "timezone": "Nowhere/Else"}]), "time zone"),
+            (serde_json::json!([{"name": "am", "cron": "0 9 * * *", "awake_for_secs": 600, "lead_secs": 3601}]), "lead_secs"),
+        ] {
+            let err = base(schedules, serde_json::Value::Null).validate().unwrap_err().to_string();
+            assert!(err.starts_with("scaling.schedules: ") && err.contains(needle), "{needle}: {err}");
+        }
+        let spread = base(serde_json::json!([one("am", "0 9 * * *", 600)]), serde_json::json!({"mode": "spread", "hosts": ["us4", "us5"]}));
+        assert!(spread.validate().unwrap_err().to_string().contains("spread"));
     }
 
     #[test]

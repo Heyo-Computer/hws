@@ -454,6 +454,7 @@ Reads over app-lb's topology, plus the operations that move VMs and disks.
 | `applb_security_events` | read-only | app-lb's SIEM findings: authentication abuse, attack signatures, traffic anomalies and automated clients, newest first, plus any block rules in force and the guard's counters. |
 | `applb_drain_upstream` | **destructive** | Take one upstream of a STATIC (`upstreams`) deployment out of rotation. |
 | `applb_uncordon_upstream` |  | Put a drained upstream back into rotation. |
+| `applb_wake` |  | Wake a deployment's pool now and hold it awake for `awake_for_secs` (1-86400), on whichever host runs it; never shortens a longer hold. |
 | `applb_evict_vm` | **destructive** | Removes one VM from a deployment's pool and destroys it. |
 | `applb_purge_disk` | **destructive** | Permanently deletes one disk and everything on it. |
 | `applb_purge_orphan_disks` | **destructive** | Deletes every disk app-lb considers orphaned, in one call. |
@@ -543,7 +544,7 @@ Everything without a dedicated tool. Prefer a named tool when one exists — a r
 | `obs_request` |  | Raw HTTP against app-obs, for endpoints without a dedicated tool above. |
 | `ci_request` |  | Raw HTTP against ci, for endpoints without a dedicated tool above. |
 
-_76 tools. Generated from the server's own listing by `scripts/gen-catalogue.mjs`; run `npm run catalogue` after adding one._
+_77 tools. Generated from the server's own listing by `scripts/gen-catalogue.mjs`; run `npm run catalogue` after adding one._
 
 <!-- END GENERATED CATALOGUE -->
 

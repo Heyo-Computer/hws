@@ -199,6 +199,9 @@ struct AdminState {
     /// The global artifact store `/namespaces/:name/artifacts` fronts, with
     /// the key only app-lb holds. `None` when `APP_LB_ARTIFACT_STORE` is unset.
     artifact_store: Arc<crate::store_gateway::StoreSlot>,
+    /// Scheduled and manual wakes (`POST /deployments/:id/wake`); `None` in
+    /// tests, where a wake is applied to this registry directly.
+    wakes: Option<Arc<crate::wake_bus::Wakes>>,
     rollouts: Arc<crate::rollout::Rollouts>,
     registry: Arc<Registry>,
     autoscaler: Arc<Autoscaler>,
@@ -423,6 +426,7 @@ impl AdminApi {
                 token_sync: Default::default(),
                 images: None,
                 artifact_store: Arc::default(),
+                wakes: None,
                 rollouts: Arc::new(crate::rollout::Rollouts::new(registry.clone(), autoscaler.clone(), jobs.clone())),
                 registry,
                 autoscaler,
@@ -506,6 +510,11 @@ impl AdminApi {
 
     pub fn with_artifact_store(mut self, store: Arc<crate::store_gateway::StoreSlot>) -> Self {
         self.state.artifact_store = store;
+        self
+    }
+
+    pub fn with_wakes(mut self, wakes: Arc<crate::wake_bus::Wakes>) -> Self {
+        self.state.wakes = Some(wakes);
         self
     }
 }
@@ -1466,6 +1475,14 @@ struct DeploymentStatus {
     /// deployment that has never rolled, so older payloads are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     rollout: Option<RolloutView>,
+    /// `scaling.schedules` with each one's next wake and current hold.
+    /// Absent for a deployment with none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    schedules: Vec<ScheduleStatus>,
+    /// When a manual wake holding the pool runs out (seconds since the
+    /// epoch), while one is in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    woken_until: Option<u64>,
 }
 
 /// Where a deployment's rolling replacement stands, counted from the live
@@ -1621,7 +1638,26 @@ fn status_of(state: &AdminState, d: &Arc<crate::deployment::Deployment>) -> Depl
             .collect(),
         pending_vms: pending_vms_of(d),
         rollout: rollout_view(d),
+        schedules: schedule_status_of(d),
+        woken_until: d.demand_lease_until(crate::schedule::MANUAL_LEASE),
     }
+}
+
+fn schedule_status_of(d: &crate::deployment::Deployment) -> Vec<ScheduleStatus> {
+    let now = now_secs();
+    d.spec
+        .scaling
+        .schedules
+        .iter()
+        .map(|s| ScheduleStatus {
+            name: s.name.clone(),
+            cron: s.cron.clone(),
+            timezone: s.timezone.clone(),
+            awake_for_secs: s.awake_for_secs,
+            next_wake_at: crate::schedule::next_wake(s, now as i64),
+            holding_until: d.demand_lease_until(&format!("{}{}", crate::schedule::LEASE_PREFIX, s.name)),
+        })
+        .collect()
 }
 
 /// Live pool state for one deployment, as the dashboard shows it. Distinct from
@@ -1665,6 +1701,31 @@ struct PoolStatus {
     /// ready: 0` — indistinguishable from a platform that cannot boot at all.
     /// Any spec write (even a scaling patch that changes nothing) clears it.
     boot_backoff_secs: Option<u64>,
+    /// `scaling.schedules`, each with its next wake and the hold it has in
+    /// force now. Absent for a deployment with no schedules.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    schedules: Vec<ScheduleStatus>,
+    /// When a manual wake (`POST /deployments/:id/wake`) holding the pool
+    /// runs out, seconds since the epoch; absent when none is in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    woken_until: Option<u64>,
+}
+
+/// One schedule's state, in [`PoolStatus::schedules`].
+#[derive(Serialize)]
+struct ScheduleStatus {
+    name: String,
+    cron: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    awake_for_secs: u64,
+    /// When the pool is next woken for it (seconds since the epoch: the next
+    /// cron time less `lead_secs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_wake_at: Option<i64>,
+    /// When the hold in force on this host ends, if one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holding_until: Option<u64>,
 }
 
 /// A VM that has been created but has not joined the pool.
@@ -1963,6 +2024,8 @@ fn pool_status_of(d: &Arc<crate::deployment::Deployment>) -> PoolStatus {
         cold_start_timeout_secs: d.spec.scaling.cold_start_timeout_secs,
         boot_failures: d.boot_failure_streak(),
         boot_backoff_secs: d.boot_backoff_remaining(now_secs()),
+        schedules: schedule_status_of(d),
+        woken_until: d.demand_lease_until(crate::schedule::MANUAL_LEASE),
     }
 }
 
@@ -5417,6 +5480,65 @@ async fn put_demand_lease(
         return err(StatusCode::BAD_REQUEST, "ttl_secs must be between 1 and 3600").into_response();
     }
     change_demand_lease(&state, &id, &key, Some(request.ttl_secs)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeRequest {
+    awake_for_secs: u64,
+}
+
+/// `POST /deployments/:id/wake {awake_for_secs}`: wake the pool now and hold
+/// it awake that long, whichever fleet host runs it.
+///
+/// A demand lease (`wake`) like a scheduled one: over the wake bus when NATS
+/// is configured, so any host can take the call, else on this host, which
+/// then has to be the one running the deployment. Never shortens a hold
+/// already longer; `DELETE /deployments/:id/demand/wake` releases it early on
+/// the host that runs it.
+async fn wake_deployment(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(request): Json<WakeRequest>,
+) -> Response {
+    let max = crate::schedule::MAX_MANUAL_SECS;
+    if !(1..=max).contains(&request.awake_for_secs) {
+        return err(StatusCode::BAD_REQUEST, format!("awake_for_secs must be between 1 and {max}")).into_response();
+    }
+    let spec = match state.registry.get(&id) {
+        Some(d) => Arc::new(d.spec.clone()),
+        None => match state.registry.all_specs().into_iter().find(|s| s.id == id) {
+            Some(spec) => spec,
+            None => return err(StatusCode::NOT_FOUND, "deployment not found").into_response(),
+        },
+    };
+    if !spec.is_managed() || spec.placement.as_ref().is_some_and(|p| p.mode == crate::config::PlacementMode::Spread) {
+        return err(StatusCode::CONFLICT, "a wake needs a pinned or host-local VM deployment").into_response();
+    }
+    let now = now_secs() as i64;
+    let wake = crate::schedule::Wake {
+        deployment: spec.id.clone(),
+        namespace: spec.namespace.clone(),
+        lease: crate::schedule::MANUAL_LEASE.into(),
+        fire_at: now,
+        hold_until: now + request.awake_for_secs as i64,
+    };
+    let delivered = match &state.wakes {
+        Some(wakes) => wakes.send(&wake).await,
+        None => match crate::schedule::apply(&state.registry, &wake, now) {
+            crate::schedule::Applied::Held => Ok(crate::wake_bus::Delivery::Local),
+            _ => Err("this deployment does not run on this host".to_string()),
+        },
+    };
+    match delivered {
+        Ok(delivery) => Json(serde_json::json!({
+            "deployment": wake.deployment,
+            "woken_until": wake.hold_until,
+            "delivered": delivery,
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e).into_response(),
+    }
 }
 
 async fn delete_demand_lease(
@@ -9535,6 +9657,7 @@ fn router(state: AdminState) -> Router {
         .route("/deployments/:id/discovery-status", get(discovery_status))
         .route("/deployments/:id/scaling", patch(scale))
         .route("/deployments/:id/demand/:key", put(put_demand_lease).delete(delete_demand_lease))
+        .route("/deployments/:id/wake", post(wake_deployment))
         .route("/deployments/:id/stop", post(stop_deployment))
         .route("/deployments/:id/start", post(start_deployment))
         .route("/deployments/:id/restart", post(restart_deployment))
@@ -11350,6 +11473,58 @@ mod tests {
                 }
                 assert_eq!(d.desired_replicas(), 0);
                 assert_eq!(call(&f, "PUT", "/deployments/missing/demand/ci-job", json!({"ttl_secs":30})).await.0, StatusCode::NOT_FOUND);
+            }
+
+            /// `POST /deployments/:id/wake` holds a scaled-to-zero pool awake
+            /// for the time asked, shows it in status, and never shortens a
+            /// longer hold. Spread and unknown deployments are refused.
+            #[tokio::test]
+            async fn a_wake_holds_the_pool_awake_and_reports_until_when() {
+                let f = fixture(true).await;
+                sandbox(&f);
+                let d = f.registry.get("sb").unwrap();
+                assert_eq!(d.desired_replicas(), 0);
+                for secs in [0, crate::schedule::MAX_MANUAL_SECS + 1] {
+                    assert_eq!(call(&f, "POST", "/deployments/sb/wake", json!({"awake_for_secs": secs})).await.0, StatusCode::BAD_REQUEST);
+                }
+                let (status, body) = call(&f, "POST", "/deployments/sb/wake", json!({"awake_for_secs": 600})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["delivered"], "local");
+                let until = body["woken_until"].as_u64().unwrap();
+                assert!(until >= now_secs() + 599, "{body}");
+                assert_eq!(d.desired_replicas(), 1);
+                // A shorter wake leaves the longer hold alone.
+                call(&f, "POST", "/deployments/sb/wake", json!({"awake_for_secs": 60})).await;
+                assert_eq!(d.demand_lease_until(crate::schedule::MANUAL_LEASE), Some(until));
+                let (_, status_body) = call(&f, "GET", "/deployments/sb", Value::Null).await;
+                assert_eq!(status_body["woken_until"].as_u64(), Some(until), "{status_body}");
+                // Released like any demand lease.
+                assert_eq!(call(&f, "DELETE", "/deployments/sb/demand/wake", Value::Null).await.0, StatusCode::NO_CONTENT);
+                assert_eq!(d.desired_replicas(), 0);
+                assert_eq!(call(&f, "POST", "/deployments/missing/wake", json!({"awake_for_secs": 60})).await.0, StatusCode::NOT_FOUND);
+            }
+
+            /// A deployment's schedules show in its status with their next wake.
+            #[tokio::test]
+            async fn schedules_show_their_next_wake_in_status() {
+                let f = fixture(true).await;
+                let (status, body) = call(&f, "POST", "/deployments", json!({
+                    "id": "agent", "routes": [],
+                    "vm": {"driver": "firecracker", "port": 8080},
+                    "scaling": {"schedules": [{"name": "nightly", "cron": "0 3 * * *", "awake_for_secs": 900}]}
+                })).await;
+                assert!(status.is_success(), "{body}");
+                let (_, view) = call(&f, "GET", "/deployments/agent", Value::Null).await;
+                let schedule = &view["schedules"][0];
+                assert_eq!(schedule["name"], "nightly", "{view}");
+                assert!(schedule["next_wake_at"].as_i64().unwrap() > now_secs() as i64);
+                let (status, body) = call(&f, "POST", "/deployments", json!({
+                    "id": "bad", "routes": [],
+                    "vm": {"driver": "firecracker", "port": 8080},
+                    "scaling": {"schedules": [{"name": "nightly", "cron": "0 3 * *", "awake_for_secs": 900}]}
+                })).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert!(body.to_string().contains("five fields"), "{body}");
             }
 
             /// A new template keeps the pool and rolls it; a rollout-policy

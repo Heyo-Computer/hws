@@ -24,7 +24,7 @@ const WIRE = join(here, "..", "..", "..", "testdata", "wire");
  */
 const KNOWN = {
   common: {
-    DeploymentStatus: ["rollout_revision", "spec", "kind", "desired_replicas", "ready", "pending", "total_in_flight", "vms", "pending_vms", "workspace", "site", "rollout"],
+    DeploymentStatus: ["rollout_revision", "spec", "kind", "desired_replicas", "ready", "pending", "total_in_flight", "vms", "pending_vms", "workspace", "site", "rollout", "schedules", "woken_until"],
     RolloutView: ["revision", "strategy", "phase", "reason", "updated", "stale", "draining", "started_at", "last_progress_at"],
     RolloutPolicy: ["strategy", "max_surge", "max_unavailable", "min_ready_secs", "progress_deadline_secs", "drain_timeout_secs", "pre_stop", "stop_grace_secs"],
     PreStop: ["command", "timeout_secs"],
@@ -41,7 +41,9 @@ const KNOWN = {
     RouteRule: ["host", "host_suffix", "path_prefix"],
     VmSpec: ["driver", "image", "port", "start_command", "size_class", "disk_size_gb", "working_directory", "env_vars", "setup_hooks", "open_ports", "mounts", "workspace", "env_from", "workspace_archive", "image_download_url", "image_size_bytes", "image_sha256", "ttl_seconds"],
     MountSpec: ["path", "store", "ref", "auth", "strip_components", "read_only", "digest"],
-    ScalingPolicy: ["min_replicas", "max_replicas", "warm_pool", "target_concurrency", "scale_to_zero_after_secs", "cold_start_timeout_secs", "drain_timeout_secs", "boot_timeout_secs", "idle_action"],
+    ScalingPolicy: ["min_replicas", "max_replicas", "warm_pool", "target_concurrency", "scale_to_zero_after_secs", "cold_start_timeout_secs", "drain_timeout_secs", "boot_timeout_secs", "idle_action", "schedules"],
+    ScheduleSpec: ["name", "cron", "timezone", "awake_for_secs", "lead_secs"],
+    ScheduleStatus: ["name", "cron", "timezone", "awake_for_secs", "next_wake_at", "holding_until"],
     HealthCheck: ["expected_header", "path", "port", "timeout_secs"],
     ExpectedHeader: ["name", "value"],
     BuildSpec: ["repo", "store", "ref", "dockerfile", "context", "image_name", "image_size_mb", "auth"],
@@ -56,7 +58,7 @@ const KNOWN = {
     JwtSpec: ["secret", "public_key", "jwks_url", "algorithms", "issuer", "audience", "require", "subject_claim", "email_claim", "name_claim", "leeway_secs", "cookie", "login_endpoint", "login_url", "login_redirect_param", "authorize_url", "token_url"],
     DeploymentView: ["id", "namespace", "account_id", "kind", "upstreams", "routed", "hosts", "urls", "site_root", "site_spa", "job_kind", "pool", "vms", "pending_vms", "metrics", "rollout"],
     UpstreamTrafficStatus: ["deployment_id", "upstream", "state", "healthy", "in_flight", "reason", "started_at"],
-    PoolStatus: ["desired_replicas", "ready", "draining", "pending", "total_in_flight", "target_concurrency", "min_replicas", "max_replicas", "warm_pool", "utilization", "cpu_percent", "memory_bytes", "boot_timeout_secs", "cold_start_timeout_secs", "boot_failures", "boot_backoff_secs"],
+    PoolStatus: ["desired_replicas", "ready", "draining", "pending", "total_in_flight", "target_concurrency", "min_replicas", "max_replicas", "warm_pool", "utilization", "cpu_percent", "memory_bytes", "boot_timeout_secs", "cold_start_timeout_secs", "boot_failures", "boot_backoff_secs", "schedules", "woken_until"],
     VmView: ["sandbox_id", "addr", "in_flight", "healthy", "draining", "uptime_secs", "cpu_percent", "memory_bytes"],
     PendingVmView: ["sandbox_id", "age_secs", "status"],
     DeploymentMetrics: ["requests", "latency_ms", "cold_start_s", "autoscale"],
@@ -303,6 +305,8 @@ function check(value, declName, path, unknown) {
       let elem = ELEMENTS[key];
       if (key === "vms") elem = declName === "DeploymentView" ? "VmView" : "VmStatus";
       if (key === "mounts") elem = declName === "JobRecord" ? "MountOutcome" : "MountSpec";
+      // A spec's schedules are what to do; a status's are where each stands.
+      if (key === "schedules") elem = declName === "ScalingPolicy" ? "ScheduleSpec" : "ScheduleStatus";
       // `rules` is a guard rule in a security response and a summary on the
       // alerting plugin's status.
       if (key === "rules" && declName === "AlertingStatus") elem = "AlertingRuleSummary";

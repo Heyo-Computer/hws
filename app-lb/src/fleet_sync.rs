@@ -73,6 +73,9 @@ pub fn acme_lease(host: &str) -> &'static str {
 pub const LEASE_ACME_WILDCARD: &str = "acme-wildcard";
 pub const LEASE_TOKEN_SWEEP: &str = "token-sweep";
 pub const LEASE_TOMBSTONES: &str = "tombstone-gc";
+/// The right to plan scheduled wakes (`scaling.schedules`) for the whole
+/// fleet: one host evaluates every schedule, so each wake is published once.
+pub const LEASE_SCHEDULES: &str = "schedules";
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
 const LEASE_RENEW_EVERY: Duration = Duration::from_secs(5);
 /// A holder stops acting this long before its lease would lapse, so it can

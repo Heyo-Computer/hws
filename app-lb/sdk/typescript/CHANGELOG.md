@@ -7,6 +7,10 @@ releases share a wire contract and are checked against the same app-lb fixtures.
 
 ### Added
 
+- Scheduled and manual wakes: `ScalingPolicy.schedules` (`ScheduleSpec`),
+  `schedules` (`ScheduleStatus`) and `woken_until` on deployment and pool
+  status, and `wake(id, awakeForSecs)` for `POST /deployments/:id/wake`.
+
 - `alerting(namespace)`: an `AlertingClient` for the `alerting` plugin —
   `status`, `alerts`, `ack`, `silences`, `silence`, `unsilence`, `checks`,
   `deliveries`, `testReceiver` — and its response types.

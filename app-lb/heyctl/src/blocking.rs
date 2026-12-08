@@ -196,6 +196,10 @@ impl Client {
         run!(self, self.inner.start(id, wait_secs))
     }
 
+    pub fn wake(&self, id: &str, awake_for_secs: u64) -> Result<crate::types::WakeResponse> {
+        run!(self, self.inner.wake(id, awake_for_secs))
+    }
+
     pub fn rolling_restart(&self, id: &str) -> Result<DeploymentStatus> {
         run!(self, self.inner.rolling_restart(id))
     }

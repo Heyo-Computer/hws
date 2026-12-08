@@ -8,6 +8,13 @@ while it is `0.x`, a minor bump may break the API.
 
 ### Added
 
+- **Scheduled and manual wakes.** `ScalingPolicy::schedules`
+  (`ScheduleSpec`: `name`, `cron`, `timezone`, `awake_for_secs`,
+  `lead_secs`); `DeploymentStatus`/`PoolStatus` gain `schedules`
+  (`ScheduleStatus`) and `woken_until`; `Client::wake(id, secs)` calls
+  `POST /deployments/:id/wake`, and `heyctl wake <deployment> --for 15m`
+  wraps it.
+
 - **Alerts, through the `alerting` plugin.** `Client::alerting(ns)` returns
   an `AlertingClient` — `status`, `alerts`, `ack`, `silences`, `silence`
   (`NewSilence`), `unsilence`, `checks`, `deliveries`, `test_receiver` — with
