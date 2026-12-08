@@ -33,6 +33,7 @@
       { "path": "/api/native/", "scope": "public" },
       { "path": "/api/stream/", "scope": "public" },
       { "path": "/api/runs/", "scope": "public" },
+      { "path": "/api/lifecycle", "scope": "public" },
       { "path": "/__ui/", "scope": "public" }
     ],
     "base_path": "/__applb/auth",

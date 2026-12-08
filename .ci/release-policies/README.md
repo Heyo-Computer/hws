@@ -142,17 +142,20 @@ target and before the next target. This also works for runtime maintenance,
 whose reconciler completes the whole deployment job. Suites and obligations
 are frozen with the promotion, not read from the submitted repository.
 
-The action requires a successful HTTPS response identifying the exact deployed
-revision, plus functional JSON assertions or a typed Cloud runtime lifecycle
-probe. Health-only, denial-only and functional-only suites cannot pass admission. It
-does not follow redirects or accept arbitrary shell steps. Runtime probes
-create a disposable Firecracker VM on an explicitly configured probe-owned
-daemon, verify exec output, reject exec by a second authenticated account,
-check data-disk persistence through stop/start, and require deletion confirmation.
-Cleanup runs after assertion failures and the probe deadline; the fixture also
-requests a ten-minute TTL. A process crash or ambiguous create response still
-requires checking the idempotency key/fixture; this is not a durable cleanup
-reconciler and a TTL is not proof of deletion.
+The automatic gate is a sanity check: one successful HTTPS response identifying
+the deployed revision and one representative functional JSON response per target.
+Credential resolution and all HTTP probes in a suite share a 30-second deadline,
+with no retries, sleep or observation period. The gate runs directly on CI;
+it does not allocate a build VM or check out source.
+Health-only, denial-only and functional-only suites cannot
+pass admission. The action does not follow redirects or accept shell steps.
+Promotion policies reject runtime lifecycle probes: VM creation, ownership,
+persistence, failover and soak tests belong in separate acceptance runs.
+
+Deferred CI replacement finishes its requesting job before the deployment.
+The verification job stays pending until that dependency's durable deployment
+receipt passes; a failed deployment skips the probes. Waiting does not occupy
+a worker or prevent the old CI instance from draining.
 
 Successful verification receipts bind the persisted step, run, source revision
 and exact suite, and retain probe results without response bodies or credentials.
@@ -186,19 +189,75 @@ verification:
           /account/id: dedicated-probe-account
 ```
 
-A runtime suite keeps its revision probe and supplies
-`runtime: {url, region, image, daemon_id, owner_secret, other_account_secret}`
-instead of the functional GET probe. Secret fields name existing canonical
-HeyoSecret entries; they contain no tokens. Both accounts must authenticate
-successfully before the ownership check. Bind the probe daemon to the host
-being verified and use a retained test image that mounts its persistent data
-disk at `/var/lib/heyo-data`. The probe requires that mount and checks a flushed
-file across stop/start; it does not require the disposable root to persist.
-Configure runtime checks for
-each heyvm/heyvmd job and Cloud as appropriate. App-lb suites must probe the
-application ingress as well as its control endpoint. CI suites should exercise
-its machine API. These checks do not claim full billing coverage or continuous
-availability during replacement; those remain separate acceptance exercises.
+Secret fields name canonical HeyoSecret entries; they contain no tokens.
+App-lb sanity checks cover its control API and application routing. CI's staging
+suite is included in `regional-environments.yml`: it reads `/healthz` and
+`/api/lifecycle` on US3 and EU1, checking the intended revision, application and
+deployment identities, and reopened admissions. For these frozen operator
+probes, `CI_APPLICATION_LIFECYCLE_TOKEN` uses CI's existing managed lifecycle
+credential, delivered from `ci-application-lifecycle/token`. It is not copied
+into repository build-secret scopes or exposed to build VMs. Other probe
+credentials continue to use the job's canonical HeyoSecret scope.
+These checks do not claim full billing coverage or uninterrupted availability.
+
+### Prepared staging bindings and read-only handoff check
+
+`staging-verification.yml` supplies prepared Auth and app-lb suites for US3 and
+EU1. Merge only each service's `verification` map when activation is approved;
+the file is deliberately separate from the installed environment configuration.
+The URLs and account assertions were checked with live GET requests. Auth uses
+the regional `/__auth` route rather than the shared staging hostname.
+App-lb checks its own revision, managed deployment reads and public Auth routing.
+
+`CI_PROBE_OWNER` is a proposed secret reference, not an installed secret. Deliver
+the existing dedicated probe account's renewable credential through canonical
+HeyoSecret scopes `ci/heyo/default` and `ci/heyo-public/default` before use. Do not
+copy an expiring scratch token into policy or create separate regional identities.
+The app-lb control probes use the existing regional rollout secret references;
+their resolution inside a managed verification job remains to be exercised.
+
+| Service | Confirmed regional binding | Still needed |
+| --- | --- | --- |
+| Auth | `https://cloud.<region>.heyo.work/__auth/health`, revision header; `/__auth/api/auth/me`, exact dedicated account | Renewable probe credential in the CI secret scope |
+| app-lb | `https://admin.<region>.heyo.work/healthz`, revision header; `/deployments/ci-<region>`; regional public Auth identity | Probe credential and managed-job secret resolution |
+| CI | Regional `/healthz` with `x-ci-revision`, plus `/api/lifecycle` with exact identities and open admissions; reuses CI's managed lifecycle credential | Exercise the managed check after tracked deployment |
+| Cloud | `https://cloud.<region>.heyo.work/health`, revision header | Short functional API assertion; runtime lifecycle acceptance stays separate |
+| Orchestrator | `https://orchestrator.<region>.heyo.work/health`, revision header | Dedicated functional fixture and reader credential |
+| HeyoSecret | `https://heyosecret.<region>.heyo.work/health`, revision header | Dedicated metadata fixture and reader credential; never assert secret values |
+| heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Account owns no daemons: `/me/daemons` returns an empty list in both regions. Runtime revision evidence must identify the runtime, not Cloud's different revision |
+| pg-fc / Retail | Registered regional routes found | SQL/application functional fixtures and revision evidence; controller liveness or homepage HTTP 200 alone is insufficient |
+
+Read-only checks on December 8 matched the production `heyo-ci` namespace's
+successful source receipts against retained staging manifests for Auth, Cloud,
+Retail, heyvm and standalone heyvmd. Both staging controllers returned identical
+manifests for those bundles. Repository, workflow, artifact digest, byte count,
+source revision and the executed Git tree matched. The source namespace is
+currently served through `https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api`;
+this is an observed existing path, not the proposed canonical CI discovery route.
+
+This proves matching handoff records, not a fresh byte-level transfer. The
+staging CI spec selects `https://art.us2.heyo.work` as its artifact authority and
+the existing `artifacts/api-key` delivery reference. Anonymous blob reads are
+denied (HTTP 401); the read-only deployment API exposes secret metadata, not the
+credential. Authorized blob reads and digest checks from the deployment owner's
+execution context remain required. No credentials were extracted from processes,
+no import was triggered, and no artifact retention record was written.
+
+The read-only handoff check found:
+
+- Production CI's release-management APIs still return empty environment and
+  release catalogs, despite successful namespace exports. Namespace import does
+  not prove shared CI authority, canonical routing or failover.
+- Cloud's live staging health reports revision `59b148a959e158253ddd5f5a2484a211d5a84a69`,
+  while the staging catalog's current Cloud bundle reports
+  `475cd1c98b1dfb0e01f661affa882d7f8410cd99`. The newer artifact was deployed
+  directly through app-lb, outside CI's tracked promotion. This discrepancy is
+  not a prerequisite for submitting or deploying a new staging candidate.
+  Tracked rollouts read app-lb's live configuration, verify the new deployment,
+  and record its result. Check actual deployment evidence when selecting a
+  historical rollback; do not treat the stale catalog as proof of what serves.
+
+No live policy, credential, deployment or service was changed by this preparation.
 
 ## Activation acceptance checklist
 

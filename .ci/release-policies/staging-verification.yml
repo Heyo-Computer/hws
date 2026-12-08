@@ -1,0 +1,77 @@
+# Prepared bindings, not installed configuration. Merge each verification map
+# into CI_RELEASE_ENVIRONMENTS.stage.services.<service>; never replace the
+# complete environment map with this partial file.
+# CI_PROBE_OWNER is a proposed secret name, NOT an installed credential.
+# Bind the existing dedicated probe account in both ci/heyo/default and
+# ci/heyo-public/default, with the same identity and a renewable credential.
+# APP_LB_US3_TOKEN / APP_LB_EU1_TOKEN are existing rollout secret references.
+# These suites verify Auth identity and app-lb control/public routing. They do
+# not establish billing, runtime lifecycle, or availability during replacement.
+auth:
+  verification:
+    us3:
+      probes:
+        - name: revision
+          url: https://cloud.us3.heyo.work/__auth/health
+          status: 200
+          revision_header: x-heyo-revision
+        - name: probe-account
+          url: https://cloud.us3.heyo.work/__auth/api/auth/me
+          token_secret: CI_PROBE_OWNER
+          status: 200
+          json:
+            /success: true
+            /data/user/id: fcd798a7-1389-495d-a8e5-87b2846e9d56
+    eu1:
+      probes:
+        - name: revision
+          url: https://cloud.eu1.heyo.work/__auth/health
+          status: 200
+          revision_header: x-heyo-revision
+        - name: probe-account
+          url: https://cloud.eu1.heyo.work/__auth/api/auth/me
+          token_secret: CI_PROBE_OWNER
+          status: 200
+          json:
+            /success: true
+            /data/user/id: fcd798a7-1389-495d-a8e5-87b2846e9d56
+app-lb:
+  verification:
+    us3:
+      probes:
+        - name: revision
+          url: https://admin.us3.heyo.work/healthz
+          status: 200
+          revision_header: x-heyo-revision
+        - name: managed-deployment
+          url: https://admin.us3.heyo.work/deployments/ci-us3
+          token_secret: APP_LB_US3_TOKEN
+          status: 200
+          json:
+            /spec/id: ci-us3
+        - name: public-auth-routing
+          url: https://cloud.us3.heyo.work/__auth/api/auth/me
+          token_secret: CI_PROBE_OWNER
+          status: 200
+          json:
+            /success: true
+            /data/user/id: fcd798a7-1389-495d-a8e5-87b2846e9d56
+    eu1:
+      probes:
+        - name: revision
+          url: https://admin.eu1.heyo.work/healthz
+          status: 200
+          revision_header: x-heyo-revision
+        - name: managed-deployment
+          url: https://admin.eu1.heyo.work/deployments/ci-eu1
+          token_secret: APP_LB_EU1_TOKEN
+          status: 200
+          json:
+            /spec/id: ci-eu1
+        - name: public-auth-routing
+          url: https://cloud.eu1.heyo.work/__auth/api/auth/me
+          token_secret: CI_PROBE_OWNER
+          status: 200
+          json:
+            /success: true
+            /data/user/id: fcd798a7-1389-495d-a8e5-87b2846e9d56

@@ -1092,6 +1092,28 @@ impl Dispatcher {
                 continue;
             }
 
+            // Self-deployment finishes its requesting job before replacing CI.
+            // Verification must wait for the durable deployment result, without
+            // occupying a worker that the replacement needs to drain.
+            if plan.steps.iter().any(|s| s.uses.as_deref() == Some("ci/verify-deployment")) {
+                let results: Vec<Option<String>> = sqlx::query_scalar(
+                    "SELECT d.status FROM ci_service_deployment d JOIN ci_job j ON j.id=d.job_id
+                     WHERE d.run_id=$1 AND j.base_id=ANY($2)
+                     UNION ALL SELECT d.result FROM ci_managed_update d JOIN ci_job j ON j.id=d.job_id
+                     WHERE d.run_id=$1 AND j.base_id=ANY($2)",
+                ).bind(run_id).bind(&plan.needs).fetch_all(self.store.pool()).await
+                    .map_err(|e| DispatchError::Workflow(format!("inspect deployment completion: {e}")))?;
+                if results.iter().any(|status| status.as_deref() == Some("failed")) {
+                    self.store.set_job_status(&job.id, JobStatus::Skipped,
+                        Some("Deployment failed; post-deployment verification was not started")).await?;
+                    changed = true;
+                    continue;
+                }
+                if results.iter().any(|status| status.as_deref() != Some("passed")) {
+                    continue;
+                }
+            }
+
             // Decide `if:` now that dependencies have results. A dependency that
             // failed makes the default guard false, which is what stops a deploy
             // job from shipping a broken build.
@@ -1116,6 +1138,13 @@ impl Dispatcher {
                     changed = true;
                     continue;
                 }
+            }
+
+            if plan.steps.len() == 1 && plan.steps[0].uses.as_deref() == Some("ci/verify-deployment") {
+                let message = JobMessage { run_id: run_id.into(), job_id: job.id.clone(), job_key: job.job_key.clone() };
+                changed |= crate::release_verification::run_job(self, &message, &plan).await
+                    .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+                continue;
             }
 
             if !plan.native_labels.is_empty() {
@@ -1266,6 +1295,9 @@ impl Dispatcher {
     ) -> Result<(), DispatchError> {
         let pool = self.runners.snapshot();
         for job in &mut plan.jobs {
+            if job.steps.len() == 1 && job.steps[0].uses.as_deref() == Some("ci/verify-deployment") {
+                continue;
+            }
             if !job.native_labels.is_empty() {
                 if self.config.native_runner_secret.is_none() {
                     return Err(DispatchError::Native("configure native runners before submitting runs-on jobs".into()));
@@ -7045,6 +7077,69 @@ mod tests {
             objects: Arc::new(crate::objects::Workflows::new(&config)),
             tenants: Arc::new(crate::tenants::Tenants::new(&config)),
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone; no VM execution"]
+    async fn sanity_checks_wait_for_deferred_deployment_completion() {
+        let base = std::env::var("CI_TEST_DATABASE_URL").unwrap();
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let schema = format!("sanity_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.unwrap();
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.query_pairs_mut().append_pair("options", &format!("-c search_path={schema}"));
+        unsafe { std::env::set_var("CI_TEST_DATABASE_URL", url.as_str()); }
+        let root = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(root.path()).await;
+        unsafe { std::env::set_var("CI_TEST_DATABASE_URL", base); }
+        let workflow = crate::workflow::Workflow::parse("sanity.yml", r#"
+jobs:
+  deploy:
+    steps: [{uses: ci/deploy-controller}]
+  verify:
+    needs: [deploy]
+    steps: [{uses: ci/verify-deployment}]
+"#).unwrap();
+        let plan = crate::plan::Plan::build(&workflow).unwrap();
+        for managed in [false, true] {
+            for outcome in ["passed", "failed"] {
+                let run = format!("sanity-{managed}-{outcome}");
+                d.store.create_run(&run, &crate::store::RunRequest::default(), &plan).await.unwrap();
+                let deploy = crate::store::job_id(&run, "deploy");
+                let verify = crate::store::job_id(&run, "verify");
+                let step = crate::store::step_id(&deploy, 0);
+                d.store.set_job_status(&deploy, JobStatus::Success, None).await.unwrap();
+                sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status) VALUES($1,$2,0,'Deploy','ci/deploy-controller','success')")
+                    .bind(&step).bind(&deploy).execute(d.store.pool()).await.unwrap();
+                if managed {
+                    sqlx::query("INSERT INTO ci_managed_update(operation_id,step_id,run_id,job_id,service_id,request) VALUES($1,$2,$1,$3,$1,'{}')")
+                        .bind(&run).bind(&step).bind(&deploy).execute(d.store.pool()).await.unwrap();
+                } else {
+                    sqlx::query("INSERT INTO ci_service_deployment(id,step_id,run_id,job_id,service_id,request_hash,status,sha,git_ref) VALUES($1,$2,$1,$3,'ci','hash','running','new','main')")
+                        .bind(&run).bind(&step).bind(&deploy).execute(d.store.pool()).await.unwrap();
+                }
+                d.advance_run(&run).await.unwrap();
+                assert_eq!(d.store.get_job(&verify).await.unwrap().unwrap().status, "pending",
+                    "request acceptance must not start probes or occupy a draining worker");
+                let update = if managed {
+                    "UPDATE ci_managed_update SET result=$2 WHERE operation_id=$1"
+                } else {
+                    "UPDATE ci_service_deployment SET status=$2 WHERE id=$1"
+                };
+                sqlx::query(update).bind(&run).bind(outcome).execute(d.store.pool()).await.unwrap();
+                d.advance_run(&run).await.unwrap();
+                let checked = d.store.get_job(&verify).await.unwrap().unwrap();
+                assert_eq!(checked.status, if outcome == "passed" { "failure" } else { "skipped" });
+                if outcome == "passed" {
+                    assert!(checked.error.unwrap().contains("frozen operator policy"),
+                        "the probe executes only after deployment and rejects this unfrozen test plan");
+                }
+                assert!(checked.sandbox_id.is_none(), "sanity checks must not provision a VM");
+                assert!(!d.store.has_host_work(&verify).await.unwrap());
+            }
+        }
+        d.store.pool().close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
     }
 
     #[tokio::test]

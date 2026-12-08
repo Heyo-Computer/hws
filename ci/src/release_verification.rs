@@ -193,6 +193,65 @@ pub async fn probe(
     Ok(json!({"name":probe.name,"status":probe.status,"elapsed_ms":started.elapsed().as_millis()}))
 }
 
+/// Run the small read-only gate on CI itself, without a build VM or checkout.
+pub async fn run_job(
+    d: &crate::dispatch::Dispatcher,
+    msg: &crate::bus::JobMessage,
+    plan: &crate::plan::JobPlan,
+) -> Result<bool> {
+    use crate::store::{JobStatus, StepStatus, Store};
+    let boot = d.executor.boot_id();
+    let mut tx = d.store.pool().begin().await?;
+    let admitted: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT draining AND NOT retired FROM ci_executor_boot WHERE boot_id=$1 FOR UPDATE",
+    ).bind(boot).fetch_optional(&mut *tx).await?;
+    if admitted != Some(true) { return Ok(false); }
+    let attempt: Option<i32> = sqlx::query_scalar(
+        "UPDATE ci_job SET status='running',executor_boot=$2,attempt=attempt+1,
+         started_at=COALESCE(started_at,now()) WHERE id=$1 AND status='pending' RETURNING attempt",
+    ).bind(&msg.job_id).bind(boot).fetch_optional(&mut *tx).await?;
+    let Some(attempt) = attempt else { return Ok(false); };
+    Store::add_event(&mut tx, &msg.run_id, Some(&msg.job_id), Some(&msg.job_key), None,
+        "ci.job.status.v1", "running", None).await?;
+    tx.commit().await?;
+    let sid = crate::store::step_id(&msg.job_id, 0);
+    d.store.create_step(&sid, &msg.job_id, 0, "Deployment sanity check", Some("ci/verify-deployment")).await?;
+    d.store.start_step(&sid, &sid).await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        ensure!(plan.release_policy.is_some(), "verification requires frozen operator policy");
+        crate::submission::authorize_publication(&d.store, &msg.run_id).await.map_err(anyhow::Error::msg)?;
+        let suite: Suite = serde_json::from_str(plan.steps[0].with.get("suite")
+            .ok_or_else(|| anyhow::anyhow!("missing verification suite"))?)?;
+        ensure!(suite.runtime.is_none(), "run runtime acceptance separately");
+        let run = d.store.get_run(&msg.run_id).await?
+            .ok_or_else(|| anyhow::anyhow!("verification run is missing"))?;
+        let mut resolved = if suite.secret_names().any(|name| name != "CI_APPLICATION_LIFECYCLE_TOKEN") {
+            d.secrets.resolve_run(&run,
+                plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?
+        } else {
+            crate::secrets::Resolved::default()
+        };
+        // CI's own lifecycle check uses its existing managed credential. Do not
+        // copy that control credential into repository build-secret scopes.
+        if suite.secret_names().any(|name| name == "CI_APPLICATION_LIFECYCLE_TOKEN") {
+            let token = d.config.application_lifecycle_token.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("CI lifecycle credential is not configured"))?;
+            resolved.secrets.insert("CI_APPLICATION_LIFECYCLE_TOKEN".into(), token.clone());
+        }
+        execute(d, msg, &sid, &suite, &resolved.secrets).await
+            .map_err(|e| anyhow::anyhow!(resolved.masker().mask(&e.to_string())))
+    }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("deployment sanity checks exceeded 30 seconds")));
+    let (status, step_status, error, note) = match result {
+        Ok(note) => (JobStatus::Success, StepStatus::Success, None, note),
+        Err(error) => (JobStatus::Failure, StepStatus::Failure, Some(error.to_string()), format!("{error}\n")),
+    };
+    let log = d.store.log_path(&msg.run_id, &msg.job_key, 0, &sid);
+    d.store.append_log(&sid, &log, &note).await?;
+    d.store.finish_step(&sid, step_status, None, error.as_deref()).await?;
+    d.store.set_job_status_for_boot(&msg.job_id, status, error.as_deref(), attempt, boot).await?;
+    Ok(true)
+}
+
 pub async fn execute(
     d: &crate::dispatch::Dispatcher,
     msg: &crate::bus::JobMessage,
@@ -219,21 +278,24 @@ pub async fn execute(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut results = Vec::new();
-    for p in &suite.probes {
-        results.push(
-            probe(
-                &client,
-                p,
-                revision,
-                p.token_secret
-                    .as_ref()
-                    .and_then(|s| secrets.get(s))
-                    .map(String::as_str),
-            )
-            .await?,
-        );
-    }
+    let mut results = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut results = Vec::new();
+        for p in &suite.probes {
+            results.push(
+                probe(
+                    &client,
+                    p,
+                    revision,
+                    p.token_secret
+                        .as_ref()
+                        .and_then(|s| secrets.get(s))
+                        .map(String::as_str),
+                )
+                .await?,
+            );
+        }
+        Ok::<_, anyhow::Error>(results)
+    }).await.map_err(|_| anyhow::anyhow!("deployment sanity checks exceeded 30 seconds"))??;
     if let Some(runtime) = &suite.runtime {
         results.push(
             runtime_probe(

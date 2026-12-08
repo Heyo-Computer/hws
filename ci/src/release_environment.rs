@@ -341,6 +341,8 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
         jobs.push(job.clone());
         if let Some(suite) = suite {
             suite.validate()?;
+            ensure!(suite.runtime.is_none(),
+                "deployment sanity checks must not create VMs; run runtime acceptance separately");
             job.key = format!("verify-{}", job.key);
             ensure!(!wf.jobs.iter().any(|(key, _)| key == &job.key), "verification job name collides with deployment job");
             job.base_id = job.key.clone();
@@ -348,6 +350,7 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
             job.needs = previous.into_iter().collect();
             previous = Some(job.key.clone());
             job.outputs.clear();
+            job.timeout = std::time::Duration::from_secs(30);
             job.steps = vec![serde_json::from_value(json!({
                 "uses":"ci/verify-deployment", "with":{"suite":serde_json::to_string(suite)?}
             }))?];
@@ -1346,7 +1349,8 @@ mod tests {
                         Some("auth-cloud-db")
                     } else { None });
                 assert!(resolved.require_verification);
-                assert!(verification_ready(&resolved, &deployment).is_err());
+                assert_eq!(verification_ready(&resolved, &deployment).is_ok(),
+                    environment == "stage" && service == "ci");
                 assert_eq!(resolved.mode, if environment == "production" || service == "heyvmd" {
                     Mode::Manual
                 } else {
@@ -1454,10 +1458,17 @@ mod tests {
             assert_eq!(pair[1].needs, [pair[0].key.clone()]);
         }
         assert_eq!(planned.jobs[1].steps[0].uses.as_deref(), Some("ci/verify-deployment"));
+        assert_eq!(planned.jobs[1].timeout, std::time::Duration::from_secs(30));
         assert!(planned.jobs[1].steps[0].with["suite"].contains("https://service.example/api"));
         policy.verification.insert("missing".into(), suite());
         assert!(plan("stage", &policy).is_err());
         policy.verification.remove("missing");
+        policy.verification.get_mut("first").unwrap().runtime = Some(serde_json::from_value(json!({
+            "url":"https://cloud.example", "region":"test", "image":"test", "daemon_id":"test",
+            "owner_secret":"OWNER", "other_account_secret":"OTHER"
+        })).unwrap());
+        assert!(plan("stage", &policy).unwrap_err().to_string().contains("run runtime acceptance separately"));
+        policy.verification.get_mut("first").unwrap().runtime = None;
         policy.verification.get_mut("first").unwrap().probes.clear();
         assert!(plan("stage", &policy).is_err());
     }

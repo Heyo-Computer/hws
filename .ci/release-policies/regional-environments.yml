@@ -369,6 +369,33 @@ CI_RELEASE_ENVIRONMENTS:
         repository: https://github.com/Heyo-Computer/heyo-public.git
         workflow_id: heyo-public
       ci:
+        verification:
+          application:
+            probes:
+              - name: us3-revision
+                url: https://ci.us3.heyo.work/healthz
+                status: 200
+                revision_header: x-ci-revision
+              - name: us3-lifecycle
+                url: https://ci.us3.heyo.work/api/lifecycle
+                token_secret: CI_APPLICATION_LIFECYCLE_TOKEN
+                status: 200
+                json:
+                  /applicationId: ci
+                  /deploymentId: ci-us3
+                  /admissionsOpen: true
+              - name: eu1-revision
+                url: https://ci.eu1.heyo.work/healthz
+                status: 200
+                revision_header: x-ci-revision
+              - name: eu1-lifecycle
+                url: https://ci.eu1.heyo.work/api/lifecycle
+                token_secret: CI_APPLICATION_LIFECYCLE_TOKEN
+                status: 200
+                json:
+                  /applicationId: ci
+                  /deploymentId: ci-eu1
+                  /admissionsOpen: true
         workflow: |
           'on': promotion
           jobs:

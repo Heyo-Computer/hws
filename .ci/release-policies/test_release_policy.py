@@ -51,7 +51,7 @@ class StagingFirstPolicy(unittest.TestCase):
         self.assertEqual(jwt["require"], {"role": "admin"})
         self.assertEqual((jwt["subject_claim"], jwt["email_claim"]), ("userId", "email"))
         public = {entry["path"] for entry in gate["public_paths"] if entry["scope"] == "public"}
-        self.assertTrue({"/api/submit", "/api/native/", "/api/stream/", "/api/runs/"}.issubset(public))
+        self.assertTrue({"/api/submit", "/api/native/", "/api/stream/", "/api/runs/", "/api/lifecycle"}.issubset(public))
         for path in ["/release-environments", "/release-builds", "/release-promotions"]:
             self.assertFalse(any(path.startswith(prefix) for prefix in public), path)
 
@@ -67,9 +67,39 @@ class StagingFirstPolicy(unittest.TestCase):
                 self.assertEqual([s["uses"] for s in steps], ["ci/merge-release"])
                 self.assertEqual(steps[0]["with"]["manifests"], "[]")
 
+    def test_prepared_staging_bindings_cover_each_target_without_activation(self):
+        bindings = load((ROOT / "staging-verification.yml").read_text())
+        self.assertEqual(set(bindings), {"auth", "app-lb"})
+        for name, binding in bindings.items():
+            service = self.environments["stage"]["services"][name]
+            jobs = load(service["workflow"])["jobs"]
+            self.assertEqual(set(binding["verification"]), set(jobs))
+            self.assertNotIn("verification", service)
+            for region, suite in binding["verification"].items():
+                probes = suite["probes"]
+                self.assertEqual(len({p["name"] for p in probes}), len(probes))
+                revision = [p for p in probes if "revision_header" in p]
+                self.assertEqual(len(revision), 1)
+                self.assertEqual(revision[0]["status"], "200")
+                self.assertTrue(all(f".{region}.heyo.work/" in p["url"] for p in probes))
+                identity = next(p for p in probes if "/data/user/id" in p.get("json", {}))
+                self.assertEqual(identity["json"]["/success"], "true")
+                self.assertEqual(identity["token_secret"], "CI_PROBE_OWNER")
+
     def test_stage_defaults_preserve_combined_runtime_ownership(self):
         stage = self.environments["stage"]
         self.assertEqual(stage["mode"], "automatic")
+        self.assertEqual(stage.get("requires", []), [])
+        suite = stage["services"]["ci"]["verification"]["application"]
+        self.assertNotIn("runtime", suite)
+        self.assertEqual(len(suite["probes"]), 4)
+        for region in ("us3", "eu1"):
+            revision = next(p for p in suite["probes"] if p["name"] == f"{region}-revision")
+            self.assertEqual(revision["url"], f"https://ci.{region}.heyo.work/healthz")
+            self.assertEqual(revision["revision_header"], "x-ci-revision")
+            functional = next(p for p in suite["probes"] if p["name"] == f"{region}-lifecycle")
+            self.assertEqual(functional["json"], {
+                "/applicationId": "ci", "/deploymentId": f"ci-{region}", "/admissionsOpen": "true"})
         self.assertEqual(set(stage["services"]), {
             "orchestrator", "heyosecret", "app-lb", "pg-fc", "ci",
             "auth", "cloud", "retail", "heyvm", "heyvmd"})
