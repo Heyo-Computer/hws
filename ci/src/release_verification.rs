@@ -193,7 +193,7 @@ pub async fn probe(
     Ok(json!({"name":probe.name,"status":probe.status,"elapsed_ms":started.elapsed().as_millis()}))
 }
 
-/// Run the small read-only gate on CI itself, without a build VM or checkout.
+/// Run operator probes on CI itself, without a build VM or checkout.
 pub async fn run_job(
     d: &crate::dispatch::Dispatcher,
     msg: &crate::bus::JobMessage,
@@ -217,12 +217,11 @@ pub async fn run_job(
     let sid = crate::store::step_id(&msg.job_id, 0);
     d.store.create_step(&sid, &msg.job_id, 0, "Deployment sanity check", Some("ci/verify-deployment")).await?;
     d.store.start_step(&sid, &sid).await?;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
+    let prepared = tokio::time::timeout(Duration::from_secs(30), async {
         ensure!(plan.release_policy.is_some(), "verification requires frozen operator policy");
         crate::submission::authorize_publication(&d.store, &msg.run_id).await.map_err(anyhow::Error::msg)?;
         let suite: Suite = serde_json::from_str(plan.steps[0].with.get("suite")
             .ok_or_else(|| anyhow::anyhow!("missing verification suite"))?)?;
-        ensure!(suite.runtime.is_none(), "run runtime acceptance separately");
         let run = d.store.get_run(&msg.run_id).await?
             .ok_or_else(|| anyhow::anyhow!("verification run is missing"))?;
         let mut resolved = if suite.secret_names().any(|name| name != "CI_APPLICATION_LIFECYCLE_TOKEN") {
@@ -238,9 +237,14 @@ pub async fn run_job(
                 .ok_or_else(|| anyhow::anyhow!("CI lifecycle credential is not configured"))?;
             resolved.secrets.insert("CI_APPLICATION_LIFECYCLE_TOKEN".into(), token.clone());
         }
-        execute(d, msg, &sid, &suite, &resolved.secrets).await
-            .map_err(|e| anyhow::anyhow!(resolved.masker().mask(&e.to_string())))
-    }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("deployment sanity checks exceeded 30 seconds")));
+        Ok::<_, anyhow::Error>((suite, resolved))
+    }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("deployment sanity check preparation exceeded 30 seconds")));
+    // Do not cancel the lifecycle's cleanup when its command times out.
+    let result = match prepared {
+        Ok((suite, resolved)) => execute(d, msg, &sid, &suite, &resolved.secrets).await
+            .map_err(|e| anyhow::anyhow!(resolved.masker().mask(&e.to_string()))),
+        Err(error) => Err(error),
+    };
     let (status, step_status, error, note) = match result {
         Ok(note) => (JobStatus::Success, StepStatus::Success, None, note),
         Err(error) => (JobStatus::Failure, StepStatus::Failure, Some(error.to_string()), format!("{error}\n")),
@@ -342,7 +346,7 @@ async fn runtime_probe(
         let response = client
             .get(format!("{base}/deployed-sandboxes"))
             .bearer_auth(token)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(5))
             .send()
             .await?;
         ensure!(
@@ -369,7 +373,7 @@ async fn runtime_probe(
     let body: Value = response.json().await?;
     let id = body["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         .ok_or_else(|| anyhow::anyhow!("runtime probe creation returned no valid identity; inspect idempotency key ci-verify-{attempt}"))?;
-    let result = tokio::time::timeout(Duration::from_secs(240), async {
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
         let status_url = format!("{base}/sandbox/{id}/status");
         let wait = |expected: &'static str| {
             let url = status_url.clone();
@@ -410,11 +414,10 @@ async fn runtime_probe(
             ensure!(body["exit_code"] == 0, "runtime exec exited nonzero");
             Ok::<Value, anyhow::Error>(body)
         };
-        // Ordinary Firecracker cold starts recreate the root filesystem.
-        // Require the test image's persistent data mount; a directory on the
-        // ephemeral root must not masquerade as a successful durability test.
+        // Exercise a real guest command and filesystem, without a stop/start
+        // or persistent-disk acceptance cycle in the deployment sanity check.
         let body = exec(format!(
-            "mountpoint -q /var/lib/heyo-data && printf '%s' '{marker}' > /var/lib/heyo-data/ci-verification && sync && cat /var/lib/heyo-data/ci-verification"
+            "printf '%s' '{marker}' > /tmp/ci-verification && cat /tmp/ci-verification"
         ))
         .await?;
         ensure!(body["stdout"] == marker, "runtime exec output mismatch");
@@ -429,20 +432,6 @@ async fn runtime_probe(
             matches!(denied.status().as_u16(), 403 | 404),
             "runtime ownership isolation failed"
         );
-        for (operation, state) in [("stop", "stopped"), ("start", "running")] {
-            let response = client
-                .post(format!("{base}/sandbox/{id}/{operation}"))
-                .bearer_auth(owner)
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await?;
-            ensure!(response.status().is_success(), "runtime {operation} failed");
-            wait(state).await?;
-        }
-        ensure!(
-            exec("mountpoint -q /var/lib/heyo-data && cat /var/lib/heyo-data/ci-verification".into()).await?["stdout"] == marker,
-            "runtime data disk persistence failed"
-        );
         Ok::<(), anyhow::Error>(())
     })
     .await;
@@ -452,16 +441,23 @@ async fn runtime_probe(
     let deleted = client
         .delete(format!("{base}/deployed-sandboxes/{id}"))
         .bearer_auth(owner)
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(15))
         .send()
         .await?;
     ensure!(
         deleted.status() == 200 && deleted.json::<Value>().await?["status"] == "deleted",
         "runtime probe cleanup failed for {id}"
     );
+    let remaining: Value = client.get(format!("{base}/deployed-sandboxes"))
+        .bearer_auth(owner).timeout(Duration::from_secs(15)).send().await?
+        .error_for_status()?.json().await?;
+    let remaining = remaining.as_array()
+        .ok_or_else(|| anyhow::anyhow!("runtime cleanup returned an invalid sandbox list"))?;
+    ensure!(!remaining.iter().any(|vm| vm["id"] == id),
+        "runtime probe {id} still exists after deletion");
     result.map_err(|_| anyhow::anyhow!("runtime verification timed out for {id}"))??;
     Ok(
-        json!({"name":"runtime-lifecycle","sandbox_id":id,"exec":true,"ownership":true,"persistence":true,"cleanup":true}),
+        json!({"name":"runtime-lifecycle","sandbox_id":id,"exec":true,"ownership":true,"cleanup":true}),
     )
 }
 
@@ -535,7 +531,6 @@ mod tests {
         #[derive(Default)]
         struct Fixture {
             marker: String,
-            stopped: bool,
             deleted: bool,
             fault: &'static str,
         }
@@ -562,7 +557,8 @@ mod tests {
             }
             (
                 StatusCode::OK,
-                Json(json!({"exit_code":if s.fault == "exec" { 1 } else { 0 },"stdout":s.marker})),
+                Json(json!({"exit_code":if s.fault == "exec" { 1 } else { 0 },
+                    "stdout":if s.fault == "output" { "wrong" } else { &s.marker }})),
             )
         }
         for (fault, prefix) in [
@@ -571,28 +567,28 @@ mod tests {
             ("", "/cloud/"),
             ("exec", "/cloud"),
             ("isolation", "/cloud"),
-            ("persistence", "/cloud"),
+            ("output", "/cloud"),
             ("cleanup", "/cloud"),
+            ("remaining", "/cloud"),
+            ("status", "/cloud"),
+            ("timeout", "/cloud"),
         ] {
             let state = Arc::new(Mutex::new(Fixture {
                 fault,
                 ..Default::default()
             }));
             let app = axum::Router::new()
-                .route("/deployed-sandboxes", axum::routing::get(|| async { Json(json!([])) }))
+                .route("/deployed-sandboxes", axum::routing::get(|State(s): State<Shared>| async move {
+                    let s = s.lock().unwrap();
+                    Json(if s.deleted && s.fault == "remaining" { json!([{"id":"fixture"}]) } else { json!([]) })
+                }))
                 .route("/sandbox-deploy", axum::routing::post(|| async { (StatusCode::ACCEPTED, Json(json!({"id":"fixture"}))) }))
                 .route("/sandbox/fixture/status", axum::routing::get(|State(s): State<Shared>| async move {
-                    Json(json!({"status":if s.lock().unwrap().stopped {"stopped"} else {"running"}}))
+                    Json(json!({"status":match s.lock().unwrap().fault {
+                        "status" => "failed", "timeout" => "starting", _ => "running"
+                    }}))
                 }))
                 .route("/sandbox/fixture/exec", axum::routing::post(exec))
-                .route("/sandbox/fixture/stop", axum::routing::post(|State(s): State<Shared>| async move {
-                    s.lock().unwrap().stopped = true; StatusCode::OK
-                }))
-                .route("/sandbox/fixture/start", axum::routing::post(|State(s): State<Shared>| async move {
-                    let mut s = s.lock().unwrap(); s.stopped = false;
-                    if s.fault == "persistence" { s.marker.clear(); }
-                    StatusCode::OK
-                }))
                 .route("/deployed-sandboxes/fixture", axum::routing::delete(|State(s): State<Shared>| async move {
                     let mut s = s.lock().unwrap(); s.deleted = true;
                     Json(json!({"status":if s.fault == "cleanup" {"pending"} else {"deleted"}}))

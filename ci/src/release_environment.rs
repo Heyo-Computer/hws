@@ -341,8 +341,6 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
         jobs.push(job.clone());
         if let Some(suite) = suite {
             suite.validate()?;
-            ensure!(suite.runtime.is_none(),
-                "deployment sanity checks must not create VMs; run runtime acceptance separately");
             job.key = format!("verify-{}", job.key);
             ensure!(!wf.jobs.iter().any(|(key, _)| key == &job.key), "verification job name collides with deployment job");
             job.base_id = job.key.clone();
@@ -350,7 +348,7 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
             job.needs = previous.into_iter().collect();
             previous = Some(job.key.clone());
             job.outputs.clear();
-            job.timeout = std::time::Duration::from_secs(30);
+            job.timeout = std::time::Duration::from_secs(if suite.runtime.is_some() { 180 } else { 60 });
             job.steps = vec![serde_json::from_value(json!({
                 "uses":"ci/verify-deployment", "with":{"suite":serde_json::to_string(suite)?}
             }))?];
@@ -1458,7 +1456,7 @@ mod tests {
             assert_eq!(pair[1].needs, [pair[0].key.clone()]);
         }
         assert_eq!(planned.jobs[1].steps[0].uses.as_deref(), Some("ci/verify-deployment"));
-        assert_eq!(planned.jobs[1].timeout, std::time::Duration::from_secs(30));
+        assert_eq!(planned.jobs[1].timeout, std::time::Duration::from_secs(60));
         assert!(planned.jobs[1].steps[0].with["suite"].contains("https://service.example/api"));
         policy.verification.insert("missing".into(), suite());
         assert!(plan("stage", &policy).is_err());
@@ -1467,7 +1465,10 @@ mod tests {
             "url":"https://cloud.example", "region":"test", "image":"test", "daemon_id":"test",
             "owner_secret":"OWNER", "other_account_secret":"OTHER"
         })).unwrap());
-        assert!(plan("stage", &policy).unwrap_err().to_string().contains("run runtime acceptance separately"));
+        let with_vm = plan("stage", &policy).unwrap();
+        verification_ready(&policy, &with_vm).unwrap();
+        assert_eq!(with_vm.jobs[1].timeout, std::time::Duration::from_secs(180));
+        assert!(with_vm.jobs[1].steps[0].with["suite"].contains("https://cloud.example"));
         policy.verification.get_mut("first").unwrap().runtime = None;
         policy.verification.get_mut("first").unwrap().probes.clear();
         assert!(plan("stage", &policy).is_err());

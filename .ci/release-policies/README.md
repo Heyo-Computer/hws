@@ -142,15 +142,24 @@ target and before the next target. This also works for runtime maintenance,
 whose reconciler completes the whole deployment job. Suites and obligations
 are frozen with the promotion, not read from the submitted repository.
 
-The automatic gate is a sanity check: one successful HTTPS response identifying
-the deployed revision and one representative functional JSON response per target.
-Credential resolution and all HTTP probes in a suite share a 30-second deadline,
-with no retries, sleep or observation period. The gate runs directly on CI;
-it does not allocate a build VM or check out source.
+The automatic gate checks the deployed revision and representative functionality.
+Cloud/runtime suites create a disposable test VM through the deployed Cloud API,
+run a command that writes and reads a unique marker, check its exact output and
+exit status, then destroy the VM and confirm it is absent from the owner's list.
+They also retain the quick cross-account exec denial check. This is a test of
+the deployed service, not a CI build VM. The gate runs directly on CI without
+checking out source or allocating a build runner.
+
+Preparation and HTTP probes each have a 30-second budget. VM creation has a
+30-second request deadline; readiness and exec share another 30 seconds. Cleanup
+runs even after exec failure or timeout, with separate 15-second delete and
+absence-check deadlines. There is no soak or observation period. A missing or
+uncertain cleanup receipt fails verification; a requested TTL is not proof of
+cleanup. Creation with an unknown outcome or a CI process crash still requires
+inspection of the recorded fixture name/idempotency key.
 Health-only, denial-only and functional-only suites cannot
 pass admission. The action does not follow redirects or accept shell steps.
-Promotion policies reject runtime lifecycle probes: VM creation, ownership,
-persistence, failover and soak tests belong in separate acceptance runs.
+Stop/start persistence, failover and soak tests remain separate acceptance work.
 
 Deferred CI replacement finishes its requesting job before the deployment.
 The verification job stays pending until that dependency's durable deployment
@@ -189,6 +198,20 @@ verification:
           /account/id: dedicated-probe-account
 ```
 
+For Cloud/runtime targets, add `runtime` beside `probes` in each target suite
+to exercise a disposable test VM. Bind the environment's existing dedicated
+probe accounts and an owned test daemon; these are not build-runner settings:
+
+```yaml
+runtime:
+  url: https://cloud.example
+  region: test-region
+  image: retained-test-image
+  daemon_id: owned-test-daemon
+  owner_secret: CI_PROBE_OWNER
+  other_account_secret: CI_PROBE_OTHER
+```
+
 Secret fields name canonical HeyoSecret entries; they contain no tokens.
 App-lb sanity checks cover its control API and application routing. CI's staging
 suite is included in `regional-environments.yml`: it reads `/healthz` and
@@ -221,10 +244,10 @@ their resolution inside a managed verification job remains to be exercised.
 | Auth | `https://cloud.<region>.heyo.work/__auth/health`, revision header; `/__auth/api/auth/me`, exact dedicated account | Renewable probe credential in the CI secret scope |
 | app-lb | `https://admin.<region>.heyo.work/healthz`, revision header; `/deployments/ci-<region>`; regional public Auth identity | Probe credential and managed-job secret resolution |
 | CI | Regional `/healthz` with `x-ci-revision`, plus `/api/lifecycle` with exact identities and open admissions; reuses CI's managed lifecycle credential | Exercise the managed check after tracked deployment |
-| Cloud | `https://cloud.<region>.heyo.work/health`, revision header | Short functional API assertion; runtime lifecycle acceptance stays separate |
+| Cloud | `https://cloud.<region>.heyo.work/health`, revision header | Bind the disposable VM create/exec/delete check to a dedicated test daemon and image |
 | Orchestrator | `https://orchestrator.<region>.heyo.work/health`, revision header | Dedicated functional fixture and reader credential |
 | HeyoSecret | `https://heyosecret.<region>.heyo.work/health`, revision header | Dedicated metadata fixture and reader credential; never assert secret values |
-| heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Account owns no daemons: `/me/daemons` returns an empty list in both regions. Runtime revision evidence must identify the runtime, not Cloud's different revision |
+| heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Bind an owned test daemon and image for create/exec/delete; the account currently owns no daemons. Revision evidence must identify the runtime, not Cloud's different revision |
 | pg-fc / Retail | Registered regional routes found | SQL/application functional fixtures and revision evidence; controller liveness or homepage HTTP 200 alone is insufficient |
 
 Read-only checks on December 8 matched the production `heyo-ci` namespace's
