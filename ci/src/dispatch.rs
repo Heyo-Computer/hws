@@ -419,15 +419,6 @@ impl Dispatcher {
             for (path, text) in &files {
                 let wf = crate::workflow::Workflow::parse(path, text)
                     .map_err(|e| DispatchError::Workflow(e.to_string()))?;
-                // Before anything else reads the file: a namespace workflow
-                // that asks for a fleet capability is refused outright, not
-                // skipped, so the submitter learns why it did not run.
-                if let Some(set) = &tenant_network {
-                    let publication = release_policy.as_ref().is_some_and(|policy|
-                        path == &policy.workflow_path && text == &policy.workflow);
-                    crate::tenancy::check_operator_workflow(&wf, set, publication)
-                        .map_err(|e| DispatchError::Tenancy(e.to_string()))?;
-                }
                 let is_release = wf.on.iter().any(|t| t == "release");
                 if is_release && wf.on.len() != 1 {
                     return Err(DispatchError::Workflow(format!(
@@ -495,6 +486,14 @@ impl Dispatcher {
                         skipped.push(format!("{path}: {why}"));
                         continue;
                     }
+                }
+                // Check every selected workflow before planning it. Unselected
+                // files cannot execute and must not block an unrelated submit.
+                if let Some(set) = &tenant_network {
+                    let publication = release_policy.as_ref().is_some_and(|policy|
+                        path == &policy.workflow_path && text == &policy.workflow);
+                    crate::tenancy::check_operator_workflow(&wf, set, publication)
+                        .map_err(|e| DispatchError::Tenancy(e.to_string()))?;
                 }
                 let mut plan = match operator_plan.as_ref().filter(|_| is_release) {
                     Some(plan) => plan.clone(),
@@ -7393,6 +7392,60 @@ jobs:
         assert!(accepted.submission.is_none());
         assert_eq!(d.store.get_run(&accepted.run_ids[0]).await.unwrap().unwrap().workflow_path, ".ci/workflows/demo.yml");
         assert!(accepted.warnings.iter().any(|w| w.starts_with("validation only")), "{:?}", accepted.warnings);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
+    async fn namespace_submission_checks_only_selected_workflows() {
+        unsafe {
+            std::env::set_var("CI_TENANT_ONLY", "true");
+            std::env::set_var("CI_PLUGIN_API_TOKEN", "test-namespace-selection");
+            std::env::set_var("CI_APP_LB_URL", "http://127.0.0.1:1");
+        }
+        let disk = tempfile::tempdir().unwrap();
+        let mut d = Arc::try_unwrap(test_dispatcher(disk.path()).await).ok().unwrap();
+        unsafe {
+            std::env::remove_var("CI_TENANT_ONLY");
+            std::env::remove_var("CI_PLUGIN_API_TOKEN");
+            std::env::remove_var("CI_APP_LB_URL");
+        }
+        d.tenants = Arc::new(crate::tenants::Tenants::fixed(
+            crate::tenants::TenantSet {
+                enabled: true,
+                installed_in: vec!["team-a".into()],
+                tenant_network: Some("local".into()),
+                ..Default::default()
+            },
+            true,
+        ));
+        let url = format!("https://example.test/{}.git", crate::vm::new_id());
+        let repo = d.store.register_repo_in("team-a", &url, "selected", Some(".ci/workflows/*.yml"), None, None).await.unwrap();
+        let source = serde_json::to_vec(&json!({
+            "baseRevision": "a".repeat(40), "targetTree": "b".repeat(40), "patchBase64": "",
+            "changes": {"kind":"known", "paths":["demo/src/main.rs"]},
+            "workflows": {
+                ".ci/workflows/demo.yml": "name: demo\non:\n  submit:\n    paths: ['demo/**']\njobs:\n  build:\n    steps: [{run: echo demo}]\n",
+                ".ci/workflows/fleet.yml": "name: fleet\non:\n  submit:\n    paths: ['fleet/**']\njobs:\n  build:\n    uses: default\n    steps: [{run: echo fleet}]\n",
+                ".ci/workflows/promotion.yml": "on: promotion\njobs:\n  deploy:\n    steps: [{uses: ci/deploy-controller}]\n"
+            }
+        })).unwrap();
+        let mut req: crate::trigger::SubmitRequest = serde_json::from_value(json!({
+            "repository": {"url":url}, "ref":"refs/heads/main", "after":"a".repeat(40),
+            "source": {"format":"git-patch", "contentBase64":""}, "only":["demo"]
+        })).unwrap();
+        req.source.bytes = Some(source);
+        for only in [vec!["demo".to_string()], vec![]] {
+            req.only = only;
+            let accepted = d.submit(&req, None, Some(&repo)).await.unwrap();
+            assert_eq!(accepted.run_ids.len(), 1);
+            let run = d.store.get_run(&accepted.run_ids[0]).await.unwrap().unwrap();
+            assert_eq!(run.namespace, "team-a");
+            assert_eq!(run.workflow_path, ".ci/workflows/demo.yml");
+        }
+        req.only = vec!["fleet".into()];
+        let error = d.submit(&req, None, Some(&repo)).await.err().unwrap();
+        assert!(matches!(error, DispatchError::Tenancy(_)), "{error}");
+        d.store.delete_repo(&repo.id).await.unwrap();
     }
 
     #[tokio::test]
