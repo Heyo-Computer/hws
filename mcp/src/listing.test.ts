@@ -162,7 +162,13 @@ test("the listing stays within its size budget", () => {
   // NOT enough to bring the nested spec tree back: applb_deploy advertises
   // top-level fields only (measured 65,628 bytes after that cut, from 76,926),
   // and applb_spec_schema serves any block on demand.
-  const BUDGET = 65_000;
+  //
+  // 2026-12-08: 65,517 bytes across 77 tools. +`applb_wake` (one route: wake
+  // a pool now for N seconds) and the `scaling.schedules` property that
+  // applb_scale's generated ScalingPolicy now carries. Both are the
+  // scheduled-wake feature's whole tool surface; the ScheduleSpec interior
+  // stays collapsed, one applb_spec_schema call away.
+  const BUDGET = 65_600;
   const bytes = JSON.stringify(toolListing(everything())).length;
   assert.ok(
     bytes <= BUDGET,
