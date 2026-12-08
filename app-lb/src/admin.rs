@@ -8757,6 +8757,18 @@ async fn resume_rollout(State(state): State<AdminState>, axum::Extension(caller)
     }
 }
 
+async fn recover_rollout_cleanup(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, operation)): Path<(String, String)>,
+    Json(request): Json<crate::rollout::CleanupRequest>) -> Response {
+    if !adoption_authorized(&caller) {
+        return forbidden("cleanup recovery needs an unconfined admin credential");
+    }
+    match state.rollouts.recover_cleanup(&id, &operation, &request).await {
+        Ok(o) => (StatusCode::ACCEPTED, Json(o.view())).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
 // -- adoptions ---------------------------------------------------------------
 //
 // Taking over, in place, a VM something else created: `heyvm create --cloud`,
@@ -9702,6 +9714,7 @@ fn router(state: AdminState) -> Router {
     // Unlike legacy CRUD, explicit data recovery is never available ungated.
     let recovery = Router::new()
         .route("/deployments/:id/rollouts/:operation/resume", post(resume_rollout))
+        .route("/deployments/:id/rollouts/:operation/cleanup", post(recover_rollout_cleanup))
         .route("/deployments/:id/adoptions", get(list_adoptions).post(adopt_vm))
         .route("/deployments/:id/adoptions/:sandbox_id", delete(release_vm))
         .route("/deployments/:id/retirement", get(retirement_status).post(retire_deployment))
@@ -12837,10 +12850,14 @@ mod tests {
 
             #[tokio::test]
             async fn rollout_source_recovery_requires_operator_authentication() {
+                for (suffix, body) in [
+                    ("resume", json!({"expected_revision":"before"})),
+                    ("cleanup", json!({"expected_revision":"before","retained_source_ids":[]})),
+                ] {
                 let mut f = fixture_with_backend(true, Router::new(), None).await;
                 legacy(&f);
-                let path = "/deployments/legacy/rollouts/release-1/resume";
-                let body = json!({"expected_revision":"before"});
+                let path = format!("/deployments/legacy/rollouts/release-1/{suffix}");
+                let path = path.as_str();
                 assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::FORBIDDEN);
                 auth(&mut f);
                 assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::UNAUTHORIZED);
@@ -12848,6 +12865,7 @@ mod tests {
                 assert_eq!(status, StatusCode::CONFLICT);
                 assert_eq!(response["error"], "rollout not found");
                 assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+                }
             }
         }
 
