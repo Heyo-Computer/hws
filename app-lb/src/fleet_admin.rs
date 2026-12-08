@@ -51,6 +51,7 @@ pub const UNREACHABLE: &str = "x-heyo-fleet-unreachable";
 pub const CLIENT: &str = "x-heyo-fleet-client";
 pub const ADMIN_HOST_ENV: &str = "APP_LB_FLEET_ADMIN_HOST";
 pub const DRIVERS_ENV: &str = "APP_LB_FLEET_DRIVERS";
+pub const BUILDS_IMAGES_ENV: &str = "APP_LB_FLEET_BUILDS_IMAGES";
 pub const FANOUT_TIMEOUT_ENV: &str = "APP_LB_FLEET_FANOUT_TIMEOUT_MS";
 const DEFAULT_FANOUT_TIMEOUT: Duration = Duration::from_millis(3000);
 /// The driver a spec that names none boots with.
@@ -186,6 +187,10 @@ pub struct FleetAdmin {
     /// itself without waiting for its own heartbeat to come back.
     local_facts: Mutex<Option<HostFacts>>,
     local_capacity: Mutex<Option<crate::fleet_pg::Capacity>>,
+    /// Homes this host chose in the last [`PLACED_WINDOW`], counted as VMs
+    /// on those hosts until their own reports catch up, so a burst of
+    /// registrations does not pile onto the host that looked emptiest.
+    placed: Mutex<Vec<(String, std::time::Instant)>>,
 }
 
 impl std::fmt::Debug for FleetAdmin {
@@ -240,6 +245,7 @@ impl FleetAdmin {
             clients: Mutex::new(HashMap::new()),
             local_facts: Mutex::new(None),
             local_capacity: Mutex::new(None),
+            placed: Mutex::new(Vec::new()),
         }
     }
 
@@ -471,6 +477,7 @@ impl FleetAdmin {
                 };
             }
         }
+        let builds = spec_builds(&spec);
         let Some(driver) = spec_driver(&spec) else {
             // Not a VM pool (static upstreams, a site, a tunnel): its upstreams
             // and files are this host's, so it stays here.
@@ -478,15 +485,16 @@ impl FleetAdmin {
         };
         let members = self.members_with_me();
         let decision = match spec.get("placement").filter(|p| !p.is_null()) {
-            None => match choose_home(&self.host, &members, &driver) {
+            None => match choose_home_with(&self.host, &members, &driver, builds, &self.recent_placements(), random_unit()) {
                 Ok(home) => {
+                    self.placed.lock().unwrap().push((home.clone(), std::time::Instant::now()));
                     spec["placement"] = json!({ "mode": "pinned", "home": home });
                     tracing::info!(deployment = ?id, %home, %driver, "placed a new deployment by driver and capacity");
                     Ok(home)
                 }
                 Err(e) => Err(error(StatusCode::CONFLICT, "no_capable_host", e)),
             },
-            Some(placement) => check_explicit(&self.host, &members, placement, &driver)
+            Some(placement) => check_explicit(&self.host, &members, placement, &driver, builds)
                 .map_err(|e| error(StatusCode::CONFLICT, "driver_unsupported", e)),
         };
         let home = match decision {
@@ -500,6 +508,17 @@ impl FleetAdmin {
         } else {
             self.forward(&home, rebuilt(parts, bytes)).await
         }
+    }
+
+    /// Homes chosen here in the last [`PLACED_WINDOW`], per host.
+    fn recent_placements(&self) -> HashMap<String, u32> {
+        let mut placed = self.placed.lock().unwrap();
+        placed.retain(|(_, at)| at.elapsed() < PLACED_WINDOW);
+        let mut counts = HashMap::new();
+        for (host, _) in placed.iter() {
+            *counts.entry(host.clone()).or_insert(0) += 1;
+        }
+        counts
     }
 
     /// Every member's row, with this host's own facts as freshly computed.
@@ -867,44 +886,113 @@ async fn peek_sandbox(req: Request<Body>) -> Result<(Request<Body>, Option<Strin
     Ok((Request::from_parts(parts, Body::from(bytes)), vm))
 }
 
+/// Whether a spec builds its image (`build`), which only a host whose daemon
+/// has Docker can do.
+fn spec_builds(spec: &Value) -> bool {
+    spec.get("build").is_some_and(|b| !b.is_null())
+}
+
 /// The driver a spec's VM pool boots with; `None` when it has no VM pool.
 fn spec_driver(spec: &Value) -> Option<String> {
     let vm = spec.get("vm").filter(|v| v.is_object())?;
     Some(vm.get("driver").and_then(Value::as_str).unwrap_or(DEFAULT_DRIVER).to_string())
 }
 
-/// Where a new VM pool that names no placement runs: the live, `active`
-/// member that says it boots `driver`, is not full, and has the most free
-/// memory (then idle vCPUs, then the first name). Free memory and `full` are
-/// the host's [`crate::fleet_pg::Capacity`], the same numbers the spread
-/// split weighs; a host is full for a while after its daemon refuses a
-/// create for capacity, or while it has almost no memory left. Members that
-/// publish no facts — an older binary, a daemon that would not say — are not
-/// chosen automatically; with none known capable, the receiving host keeps
-/// it, as before, unless it knows it cannot boot `driver`.
-pub fn choose_home(me: &str, members: &[HostRow], driver: &str) -> Result<String, String> {
+/// How long a home this host chose counts as one more VM there: long enough
+/// for the pool's first replica to boot and show up in that host's report.
+const PLACED_WINDOW: Duration = Duration::from_secs(120);
+
+/// A uniform draw in `[0, 1)`.
+fn random_unit() -> f64 {
+    let mut b = [0u8; 8];
+    if openssl::rand::rand_bytes(&mut b).is_err() {
+        return 0.0;
+    }
+    (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// How strongly a capable host attracts a new pool: its free memory, divided
+/// by one more than the VMs it already runs (plus those just placed on it).
+/// Free memory alone sends every pool to the biggest host until it is nearly
+/// full; dividing by the VM count spreads pools out while every host still
+/// has room. Zero when its capacity is unknown.
+fn placement_weight(m: &HostRow, recent: &HashMap<String, u32>) -> f64 {
+    let Some(capacity) = m.capacity else { return 0.0 };
+    let vms = m.facts.as_ref().and_then(|f| f.vm_count).unwrap_or(0)
+        + recent.get(&m.host).copied().unwrap_or(0);
+    capacity.mem_free_mb as f64 / (1.0 + f64::from(vms))
+}
+
+/// Where a new VM pool that names no placement runs, with a fresh random draw
+/// and nothing placed recently. See [`choose_home_with`].
+pub fn choose_home(me: &str, members: &[HostRow], driver: &str, builds: bool) -> Result<String, String> {
+    choose_home_with(me, members, driver, builds, &HashMap::new(), random_unit())
+}
+
+/// Where a new VM pool that names no placement runs: a live, `active`
+/// member that says it boots `driver` and is not full, drawn at random with
+/// probability in proportion to [`placement_weight`] (`pick` is the draw, in
+/// `[0, 1)`). Free memory and `full` are the host's
+/// [`crate::fleet_pg::Capacity`], the same numbers the spread split weighs;
+/// a host is full for a while after its daemon refuses a create for
+/// capacity, or while it has almost no memory left. A capable host whose
+/// capacity is unknown is drawn only when no capable host's is known, and
+/// then the one with the most idle vCPUs (then the first name) is taken.
+/// Members that publish no facts — an older binary, a daemon that would not
+/// say — are not chosen automatically; with none known capable, the
+/// receiving host keeps it, as before, unless it knows it cannot boot
+/// `driver`. A spec that `builds` its image also needs a host that says it
+/// can build images: every build runs on the deployment's home, so a home
+/// without Docker fails every build.
+pub fn choose_home_with(
+    me: &str,
+    members: &[HostRow],
+    driver: &str,
+    builds: bool,
+    recent: &HashMap<String, u32>,
+    pick: f64,
+) -> Result<String, String> {
     let mut capable: Vec<&HostRow> = members
         .iter()
         .filter(|m| m.state == crate::fleet_placement::ACTIVE)
         .filter(|m| m.host == me || m.address.is_some())
         .filter(|m| m.facts.as_ref().and_then(|f| f.supports(driver)) == Some(true))
+        .filter(|m| !builds || m.facts.as_ref().and_then(|f| f.builds_images) == Some(true))
         .filter(|m| !m.capacity.is_some_and(|c| c.full))
         .collect();
-    capable.sort_by(|a, b| {
-        let free = |m: &HostRow| m.capacity.map_or(0, |c| c.mem_free_mb);
-        let cpu = |m: &HostRow| m.facts.as_ref().and_then(|f| f.vcpus_free).unwrap_or(0.0);
-        free(b)
-            .cmp(&free(a))
-            .then(cpu(b).partial_cmp(&cpu(a)).unwrap_or(std::cmp::Ordering::Equal))
-            .then(a.host.cmp(&b.host))
-    });
-    if let Some(best) = capable.first() {
+    capable.sort_by(|a, b| a.host.cmp(&b.host));
+    let weights: Vec<f64> = capable.iter().map(|m| placement_weight(m, recent)).collect();
+    let total: f64 = weights.iter().sum();
+    if total > 0.0 {
+        let mut target = pick.clamp(0.0, 1.0) * total;
+        for (m, w) in capable.iter().zip(&weights) {
+            if *w > 0.0 && target < *w {
+                return Ok(m.host.clone());
+            }
+            target -= w;
+        }
+        // Rounding at the top of the range: the last host with any weight.
+        if let Some((m, _)) = capable.iter().zip(&weights).rev().find(|(_, w)| **w > 0.0) {
+            return Ok(m.host.clone());
+        }
+    }
+    let cpu = |m: &HostRow| m.facts.as_ref().and_then(|f| f.vcpus_free).unwrap_or(0.0);
+    if let Some(best) = capable
+        .iter()
+        .max_by(|a, b| cpu(a).partial_cmp(&cpu(b)).unwrap_or(std::cmp::Ordering::Equal).then(b.host.cmp(&a.host)))
+    {
         return Ok(best.host.clone());
     }
-    let me_row = members.iter().find(|m| m.host == me);
-    if me_row.and_then(|m| m.facts.as_ref()).and_then(|f| f.supports(driver)) == Some(false) {
+    let me_facts = members.iter().find(|m| m.host == me).and_then(|m| m.facts.as_ref());
+    if me_facts.and_then(|f| f.supports(driver)) == Some(false) {
         return Err(format!(
             "no live, active fleet host says it can boot driver {driver:?}; name one with placement.home"
+        ));
+    }
+    if builds && me_facts.and_then(|f| f.builds_images) == Some(false) {
+        return Err(format!(
+            "no live, active fleet host that boots driver {driver:?} says it can build images (Docker); \
+             name one with placement.home, or deploy a prebuilt image"
         ));
     }
     Ok(me.to_string())
@@ -916,7 +1004,7 @@ pub fn choose_home(me: &str, members: &[HostRow], driver: &str) -> Result<String
 /// the placer splits a spread across every such member, so a subset that
 /// could not boot is a pool that never fills. Returns the host the
 /// registration is made on.
-pub fn check_explicit(me: &str, members: &[HostRow], placement: &Value, driver: &str) -> Result<String, String> {
+pub fn check_explicit(me: &str, members: &[HostRow], placement: &Value, driver: &str, builds: bool) -> Result<String, String> {
     let mode = placement.get("mode").and_then(Value::as_str).unwrap_or("");
     let says_no = |host: &str| {
         members
@@ -931,6 +1019,18 @@ pub fn check_explicit(me: &str, members: &[HostRow], placement: &Value, driver: 
             let home = placement.get("home").and_then(Value::as_str).unwrap_or(me);
             if says_no(home) {
                 return Err(format!("fleet host {home} cannot boot driver {driver:?}"));
+            }
+            let cannot_build = members
+                .iter()
+                .find(|m| m.host == home)
+                .and_then(|m| m.facts.as_ref())
+                .and_then(|f| f.builds_images)
+                == Some(false);
+            if builds && cannot_build {
+                return Err(format!(
+                    "fleet host {home} cannot build images (no Docker), and this spec has a `build` block; \
+                     choose another placement.home"
+                ));
             }
             Ok(home.to_string())
         }
@@ -1206,7 +1306,12 @@ pub fn with_lxc(mut drivers: Vec<String>, lxc: bool) -> Vec<String> {
 }
 
 /// This host's facts, from what it already knows.
-pub fn facts(registry: &Registry, usage: &crate::metrics::HostUsageSnapshot, drivers: Option<Vec<String>>) -> HostFacts {
+pub fn facts(
+    registry: &Registry,
+    usage: &crate::metrics::HostUsageSnapshot,
+    drivers: Option<Vec<String>>,
+    builds_images: Option<bool>,
+) -> HostFacts {
     let mut vms = BTreeMap::new();
     for d in registry.deployments().values() {
         if !crate::fleet_placement::spreads(&d.spec) {
@@ -1224,7 +1329,33 @@ pub fn facts(registry: &Registry, usage: &crate::metrics::HostUsageSnapshot, dri
         vcpus_free: (usage.available && usage.cpu_count > 0)
             .then(|| usage.cpu_count as f64 * (1.0 - (usage.cpu_percent / 100.0).clamp(0.0, 1.0))),
         vms,
+        vm_count: crate::fleet_placement::host_vms(),
+        builds_images,
     }
+}
+
+/// `APP_LB_FLEET_BUILDS_IMAGES`, when set (`1`/`true` or `0`/`false`): the
+/// operator's word on whether this host's daemon builds images.
+pub fn builds_images_from_env() -> Option<bool> {
+    match std::env::var(BUILDS_IMAGES_ENV).ok()?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a `docker` executable is on `path` (a `PATH`-style list) or in the
+/// usual install locations. heyvmd builds images by running the Docker CLI
+/// on this same host, so its absence means every build here fails at once
+/// ("Failed to run docker CLI ... Is Docker installed?"). heyvmd's
+/// `/capabilities` does not say.
+pub fn docker_on(path: Option<&std::ffi::OsStr>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mut dirs: Vec<std::path::PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    dirs.extend(["/usr/bin", "/usr/local/bin", "/bin"].map(std::path::PathBuf::from));
+    dirs.iter().any(|d| {
+        std::fs::metadata(d.join("docker")).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Publishes this host's facts with its heartbeat, every few seconds.
@@ -1244,12 +1375,19 @@ impl pingora_core::services::background::BackgroundService for FactsService {
     async fn start(&self, mut shutdown: pingora_core::server::ShutdownWatch) {
         let configured = drivers_from_env();
         let mut drivers = configured.clone();
+        let builds_configured = builds_images_from_env();
+        let mut builds_images = builds_configured;
         let mut probed_at: Option<std::time::Instant> = None;
+        let mut docker_at: Option<std::time::Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = shutdown.changed() => break,
+            }
+            if builds_configured.is_none() && docker_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                docker_at = Some(std::time::Instant::now());
+                builds_images = Some(docker_on(std::env::var_os("PATH").as_deref()));
             }
             if configured.is_none() && probed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                 probed_at = Some(std::time::Instant::now());
@@ -1264,7 +1402,7 @@ impl pingora_core::services::background::BackgroundService for FactsService {
             // One report: the capacity the placement controller weighs
             // (memory, `full` after a capacity refusal) and the facts admin
             // placement reads, heartbeated together.
-            let facts = facts(&self.registry, &self.metrics.host_snapshot(), drivers.clone());
+            let facts = facts(&self.registry, &self.metrics.host_snapshot(), drivers.clone(), builds_images);
             let capacity = crate::fleet_placement::local_capacity();
             self.fleet.set_facts(&facts);
             self.fleet.set_capacity(capacity);

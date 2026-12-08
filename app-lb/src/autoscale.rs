@@ -851,6 +851,9 @@ impl Autoscaler {
                     snap.host.memory_total_bytes,
                     snap.host.memory_available_bytes,
                 );
+                crate::fleet_placement::note_host_vms(
+                    u32::try_from(snap.sandboxes.len()).unwrap_or(u32::MAX),
+                );
                 self.metrics.record_host_usage(
                     usage.available,
                     snap.host.cpu_count,

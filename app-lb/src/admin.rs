@@ -6535,8 +6535,11 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
     if state.create_attempts.iter().any(|a| a.allocation.is_some()) {
         return Some("correlated allocation receipts must be retained");
     }
-    if archive_history && state.create_attempts.iter().any(|a| !a.runtime_observed) {
-        return Some("unobserved allocation attempts require reconciliation");
+    // Legacy creates never set runtime_observed. A known ID can be checked
+    // against the complete runtime and disk inventories below; an unknown ID
+    // still requires reconciliation before its history can be archived.
+    if archive_history && state.create_attempts.iter().any(|a| a.sandbox_id.is_none()) {
+        return Some("unresolved allocation attempts require reconciliation");
     }
     if !d.spec.routes.is_empty() {
         return Some("record-only removal requires a route-less deployment");
@@ -8745,6 +8748,30 @@ async fn get_rollout(State(state): State<AdminState>, Path((id, operation)): Pat
     }
 }
 
+async fn resume_rollout(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, operation)): Path<(String, String)>,
+    Json(request): Json<crate::rollout::ResumeRequest>) -> Response {
+    if !adoption_authorized(&caller) {
+        return forbidden("source reconciliation needs an unconfined admin credential");
+    }
+    match state.rollouts.resume_sources(&id, &operation, &request.expected_revision).await {
+        Ok(o) => (StatusCode::ACCEPTED, Json(o.view())).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
+async fn recover_rollout_cleanup(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, operation)): Path<(String, String)>,
+    Json(request): Json<crate::rollout::CleanupRequest>) -> Response {
+    if !adoption_authorized(&caller) {
+        return forbidden("cleanup recovery needs an unconfined admin credential");
+    }
+    match state.rollouts.recover_cleanup(&id, &operation, &request).await {
+        Ok(o) => (StatusCode::ACCEPTED, Json(o.view())).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
 // -- adoptions ---------------------------------------------------------------
 //
 // Taking over, in place, a VM something else created: `heyvm create --cloud`,
@@ -9689,6 +9716,8 @@ fn router(state: AdminState) -> Router {
 
     // Unlike legacy CRUD, explicit data recovery is never available ungated.
     let recovery = Router::new()
+        .route("/deployments/:id/rollouts/:operation/resume", post(resume_rollout))
+        .route("/deployments/:id/rollouts/:operation/cleanup", post(recover_rollout_cleanup))
         .route("/deployments/:id/adoptions", get(list_adoptions).post(adopt_vm))
         .route("/deployments/:id/adoptions/:sandbox_id", delete(release_vm))
         .route("/deployments/:id/retirement", get(retirement_status).post(retire_deployment))
@@ -12821,6 +12850,26 @@ mod tests {
                 assert_eq!(call(&f, "POST", "/deployments/legacy/adoptions", body, false).await.0, StatusCode::FORBIDDEN);
                 assert!(f.registry.get("legacy").unwrap().state().adopted.is_empty());
             }
+
+            #[tokio::test]
+            async fn rollout_source_recovery_requires_operator_authentication() {
+                for (suffix, body) in [
+                    ("resume", json!({"expected_revision":"before"})),
+                    ("cleanup", json!({"expected_revision":"before","retained_source_ids":[]})),
+                ] {
+                let mut f = fixture_with_backend(true, Router::new(), None).await;
+                legacy(&f);
+                let path = format!("/deployments/legacy/rollouts/release-1/{suffix}");
+                let path = path.as_str();
+                assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::FORBIDDEN);
+                auth(&mut f);
+                assert_eq!(call(&f, "POST", path, body.clone(), false).await.0, StatusCode::UNAUTHORIZED);
+                let (status, response) = call(&f, "POST", path, body, true).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(response["error"], "rollout not found");
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+                }
+            }
         }
 
         mod retirement_tests {
@@ -13722,6 +13771,7 @@ mod tests {
                     sandbox_id: Some("sb-retired".into()), attempted: true }],
                 previous: vec!["sb-predecessor".into()], stopped: vec!["sb-predecessor".into()],
                 deadline: 1, drain_deadline: Some(1), reclaimed_candidate_ids: vec![], failure_settled: false,
+                retained_source_ids: vec![],
             };
             d.mutate_state(|s| {s.active_prefix = Some(op.prefix.clone()); s.rollouts = vec![op];});
         }
@@ -13749,9 +13799,14 @@ mod tests {
             let f = fixture(true).await;
             let d = f.registry.get("obsolete").unwrap();
             completed_history(&d);
-            let saved = (*d.state()).clone();
+            d.mutate_state(|s| s.create_attempts.push(crate::retirement::CreateAttempt {
+                name: "applb-obsolete-legacy".into(), ..Default::default()
+            }));
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(header::IF_MATCH, deployment_etag(&d.spec).unwrap().parse().unwrap());
+            assert_eq!(remove_deployment_record(f.state.clone(), "obsolete".into(), headers.clone(), true).await.status(), StatusCode::CONFLICT);
+            d.mutate_state(|s| s.create_attempts[0].sandbox_id = Some("sb-retired".into()));
+            let saved = (*d.state()).clone();
             assert_eq!(remove_deployment_record(f.state.clone(), "obsolete".into(), headers, true).await.status(), StatusCode::NO_CONTENT);
             let files: Vec<_> = std::fs::read_dir(f.registry.state_dir().join("retired")).unwrap().map(Result::unwrap).collect();
             assert_eq!(files.len(), 1);
@@ -13957,7 +14012,7 @@ mod tests {
                 let a_url = format!("http://{}", la.local_addr().unwrap());
                 let b_url = format!("http://{}", lb.local_addr().unwrap());
                 let members = vec![
-                    row("us4", 0.0, facts(&["firecracker"], 10)),
+                    row("us4", 0.0, facts(&["firecracker"], 0)),
                     row("us5", if us5_live { 0.0 } else { 100.0 }, facts(&["firecracker", "kvm"], 50).map(|mut f| {
                         f.0.vms.insert("sb-b".into(), "s".into());
                         f
@@ -14127,7 +14182,7 @@ mod tests {
                     "scaling": {"min_replicas": 0, "warm_pool": 0}});
                 let (status, h, body) = send(&p.a_url, "POST", "/deployments", &[], Some(new)).await;
                 assert!(status.is_success(), "{status} {body}");
-                assert_eq!(served_by(&h), Some("us5"), "us5 has more free memory");
+                assert_eq!(served_by(&h), Some("us5"), "us5 is the only capable host with free memory");
                 let placed = p.b.registry.get("placed").expect("registered on us5");
                 assert_eq!(placed.spec.placement.as_ref().and_then(|p| p.home.as_deref()), Some("us5"));
                 assert!(p.a.registry.get("placed").is_none());

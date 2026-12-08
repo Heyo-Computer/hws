@@ -330,6 +330,15 @@ pub struct HostFacts {
     /// `spread` deployments: where an admin call naming one of them goes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vms: std::collections::BTreeMap<String, String>,
+    /// Every VM its daemon runs, app-lb's or not (cloud sandboxes, adopted
+    /// VMs), from the daemon's usage snapshot. Weighs the placement of new
+    /// pools; `None` before the first sample or from an older binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_count: Option<u32>,
+    /// Whether its daemon can build images (a `build` block): heyvmd runs the
+    /// `docker` CLI on its own host. `None` from an older binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds_images: Option<bool>,
 }
 
 impl HostFacts {

@@ -269,6 +269,45 @@ GET `/deployments/:id/rollouts/:operation_id` reports `operation_id`, `deploymen
 `previous_stopped`, `preparation_stage`, and `error`. Status is `running`, `succeeded`, `failed`, or
 `reconciliation_required`. Admission is not rollout success.
 
+If preparation freezes with `untracked source allocations require reconciliation
+before rollout`, an operator can POST `/deployments/:id/rollouts/:operation_id/resume`
+with `{ "expected_revision": "<source rollout_revision>" }`. This is limited to
+the source-inventory fence before any candidate creation attempt. It rechecks
+the revision, ownership, serving-pool stability and source health. Untracked live
+sources still block recovery; stopped historical sources are recorded
+in `retained_source_ids` and preserved, including across controller restarts.
+They are not adopted, restarted or reclaimed by this rollout. A retained source
+that becomes active before preparation blocks progress again. Unknown creation
+outcomes, unhealthy sources, changed revisions and later rollout phases cannot
+be resumed through this endpoint. A successful resume starts a fresh preparation
+budget; it is not a readiness or deployment-success result.
+
+For a committed rollout whose old-generation cleanup timed out, an unconfined
+admin can POST `/deployments/:id/rollouts/:operation_id/cleanup` with
+`{"expected_revision":"<current rollout_revision>","retained_source_ids":[]}`.
+This verifies the committed spec, exact active allocation identities, readiness
+and routing before restarting cleanup; it never creates another candidate or
+repeats cutover. A nonempty `retained_source_ids` explicitly authorizes deletion
+of only those previously retained, stopped sources. Other retained sources are
+preserved. The intent is persisted before deletion, and `reclaimed_source_ids`
+reports sources whose runtime reclamation receipt has been confirmed. Request
+replay does not extend a running cleanup deadline. A completed rollout can also
+use this endpoint to remove explicitly selected retained sources.
+
+On hosts with a confined `fusermount3`, HeyVM cold-boot snapshot cleanup needs
+this narrow addition to `/etc/apparmor.d/local/fusermount3`:
+
+```text
+umount /var/lib/heyvm/run/sb-*/boot-rootfs-*/view/,
+```
+
+Preserve existing local rules, validate the complete profile with
+`apparmor_parser -Q -T /etc/apparmor.d/fusermount3`, then reload only that profile
+with `apparmor_parser -r -T /etc/apparmor.d/fusermount3`. This grants no new mount
+permission and leaves unrelated paths confined. Do not disable AppArmor or use
+lazy unmount to bypass failed retirement. Hosts without this profile need no
+override; custom HeyVM state roots require their own reviewed path rule.
+
 Preparation uses the remaining persisted `scaling.boot_timeout_secs` rollout
 budget (30–1800 seconds), not a separate two-minute limit. Restart does not reset
 that deadline. The latest preparation stage is persisted while work runs and on
@@ -4913,6 +4952,7 @@ What follows is how to run one.
 | `APP_LB_FLEET_ADDRESS` | *(unset)* | Where peers reach this host's public ingress (an IP or name; port 443). Without it the host takes no fleet hops, tenant or admin |
 | `APP_LB_FLEET_FORWARD` | `0` | `1` to forward: tenant requests for another host's deployments, and [admin calls](#one-admin-api-across-the-fleet) that belong to another host. Accepting hops needs only fleet mode |
 | `APP_LB_FLEET_ADMIN_HOST` | *(unset)* | The name every host routes to its own admin deployment (e.g. `us.heyo.work`), used for an admin hop when the fleet's registry shows no admin route for the peer |
+| `APP_LB_FLEET_BUILDS_IMAGES` | *(a `docker` CLI on `PATH` or in `/usr/bin`, `/usr/local/bin`, `/bin`)* | `1` or `0`: whether this host's daemon builds images, published for placement. A spec with a `build` block is only homed on hosts that say `1`; set it when the Docker CLI heyvmd uses is somewhere the check cannot see |
 | `APP_LB_FLEET_DRIVERS` | *(daemon's `/capabilities`)* | Comma-separated VM drivers this host boots (`firecracker`, `kvm`, `libvirt`, `lxc`), published for placement. heyvmd lists every driver it was built with, whether or not the host has KVM or libvirt — set this on a host that cannot boot one of them |
 | `APP_LB_FLEET_FANOUT_TIMEOUT_MS` | `3000` | How long a merged admin read waits for each other member |
 | `APP_LB_FLEET_DRAIN_QUIET_SECS` | DNS TTL + margin | How long a draining host must see no direct `spread` traffic before it enters maintenance |
@@ -5003,7 +5043,9 @@ are chosen by the caller and follow their deployment.
 
 Each host also publishes which VM drivers it boots (`APP_LB_FLEET_DRIVERS`, else
 the daemon's `/capabilities`, plus `lxc` when Incus is enabled and its socket
-present — app-lb runs `lxc` itself, so the daemon never lists it), its idle
+present — app-lb runs `lxc` itself, so the daemon never lists it), whether it
+can build images (`APP_LB_FLEET_BUILDS_IMAGES`, else whether a `docker` CLI is
+installed: heyvmd builds by running it on the same host), its idle
 vCPUs, and its capacity: CPUs, total and free memory, and whether it is at
 capacity (its daemon refused a create for capacity in the last 5 minutes, or
 it has under 1 GiB available). All of it rides one heartbeat write, and a
@@ -5012,12 +5054,18 @@ the placement controller splits a `spread` deployment's replicas (by total
 memory, when every eligible host has reported; evenly otherwise; a host at
 capacity gets no new share). A `POST /deployments` (or a creating `PUT`) of a **VM
 pool with no `placement`** is pinned to the live, `active` member that says it
-boots the spec's `vm.driver` (`firecracker` when unset), is not at capacity,
-and has the most free memory, then the most idle vCPUs, then the first name; the call is forwarded
-there and registered by that host. A member that publishes no facts (an older
+boots the spec's `vm.driver` (`firecracker` when unset), can build images when
+the spec has a `build` block (every build runs on the home host), and is not at capacity,
+drawn at random in proportion to its free memory divided by one more than the
+VMs its daemon runs (counting homes this host chose in the last 2 minutes), so
+new pools spread out before any host fills up. If no such host has reported
+its capacity, the one with the most idle vCPUs (then the first name) is taken.
+The call is forwarded there and registered by that host. A member that publishes no facts (an older
 binary, a daemon that will not say) is never chosen automatically; when no
 member is known capable the receiving host keeps it, as before, unless it
-knows it cannot boot that driver (409 `no_capable_host`).
+knows it cannot boot that driver, or build an image the spec builds (409
+`no_capable_host`). An explicit `placement.home` that says it cannot build is
+refused (409 `driver_unsupported`) before anything is registered.
 
 An explicit `placement` wins but is checked: a pinned `home` that says it
 cannot boot the driver is refused with 409 `driver_unsupported`, and so is a

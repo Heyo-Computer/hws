@@ -224,6 +224,11 @@ shared configuration with these files before completing these gates.
 - [ ] Reconcile loaded policy and persisted per-service overrides: stage
   automatic, production manual, exact-bundle stage prerequisite preserved,
   standalone heyvmd held. Review pending candidates before enabling automation.
+- [ ] Serialize Auth and Cloud promotions that share the production database,
+  or prove capacity for concurrent candidates. Main's direct-production policy
+  orders Cloud after Auth because overlapping candidate pools exhausted database
+  connections. These separate manual promotion entries do not enforce that
+  cross-service ordering; retain it as an activation gate.
 - [ ] Finish or resolve in-flight submissions admitted under old policies;
   changing YAML cannot change their frozen deployment instructions.
 - [ ] Submit a disposable change through production CI. Observe automatic

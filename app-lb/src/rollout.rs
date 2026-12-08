@@ -25,6 +25,19 @@ pub struct Request {
     pub spec: DeploymentSpec,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeRequest {
+    pub expected_revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupRequest {
+    pub expected_revision: String,
+    pub retained_source_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Allocation {
     pub name: String,
@@ -57,6 +70,11 @@ pub struct Operation {
     pub reclaimed_candidate_ids: Vec<String>,
     #[serde(default)]
     pub failure_settled: bool,
+    /// Historical stopped sources retained by explicit source reconciliation.
+    /// Cleanup requires explicit selection; confirmed deletions remain in
+    /// `stopped` as durable receipts, not silently forgotten history.
+    #[serde(default)]
+    pub retained_source_ids: Vec<String>,
 }
 
 impl Operation {
@@ -64,7 +82,9 @@ impl Operation {
         let mut view = serde_json::json!({"operation_id":self.operation_id,"deployment":self.deployment,
             "source_revision":self.source_revision,"target_spec_sha256":self.target_spec_sha256,
             "status":self.status,"phase":self.phase,"readiness_verified":self.readiness_verified,
-            "previous_stopped":self.previous_stopped,"error":self.error,"preparation_stage":self.preparation_stage});
+            "previous_stopped":self.previous_stopped,"error":self.error,"preparation_stage":self.preparation_stage,
+            "retained_source_ids":self.retained_source_ids,
+            "reclaimed_source_ids":self.retained_source_ids.iter().filter(|id| self.stopped.contains(id)).collect::<Vec<_>>()});
         if self.failure_settled {
             view["failure_settlement"] = serde_json::json!({"protocol":"failed-rollout-reclamation-v1",
                 "reclaimed_candidate_ids":self.reclaimed_candidate_ids});
@@ -82,13 +102,14 @@ pub fn reserved(d: &Deployment) -> bool {
 }
 
 pub fn protected_ids(state: &DeploymentState) -> impl Iterator<Item = &String> {
-    state.rollouts.iter().flat_map(|o| o.previous.iter().chain(o.allocations.iter().filter_map(|a| a.sandbox_id.as_ref())))
+    state.rollouts.iter().flat_map(|o| o.previous.iter().chain(o.retained_source_ids.iter()).chain(o.allocations.iter().filter_map(|a| a.sandbox_id.as_ref())))
 }
 
 /// Both startup and continuous adoption must apply this before health or cleanup.
 pub fn adoptable(d: &Deployment, name: &str, id: &str) -> bool {
     let state = d.state();
     if state.retirement.is_some() {return false;}
+    if state.rollouts.iter().any(|o| o.retained_source_ids.iter().any(|retained| retained == id)) {return false;}
     if state.create_attempts.iter().any(|a| a.allocation.is_some() && !a.runtime_observed) { return false; }
     if let Some(prefix) = &state.active_prefix {
         return name.starts_with(prefix);
@@ -137,7 +158,7 @@ pub trait Runtime: Send + Sync {
     async fn list(&self) -> Result<Vec<heyo_sdk::SandboxInfo>, String>;
     async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<String, String>;
     async fn healthy(&self, info: &heyo_sdk::SandboxInfo, spec: &DeploymentSpec) -> Option<std::net::SocketAddr>;
-    async fn retire(&self, id: &str, deployment: &str) -> Result<(), String>;
+    async fn retire(&self, id: &str, deployment: &str, stopped_only: bool) -> Result<(), String>;
     async fn reclaim(&self, id: &str, name: &str) -> Result<bool, String>;
 }
 
@@ -155,7 +176,7 @@ impl Runtime for Live {
         }
         crate::health::probe(addr, &spec.health).await.then_some(addr)
     }
-    async fn retire(&self, id: &str, deployment: &str) -> Result<(), String> {
+    async fn retire(&self, id: &str, deployment: &str, stopped_only: bool) -> Result<(), String> {
         let vms = self.scaler.vms();
         // A lost delete response or record write must be recoverable without
         // recreating the predecessor. NotFound alone cannot prove reclamation.
@@ -163,6 +184,9 @@ impl Runtime for Live {
         let info = vms.connect(id.into()).map_err(|e| e.to_string())?.info().await.map_err(|e| e.to_string())?;
         if info.id != id || crate::vm::owner_of(&info.name) != Some(deployment) {
             return Err("predecessor runtime identity mismatch".into());
+        }
+        if stopped_only && info.status != heyo_sdk::SandboxStatus::Stopped {
+            return Err("retained source is no longer stopped".into());
         }
         if !self.reclaim(id, &info.name).await? {
             return Err("predecessor reclamation is not confirmed".into());
@@ -220,9 +244,139 @@ impl Rollouts {
             error: None, preparation_stage: None, prefix: prefix.clone(), allocations: (0..count).map(|i| Allocation { name: format!("{prefix}{i:08x}"), sandbox_id: None, attempted: false }).collect(),
             previous: d.backends().iter().map(|b| b.sandbox_id.clone()).chain(d.state().suspended.iter().cloned()).collect(), stopped: vec![],
             deadline: now_secs() + request.spec.scaling.boot_timeout_secs.max(30).min(1800), drain_deadline: None, spec: request.spec, prepared: None,
-            reclaimed_candidate_ids: vec![], failure_settled: false };
+            reclaimed_candidate_ids: vec![], failure_settled: false, retained_source_ids: vec![] };
         let mut state = (*d.state()).clone(); state.rollouts.push(o.clone());
         self.save(d, state)?;
+        Ok(o)
+    }
+
+    /// Explicit recovery of the source-inventory fence, never an uncertain create
+    /// or cutover. Match the worker's lock order before inspecting live sources.
+    pub async fn resume_sources(&self, id: &str, operation: &str, expected_revision: &str) -> Result<Operation, String> {
+        let _worker = self.worker.lock().await;
+        let _lifecycle = match &self.scaler { Some(s) => Some(s.rollout_guard().await), None => None };
+        let _change = self.registry.change_guard().await;
+        let d = self.registry.get(id).ok_or("deployment not found")?;
+        let state = d.state();
+        let index = state.rollouts.iter().position(|o| o.operation_id == operation).ok_or("rollout not found")?;
+        let mut o = state.rollouts[index].clone();
+        if state.retirement.is_some() || state.rollout_revision != expected_revision || o.source_revision != expected_revision {
+            return Err("source revision changed or deployment retiring".into());
+        }
+        if o.status != "reconciliation_required" || o.phase != "preparing"
+            || o.error.as_deref() != Some("untracked source allocations require reconciliation before rollout")
+            || o.readiness_verified || o.previous_stopped || o.prepared.is_some() || !o.stopped.is_empty()
+            || o.allocations.iter().any(|a| a.attempted || a.sandbox_id.is_some()) {
+            return Err("only an unattempted source-inventory fence can be resumed".into());
+        }
+        if d.backends().is_empty() || d.backends().iter().any(|b| b.is_draining())
+            || !d.pending().is_empty() || !state.suspending.is_empty() || !state.adopted.is_empty()
+            || state.route_handoff.is_some() {
+            return Err("source serving pool is not stable".into());
+        }
+        validate(&d.spec, &o.spec)?;
+        let fleet = self.runtime.list().await?;
+        let untracked: Vec<_> = fleet.iter().filter(|s| crate::vm::owner_of(&s.name) == Some(id)
+            && (adoptable(&d, &s.name, &s.id) || o.retained_source_ids.contains(&s.id)) && !o.previous.contains(&s.id)).collect();
+        for source in untracked {
+            if self.registry.allocation_protects(&source.id) || self.registry.adopter_of(&source.id).is_some()
+                || self.registry.deployments().values().any(|other|
+                other.spec.id != id && (other.backends().iter().any(|b| b.sandbox_id == source.id)
+                    || protected_ids(&other.state()).any(|v| v == &source.id))) {
+                return Err("source allocation has another owner".into());
+            }
+            match source.status {
+                heyo_sdk::SandboxStatus::Stopped => {
+                    if !o.retained_source_ids.contains(&source.id) { o.retained_source_ids.push(source.id.clone()); }
+                }
+                _ => return Err(format!("untracked source {} is not confirmed stopped", source.id)),
+            }
+        }
+        for backend in d.backends().iter() {
+            let source = fleet.iter().find(|s| s.id == backend.sandbox_id && crate::vm::owner_of(&s.name) == Some(id))
+                .ok_or("serving source missing from runtime inventory")?;
+            if source.status != heyo_sdk::SandboxStatus::Running || self.runtime.healthy(source, &d.spec).await.is_none() {
+                return Err("serving source is unhealthy".into());
+            }
+        }
+        o.status = "running".into(); o.error = None;
+        o.deadline = now_secs() + o.spec.scaling.boot_timeout_secs.clamp(30, 1800);
+        let mut next = (*state).clone(); next.rollouts[index] = o.clone(); self.save(&d, next)?;
+        Ok(o)
+    }
+
+    /// Recover only a committed generation, recording explicitly selected old
+    /// sources before the worker performs any destructive action.
+    pub async fn recover_cleanup(&self, id: &str, operation: &str, request: &CleanupRequest) -> Result<Operation, String> {
+        let _worker = self.worker.lock().await;
+        let _lifecycle = match &self.scaler { Some(s) => Some(s.rollout_guard().await), None => None };
+        let _change = self.registry.change_guard().await;
+        let d = self.registry.get(id).ok_or("deployment not found")?;
+        let state = d.state();
+        let index = state.rollouts.iter().position(|o| o.operation_id == operation).ok_or("rollout not found")?;
+        let mut o = state.rollouts[index].clone();
+        if state.retirement.is_some() || state.rollout_revision != request.expected_revision
+            || index + 1 != state.rollouts.len() || state.active_prefix.as_ref() != Some(&o.prefix)
+            || !o.readiness_verified || o.prepared.as_ref().map(fingerprint) != Some(fingerprint(&d.spec)) {
+            return Err("committed generation or revision does not match".into());
+        }
+        if !((o.phase == "draining" && (o.status == "running" || o.status == "reconciliation_required"
+                && o.error.as_deref() == Some("post-cutover verification/stop deadline elapsed; generations retained")))
+            || (o.phase == "complete" && o.status == "succeeded")) {
+            return Err("only committed cleanup can be recovered".into());
+        }
+        if o.allocations.is_empty() || !d.pending().is_empty() || !state.suspending.is_empty()
+            || !state.suspended.is_empty() || !state.adopted.is_empty() || state.route_handoff.is_some() {
+            return Err("active generation is not stable".into());
+        }
+        validate(&d.spec, &o.spec)?;
+        let fleet = self.runtime.list().await?;
+        for a in &o.allocations {
+            let info = fleet.iter().find(|s| Some(&s.id) == a.sandbox_id.as_ref() && s.name == a.name)
+                .ok_or("active allocation missing")?;
+            if info.status != heyo_sdk::SandboxStatus::Running || Some(&info.image) != d.spec.vm_spec().image.as_ref()
+                || self.runtime.healthy(info, &d.spec).await.is_none()
+                || !d.backends().iter().any(|b| b.sandbox_id == info.id && !b.is_draining()) {
+                return Err("active allocation is not healthy and routable".into());
+            }
+        }
+        for source in &request.retained_source_ids {
+            if !o.retained_source_ids.contains(source) { return Err("cleanup target is not a retained source".into()); }
+            if !o.stopped.contains(source) {
+                let Some(info) = fleet.iter().find(|s| &s.id == source) else {
+                    // Only an already-persisted cleanup intent may recover a
+                    // lost deletion response. The worker still needs a receipt.
+                    if o.previous.contains(source) { continue; }
+                    return Err("retained source missing from inventory".into());
+                };
+                if info.status != heyo_sdk::SandboxStatus::Stopped || crate::vm::owner_of(&info.name) != Some(id) {
+                    return Err("retained source is not stopped or owned by this deployment".into());
+                }
+            }
+        }
+        for source in o.previous.iter().chain(request.retained_source_ids.iter()) {
+            if d.backends().iter().any(|b| &b.sandbox_id == source)
+                || o.allocations.iter().any(|a| a.sandbox_id.as_ref() == Some(source))
+                || self.registry.allocation_protects(source) || self.registry.adopter_of(source).is_some()
+                || self.registry.deployments().values().any(|other| other.spec.id != id
+                    && (other.backends().iter().any(|b| &b.sandbox_id == source)
+                        || protected_ids(&other.state()).any(|v| v == source))) {
+                return Err("cleanup target has a serving allocation or another owner".into());
+            }
+        }
+        // Replays do not extend the worker's deadline or add new destruction to
+        // an operation already running. A fresh request follows completion.
+        if o.status == "running" {
+            return if request.retained_source_ids.iter().all(|s| o.previous.contains(s)) { Ok(o) }
+                else { Err("cleanup already running with different targets".into()) };
+        }
+        for source in &request.retained_source_ids {
+            if !o.previous.contains(source) { o.previous.push(source.clone()); }
+        }
+        if o.previous.iter().all(|s| o.stopped.contains(s)) { return Ok(o); }
+        o.status = "running".into(); o.phase = "draining".into(); o.previous_stopped = false; o.error = None;
+        o.drain_deadline = Some(now_secs());
+        let mut next = (*state).clone(); next.rollouts[index] = o.clone(); self.save(&d, next)?;
         Ok(o)
     }
 
@@ -285,7 +439,8 @@ impl Rollouts {
         }
         if o.phase == "preparing" {
             if self.runtime.list().await?.iter().any(|info| crate::vm::owner_of(&info.name) == Some(&d.spec.id)
-                && adoptable(&d, &info.name, &info.id) && !o.previous.contains(&info.id)) {
+                && ((adoptable(&d, &info.name, &info.id) && !o.previous.contains(&info.id))
+                    || (o.retained_source_ids.contains(&info.id) && info.status != heyo_sdk::SandboxStatus::Stopped))) {
                 o.status = "reconciliation_required".into(); o.error = Some("untracked source allocations require reconciliation before rollout".into());
                 return self.record(&d, index, o).await;
             }
@@ -417,7 +572,7 @@ impl Rollouts {
                 // Stateless predecessors retain only their operation history,
                 // not disks or TAP reservations. The legacy stopped receipt is
                 // written only after the daemon confirms complete reclamation.
-                tokio::time::timeout(Duration::from_secs(30), self.runtime.retire(id, &o.deployment)).await.map_err(|e| e.to_string())??;
+                tokio::time::timeout(Duration::from_secs(30), self.runtime.retire(id, &o.deployment, o.retained_source_ids.contains(id))).await.map_err(|e| e.to_string())??;
                 o.stopped.push(id.clone());
                 self.record(&d, index, o.clone()).await?;
             }
@@ -487,6 +642,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         created: Mutex<Vec<(String, String)>>,
+        statuses: Mutex<HashMap<String, heyo_sdk::SandboxStatus>>,
         sequence: std::sync::atomic::AtomicUsize,
         stopped: Mutex<Vec<String>>,
         healthy: AtomicBool,
@@ -498,7 +654,7 @@ mod tests {
         prepare_failure: AtomicBool,
     }
     fn info(id: &str, name: &str) -> heyo_sdk::SandboxInfo {
-        serde_json::from_value(serde_json::json!({"id":id,"name":name,"status":"Running","image":"verified-rootfs",
+        serde_json::from_value(serde_json::json!({"id":id,"name":name,"status":"running","image":"verified-rootfs",
             "uptime_secs":1,"is_deployed":true,"status_changed_at":"","urls":[],"guest_ip":"127.0.0.1"})).unwrap()
     }
     #[async_trait::async_trait]
@@ -515,7 +671,11 @@ mod tests {
         }
         async fn list(&self) -> Result<Vec<heyo_sdk::SandboxInfo>, String> {
             if self.hide.load(Ordering::SeqCst) { return Ok(vec![]); }
-            Ok(self.created.lock().unwrap().iter().map(|(id,name)| info(id,name)).collect())
+            Ok(self.created.lock().unwrap().iter().map(|(id,name)| {
+                let mut value = info(id,name);
+                if let Some(status) = self.statuses.lock().unwrap().get(id) { value.status = status.clone(); }
+                value
+            }).collect())
         }
         async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<String, String> {
             assert_eq!(spec.vm_spec().image.as_deref(), Some("verified-rootfs"));
@@ -526,8 +686,11 @@ mod tests {
         async fn healthy(&self, _: &heyo_sdk::SandboxInfo, _: &DeploymentSpec) -> Option<std::net::SocketAddr> {
             self.healthy.load(Ordering::SeqCst).then(|| "127.0.0.1:4321".parse().unwrap())
         }
-        async fn retire(&self, id: &str, deployment: &str) -> Result<(), String> {
+        async fn retire(&self, id: &str, deployment: &str, stopped_only: bool) -> Result<(), String> {
             assert_eq!(deployment, "svc");
+            if stopped_only && self.statuses.lock().unwrap().get(id) != Some(&heyo_sdk::SandboxStatus::Stopped) {
+                return Err("retained source is no longer stopped".into());
+            }
             if !self.reclaim(id, "").await? { return Err("reclamation not confirmed".into()); }
             Ok(())
         }
@@ -558,6 +721,67 @@ mod tests {
         (dir, registry, d, runtime, e, request)
     }
     async fn to_verifying(e: &Rollouts) { for _ in 0..3 { e.tick().await; } }
+
+    #[tokio::test]
+    async fn source_recovery_preserves_stopped_history_across_restart_and_cutover() {
+        let (dir, registry, d, runtime, e, request) = setup();
+        runtime.created.lock().unwrap().extend([
+            ("old-exact-id".into(), "applb-svc-000000000001".into()),
+            ("parked".into(), "applb-svc-000000000002".into()),
+        ]);
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Stopped);
+        runtime.healthy.store(true, Ordering::SeqCst);
+        e.admit(&d, request.clone()).unwrap(); e.tick().await;
+        assert_eq!(d.state().rollouts[0].status, "reconciliation_required");
+        assert!(e.resume_sources("svc", &request.operation_id, "stale").await.is_err());
+        let resumed = e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.unwrap();
+        assert_eq!(resumed.retained_source_ids, vec!["parked"]);
+        assert_eq!(resumed.previous, vec!["old-exact-id"]);
+        assert!(runtime.stopped.lock().unwrap().is_empty());
+        let reloaded = Arc::new(Registry::new(dir.path().join("state.json")));
+        reloaded.load().unwrap();
+        let current = reloaded.get("svc").unwrap();
+        assert!(!adoptable(&current, "applb-svc-000000000002", "parked"));
+        assert!(protected_ids(&current.state()).any(|id| id == "parked"));
+        let restarted = engine(reloaded.clone(), runtime.clone());
+        for _ in 0..6 { restarted.tick().await; }
+        assert_eq!(reloaded.get("svc").unwrap().state().rollouts[0].status, "succeeded");
+        assert_eq!(*runtime.stopped.lock().unwrap(), vec!["old-exact-id"]);
+        assert!(runtime.created.lock().unwrap().iter().any(|(id,_)| id == "parked"));
+        assert!(registry.get("svc").unwrap().select(&[]).is_some());
+    }
+
+    #[tokio::test]
+    async fn source_recovery_refuses_uncertain_creation_unhealthy_sources_and_revived_history() {
+        let (_dir, _registry, d, runtime, e, request) = setup();
+        runtime.created.lock().unwrap().extend([
+            ("old-exact-id".into(), "applb-svc-000000000001".into()),
+            ("parked".into(), "applb-svc-000000000002".into()),
+        ]);
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Stopped);
+        e.admit(&d, request.clone()).unwrap(); e.tick().await;
+        assert!(e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.is_err());
+        assert!(d.state().rollouts[0].retained_source_ids.is_empty());
+        runtime.healthy.store(true, Ordering::SeqCst);
+        for status in [heyo_sdk::SandboxStatus::Unknown, heyo_sdk::SandboxStatus::Provisioning,
+            heyo_sdk::SandboxStatus::Failed, heyo_sdk::SandboxStatus::Paused, heyo_sdk::SandboxStatus::Running] {
+            runtime.statuses.lock().unwrap().insert("parked".into(), status);
+            assert!(e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.is_err());
+            assert!(d.state().rollouts[0].retained_source_ids.is_empty());
+        }
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Stopped);
+        d.mutate_state(|s| s.rollouts[0].allocations[0].attempted = true);
+        assert!(e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.is_err());
+        d.mutate_state(|s| s.rollouts[0].allocations[0].attempted = false);
+        e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.unwrap();
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Running);
+        e.tick().await;
+        assert_eq!(d.state().rollouts[0].status, "reconciliation_required");
+        assert!(e.resume_sources("svc", &request.operation_id, &request.expected_revision).await.is_err());
+        assert!(d.select(&[]).is_some());
+        assert!(runtime.stopped.lock().unwrap().is_empty());
+        assert_eq!(runtime.created.lock().unwrap().len(), 2);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn preparation_over_two_minutes_uses_remaining_durable_deadline() {
@@ -717,6 +941,68 @@ mod tests {
         assert_eq!(restarted.get("svc").unwrap().state().rollouts[0].status, "succeeded");
         e.tick().await; assert_eq!(runtime.created.lock().unwrap().len(), 1);
         assert_eq!(*runtime.stopped.lock().unwrap(), vec!["old-exact-id"]);
+    }
+
+    #[tokio::test]
+    async fn cleanup_recovery_reclaims_only_selected_sources_after_restart() {
+        let (dir, registry, d, runtime, e, request) = setup();
+        e.admit(&d, request.clone()).unwrap(); to_verifying(&e).await;
+        runtime.healthy.store(true, Ordering::SeqCst); e.tick().await;
+        runtime.created.lock().unwrap().extend([
+            ("parked".into(), "applb-svc-000000000002".into()),
+            ("keep".into(), "applb-svc-000000000003".into()),
+        ]);
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Stopped);
+        let active = registry.get("svc").unwrap();
+        active.mutate_state(|s| {
+            s.rollouts[0].retained_source_ids = vec!["parked".into(), "keep".into()];
+            s.rollouts[0].drain_deadline = Some(0);
+        });
+        e.tick().await;
+        let mut cleanup = CleanupRequest { expected_revision: active.state().rollout_revision.clone(), retained_source_ids: vec!["parked".into()] };
+        let revision = cleanup.expected_revision.clone();
+        cleanup.expected_revision = request.expected_revision.clone();
+        assert!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.is_err());
+        cleanup.expected_revision = revision;
+        runtime.healthy.store(false, Ordering::SeqCst);
+        assert!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.is_err());
+        runtime.healthy.store(true, Ordering::SeqCst);
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Running);
+        assert!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.is_err());
+        runtime.statuses.lock().unwrap().insert("parked".into(), heyo_sdk::SandboxStatus::Stopped);
+        cleanup.retained_source_ids = vec!["candidate-0".into()];
+        assert!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.is_err());
+        cleanup.retained_source_ids = vec!["parked".into()];
+        let mut foreign_spec = spec(); foreign_spec.id = "other".into();
+        let foreign = registry.upsert(foreign_spec);
+        foreign.set_backends(vec![Arc::new(VmBackend::new("parked".into(), "127.0.0.1:2222".parse().unwrap()))]);
+        assert!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.is_err());
+        foreign.set_backends(vec![]);
+        let resumed = e.recover_cleanup("svc", &request.operation_id, &cleanup).await.unwrap();
+        assert_eq!(e.recover_cleanup("svc", &request.operation_id, &cleanup).await.unwrap(), resumed);
+        assert!(runtime.stopped.lock().unwrap().is_empty());
+        let restored = Arc::new(Registry::new(dir.path().join("state.json"))); restored.load().unwrap();
+        let restarted = engine(restored.clone(), runtime.clone()); restarted.tick().await;
+        let done = restored.get("svc").unwrap();
+        assert_eq!(done.state().rollouts[0].status, "succeeded");
+        assert_eq!(done.state().rollouts[0].view()["reclaimed_source_ids"], serde_json::json!(["parked"]));
+        assert_eq!(*runtime.stopped.lock().unwrap(), vec!["old-exact-id", "parked"]);
+        assert!(runtime.created.lock().unwrap().iter().any(|(id, _)| id == "keep"));
+        assert_eq!(runtime.sequence.load(Ordering::SeqCst), 1);
+        assert!(done.select(&[]).is_some());
+        runtime.statuses.lock().unwrap().insert("keep".into(), heyo_sdk::SandboxStatus::Stopped);
+        cleanup.retained_source_ids = vec!["keep".into()];
+        restarted.recover_cleanup("svc", &request.operation_id, &cleanup).await.unwrap();
+        runtime.statuses.lock().unwrap().insert("keep".into(), heyo_sdk::SandboxStatus::Running);
+        restarted.tick().await;
+        assert!(!done.state().rollouts[0].stopped.contains(&"keep".to_string()));
+        assert_eq!(done.state().rollouts[0].status, "running");
+        runtime.statuses.lock().unwrap().insert("keep".into(), heyo_sdk::SandboxStatus::Stopped);
+        restarted.tick().await;
+        assert_eq!(done.state().rollouts[0].status, "succeeded");
+        assert_eq!(done.state().rollouts[0].view()["reclaimed_source_ids"], serde_json::json!(["parked", "keep"]));
+        restarted.recover_cleanup("svc", &request.operation_id, &cleanup).await.unwrap();
+        assert_eq!(runtime.sequence.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
