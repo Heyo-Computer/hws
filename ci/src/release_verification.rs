@@ -18,8 +18,10 @@ pub struct Runtime {
     pub url: String,
     pub region: String,
     pub image: String,
-    /// Dedicated verification daemon owned by the probe account, not a customer VM.
-    pub daemon_id: String,
+    /// Optional owned daemon; shared-pool placement must be explicitly selected.
+    pub daemon_id: Option<String>,
+    #[serde(default)]
+    pub shared_pool: bool,
     pub owner_secret: String,
     pub other_account_secret: String,
 }
@@ -95,8 +97,9 @@ impl Suite {
             ensure!(
                 !runtime.region.is_empty()
                     && !runtime.image.is_empty()
-                    && !runtime.daemon_id.is_empty(),
-                "runtime verification requires an image and dedicated daemon placement"
+                    && (runtime.shared_pool && runtime.daemon_id.is_none()
+                        || !runtime.shared_pool && runtime.daemon_id.as_ref().is_some_and(|id| !id.is_empty())),
+                "runtime verification requires an image and either an owned daemon or explicit shared-pool placement"
             );
             ensure!(
                 runtime.owner_secret != runtime.other_account_secret,
@@ -486,6 +489,15 @@ mod tests {
             }}))
             .unwrap();
             assert_eq!(suite.validate().is_ok(), valid, "{url}");
+            if valid {
+                let mut shared = suite.clone();
+                shared.runtime.as_mut().unwrap().daemon_id = None;
+                assert!(shared.validate().is_err(), "no implicit pool fallback");
+                shared.runtime.as_mut().unwrap().shared_pool = true;
+                assert!(shared.validate().is_ok());
+                shared.runtime.as_mut().unwrap().daemon_id = Some("test-daemon".into());
+                assert!(shared.validate().is_err(), "placement must be unambiguous");
+            }
         }
     }
 

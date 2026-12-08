@@ -5,8 +5,38 @@
 # Bind the existing dedicated probe account in both ci/heyo/default and
 # ci/heyo-public/default, with the same identity and a renewable credential.
 # APP_LB_US3_TOKEN / APP_LB_EU1_TOKEN are existing rollout secret references.
-# These suites verify Auth identity and app-lb control/public routing. They do
-# not establish billing, runtime lifecycle, or availability during replacement.
+# These suites verify Auth identity, app-lb routing and disposable Cloud VMs.
+# Cloud uses explicit shared-pool placement, not a CI build runner.
+# US3 create/exec/delete passed; EU placement currently returns no capacity.
+# Neither Cloud suite is installed; CI_PROBE_OTHER also needs secret delivery.
+cloud:
+  verification:
+    us3:
+      probes:
+        - name: revision
+          url: https://cloud.us3.heyo.work/health
+          status: 200
+          revision_header: x-heyo-revision
+      runtime:
+        url: https://cloud.us3.heyo.work
+        region: US
+        image: base-6d9c1960
+        shared_pool: true
+        owner_secret: CI_PROBE_OWNER
+        other_account_secret: CI_PROBE_OTHER
+    eu1:
+      probes:
+        - name: revision
+          url: https://cloud.eu1.heyo.work/health
+          status: 200
+          revision_header: x-heyo-revision
+      runtime:
+        url: https://cloud.eu1.heyo.work
+        region: EU
+        image: base-6d9c1960
+        shared_pool: true
+        owner_secret: CI_PROBE_OWNER
+        other_account_secret: CI_PROBE_OTHER
 auth:
   verification:
     us3:

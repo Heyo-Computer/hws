@@ -200,7 +200,8 @@ verification:
 
 For Cloud/runtime targets, add `runtime` beside `probes` in each target suite
 to exercise a disposable test VM. Bind the environment's existing dedicated
-probe accounts and an owned test daemon; these are not build-runner settings:
+probe accounts and explicitly select its shared pool or an owned test daemon;
+these are not build-runner settings:
 
 ```yaml
 runtime:
@@ -213,6 +214,8 @@ runtime:
 ```
 
 Secret fields name canonical HeyoSecret entries; they contain no tokens.
+For shared-pool placement, replace `daemon_id` with `shared_pool: true`.
+Omitting both or specifying both is rejected; no pool fallback is implicit.
 App-lb sanity checks cover its control API and application routing. CI's staging
 suite is included in `regional-environments.yml`: it reads `/healthz` and
 `/api/lifecycle` on US3 and EU1, checking the intended revision, application and
@@ -225,14 +228,25 @@ These checks do not claim full billing coverage or uninterrupted availability.
 
 ### Prepared staging bindings and read-only handoff check
 
-`staging-verification.yml` supplies prepared Auth and app-lb suites for US3 and
+`staging-verification.yml` supplies prepared Auth, Cloud and app-lb suites for US3 and
 EU1. Merge only each service's `verification` map when activation is approved;
 the file is deliberately separate from the installed environment configuration.
 The URLs and account assertions were checked with live GET requests. Auth uses
 the regional `/__auth` route rather than the shared staging hostname.
 App-lb checks its own revision, managed deployment reads and public Auth routing.
+Cloud explicitly selects the regional shared pool and `base-6d9c1960`, which both
+regional deploy-options APIs advertise. Both probe accounts authenticate but own
+no daemons, so these checks do not require provisioning a dedicated daemon.
 
-`CI_PROBE_OWNER` is a proposed secret reference, not an installed secret. Deliver
+The December 8 live Cloud check created US3 fixture
+`dep-bda9b407f41d27d5f133fd655a4e`, verified command output and cross-account denial,
+then deleted it and confirmed absence in 8.06 seconds total. EU creation returned
+503: `No available backend in region EU supports firecracker`. No EU fixture was
+created. This was a direct Cloud API acceptance check, not execution of an
+activated CI verification job. EU placement must work before its suite can pass;
+the binding does not silently route that check to US capacity.
+
+`CI_PROBE_OWNER` and `CI_PROBE_OTHER` are proposed secret references, not installed secrets. Deliver
 the existing dedicated probe account's renewable credential through canonical
 HeyoSecret scopes `ci/heyo/default` and `ci/heyo-public/default` before use. Do not
 copy an expiring scratch token into policy or create separate regional identities.
@@ -244,10 +258,10 @@ their resolution inside a managed verification job remains to be exercised.
 | Auth | `https://cloud.<region>.heyo.work/__auth/health`, revision header; `/__auth/api/auth/me`, exact dedicated account | Renewable probe credential in the CI secret scope |
 | app-lb | `https://admin.<region>.heyo.work/healthz`, revision header; `/deployments/ci-<region>`; regional public Auth identity | Probe credential and managed-job secret resolution |
 | CI | Regional `/healthz` with `x-ci-revision`, plus `/api/lifecycle` with exact identities and open admissions; reuses CI's managed lifecycle credential | Exercise the managed check after tracked deployment |
-| Cloud | `https://cloud.<region>.heyo.work/health`, revision header | Bind the disposable VM create/exec/delete check to a dedicated test daemon and image |
+| Cloud | Regional health/revision and explicit shared-pool create/exec/delete binding; US3 live check passed | EU Firecracker capacity and canonical renewable probe credentials |
 | Orchestrator | `https://orchestrator.<region>.heyo.work/health`, revision header | Dedicated functional fixture and reader credential |
 | HeyoSecret | `https://heyosecret.<region>.heyo.work/health`, revision header | Dedicated metadata fixture and reader credential; never assert secret values |
-| heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Bind an owned test daemon and image for create/exec/delete; the account currently owns no daemons. Revision evidence must identify the runtime, not Cloud's different revision |
+| heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Bind regional placement for create/exec/delete and runtime revision evidence; Cloud's revision does not identify the runtime |
 | pg-fc / Retail | Registered regional routes found | SQL/application functional fixtures and revision evidence; controller liveness or homepage HTTP 200 alone is insufficient |
 
 Read-only checks on December 8 matched the production `heyo-ci` namespace's

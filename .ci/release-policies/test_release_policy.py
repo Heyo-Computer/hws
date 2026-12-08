@@ -69,7 +69,7 @@ class StagingFirstPolicy(unittest.TestCase):
 
     def test_prepared_staging_bindings_cover_each_target_without_activation(self):
         bindings = load((ROOT / "staging-verification.yml").read_text())
-        self.assertEqual(set(bindings), {"auth", "app-lb"})
+        self.assertEqual(set(bindings), {"auth", "app-lb", "cloud"})
         for name, binding in bindings.items():
             service = self.environments["stage"]["services"][name]
             jobs = load(service["workflow"])["jobs"]
@@ -82,6 +82,14 @@ class StagingFirstPolicy(unittest.TestCase):
                 self.assertEqual(len(revision), 1)
                 self.assertEqual(revision[0]["status"], "200")
                 self.assertTrue(all(f".{region}.heyo.work/" in p["url"] for p in probes))
+                if name == "cloud":
+                    runtime = suite["runtime"]
+                    self.assertEqual(runtime["url"], f"https://cloud.{region}.heyo.work")
+                    self.assertEqual(runtime["region"], {"us3": "US", "eu1": "EU"}[region])
+                    self.assertEqual(runtime["shared_pool"], "true")
+                    self.assertNotIn("daemon_id", runtime)
+                    self.assertEqual(runtime["image"], "base-6d9c1960")
+                    continue
                 identity = next(p for p in probes if "/data/user/id" in p.get("json", {}))
                 self.assertEqual(identity["json"]["/success"], "true")
                 self.assertEqual(identity["token_secret"], "CI_PROBE_OWNER")
