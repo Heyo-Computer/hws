@@ -221,6 +221,7 @@ NATS:
 | --- | --- | --- |
 | `CI_NATS_URL` | `nats://127.0.0.1:4222` | Server URL, comma-separated for a cluster, or `wss://host/path` through a WebSocket-capable ingress. |
 | `CI_NATS_SUBJECT_PREFIX` | `ci` | Namespace for streams, subjects and durable consumers. `[A-Za-z0-9_-]` only. |
+| `CI_NATS_REPLICAS` | `1` | Replicas of the job and event streams on a JetStream cluster, 1 to 5. A stream with fewer is raised at startup, never lowered. Set 3 on a three-node cluster. |
 | `CI_NATS_USER` + `CI_NATS_PASSWORD` | unset | User/password auth (both or neither). |
 | `CI_NATS_TOKEN` | unset | Token auth. |
 | `CI_NATS_CREDS` | unset | Path to a `.creds` file. |

@@ -15,7 +15,9 @@
 //!
 //! Configured by environment: `APP_LB_NATS_URL` (comma-separated servers),
 //! with `APP_LB_NATS_CREDS` (a `.creds` file path) or `APP_LB_NATS_TOKEN`,
-//! and `APP_LB_NATS_PREFIX` (default `hws`). Unset URL: no bus, and the
+//! `APP_LB_NATS_PREFIX` (default `hws`) and `APP_LB_NATS_REPLICAS` (the
+//! stream's replica count on a JetStream cluster, default 1; an existing
+//! stream with fewer is raised, never lowered). Unset URL: no bus, and the
 //! planner applies wakes to its own host directly.
 
 use std::sync::Arc;
@@ -32,6 +34,9 @@ pub const URL_ENV: &str = "APP_LB_NATS_URL";
 pub const CREDS_ENV: &str = "APP_LB_NATS_CREDS";
 pub const TOKEN_ENV: &str = "APP_LB_NATS_TOKEN";
 pub const PREFIX_ENV: &str = "APP_LB_NATS_PREFIX";
+pub const REPLICAS_ENV: &str = "APP_LB_NATS_REPLICAS";
+/// JetStream's own ceiling on a stream's replicas.
+const MAX_REPLICAS: usize = 5;
 
 /// How long JetStream keeps a wake. A day covers the longest hold.
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -59,11 +64,16 @@ pub struct Settings {
     creds: Option<String>,
     token: Option<String>,
     prefix: String,
+    replicas: usize,
 }
 
 impl Settings {
     pub fn from_env() -> Result<Option<Self>, String> {
-        let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let get = |k: &str| lookup(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let Some(url) = get(URL_ENV) else { return Ok(None) };
         let servers: Vec<String> = url.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
         if servers.iter().any(|s| s.contains('@')) {
@@ -75,7 +85,14 @@ impl Settings {
         if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err(format!("{PREFIX_ENV}={prefix:?} must be letters, digits, '_' or '-'"));
         }
-        Ok(Some(Self { servers, creds: get(CREDS_ENV), token: get(TOKEN_ENV), prefix }))
+        let replicas = match get(REPLICAS_ENV) {
+            None => 1,
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if (1..=MAX_REPLICAS).contains(&n) => n,
+                _ => return Err(format!("{REPLICAS_ENV}={v:?} must be a number from 1 to {MAX_REPLICAS}")),
+            },
+        };
+        Ok(Some(Self { servers, creds: get(CREDS_ENV), token: get(TOKEN_ENV), prefix, replicas }))
     }
 }
 
@@ -103,17 +120,35 @@ impl WakeBus {
         let js = jetstream::new(client);
         let stream = format!("{}_WAKE", settings.prefix.to_uppercase().replace('-', "_"));
         let subject = format!("{}.wake", settings.prefix);
-        js.get_or_create_stream(jetstream::stream::Config {
-            name: stream.clone(),
-            subjects: vec![subject.clone()],
-            retention: RetentionPolicy::Limits,
-            storage: StorageType::File,
-            max_age: MAX_AGE,
-            duplicate_window: DUPLICATE_WINDOW,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("JetStream stream {stream}: {e}"))?;
+        let mut existing = js
+            .get_or_create_stream(jetstream::stream::Config {
+                name: stream.clone(),
+                subjects: vec![subject.clone()],
+                retention: RetentionPolicy::Limits,
+                storage: StorageType::File,
+                max_age: MAX_AGE,
+                duplicate_window: DUPLICATE_WINDOW,
+                num_replicas: settings.replicas,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("JetStream stream {stream}: {e}"))?;
+        // A stream made before the cluster (or by a host with the default)
+        // has one replica: raise it, so losing a node does not lose the bus.
+        // Never lower it: another host's setting may be the right one.
+        let config = existing
+            .info()
+            .await
+            .map_err(|e| format!("JetStream stream {stream}: {e}"))?
+            .config
+            .clone();
+        if config.num_replicas < settings.replicas {
+            let from = config.num_replicas;
+            js.update_stream(jetstream::stream::Config { num_replicas: settings.replicas, ..config })
+                .await
+                .map_err(|e| format!("JetStream stream {stream}: raising replicas to {}: {e}", settings.replicas))?;
+            tracing::info!(stream = %stream, from, to = settings.replicas, "wake bus: raised the stream's replicas");
+        }
         Ok(Self { js, subject, stream })
     }
 
@@ -329,12 +364,50 @@ impl pingora_core::services::background::BackgroundService for Scheduler {
 mod tests {
     use super::*;
 
+    fn settings_from(vars: &[(&str, &str)]) -> Result<Option<Settings>, String> {
+        let vars: std::collections::HashMap<String, String> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Settings::from_lookup(|k| vars.get(k).cloned())
+    }
+
+    /// On a three-node cluster (`APP_LB_TEST_NATS_CLUSTER_URL`; skipped
+    /// without one): a host on the default makes a one-replica stream, a host
+    /// with `APP_LB_NATS_REPLICAS=3` raises it, and the default never lowers it.
+    #[tokio::test]
+    async fn the_wake_stream_is_raised_on_a_cluster_and_never_lowered() {
+        let Ok(url) = std::env::var("APP_LB_TEST_NATS_CLUSTER_URL") else { return };
+        let prefix = format!("applbrep{}", std::process::id());
+        let at = |replicas| Settings { servers: vec![url.clone()], creds: None, token: None, prefix: prefix.clone(), replicas };
+        let replicas = |bus: WakeBus| async move {
+            bus.js.get_stream(&bus.stream).await.unwrap().info().await.unwrap().config.num_replicas
+        };
+        assert_eq!(replicas(WakeBus::connect(&at(1)).await.unwrap()).await, 1);
+        assert_eq!(replicas(WakeBus::connect(&at(3)).await.unwrap()).await, 3);
+        let bus = WakeBus::connect(&at(1)).await.unwrap();
+        assert_eq!(replicas(bus.clone()).await, 3);
+        bus.js.delete_stream(&bus.stream).await.unwrap();
+    }
+
+
+    #[test]
+    fn replicas_default_to_one_and_must_be_one_to_five() {
+        let url = (URL_ENV, "tls://queue.us.heyo.work:4222");
+        assert_eq!(settings_from(&[url]).unwrap().unwrap().replicas, 1);
+        assert_eq!(settings_from(&[url, (REPLICAS_ENV, "3")]).unwrap().unwrap().replicas, 3);
+        for bad in ["0", "6", "three", "-1"] {
+            let err = settings_from(&[url, (REPLICAS_ENV, bad)]).err().unwrap();
+            assert!(err.contains(REPLICAS_ENV), "{err}");
+        }
+        assert!(settings_from(&[(REPLICAS_ENV, "3")]).unwrap().is_none(), "no URL, no bus");
+        assert!(settings_from(&[(URL_ENV, "tls://u:p@queue.us.heyo.work:4222")]).is_err());
+    }
+
     /// Against a real NATS with JetStream, when `APP_LB_TEST_NATS_URL` names
     /// one (e.g. `docker run --rm -p 4222:4222 nats:2 -js`); skipped otherwise.
     fn test_settings() -> Option<Settings> {
         let url = std::env::var("APP_LB_TEST_NATS_URL").ok()?;
         let prefix = format!("applbtest{}", std::process::id());
-        Some(Settings { servers: vec![url], creds: None, token: None, prefix })
+        Some(Settings { servers: vec![url], creds: None, token: None, prefix, replicas: 1 })
     }
 
     #[tokio::test]

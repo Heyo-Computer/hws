@@ -156,6 +156,14 @@ impl Bus {
     /// arrive here still embedded in a string — `async_nats` would parse them,
     /// drop them, and fail with an authorization error naming nothing.
     pub async fn connect(endpoint: &NatsEndpoint, prefix: &str) -> Result<Self, BusError> {
+        Self::connect_with_replicas(endpoint, prefix, 1).await
+    }
+
+    /// [`Bus::connect`], with both streams kept at `replicas` or more on a
+    /// JetStream cluster (`CI_NATS_REPLICAS`). A stream created with fewer —
+    /// before the cluster, or by a controller on the default — is raised;
+    /// one with more is left alone.
+    pub async fn connect_with_replicas(endpoint: &NatsEndpoint, prefix: &str, replicas: usize) -> Result<Self, BusError> {
         if !is_subject_token(prefix) {
             return Err(BusError::BadToken(prefix.to_string()));
         }
@@ -181,6 +189,7 @@ impl Bus {
             // job when the stream is full. A job that vanishes from the queue
             // looks to a user exactly like one that was never submitted.
             discard: DiscardPolicy::New,
+            num_replicas: replicas,
             ..Default::default()
         })
         .await
@@ -188,6 +197,7 @@ impl Bus {
             stream: jobs_stream.clone(),
             reason: e.to_string(),
         })?;
+        raise_replicas(&js, &jobs_stream, replicas).await?;
 
         js.get_or_create_stream(jetstream::stream::Config {
             name: events_stream.clone(),
@@ -197,6 +207,7 @@ impl Bus {
             retention: RetentionPolicy::Limits,
             storage: StorageType::File,
             max_age: Duration::from_secs(24 * 60 * 60),
+            num_replicas: replicas,
             ..Default::default()
         })
         .await
@@ -204,6 +215,7 @@ impl Bus {
             stream: events_stream.clone(),
             reason: e.to_string(),
         })?;
+        raise_replicas(&js, &events_stream, replicas).await?;
 
         Ok(Self {
             js,
@@ -466,6 +478,22 @@ impl Bus {
     }
 }
 
+/// Raise `stream` to `replicas` if it has fewer; never lower it.
+async fn raise_replicas(js: &jetstream::Context, stream: &str, replicas: usize) -> Result<(), BusError> {
+    let fail = |reason: String| BusError::Stream { stream: stream.to_string(), reason };
+    let mut handle = js.get_stream(stream).await.map_err(|e| fail(e.to_string()))?;
+    let config = handle.info().await.map_err(|e| fail(e.to_string()))?.config.clone();
+    if config.num_replicas >= replicas {
+        return Ok(());
+    }
+    let from = config.num_replicas;
+    js.update_stream(jetstream::stream::Config { num_replicas: replicas, ..config })
+        .await
+        .map_err(|e| fail(format!("raising replicas to {replicas}: {e}")))?;
+    tracing::info!(stream, from, to = replicas, "raised the stream's replicas");
+    Ok(())
+}
+
 fn check_token(s: &str) -> Result<(), BusError> {
     if is_subject_token(s) {
         Ok(())
@@ -515,10 +543,45 @@ mod tests {
     use super::*;
 
     fn endpoint() -> NatsEndpoint {
-        let url = std::env::var("CI_TEST_NATS_URL")
-            .unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
-        NatsEndpoint::resolve(&url, &crate::nats_auth::EnvCredentials::default()).unwrap()
+        endpoint_from("CI_TEST_NATS_URL").expect("default endpoint")
     }
+
+    fn endpoint_from(var: &str) -> Option<NatsEndpoint> {
+        let url = match std::env::var(var) {
+            Ok(url) => url,
+            Err(_) if var == "CI_TEST_NATS_URL" => "nats://127.0.0.1:4222".to_string(),
+            Err(_) => return None,
+        };
+        Some(NatsEndpoint::resolve(&url, &crate::nats_auth::EnvCredentials::default()).unwrap())
+    }
+
+    /// On a three-node cluster (`CI_TEST_NATS_CLUSTER_URL`; skipped without
+    /// one): a controller on the default makes one-replica streams, and the
+    /// next start with `CI_NATS_REPLICAS=3` raises both. A later start on the
+    /// default leaves them at three.
+    #[tokio::test]
+    async fn replicas_are_raised_on_a_cluster_and_never_lowered() {
+        let Some(endpoint) = endpoint_from("CI_TEST_NATS_CLUSTER_URL") else { return };
+        let prefix = test_prefix();
+        async fn replicas(bus: &Bus) -> Vec<usize> {
+            let mut out = Vec::new();
+            for name in [&bus.jobs_stream, &bus.events_stream] {
+                let mut s = bus.js.get_stream(name).await.unwrap();
+                out.push(s.info().await.unwrap().config.num_replicas);
+            }
+            out
+        }
+        let bus = Bus::connect(&endpoint, &prefix).await.unwrap();
+        assert_eq!(replicas(&bus).await, [1, 1]);
+        let bus = Bus::connect_with_replicas(&endpoint, &prefix, 3).await.unwrap();
+        assert_eq!(replicas(&bus).await, [3, 3]);
+        let bus = Bus::connect(&endpoint, &prefix).await.unwrap();
+        assert_eq!(replicas(&bus).await, [3, 3]);
+        for name in [&bus.jobs_stream, &bus.events_stream] {
+            bus.js.delete_stream(name).await.unwrap();
+        }
+    }
+
 
     /// A distinct prefix per test run, so tests never share a stream and can be
     /// run against a NATS that other things already use.
