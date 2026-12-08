@@ -690,6 +690,7 @@ Configuration is environment-only:
 | `APP_LB_DAEMON_API_KEY` | `HEYO_API_KEY` | Bearer credential for an authenticated heyvm daemon; use the HeyoSecret-backed host internal API key in deployments |
 | `APP_LB_ARTIFACT_STORE` | *(unset)* | `https://` URL of the global `art serve` store. A storeless `artifact` block pulls from it, and `/namespaces/:name/artifacts` fronts it so namespaces publish with their app-lb credential. The `artifacts` plugin, when enabled, overrides it (and defaults to it). See [docs/app-lb.md](../docs/app-lb.md#namespace-artifacts) |
 | `APP_LB_ARTIFACT_STORE_API_KEY` | *(unset)* | The global store's `ART_API_KEY`, delivered from HeyoSecret. Only app-lb holds it; without it the store is read-only and anonymous |
+| `APP_LB_ARTIFACT_STORE_ALIASES` | *(unset)* | Other https URLs that reach the global store, comma-separated (e.g. `https://hub.heyo.work`). An `artifact.store`, `build.store` or plugin `url` naming one is treated as the global store, so app-lb's key goes with that namespace's own refs |
 | `APP_LB_DISCOVERY_URL` | *(unset)* | Orchestrator base URL; setting it with the token enables service endpoint polling |
 | `APP_LB_DISCOVERY_TOKEN` | *(unset)* | Bearer credential for Orchestrator discovery; must be set together with `APP_LB_DISCOVERY_URL` |
 | `APP_LB_DISCOVERY_INTERVAL_SECS` | `5` | Positive interval between service endpoint snapshot polls |
@@ -1661,8 +1662,16 @@ Two places the Dockerfile can come from, and exactly one of them may be set:
 | the recipe is | in a git checkout | a manifest in an artifact store |
 | `build.ref` pins | a commit | a manifest digest — recipe *and* context |
 | `build.ref` unset | follows the default branch | rejected; a store has no default |
-| `build.auth` is | a git token | the store's `ART_API_KEY` |
+| `build.auth` is | a git token | the store's `ART_API_KEY`; leave it unset for the global store (below) |
 | needs on this host | `git` | nothing extra |
+
+A `build.store` that is the global store (`APP_LB_ARTIFACT_STORE`, or one of
+`APP_LB_ARTIFACT_STORE_ALIASES`) needs no `build.auth` for the namespace's own
+repositories: with `build.auth` unset, app-lb sends its own key for a `ref`
+under `<namespace>/` (or a manifest digest), exactly as it does for an
+`artifact` pull. So a private repository builds without anyone storing the
+store's key as a secret. Any other ref, or any other store, is fetched
+anonymously, and only a public repository answers it.
 
 Both run `heyvm mvm build` and both produce an image that did not exist before,
 which is what separates either from [`artifact`](#pulling-images-from-an-artifact-store)

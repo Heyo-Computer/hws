@@ -35,11 +35,18 @@ use crate::config::{ArtifactSpec, is_valid_artifact_ref};
 
 pub const STORE_ENV: &str = "APP_LB_ARTIFACT_STORE";
 pub const KEY_ENV: &str = "APP_LB_ARTIFACT_STORE_API_KEY";
+/// Other URLs that reach the same store, comma-separated: a public name such
+/// as `https://hub.heyo.work` in front of `APP_LB_ARTIFACT_STORE`. A spec that
+/// names one of them gets the same treatment as one naming the store itself,
+/// so app-lb lends its key for refs the namespace owns.
+pub const ALIASES_ENV: &str = "APP_LB_ARTIFACT_STORE_ALIASES";
 
 /// The store every namespace shares, and the key only app-lb holds.
 pub struct GlobalStore {
     /// No trailing slash, so `{base}{path}` is always one slash apart.
     base: String,
+    /// Other spellings of `base` ([`ALIASES_ENV`]), normalized the same way.
+    aliases: Vec<String>,
     api_key: Option<String>,
     http: reqwest::Client,
     limits: Limits,
@@ -49,6 +56,7 @@ impl std::fmt::Debug for GlobalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GlobalStore")
             .field("base", &self.base)
+            .field("aliases", &self.aliases)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -61,7 +69,34 @@ impl GlobalStore {
             return Ok(None);
         };
         let key = std::env::var(KEY_ENV).ok().filter(|v| !v.trim().is_empty());
-        Self::new(&url, key).map(Some)
+        Self::new(&url, key)?.with_aliases_from_env().map(Some)
+    }
+
+    /// Adds [`ALIASES_ENV`]'s URLs. Each must be HTTPS (the key goes to it) and
+    /// carry no path, query or fragment beyond what the base itself has.
+    pub fn with_aliases_from_env(self) -> Result<Self, String> {
+        let raw = std::env::var(ALIASES_ENV).unwrap_or_default();
+        self.with_aliases(raw.split(',').map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn with_aliases<'a>(mut self, aliases: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        for alias in aliases {
+            let alias = alias.trim().trim_end_matches('/').to_string();
+            if alias.is_empty() {
+                continue;
+            }
+            let parsed = reqwest::Url::parse(&alias)
+                .map_err(|e| format!("{ALIASES_ENV}: {alias:?} is not a URL: {e}"))?;
+            if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(format!(
+                    "{ALIASES_ENV}: {alias:?} must be a plain https:// URL; app-lb's store key is sent to it"
+                ));
+            }
+            if alias != self.base && !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
+        Ok(self)
     }
 
     /// HTTPS only, except to a loopback host: the key travels with every
@@ -91,7 +126,13 @@ impl GlobalStore {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("artifact store client: {e}"))?;
-        Ok(Self { base, api_key: api_key.map(|k| k.trim().to_string()), http, limits: Limits::default() })
+        Ok(Self {
+            base,
+            aliases: Vec::new(),
+            api_key: api_key.map(|k| k.trim().to_string()),
+            http,
+            limits: Limits::default(),
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -108,10 +149,11 @@ impl GlobalStore {
         self.api_key.as_deref()
     }
 
-    /// Whether `store` names this store, however it is spelled at the end.
+    /// Whether `store` names this store, however it is spelled at the end, by
+    /// its own URL or by one of its [aliases](ALIASES_ENV).
     pub fn is_this(&self, store: &str) -> bool {
         let s = store.trim().trim_end_matches('/');
-        s.is_empty() || s == self.base
+        s.is_empty() || s == self.base || self.aliases.iter().any(|a| a == s)
     }
 
     /// The key to pull `reference` with on behalf of `namespace`: app-lb's own
@@ -654,6 +696,21 @@ mod tests {
         assert!(g.is_this("https://art.example.com/"));
         assert!(g.is_this(""));
         assert!(!g.is_this("https://art.other.com"));
+    }
+
+    #[test]
+    fn an_alias_is_the_same_store_and_must_be_https() {
+        let g = GlobalStore::new("https://art.example.com", Some("k".into()))
+            .unwrap()
+            .with_aliases(["https://hub.example.com/", " ", "https://art.example.com"])
+            .unwrap();
+        assert!(g.is_this("https://hub.example.com"));
+        assert!(g.is_this("https://hub.example.com/"));
+        assert!(!g.is_this("https://hub.example.com/other"));
+        assert_eq!(g.aliases, ["https://hub.example.com"], "the base is not its own alias");
+        for bad in ["http://hub.example.com", "https://hub.example.com/?x=1", "hub.example.com"] {
+            assert!(GlobalStore::new("https://art.example.com", None).unwrap().with_aliases([bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

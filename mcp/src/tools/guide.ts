@@ -252,7 +252,7 @@ const FAILURES: { pattern: RegExp; guide: string; hint: string }[] = [
   {
     pattern: /\bpull[^\n]{0,200}\b401\b|\b401\b[^\n]{0,200}\bpull/i,
     guide: "publish-files-as-artifact",
-    hint: "app-lb could not read the artifact. Use `artifact: {ref}` with no store and a tag under \"<namespace>/\" (app-lb then authenticates the pull itself), or make that repo public with art_set_public.",
+    hint: "app-lb could not read the artifact. Use `artifact: {ref}` with no store, or a `build`/`artifact` store that is the global store (e.g. https://hub.heyo.work) with no `auth`, and a ref under \"<namespace>/\": app-lb then authenticates the fetch itself, so a private repo works. Otherwise make that repo public with art_set_public.",
   },
   {
     pattern: /namespace credential (may not|cannot)|operators only|site\.root must be under|may only proxy to public|must be an https:\/\//i,

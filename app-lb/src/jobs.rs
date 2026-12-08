@@ -693,14 +693,34 @@ impl Jobs {
         let global = self.global_store.get().and_then(|s| s.current());
         let global = global.as_deref();
         let spec = crate::store_gateway::effective(spec, global)?;
-        let key = match spec.auth.as_ref() {
-            Some(r) => self.store_key(Some(r))?,
-            None => global
-                .filter(|g| g.is_this(&spec.store))
-                .and_then(|g| g.key_for(namespace, &spec.artifact_ref))
-                .map(str::to_owned),
-        };
+        let key = self.store_key_or_lent(spec.auth.as_ref(), &spec.store, namespace, &spec.artifact_ref)?;
         Ok((spec, key))
+    }
+
+    /// The key a fetch of `reference` from `store` presents on behalf of
+    /// `namespace`: the deployment's own `auth` when it names one, otherwise
+    /// app-lb's global-store key — but only when `store` is the global store
+    /// (or one of its aliases) and `reference` is a ref the namespace owns or a
+    /// digest. Everything else goes anonymously, so only a public repository
+    /// answers it. One rule for `artifact` pulls and store builds alike, so a
+    /// private repository in a namespace's own corner of the store never needs
+    /// an admin key stored as a secret.
+    fn store_key_or_lent(
+        &self,
+        auth: Option<&crate::secrets::SecretRef>,
+        store: &str,
+        namespace: &str,
+        reference: &str,
+    ) -> Result<Option<String>, String> {
+        if auth.is_some() {
+            return self.store_key(auth);
+        }
+        let global = self.global_store.get().and_then(|s| s.current());
+        Ok(global
+            .as_deref()
+            .filter(|g| crate::config::is_remote_store(store) && g.is_this(store))
+            .and_then(|g| g.key_for(namespace, reference))
+            .map(str::to_owned))
     }
 
     /// What a job record should say it pulls from: the global store's URL for a
@@ -1580,8 +1600,13 @@ impl Jobs {
             .map_err(|e| format!("could not create {}: {e}", deployment_dir.display()))?;
         let dir = deployment_dir.join(".recipe");
 
-        let api_key = self.store_key(spec.auth.as_ref())?;
-        if api_key.is_some() && !spec.store_is_remote() {
+        let namespace = self
+            .registry
+            .get(deployment_id)
+            .map(|d| d.spec.namespace.clone())
+            .unwrap_or_default();
+        let api_key = self.store_key_or_lent(spec.auth.as_ref(), store, &namespace, reference)?;
+        if spec.auth.is_some() && !spec.store_is_remote() {
             let note = "build.auth is set on a local store; a store root is protected by file \
                         permissions, not by an API key, and the secret is unused";
             tracing::warn!(store = %store, "{note}");
@@ -3114,6 +3139,36 @@ mod tests {
         // Any other store gets nothing of app-lb's.
         let other = ArtifactSpec { store: "https://art.other.com".into(), ..spec("ci/web:v1") };
         assert_eq!(jobs.artifact_source(&other, "ci").unwrap().1, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_build_borrows_app_lbs_key_for_its_own_namespace_only() {
+        let dir = scratch("build-lent-key");
+        let jobs = jobs_at(&dir);
+        let lent = |store: &str, ns: &str, r: &str| jobs.store_key_or_lent(None, store, ns, r).unwrap();
+
+        // No global store: nothing to lend.
+        assert_eq!(lent("https://art.example.com", "acme", "acme/app:v1"), None);
+
+        jobs.set_global_store(Arc::new(crate::store_gateway::StoreSlot::new(Some(
+            crate::store_gateway::GlobalStore::new("https://art.example.com/", Some("k".into()))
+                .unwrap()
+                .with_aliases(["https://hub.example.com"])
+                .unwrap(),
+        ))));
+        // A private repository in the namespace's own corner, by the store's
+        // own URL or its public alias: the 401 a customer hit building from
+        // `https://hub.heyo.work` with no `build.auth`.
+        assert_eq!(lent("https://art.example.com", "acme", "acme/app:v1").as_deref(), Some("k"));
+        assert_eq!(lent("https://hub.example.com/", "acme", "acme/app:v1").as_deref(), Some("k"));
+        // Another namespace's repository, a flat tag, another store, a local
+        // store root, or a deployment with no namespace: anonymous.
+        assert_eq!(lent("https://hub.example.com", "acme", "other/app:v1"), None);
+        assert_eq!(lent("https://hub.example.com", "acme", "app:v1"), None);
+        assert_eq!(lent("https://art.other.com", "acme", "acme/app:v1"), None);
+        assert_eq!(lent("/var/lib/art", "acme", "acme/app:v1"), None);
+        assert_eq!(lent("https://hub.example.com", "", "acme/app:v1"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
