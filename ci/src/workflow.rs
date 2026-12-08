@@ -1759,6 +1759,46 @@ mod repo_workflow {
         assert!(crate::release_policy::select(Some(raw), "https://github.com/Heyo-Computer/other.git").unwrap().is_none());
     }
 
+    /// ci.us2's live policy: heyo's production rollouts run only when a
+    /// submission changes their release marker. A code change merges without
+    /// deploying, and an unreadable diff (where `changed()` answers true) must
+    /// not deploy production either.
+    #[test]
+    fn us2_heyo_production_deploys_only_on_a_release_marker() {
+        let raw = include_str!("../../.ci/release-policies/us2-manual-production.yml");
+        let policy = crate::release_policy::select(Some(raw), "https://github.com/Heyo-Computer/heyo.git")
+            .unwrap()
+            .unwrap();
+        let wf = Workflow::parse(&policy.workflow_path, &policy.workflow).unwrap();
+        let plan = crate::plan::Plan::build(&wf).unwrap();
+        crate::submission::validate_release_plan(&plan).unwrap();
+        let rollouts: Vec<_> = plan
+            .jobs
+            .iter()
+            .flat_map(|j| &j.steps)
+            .filter(|s| s.uses.as_deref() == Some("ci/rollout-service"))
+            .collect();
+        let targets: Vec<_> = rollouts.iter().map(|s| s.with["target"].as_str()).collect();
+        assert_eq!(targets, ["auth-prod-fleet", "cloud-prod-fleet"]);
+        for step in &rollouts {
+            let service = step.with["artifact"].as_str();
+            let marker = format!(".ci/release/production/{service}");
+            let condition = step.condition.as_deref().unwrap();
+            for (files, known, expected) in [
+                (vec![marker.as_str()], true, true),
+                (vec![marker.as_str(), "cloud/src/main.rs", "auth/src/index.ts"], true, true),
+                (vec!["cloud/src/main.rs", "auth/src/index.ts", ".ci/workflows/cloud.yml"], true, false),
+                (vec![".ci/release/production/other"], true, false),
+                (vec![], true, false),
+                (vec![], false, false),
+            ] {
+                let mut ctx = crate::expr::Context::new();
+                ctx.set("ci", serde_json::json!({"changes_known": known, "changed_files": files}));
+                assert_eq!(ctx.eval_condition(condition).unwrap(), expected, "{service}: {files:?} known={known}");
+            }
+        }
+    }
+
     #[test]
     fn regional_release_orders_regions_and_selects_exact_validation_artifacts() {
         let text = include_str!("../../.ci/workflows/regional-release.yml");
