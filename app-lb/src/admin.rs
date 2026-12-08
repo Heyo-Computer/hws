@@ -6535,8 +6535,11 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
     if state.create_attempts.iter().any(|a| a.allocation.is_some()) {
         return Some("correlated allocation receipts must be retained");
     }
-    if archive_history && state.create_attempts.iter().any(|a| !a.runtime_observed) {
-        return Some("unobserved allocation attempts require reconciliation");
+    // Legacy creates never set runtime_observed. A known ID can be checked
+    // against the complete runtime and disk inventories below; an unknown ID
+    // still requires reconciliation before its history can be archived.
+    if archive_history && state.create_attempts.iter().any(|a| a.sandbox_id.is_none()) {
+        return Some("unresolved allocation attempts require reconciliation");
     }
     if !d.spec.routes.is_empty() {
         return Some("record-only removal requires a route-less deployment");
@@ -13796,9 +13799,14 @@ mod tests {
             let f = fixture(true).await;
             let d = f.registry.get("obsolete").unwrap();
             completed_history(&d);
-            let saved = (*d.state()).clone();
+            d.mutate_state(|s| s.create_attempts.push(crate::retirement::CreateAttempt {
+                name: "applb-obsolete-legacy".into(), ..Default::default()
+            }));
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(header::IF_MATCH, deployment_etag(&d.spec).unwrap().parse().unwrap());
+            assert_eq!(remove_deployment_record(f.state.clone(), "obsolete".into(), headers.clone(), true).await.status(), StatusCode::CONFLICT);
+            d.mutate_state(|s| s.create_attempts[0].sandbox_id = Some("sb-retired".into()));
+            let saved = (*d.state()).clone();
             assert_eq!(remove_deployment_record(f.state.clone(), "obsolete".into(), headers, true).await.status(), StatusCode::NO_CONTENT);
             let files: Vec<_> = std::fs::read_dir(f.registry.state_dir().join("retired")).unwrap().map(Result::unwrap).collect();
             assert_eq!(files.len(), 1);
