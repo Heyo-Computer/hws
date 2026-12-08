@@ -7,7 +7,9 @@
 # APP_LB_US3_TOKEN / APP_LB_EU1_TOKEN are existing rollout secret references.
 # These suites verify Auth identity, app-lb routing and disposable Cloud VMs.
 # Cloud uses explicit shared-pool placement, not a CI build runner.
-# US3 create/exec/delete passed; EU placement currently returns no capacity.
+# US3 and EU1 create/exec/ownership-denial/delete checks passed.
+# EU1's managed host placement is region EU, environment stage, pool platform.
+# Region matching is case-sensitive: host registration must match these bindings.
 # These suites are not installed in the active promotion policy.
 cloud:
   verification:
