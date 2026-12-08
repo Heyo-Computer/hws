@@ -282,6 +282,32 @@ outcomes, unhealthy sources, changed revisions and later rollout phases cannot
 be resumed through this endpoint. A successful resume starts a fresh preparation
 budget; it is not a readiness or deployment-success result.
 
+For a committed rollout whose old-generation cleanup timed out, an unconfined
+admin can POST `/deployments/:id/rollouts/:operation_id/cleanup` with
+`{"expected_revision":"<current rollout_revision>","retained_source_ids":[]}`.
+This verifies the committed spec, exact active allocation identities, readiness
+and routing before restarting cleanup; it never creates another candidate or
+repeats cutover. A nonempty `retained_source_ids` explicitly authorizes deletion
+of only those previously retained, stopped sources. Other retained sources are
+preserved. The intent is persisted before deletion, and `reclaimed_source_ids`
+reports sources whose runtime reclamation receipt has been confirmed. Request
+replay does not extend a running cleanup deadline. A completed rollout can also
+use this endpoint to remove explicitly selected retained sources.
+
+On hosts with a confined `fusermount3`, HeyVM cold-boot snapshot cleanup needs
+this narrow addition to `/etc/apparmor.d/local/fusermount3`:
+
+```text
+umount /var/lib/heyvm/run/sb-*/boot-rootfs-*/view/,
+```
+
+Preserve existing local rules, validate the complete profile with
+`apparmor_parser -Q -T /etc/apparmor.d/fusermount3`, then reload only that profile
+with `apparmor_parser -r -T /etc/apparmor.d/fusermount3`. This grants no new mount
+permission and leaves unrelated paths confined. Do not disable AppArmor or use
+lazy unmount to bypass failed retirement. Hosts without this profile need no
+override; custom HeyVM state roots require their own reviewed path rule.
+
 Preparation uses the remaining persisted `scaling.boot_timeout_secs` rollout
 budget (30–1800 seconds), not a separate two-minute limit. Restart does not reset
 that deadline. The latest preparation stage is persisted while work runs and on
