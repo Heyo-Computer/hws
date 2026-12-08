@@ -111,7 +111,7 @@ impl ArtifactsPlugin {
                 .and_then(GlobalStore::key)
                 .map(str::to_string),
         };
-        GlobalStore::new(&url, key)
+        GlobalStore::new(&url, key)?.with_aliases_from_env()
     }
 }
 

@@ -196,6 +196,7 @@ HTTP-01 validation needs the proxy on port 80. To bind 80/443 as a non-root user
 | --- | --- | --- |
 | `APP_LB_ARTIFACT_STORE` | unset | `https://` URL of the `art serve` every namespace shares (`http://` only to loopback). An `artifact` block with no `store` pulls from it, and [`/namespaces/:name/artifacts`](#namespace-artifacts) fronts it. Unset: no global store; the API answers 503 and `artifact.store` is required. An invalid URL is logged and ignored. |
 | `APP_LB_ARTIFACT_STORE_API_KEY` | unset | That store's `ART_API_KEY`. Deliver it from HeyoSecret, like `APP_LB_DAEMON_API_KEY`. Only app-lb holds it: it goes with a pull of a ref under the deployment's namespace (or a digest) and with every forwarded API request. Unset: the store is used anonymously (public repositories only) and the API is read-only. |
+| `APP_LB_ARTIFACT_STORE_ALIASES` | unset | Other https URLs for the same store, comma-separated (e.g. `https://hub.heyo.work`). A spec's `artifact.store` or `build.store` naming one counts as the global store, so the key goes with the namespace's own refs. |
 
 ### Discovery, fleet views and host updates
 
