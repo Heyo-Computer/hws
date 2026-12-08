@@ -246,19 +246,29 @@ created. This was a direct Cloud API acceptance check, not execution of an
 activated CI verification job. EU placement must work before its suite can pass;
 the binding does not silently route that check to US capacity.
 
-`CI_PROBE_OWNER` and `CI_PROBE_OTHER` are proposed secret references, not installed secrets. Deliver
-the existing dedicated probe account's renewable credential through canonical
-HeyoSecret scopes `ci/heyo/default` and `ci/heyo-public/default` before use. Do not
-copy an expiring scratch token into policy or create separate regional identities.
+`CI_PROBE_OWNER` and `CI_PROBE_OTHER` are installed revocable API keys for the
+existing dedicated staging accounts in canonical HeyoSecret scopes
+`ci/heyo/default` and `ci/heyo-public/default`. Both regional secret APIs return
+the same credentials. These keys have no configured expiry and can be revoked
+through Auth; they replace the scratch JWTs that expire December 13.
+Cloud accepts the keys directly. Auth identity probes use `token_exchange_url`
+to exchange a key for a short-lived JWT before the GET. The exchange must use
+the probe's HTTPS origin; tokens and response bodies are not logged.
+Both accounts passed Cloud authentication and Auth identity checks through US3
+and EU1. A US3 create/exec/delete check using the stored keys completed in 7.16
+seconds and confirmed cleanup of `dep-65b10e20`. No production credential changed.
 The app-lb control probes use the existing regional rollout secret references;
-their resolution inside a managed verification job remains to be exercised.
+US3 reads `ci-us3`, and EU1 reads `app-lb-host-controller`, which is within its
+existing token's deployment scope. Both direct control reads passed without
+widening either credential. Resolution inside a managed verification job remains
+to be exercised after deployment of the new verifier.
 
 | Service | Confirmed regional binding | Still needed |
 | --- | --- | --- |
-| Auth | `https://cloud.<region>.heyo.work/__auth/health`, revision header; `/__auth/api/auth/me`, exact dedicated account | Renewable probe credential in the CI secret scope |
-| app-lb | `https://admin.<region>.heyo.work/healthz`, revision header; `/deployments/ci-<region>`; regional public Auth identity | Probe credential and managed-job secret resolution |
+| Auth | Regional health/revision and exact dedicated identity after API-key exchange; canonical keys installed | Execute the managed gate after deploying #370 |
+| app-lb | Regional health/revision, managed deployment read and public Auth identity; canonical probe keys installed | Managed-job secret resolution |
 | CI | Regional `/healthz` with `x-ci-revision`, plus `/api/lifecycle` with exact identities and open admissions; reuses CI's managed lifecycle credential | Exercise the managed check after tracked deployment |
-| Cloud | Regional health/revision and explicit shared-pool create/exec/delete binding; US3 live check passed | EU Firecracker capacity and canonical renewable probe credentials |
+| Cloud | Regional health/revision and explicit shared-pool create/exec/delete binding; US3 passed with canonical API keys | EU Firecracker placement and managed gate execution |
 | Orchestrator | `https://orchestrator.<region>.heyo.work/health`, revision header | Dedicated functional fixture and reader credential |
 | HeyoSecret | `https://heyosecret.<region>.heyo.work/health`, revision header | Dedicated metadata fixture and reader credential; never assert secret values |
 | heyvm / heyvmd | Probe account authenticates through both regional Cloud APIs | Bind regional placement for create/exec/delete and runtime revision evidence; Cloud's revision does not identify the runtime |
@@ -294,7 +304,9 @@ The read-only handoff check found:
   and record its result. Check actual deployment evidence when selecting a
   historical rollback; do not treat the stale catalog as proof of what serves.
 
-No live policy, credential, deployment or service was changed by this preparation.
+The handoff inspection did not change live configuration. Probe preparation
+subsequently installed the dedicated staging credentials described above; it
+did not activate promotion policies or deploy services.
 
 ## Activation acceptance checklist
 

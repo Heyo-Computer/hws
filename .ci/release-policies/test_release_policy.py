@@ -93,6 +93,8 @@ class StagingFirstPolicy(unittest.TestCase):
                 identity = next(p for p in probes if "/data/user/id" in p.get("json", {}))
                 self.assertEqual(identity["json"]["/success"], "true")
                 self.assertEqual(identity["token_secret"], "CI_PROBE_OWNER")
+                self.assertEqual(identity["token_exchange_url"],
+                    f"https://cloud.{region}.heyo.work/__auth/api/api-keys/exchange")
 
     def test_stage_defaults_preserve_combined_runtime_ownership(self):
         stage = self.environments["stage"]

@@ -33,6 +33,8 @@ pub struct Probe {
     pub url: String,
     /// A secret name, never a credential or an expression.
     pub token_secret: Option<String>,
+    /// Auth's API-key exchange, when the endpoint requires an access JWT.
+    pub token_exchange_url: Option<String>,
     pub revision_header: Option<String>,
     pub status: u16,
     /// Exact JSON-pointer assertions; response bodies are not retained.
@@ -74,6 +76,14 @@ impl Suite {
             );
             if let Some(header) = &probe.revision_header {
                 reqwest::header::HeaderName::from_bytes(header.as_bytes())?;
+            }
+            if let Some(exchange) = &probe.token_exchange_url {
+                let exchange = reqwest::Url::parse(exchange)?;
+                ensure!(probe.token_secret.is_some() && exchange.scheme() == "https"
+                    && exchange.origin() == url.origin()
+                    && exchange.username().is_empty() && exchange.password().is_none()
+                    && exchange.query().is_none() && exchange.fragment().is_none(),
+                    "token exchange requires a secret and same-origin HTTPS URL");
             }
             ensure!(
                 probe
@@ -144,6 +154,20 @@ pub async fn probe(
     token: Option<&str>,
 ) -> Result<Value> {
     let started = std::time::Instant::now();
+    let exchanged;
+    let token = if let Some(url) = &probe.token_exchange_url {
+        let response = client.post(url)
+            .json(&json!({"apiKey":token.ok_or_else(|| anyhow::anyhow!("missing exchange credential"))?}))
+            .timeout(Duration::from_secs(10)).send().await
+            .map_err(|_| anyhow::anyhow!("probe {} token exchange transport failure", probe.name))?;
+        ensure!(response.status().is_success(), "probe {} token exchange rejected", probe.name);
+        let body: Value = response.json().await
+            .map_err(|_| anyhow::anyhow!("probe {} invalid token exchange response", probe.name))?;
+        exchanged = body.pointer("/data/tokens/accessToken").and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("probe {} token exchange returned no token", probe.name))?.to_owned();
+        Some(exchanged.as_str())
+    } else { token };
     let mut request = client.get(&probe.url).timeout(Duration::from_secs(15));
     if let Some(token) = token {
         request = request.bearer_auth(token);
@@ -513,6 +537,12 @@ mod tests {
         revision.revision_header = Some("x-heyo-revision".into());
         suite.probes.push(revision);
         assert!(suite.validate().is_ok());
+        suite.probes[0].token_secret = Some("KEY".into());
+        suite.probes[0].token_exchange_url = Some("https://service.example/exchange".into());
+        assert!(suite.validate().is_ok());
+        suite.probes[0].token_exchange_url = Some("https://other.example/exchange".into());
+        assert!(suite.validate().is_err());
+        suite.probes[0].token_exchange_url = None;
         suite.probes[1].status = 403;
         assert!(suite.validate().is_err());
     }
@@ -628,6 +658,16 @@ mod tests {
     #[tokio::test]
     async fn verifies_actual_http_responses_and_rejects_false_success() {
         let router = axum::Router::new()
+            .route("/exchange", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["apiKey"] == "durable-key" {
+                    (axum::http::StatusCode::OK, axum::Json(json!({"data":{"tokens":{"accessToken":"short-token"}}})))
+                } else {
+                    (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({"error":"denied"})))
+                }
+            }))
+            .route("/identity", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                axum::Json(json!({"ready":headers.get("authorization").is_some_and(|h| h == "Bearer short-token")}))
+            }))
             .route(
                 "/ok",
                 axum::routing::get(|| async {
@@ -659,6 +699,7 @@ mod tests {
             name: "fixture".into(),
             url: format!("{base}/ok"),
             token_secret: None,
+            token_exchange_url: None,
             revision_header: Some("x-revision".into()),
             status: 200,
             json: BTreeMap::from([("/ready".into(), json!(true))]),
@@ -682,6 +723,11 @@ mod tests {
                 .contains("JSON assertion")
         );
         p.url = format!("{base}/redirect");
+        assert!(probe(&client, &p, "new", None).await.is_err());
+        p.url = format!("{base}/identity");
+        p.token_exchange_url = Some(format!("{base}/exchange"));
+        assert!(probe(&client, &p, "new", Some("durable-key")).await.is_ok());
+        assert!(probe(&client, &p, "new", Some("wrong-key")).await.is_err());
         assert!(probe(&client, &p, "new", None).await.is_err());
         server.abort();
     }

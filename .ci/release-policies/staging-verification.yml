@@ -1,14 +1,14 @@
 # Prepared bindings, not installed configuration. Merge each verification map
 # into CI_RELEASE_ENVIRONMENTS.stage.services.<service>; never replace the
 # complete environment map with this partial file.
-# CI_PROBE_OWNER is a proposed secret name, NOT an installed credential.
-# Bind the existing dedicated probe account in both ci/heyo/default and
-# ci/heyo-public/default, with the same identity and a renewable credential.
+# CI_PROBE_OWNER and CI_PROBE_OTHER are installed revocable API keys for the
+# dedicated staging probe accounts in ci/heyo/default and ci/heyo-public/default.
+# Auth probes exchange them for short-lived tokens; Cloud accepts the keys.
 # APP_LB_US3_TOKEN / APP_LB_EU1_TOKEN are existing rollout secret references.
 # These suites verify Auth identity, app-lb routing and disposable Cloud VMs.
 # Cloud uses explicit shared-pool placement, not a CI build runner.
 # US3 create/exec/delete passed; EU placement currently returns no capacity.
-# Neither Cloud suite is installed; CI_PROBE_OTHER also needs secret delivery.
+# These suites are not installed in the active promotion policy.
 cloud:
   verification:
     us3:
@@ -47,6 +47,7 @@ auth:
           revision_header: x-heyo-revision
         - name: probe-account
           url: https://cloud.us3.heyo.work/__auth/api/auth/me
+          token_exchange_url: https://cloud.us3.heyo.work/__auth/api/api-keys/exchange
           token_secret: CI_PROBE_OWNER
           status: 200
           json:
@@ -60,6 +61,7 @@ auth:
           revision_header: x-heyo-revision
         - name: probe-account
           url: https://cloud.eu1.heyo.work/__auth/api/auth/me
+          token_exchange_url: https://cloud.eu1.heyo.work/__auth/api/api-keys/exchange
           token_secret: CI_PROBE_OWNER
           status: 200
           json:
@@ -81,6 +83,7 @@ app-lb:
             /spec/id: ci-us3
         - name: public-auth-routing
           url: https://cloud.us3.heyo.work/__auth/api/auth/me
+          token_exchange_url: https://cloud.us3.heyo.work/__auth/api/api-keys/exchange
           token_secret: CI_PROBE_OWNER
           status: 200
           json:
@@ -93,13 +96,14 @@ app-lb:
           status: 200
           revision_header: x-heyo-revision
         - name: managed-deployment
-          url: https://admin.eu1.heyo.work/deployments/ci-eu1
+          url: https://admin.eu1.heyo.work/deployments/app-lb-host-controller
           token_secret: APP_LB_EU1_TOKEN
           status: 200
           json:
-            /spec/id: ci-eu1
+            /spec/id: app-lb-host-controller
         - name: public-auth-routing
           url: https://cloud.eu1.heyo.work/__auth/api/auth/me
+          token_exchange_url: https://cloud.eu1.heyo.work/__auth/api/api-keys/exchange
           token_secret: CI_PROBE_OWNER
           status: 200
           json:
