@@ -3783,6 +3783,36 @@ jobs:
         assert!(crate::tenancy::refuse_tenant_run(&store, &run).await.is_err());
         assert!(crate::submission::authorize_publication(&store, &run).await.is_err());
 
+        // Only an operator-frozen candidate publication in the exact namespace
+        // may merge. The registration and an on:release workflow alone do not
+        // grant that authority, and the exception never permits deployment.
+        let workflow = crate::workflow::Workflow::parse("release.yml",
+            "on: release\njobs:\n  merge:\n    steps:\n      - uses: ci/merge-release\n        with: {manifests: '[]'}\n").unwrap();
+        let mut publication = crate::plan::Plan::build(&workflow).unwrap();
+        publication.jobs[0].release_policy = Some(serde_json::from_value(serde_json::json!({
+            "digest":"operator-frozen", "namespace":"team-a",
+            "candidates":{"ci":{"workflow":"build.yml","job":"release","artifact":"ci"}},
+            "maintenance":{},"hosts":{},"app_lbs":{},"ci_application":null,"token_expressions":[]
+        })).unwrap());
+        for (namespace, action, validation_only, allowed) in [
+            ("team-a", "ci/merge-release", false, true),
+            ("team-b", "ci/merge-release", false, false),
+            ("team-a", "ci/deploy-service", false, false),
+            ("team-a", "ci/merge-release", true, false),
+        ] {
+            let id = crate::vm::new_id();
+            let mut plan = publication.clone();
+            plan.jobs[0].steps[0].uses = Some(action.into());
+            store.create_run(&id, &RunRequest {
+                repo_url:url.clone(), namespace:namespace.into(),
+                ..Default::default()
+            }, &plan).await.unwrap();
+            sqlx::query("UPDATE ci_run SET validation_only=$2 WHERE id=$1")
+                .bind(&id).bind(validation_only).execute(store.pool()).await.unwrap();
+            assert_eq!(crate::submission::authorize_publication(&store, &id).await.is_ok(), allowed,
+                "{namespace} {action} validation_only={validation_only}");
+        }
+
         assert!(store.delete_repo_in("team-a", &tenant.id).await.unwrap());
         store.delete_repo(&fleet.id).await.unwrap();
     }

@@ -3,6 +3,90 @@
 # hold. Install through managed configuration only after the activation gates.
 # Secret references only; no credential values. Not automatically installed.
 CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED: true
+# Install on the existing staging deployment owner, not the US5 publisher.
+# PREVIEW_CI_READ_TOKEN must exist in both repositories' workflow secret scopes.
+CI_RELEASE_IMPORTS:
+  preview-heyo-auth:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo.git
+    workflow: .ci/workflows/auth.yml
+    job: build
+    artifact: auth
+    services: [auth]
+  preview-heyo-cloud:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo.git
+    workflow: .ci/workflows/cloud.yml
+    job: build
+    artifact: cloud
+    services: [cloud]
+  preview-heyo-retail:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo.git
+    workflow: .ci/workflows/retail.yml
+    job: build
+    artifact: retail
+    services: [retail]
+  preview-heyo-runtime:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo.git
+    workflow: .ci/workflows/mvm-ctrl.yml
+    job: build
+    artifact: heyvm
+    services: [heyvm, heyvmd]
+  preview-public-ci:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/ci.yml
+    job: release
+    artifact: ci
+    services: [ci]
+  preview-public-app-lb:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/app-lb.yml
+    job: release
+    artifact: app-lb
+    services: [app-lb]
+  preview-public-orchestrator:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/orchestrator.yml
+    job: release
+    artifact: orchestrator-linux
+    services: [orchestrator]
+  preview-public-heyosecret:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/heyosecret.yml
+    job: release
+    artifact: heyosecret
+    services: [heyosecret]
+  preview-public-pg-fc:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/pg-fc.yml
+    job: release
+    artifact: pg-fc
+    services: [pg-fc]
 CI_RELEASE_BUILDS:
   https://github.com/Heyo-Computer/heyo-public.git:
     workflow_id: heyo-public

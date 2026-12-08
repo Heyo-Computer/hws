@@ -543,6 +543,7 @@ pub async fn admit(
     let target_policy = crate::release_policy::Policy {
         workflow_path: plan.workflow_path.clone(),
         workflow: policy.workflow.clone(),
+        namespace: None,
         submission_mode: Default::default(),
         service_deployments: vec![crate::release_policy::ServiceDeploymentScope {
             environment: request.environment.clone(),

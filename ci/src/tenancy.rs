@@ -21,9 +21,10 @@
 //!   publishes.
 //! - **Two actions.** `ci/upload-artifact` and `ci/download-artifact`; every
 //!   other built-in deploys, publishes or touches a host.
-//! - **No release policy and no workflow objects.** Both are matched by
-//!   repository URL and are operator statements about the fleet's own
-//!   repositories; a tenant registering the same URL does not inherit them.
+//! - **No inherited release policy and no workflow objects.** A namespace
+//!   registering a fleet URL does not inherit its policy. An operator may
+//!   explicitly bind a publish-candidates-only policy to that namespace and
+//!   repository; it permits only the frozen merge step, never deployment.
 //! - **Secrets from the namespace**, never heyosecret: its app-lb secrets
 //!   `ci`, `ci.<workflow>` and `ci.<workflow>.<env>` — see
 //!   [`crate::secrets::Secrets::resolve_for`].
@@ -123,8 +124,12 @@ pub fn resolve_network<'a>(
 
 /// Refuse a workflow a namespace may not run, naming the first rule it breaks.
 pub fn check_workflow(wf: &Workflow, network: &RunnerSet) -> Result<(), TenancyError> {
+    check_operator_workflow(wf, network, false)
+}
+
+pub(crate) fn check_operator_workflow(wf: &Workflow, network: &RunnerSet, publication: bool) -> Result<(), TenancyError> {
     let path = &wf.path;
-    if wf.on.iter().any(|t| t == "release") {
+    if wf.on.iter().any(|t| t == "release") && !publication {
         return Err(refuse(format!(
             "{path}: `on: release` merges and publishes, and is not available to namespace runs"
         )));
@@ -144,6 +149,7 @@ pub fn check_workflow(wf: &Workflow, network: &RunnerSet) -> Result<(), TenancyE
         for step in &job.steps {
             if let Some(action) = &step.uses
                 && !action_allowed(action)
+                && !(publication && action == "ci/merge-release")
             {
                 return Err(refuse(format!(
                     "{path}: job {key} uses {action}; namespace runs may only use {}",
@@ -192,6 +198,20 @@ fn check_target(
 /// before anything is stored. And a tenant VM is never handed to the next job
 /// with the same fingerprint: that job could be another namespace's.
 pub fn seal_plan(plan: &mut Plan, network: &RunnerSet) -> Result<(), TenancyError> {
+    seal_namespace_plan(plan, network, "")
+}
+
+pub(crate) fn approved_publication(job: &crate::plan::JobPlan, namespace: &str) -> bool {
+    !namespace.is_empty()
+        && job.release_policy.as_ref().is_some_and(|policy|
+            policy.namespace.as_deref() == Some(namespace) && !policy.candidates.is_empty())
+        && !job.steps.is_empty()
+        && job.steps.iter().all(|step| step.run.is_none()
+            && step.uses.as_deref() == Some("ci/merge-release")
+            && step.with.get("manifests").is_some_and(|value| value == "[]"))
+}
+
+pub(crate) fn seal_namespace_plan(plan: &mut Plan, network: &RunnerSet, namespace: &str) -> Result<(), TenancyError> {
     for job in &mut plan.jobs {
         if !job.native_labels.is_empty() {
             return Err(refuse(format!(
@@ -210,7 +230,7 @@ pub fn seal_plan(plan: &mut Plan, network: &RunnerSet) -> Result<(), TenancyErro
             .steps
             .iter()
             .filter_map(|s| s.uses.as_deref())
-            .find(|a| !action_allowed(a))
+            .find(|a| !action_allowed(a) && !(*a == "ci/merge-release" && approved_publication(job, namespace)))
         {
             return Err(refuse(format!("job {} uses {action}", job.key)));
         }
@@ -426,6 +446,30 @@ mod tests {
             seal_plan(&mut unplaced, &tenants()).is_err(),
             "an unplaced job is not trusted"
         );
+    }
+
+    #[test]
+    fn operator_publication_preserves_namespace_network_and_action_limits() {
+        let workflow = Workflow::parse("release.yml",
+            "on: release\njobs:\n  merge:\n    steps:\n      - uses: ci/merge-release\n        with: {manifests: '[]'}\n").unwrap();
+        assert!(check_workflow(&workflow, &tenants()).is_err());
+        check_operator_workflow(&workflow, &tenants(), true).unwrap();
+        let mut plan = Plan::build(&workflow).unwrap();
+        plan.jobs[0].target.network = Some("tenants".into());
+        assert!(seal_namespace_plan(&mut plan, &tenants(), "approved").is_err());
+        plan.jobs[0].release_policy = Some(serde_json::from_value(serde_json::json!({
+            "digest":"operator-frozen", "namespace":"approved",
+            "candidates":{"ci":{"workflow":"build.yml","job":"release","artifact":"ci"}},
+            "maintenance":{},"hosts":{},"app_lbs":{},"ci_application":null,"token_expressions":[]
+        })).unwrap());
+        assert!(seal_namespace_plan(&mut plan, &tenants(), "other").is_err());
+        seal_namespace_plan(&mut plan, &tenants(), "approved").unwrap();
+        assert!(!plan.jobs[0].vm.reuse);
+        let mut outside = plan.clone();
+        outside.jobs[0].target.network = Some("fleet".into());
+        assert!(seal_namespace_plan(&mut outside, &tenants(), "approved").is_err());
+        plan.jobs[0].steps[0].uses = Some("ci/deploy-service".into());
+        assert!(seal_namespace_plan(&mut plan, &tenants(), "approved").is_err());
     }
 
     #[test]

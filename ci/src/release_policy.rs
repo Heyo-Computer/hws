@@ -52,6 +52,9 @@ impl SubmissionMode {
 pub struct Policy {
     pub workflow_path: String,
     pub workflow: String,
+    /// Exact operator-approved namespace. Absent means fleet submissions only.
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// Opt-in separation of submission publication from environment deployment.
     #[serde(default)]
     pub submission_mode: SubmissionMode,
@@ -73,6 +76,8 @@ pub struct Policy {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Snapshot {
     pub digest: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub candidates: BTreeMap<String, crate::release_catalog::Selection>,
     #[serde(default)]
@@ -135,11 +140,25 @@ pub fn select(raw: Option<&str>, repository: &str) -> Result<Option<Policy>> {
             ensure!(!policy.workflow_path.trim().is_empty(), "operator policy needs a workflow path");
             let plan = Plan::build(&workflow)?;
             policy.submission_mode.validate(&plan).map_err(anyhow::Error::msg)?;
+            if let Some(namespace) = &policy.namespace {
+                ensure!(!namespace.is_empty() && namespace.trim() == namespace,
+                    "namespace release policy requires an exact nonempty namespace");
+                ensure!(policy.submission_mode == SubmissionMode::PublishCandidates,
+                    "namespace release policies may only publish candidates");
+                ensure!(plan.jobs.iter().all(|job| job.steps.iter().all(|step|
+                    step.run.is_none() && step.uses.as_deref() == Some("ci/merge-release")
+                    && step.with.get("manifests").is_some_and(|value| value == "[]"))),
+                    "namespace publication permits only merge-release with empty manifests");
+            }
             validate_service_deployments(&plan, &policy.service_deployments)?;
             selected = Some(policy);
         }
     }
     Ok(selected)
+}
+
+pub fn select_for_namespace(raw: Option<&str>, repository: &str, namespace: &str) -> Result<Option<Policy>> {
+    Ok(select(raw, repository)?.filter(|policy| policy.namespace.as_deref().unwrap_or("") == namespace))
 }
 
 /// Ignore candidate release YAML even if it was renamed or deleted. Inject the
@@ -214,7 +233,7 @@ pub(crate) async fn prepare_plan(d: &Dispatcher, repository: &str, policy: &Poli
     if effective.service_deployments.is_empty() && policy.submission_mode == SubmissionMode::MergeAndDeploy {
         tracing::warn!(repository, "release policy has no service_deployments: declare environment/service obligations with stable job keys and zero-based step indices; this run cannot establish scoped ordinary deployment history");
     }
-    let mut snapshot = Snapshot { digest: String::new(), candidates: BTreeMap::new(), service_deployments: effective.service_deployments.clone(), maintenance: BTreeMap::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, token_expressions: Vec::new(),
+    let mut snapshot = Snapshot { digest: String::new(), namespace: policy.namespace.clone(), candidates: BTreeMap::new(), service_deployments: effective.service_deployments.clone(), maintenance: BTreeMap::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, token_expressions: Vec::new(),
         deploy_before_merge: policy.submission_mode == SubmissionMode::DeployThenMerge, merge_token: None };
     if policy.submission_mode == SubmissionMode::DeployThenMerge {
         ensure!(effective.service_deployments.is_empty(),
@@ -398,6 +417,7 @@ mod tests {
 
     fn policy() -> Policy {
         Policy { workflow_path: ".ci/workflows/regional-release.yml".into(), workflow: RELEASE.into(),
+            namespace: None,
             submission_mode: SubmissionMode::MergeAndDeploy,
             service_deployments: Vec::new(),
             service_targets: BTreeMap::new(), pooler_targets: BTreeMap::new(),
@@ -411,6 +431,26 @@ mod tests {
 
     fn selected(policy: &Policy) -> Result<Option<Policy>> {
         select(Some(&serde_json::to_string(&BTreeMap::from([(REPO, policy)]))?), REPO)
+    }
+
+    #[test]
+    fn namespace_publication_is_explicit_and_cannot_deploy() {
+        let mut policy = policy();
+        let fleet = serde_json::to_string(&BTreeMap::from([(REPO, &policy)])).unwrap();
+        assert!(select_for_namespace(Some(&fleet), REPO, "heyo-ci").unwrap().is_none());
+        policy.namespace = Some("heyo-ci".into());
+        assert!(selected(&policy).is_err());
+        policy.submission_mode = SubmissionMode::PublishCandidates;
+        assert!(selected(&policy).is_err());
+        policy.workflow = "on: release\njobs:\n  merge:\n    steps:\n      - uses: ci/merge-release\n        with: {manifests: '[]'}\n".into();
+        let raw = serde_json::to_string(&BTreeMap::from([(REPO, &policy)])).unwrap();
+        assert!(select_for_namespace(Some(&raw), REPO, "heyo-ci").unwrap().is_some());
+        for namespace in ["", "other", "heyo-ci-extra"] {
+            assert!(select_for_namespace(Some(&raw), REPO, namespace).unwrap().is_none());
+        }
+        assert!(select_for_namespace(Some(&raw), "https://github.com/example/other.git", "heyo-ci").unwrap().is_none());
+        policy.workflow = policy.workflow.replace("manifests: '[]'", "manifests: '[deploy.json]'");
+        assert!(selected(&policy).is_err());
     }
 
     #[test]
@@ -515,7 +555,7 @@ mod tests {
     }
 
     fn snapshot() -> Snapshot {
-        Snapshot { digest: "frozen-policy".into(), candidates: BTreeMap::new(), service_deployments: Vec::new(), token_expressions: Vec::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, deploy_before_merge: false, merge_token: None, maintenance: BTreeMap::from([
+        Snapshot { digest: "frozen-policy".into(), namespace: None, candidates: BTreeMap::new(), service_deployments: Vec::new(), token_expressions: Vec::new(), hosts: BTreeMap::new(), app_lbs: BTreeMap::new(), ci_application: None, deploy_before_merge: false, merge_token: None, maintenance: BTreeMap::from([
             ("us3".into(), host_maintenance::Target { repository: REPO.into(), runner_hd_id: "us-runner".into(),
                 backend_server_id: "us-backend".into(), cloud_url: "https://cloud.eu.example".into(),
                 orchestrator_url: "https://archive.eu.example".into(), artifact_user_id: "archive-owner".into(),

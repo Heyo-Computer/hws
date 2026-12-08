@@ -460,6 +460,26 @@ mod tests {
     }
 
     #[test]
+    fn namespace_handoff_covers_every_configured_build_component_once() {
+        let config: Value = serde_yaml::from_str(include_str!("../../.ci/release-policies/regional-environments.yml")).unwrap();
+        let imports = policies(Some(&config["CI_RELEASE_IMPORTS"].to_string())).unwrap();
+        let builds = crate::release_build::policies(Some(&config["CI_RELEASE_BUILDS"].to_string())).unwrap();
+        let mut covered = std::collections::BTreeSet::new();
+        for import in imports.values() {
+            assert_eq!(import.namespace, "heyo-ci");
+            for service in &import.services {
+                let component = &builds[&import.repository].components[service];
+                assert_eq!((&import.workflow, &import.job, &import.artifact),
+                    (&component.workflow, &component.job, &component.artifact));
+                assert!(covered.insert((import.repository.clone(), service.clone())));
+            }
+        }
+        let expected: std::collections::BTreeSet<_> = builds.iter().flat_map(|(repo, build)|
+            build.components.keys().map(move |service| (repo.clone(), service.clone()))).collect();
+        assert_eq!(covered, expected);
+    }
+
+    #[test]
     fn import_requires_explicit_trusted_source_and_unique_verifiable_artifact() {
         let p = policy();
         let value = json!({"version":1,"namespace":p.namespace,"run_id":"run-1",

@@ -275,11 +275,9 @@ impl Dispatcher {
 
         // Policy comes from the CI service's operator configuration, never the
         // submitted tree. Resolve every target before admitting any run.
-        let release_policy = match &tenant_network {
-            Some(_) => None,
-            None => crate::release_policy::select(self.config.release_policies.as_deref(), &repo_url)
-                .map_err(|e| DispatchError::Workflow(e.to_string()))?,
-        };
+        let release_policy = crate::release_policy::select_for_namespace(
+            self.config.release_policies.as_deref(), &repo_url, &namespace)
+            .map_err(|e| DispatchError::Workflow(e.to_string()))?;
         // A partial submit (`--only`, a named workflow object, a rerun) never
         // authorizes merge or deployment, so its release workflow is not planned
         // at all. Planning it only to discard it meant its placement still had
@@ -425,7 +423,9 @@ impl Dispatcher {
                 // that asks for a fleet capability is refused outright, not
                 // skipped, so the submitter learns why it did not run.
                 if let Some(set) = &tenant_network {
-                    crate::tenancy::check_workflow(&wf, set)
+                    let publication = release_policy.as_ref().is_some_and(|policy|
+                        path == &policy.workflow_path && text == &policy.workflow);
+                    crate::tenancy::check_operator_workflow(&wf, set, publication)
                         .map_err(|e| DispatchError::Tenancy(e.to_string()))?;
                 }
                 let is_release = wf.on.iter().any(|t| t == "release");
@@ -514,7 +514,7 @@ impl Dispatcher {
                 // stored rather than recomputed.
                 self.assign_network(&mut plan, source.network.as_deref(), &mut warnings)?;
                 if let Some(set) = &tenant_network {
-                    crate::tenancy::seal_plan(&mut plan, set)
+                    crate::tenancy::seal_namespace_plan(&mut plan, set, &namespace)
                         .map_err(|e| DispatchError::Tenancy(e.to_string()))?;
                 }
 
@@ -2893,7 +2893,8 @@ impl Dispatcher {
                 self.store.start_step(&sid, &sid).await?;
                 // The submit-time policy already refused these; this is the
                 // second door, for a plan that reached the queue another way.
-                let outcome = if !namespace.is_empty() && !crate::tenancy::action_allowed(action) {
+                let outcome = if !namespace.is_empty() && !crate::tenancy::action_allowed(action)
+                    && !(action == "ci/merge-release" && crate::tenancy::approved_publication(plan, &namespace)) {
                     Err(DispatchError::StepFailed(format!(
                         "{action} is not available to namespace runs"
                     )))

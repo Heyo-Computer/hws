@@ -14,6 +14,25 @@ Both entries publish candidates;
 neither contains deployment or mutable `latest` publication steps. The public
 app-lb deploy-before-merge chain is now a manual environment promotion.
 
+The production submission template binds both repositories to the existing
+`heyo-ci` namespace. A repository registered in `default`, another namespace,
+or at fleet scope does not inherit those policies. Omitting `namespace` retains
+the existing fleet-only behavior used by staging. Namespace policies permit
+only `publish_candidates` and an operator-owned `ci/merge-release` step with
+empty manifests. Repository workflows cannot add deployment or host actions.
+The merge job keeps namespace secrets, network placement and non-reused VMs;
+namespace submissions do not receive fleet credentials.
+
+US5 can retain its tenant-only local-runner configuration. Enable candidate
+publication and bind the release-build component selections there, without
+copying staging's controller identity or enabling production auto-promotion.
+The existing staging deployment owner imports the merged namespace artifacts
+through its authenticated namespace export API. Its import selection must
+cover each supported repository/component, and its post-deployment verification
+configuration remains authoritative. Changing the repository registration or
+submission policy alone does not complete that handoff. Verify the full path
+before changing clients' submission endpoint.
+
 `regional-environments.yml` preserves the existing regional deployment owner,
 build selections, target identities, secret references and maintenance
 placements from the December 5 operator configuration. It is not a second
