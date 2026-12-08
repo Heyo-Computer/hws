@@ -253,8 +253,9 @@ https://github.com/Heyo-Computer/heyo-public.git:
 #          submission changes what cloud.yml builds, and after `auth`, so the
 #          two services never hold rollout candidates on the shared production
 #          database (PlanetScale, max 50 connections) at the same time.
-#          heyo's own graph calls this job cloud-prod-fleet; the regional
-#          us3/eu1 Cloud jobs stay with the staging controller.
+#          ci.us2 is the only controller that rolls production heyo-cloud
+#          (and heyo-auth): heyo's regional-release.yml keeps only the us3/eu1
+#          jobs, which stay with the staging controller.
 #   retail ci/rollout-site pulls the heyo-retail site to the validated
 #          `retail-prod` artifact by digest and waits for app-lb's verified
 #          receipt. It runs only when the submission changes what heyo's
