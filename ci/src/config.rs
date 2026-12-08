@@ -238,6 +238,10 @@ pub struct Config {
     /// Subject and stream namespace. Interpolated into subjects unescaped, so it
     /// is charset-validated here.
     pub nats_prefix: String,
+    /// `CI_NATS_REPLICAS`: the job and event streams' replica count on a
+    /// JetStream cluster (1 to 5, default 1). An existing stream with fewer is
+    /// raised at startup, never lowered.
+    pub nats_replicas: usize,
 
     /// Postgres connection string. Not dialed until the store is built.
     pub database_url: String,
@@ -528,6 +532,7 @@ impl Config {
             });
         }
 
+        let nats_replicas = nats_replicas(opt("CI_NATS_REPLICAS"))?;
         let nats_prefix = opt("CI_NATS_SUBJECT_PREFIX").unwrap_or_else(|| "ci".to_string());
         if !is_subject_token(&nats_prefix) {
             return Err(ConfigError::BadValue {
@@ -655,6 +660,7 @@ impl Config {
             heyvm,
             nats,
             nats_prefix,
+            nats_replicas,
             database_url,
             // 30s is far past any query this makes — the heaviest is the
             // `/vms` inventory join over a table with one row per pooled VM —
@@ -781,6 +787,19 @@ fn heyo_data_dir() -> Option<PathBuf> {
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(|h| PathBuf::from(h).join(".heyo"))
+}
+
+/// `CI_NATS_REPLICAS`, 1 to 5 (JetStream's own ceiling); unset is 1.
+fn nats_replicas(raw: Option<String>) -> Result<usize, ConfigError> {
+    let Some(raw) = raw else { return Ok(1) };
+    match raw.parse::<usize>() {
+        Ok(n) if (1..=5).contains(&n) => Ok(n),
+        _ => Err(ConfigError::BadValue {
+            var: "CI_NATS_REPLICAS",
+            value: raw,
+            reason: "must be a number from 1 to 5".to_string(),
+        }),
+    }
 }
 
 fn opt(var: &str) -> Option<String> {
@@ -929,6 +948,15 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nats_replicas_default_to_one_and_must_be_one_to_five() {
+        assert_eq!(nats_replicas(None).unwrap(), 1);
+        assert_eq!(nats_replicas(Some("3".into())).unwrap(), 3);
+        for bad in ["0", "6", "three", "-1"] {
+            assert!(nats_replicas(Some(bad.into())).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn artifact_sink_kinds_parse_with_their_aliases() {

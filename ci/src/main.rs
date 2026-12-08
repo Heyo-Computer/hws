@@ -332,7 +332,7 @@ async fn main() {
         }
     }
 
-    let bus = match Bus::connect(&config.nats, &config.nats_prefix).await {
+    let bus = match Bus::connect_with_replicas(&config.nats, &config.nats_prefix, config.nats_replicas).await {
         Ok(b) => Arc::new(b),
         Err(e) => {
             eprintln!("ci: refusing to start — {e}");
