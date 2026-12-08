@@ -44,6 +44,11 @@ impl Suite {
             (!self.probes.is_empty() || self.runtime.is_some()) && self.probes.len() <= 32,
             "verification needs probes or a runtime lifecycle check"
         );
+        ensure!(
+            self.probes.iter().any(|p| p.revision_header.is_some()
+                && (200..300).contains(&p.status)),
+            "verification requires a successful response identifying the deployed revision"
+        );
         let mut names = std::collections::BTreeSet::new();
         for probe in &self.probes {
             ensure!(
@@ -413,7 +418,10 @@ mod tests {
             ("https://stage.example/cloud?token=value", false),
             ("https://stage.example/cloud#fragment", false),
         ] {
-            let suite: Suite = serde_json::from_value(json!({"runtime": {
+            let suite: Suite = serde_json::from_value(json!({"probes": [{
+                "name":"revision", "url":"https://service.example/health", "status":200,
+                "revision_header":"x-heyo-revision"
+            }], "runtime": {
                 "url":url, "region":"test", "image":"test-image",
                 "daemon_id":"test-daemon", "owner_secret":"OWNER",
                 "other_account_secret":"OTHER"
@@ -421,6 +429,22 @@ mod tests {
             .unwrap();
             assert_eq!(suite.validate().is_ok(), valid, "{url}");
         }
+    }
+
+    #[test]
+    fn functional_success_cannot_replace_revision_evidence() {
+        let mut suite: Suite = serde_json::from_value(json!({"probes":[{
+            "name":"functional", "url":"https://service.example/api", "status":200,
+            "json":{"/ready":true}
+        }]})).unwrap();
+        assert!(suite.validate().unwrap_err().to_string().contains("deployed revision"));
+        let mut revision = suite.probes[0].clone();
+        revision.name = "revision".into();
+        revision.revision_header = Some("x-heyo-revision".into());
+        suite.probes.push(revision);
+        assert!(suite.validate().is_ok());
+        suite.probes[1].status = 403;
+        assert!(suite.validate().is_err());
     }
 
     #[test]

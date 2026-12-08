@@ -33,8 +33,10 @@ class StagingFirstPolicy(unittest.TestCase):
         self.assertNotIn("placement", spec)
         self.assertNotIn("cookie_domain", spec["auth"])
         config = (deploy / "supervisor" / "ci.conf").read_text()
-        for name in ["CI_PUBLIC_URL", "CI_DATABASE_URL", "CI_NATS_URL", "CI_ADMIN_EMAILS"]:
+        for name in ["CI_PUBLIC_URL", "CI_DATABASE_URL", "CI_NATS_URL", "CI_ADMIN_EMAILS",
+                     "CI_ARTIFACT_URL", "CI_ARTIFACT_TOKEN"]:
             self.assertIn(f'{name}="%(ENV_{name})s"', config)
+        self.assertIn('CI_ARTIFACT_SINK="artifacts"', config)
 
     def test_ci_gate_preserves_machine_access_and_forwards_heyo_admin_identity(self):
         spec = json.loads((ROOT.parent.parent / "ci/deploy/ci.json").read_text())
@@ -112,6 +114,10 @@ class StagingFirstPolicy(unittest.TestCase):
                                     self.assertEqual(step["with"][key], selection[key])
 
     def test_production_requires_manual_promotion_of_the_staged_bundle(self):
+        for environment in self.environments.values():
+            for service in ("auth", "cloud"):
+                self.assertEqual(environment["services"][service]["serialization_group"],
+                                 "auth-cloud-db")
         production = self.environments["production"]
         self.assertEqual(production["mode"], "manual")
         self.assertEqual(production["requires"], ["stage"])

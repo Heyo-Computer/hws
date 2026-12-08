@@ -52,6 +52,11 @@ executor registration and durable job state. The supervisor example requires
 the public URL, shared database and queue endpoints from its environment rather
 than choosing US2 or a private queue on every host.
 
+The supervisor template also requires `CI_ARTIFACT_URL` and
+`CI_ARTIFACT_TOKEN` for one shared retained artifact authority. It no longer
+defaults to host-local disk. Bind the same authority on every executor and
+verify cross-executor reads; a shared URL alone does not prove failover.
+
 Set each instance's `CI_PUBLIC_URL` to the canonical production application URL;
 the repository onboarding API then emits that URL for `git submit`. Do not
 invent or publish a new hostname until its routing, machine authentication,
@@ -137,12 +142,13 @@ target and before the next target. This also works for runtime maintenance,
 whose reconciler completes the whole deployment job. Suites and obligations
 are frozen with the promotion, not read from the submitted repository.
 
-The action supports bounded HTTPS GET probes with exact status, revision-header
-and JSON-pointer assertions, and a typed Cloud runtime lifecycle probe. It
+The action requires a successful HTTPS response identifying the exact deployed
+revision, plus functional JSON assertions or a typed Cloud runtime lifecycle
+probe. Health-only, denial-only and functional-only suites cannot pass admission. It
 does not follow redirects or accept arbitrary shell steps. Runtime probes
 create a disposable Firecracker VM on an explicitly configured probe-owned
 daemon, verify exec output, reject exec by a second authenticated account,
-check root persistence through stop/start, and require deletion confirmation.
+check data-disk persistence through stop/start, and require deletion confirmation.
 Cleanup runs after assertion failures and the probe deadline; the fixture also
 requests a ten-minute TTL. A process crash or ambiguous create response still
 requires checking the idempotency key/fixture; this is not a durable cleanup
@@ -180,8 +186,9 @@ verification:
           /account/id: dedicated-probe-account
 ```
 
-A runtime suite instead supplies `runtime: {url, region, image, daemon_id,
-owner_secret, other_account_secret}`. Secret fields name existing canonical
+A runtime suite keeps its revision probe and supplies
+`runtime: {url, region, image, daemon_id, owner_secret, other_account_secret}`
+instead of the functional GET probe. Secret fields name existing canonical
 HeyoSecret entries; they contain no tokens. Both accounts must authenticate
 successfully before the ownership check. Bind the probe daemon to the host
 being verified and use a retained test image that mounts its persistent data
@@ -224,11 +231,15 @@ shared configuration with these files before completing these gates.
 - [ ] Reconcile loaded policy and persisted per-service overrides: stage
   automatic, production manual, exact-bundle stage prerequisite preserved,
   standalone heyvmd held. Review pending candidates before enabling automation.
-- [ ] Serialize Auth and Cloud promotions that share the production database,
-  or prove capacity for concurrent candidates. Main's direct-production policy
-  orders Cloud after Auth because overlapping candidate pools exhausted database
-  connections. These separate manual promotion entries do not enforce that
-  cross-service ordering; retain it as an activation gate.
+- [ ] Exercise the `auth-cloud-db` serialization group configured on Auth and
+  Cloud in both environments. Admission uses a database transaction lock and
+  persisted active promotions; the group remains occupied through verification
+  until reconciliation settles the run, including after a CI restart. A busy
+  group defers automatic admission and rejects manual admission without starting
+  a candidate. Different environments/groups remain independent. Finish old
+  ordinary submissions and freeze group membership before activation: their
+  frozen instructions do not acquire these promotion locks. This prevents
+  overlapping candidates, not incompatible Auth/Cloud version combinations.
 - [ ] Finish or resolve in-flight submissions admitted under old policies;
   changing YAML cannot change their frozen deployment instructions.
 - [ ] Submit a disposable change through production CI. Observe automatic

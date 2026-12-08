@@ -28,6 +28,10 @@ pub struct Policy {
     /// The same bundle must have completed successfully in these environments.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Promotions sharing a resource must settle before another is admitted.
+    /// Scoped to this environment, and frozen with each promotion.
+    #[serde(default)]
+    pub serialization_group: Option<String>,
     #[serde(default)]
     pub mode: Mode,
     pub network: Option<String>,
@@ -61,6 +65,8 @@ pub struct Rollout {
     pub mode: Option<Mode>,
     #[serde(default)]
     pub requires: Option<Vec<String>>,
+    #[serde(default)]
+    pub serialization_group: Option<String>,
     /// Existing CI secrets scope; inherits the environment's legacy scope.
     #[serde(default)]
     pub workflow_id: String,
@@ -120,6 +126,9 @@ fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
     if let Some(requires) = &rollout.requires {
         resolved.requires = requires.clone();
     }
+    if rollout.serialization_group.is_some() {
+        resolved.serialization_group = rollout.serialization_group.clone();
+    }
     if !rollout.workflow_id.is_empty() {
         resolved.workflow_id = rollout.workflow_id.clone();
     }
@@ -156,7 +165,7 @@ fn candidate_service(manifest: &Value, selected: Option<&str>) -> Result<String>
     Ok(service.clone())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub environment: String,
@@ -259,6 +268,13 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
 }
 
 fn plan(name: &str, policy: &Policy) -> Result<Plan> {
+    if let Some(group) = &policy.serialization_group {
+        ensure!(
+            !group.is_empty() && group.len() <= 128
+                && group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "serialization group requires 1..128 ASCII letters, digits, '-' or '_'"
+        );
+    }
     let wf = crate::workflow::Workflow::parse(&format!("@environment/{name}"), &policy.workflow)?;
     ensure!(
         wf.on == ["promotion"],
@@ -585,6 +601,14 @@ async fn persist(
     );
     let service = candidate_service(&bundle["manifest"], request.service.as_deref())?;
     let mut tx = store.pool().begin().await?;
+    if let Some(group) = &policy.serialization_group {
+        // Cross-service admission must be atomic across CI processes. The
+        // transaction lock protects admission only; durable active_run rows
+        // keep the group occupied across restarts until reconciliation settles it.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(serde_json::to_string(&("release-group", &request.environment, group))?)
+            .execute(&mut *tx).await?;
+    }
     let repository = bundle["manifest"]["repository"].as_str().unwrap();
     sqlx::query("INSERT INTO ci_release_service_environment(name,repository,service) VALUES($1,$2,$3) ON CONFLICT(name,service) DO NOTHING")
         .bind(&request.environment).bind(repository).bind(&service).execute(&mut *tx).await?;
@@ -615,6 +639,14 @@ async fn persist(
         );
         return Ok(json!({"run_id":saved["run_id"],"environment":request.environment,
             "service":service,"bundle_id":request.bundle_id,"request_id":request.request_id}));
+    }
+    if let Some(group) = &policy.serialization_group {
+        let busy: bool = sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM ci_release_service_environment e
+            JOIN ci_release_service_promotion p ON p.run_id=e.active_run
+            WHERE e.name=$1 AND p.policy->>'serialization_group'=$2)")
+            .bind(&request.environment).bind(group).fetch_one(&mut *tx).await?;
+        ensure!(!busy, "serialization group {group} has a deployment in progress");
     }
     let ordinary_active: bool = sqlx::query_scalar("SELECT EXISTS(
         SELECT 1 FROM ci_release_service_deployment WHERE environment=$1 AND service=$2
@@ -1233,6 +1265,7 @@ mod tests {
             repository: None,
             mode: None,
             requires: None,
+            serialization_group: None,
             workflow_id: "scope".into(),
             workflow: policy().workflow,
             verification: BTreeMap::new(),
@@ -1308,6 +1341,10 @@ mod tests {
                 let (_, resolved) = select(policy, Some(service)).unwrap();
                 let deployment = plan(environment, &resolved).unwrap();
                 assert!(!deployment.jobs.is_empty());
+                assert_eq!(resolved.serialization_group.as_deref(),
+                    if matches!(service.as_str(), "auth" | "cloud") {
+                        Some("auth-cloud-db")
+                    } else { None });
                 assert!(resolved.require_verification);
                 assert!(verification_ready(&resolved, &deployment).is_err());
                 assert_eq!(resolved.mode, if environment == "production" || service == "heyvmd" {
@@ -1380,6 +1417,7 @@ mod tests {
             services: BTreeMap::new(),
             workflow_id: "platform".into(),
             requires: Vec::new(),
+            serialization_group: None,
             mode: Mode::Manual,
             network: None,
             require_verification: false,
@@ -1399,6 +1437,9 @@ mod tests {
         policy.require_verification = true;
         assert!(verification_ready(&policy, &plan("stage", &policy).unwrap()).is_err());
         let suite = || serde_json::from_value(json!({"probes":[{
+            "name":"revision", "url":"https://service.example/health", "status":200,
+            "revision_header":"x-heyo-revision"
+        }, {
             "name":"functional", "url":"https://service.example/api", "status":200,
             "json":{"/ready":true}
         }]})).unwrap();
@@ -2337,6 +2378,48 @@ mod tests {
         assert!(settled["state"]["active_run"].is_null());
         assert!(!settled["history"][0]["completed_at"].is_null());
         assert!(service_view(&store, "legacy", "api").await.unwrap()["state"].is_null());
+        // Concurrent services sharing a database cannot admit overlapping
+        // candidates. A different environment/group remains independent.
+        let grouped = Policy {
+            serialization_group: Some("shared-db".into()),
+            ..policy.clone()
+        };
+        let worker_bundle = super::bundle(&store, "worker").await.unwrap();
+        let api_request = Request {
+            environment: "group-test".into(), service: Some("api".into()),
+            bundle_id: "old".into(), request_id: "api".into(), recover: false,
+        };
+        let worker_request = Request {
+            service: Some("worker".into()), bundle_id: "worker".into(),
+            request_id: "worker".into(), ..api_request.clone()
+        };
+        let (api, worker) = tokio::join!(
+            persist(&store, &api_request, &grouped, &old_bundle, &plan, &source, "test", false),
+            persist(&store, &worker_request, &grouped, &worker_bundle, &plan, &source, "test", false)
+        );
+        assert_ne!(api.is_ok(), worker.is_ok());
+        let (winner, loser_request, loser_bundle) = match (api, worker) {
+            (Ok(winner), Err(error)) => {
+                assert!(error.to_string().contains("serialization group"));
+                (winner, worker_request, worker_bundle)
+            }
+            (Err(error), Ok(winner)) => {
+                assert!(error.to_string().contains("serialization group"));
+                (winner, api_request, old_bundle)
+            }
+            _ => unreachable!(),
+        };
+        let other_environment = Request { environment: "other-group-test".into(), ..loser_request.clone() };
+        persist(&store, &other_environment, &grouped, &loser_bundle, &plan, &source, "test", false).await.unwrap();
+        let independent = Policy { serialization_group: Some("other-db".into()), ..policy.clone() };
+        let admitted = persist(&store, &loser_request, &independent, &loser_bundle, &plan, &source, "test", false).await.unwrap();
+        for run in [&winner, &admitted] {
+            sqlx::query("UPDATE ci_run SET status='cancelled' WHERE id=$1")
+                .bind(run["run_id"].as_str().unwrap()).execute(store.pool()).await.unwrap();
+        }
+        finish(&store).await.unwrap();
+        let retry = Request { request_id: "after-settlement".into(), ..loser_request };
+        persist(&store, &retry, &grouped, &loser_bundle, &plan, &source, "test", false).await.unwrap();
         store.pool().close().await;
         let admin = sqlx::PgPool::connect(&base).await.unwrap();
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

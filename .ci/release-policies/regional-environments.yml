@@ -392,6 +392,7 @@ CI_RELEASE_ENVIRONMENTS:
         repository: https://github.com/Heyo-Computer/heyo-public.git
         workflow_id: heyo-public
       auth:
+        serialization_group: auth-cloud-db
         workflow: |
           'on': promotion
           jobs:
@@ -455,6 +456,7 @@ CI_RELEASE_ENVIRONMENTS:
         repository: https://github.com/Heyo-Computer/heyo.git
         workflow_id: heyo
       cloud:
+        serialization_group: auth-cloud-db
         workflow: |
           'on': promotion
           jobs:
@@ -748,6 +750,7 @@ CI_RELEASE_ENVIRONMENTS:
     network: default
     services:
       auth:
+        serialization_group: auth-cloud-db
         repository: https://github.com/Heyo-Computer/heyo.git
         workflow_id: heyo
         service_targets:
@@ -782,6 +785,7 @@ CI_RELEASE_ENVIRONMENTS:
                     workflow: .ci/workflows/auth.yml
                     artifact: auth
       cloud:
+        serialization_group: auth-cloud-db
         repository: https://github.com/Heyo-Computer/heyo.git
         workflow_id: heyo
         service_targets:
