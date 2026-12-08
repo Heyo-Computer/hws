@@ -3405,6 +3405,7 @@ sent to the host that runs the deployment.
 | `APP_LB_NATS_CREDS` | Path to a `.creds` file. |
 | `APP_LB_NATS_TOKEN` | A token, when there is no creds file. |
 | `APP_LB_NATS_PREFIX` | Stream and subject prefix; default `hws`. |
+| `APP_LB_NATS_REPLICAS` | The wake stream's replicas on a JetStream cluster, 1 to 5; default 1. A stream with fewer is raised at startup, never lowered. Set 3 on a three-node cluster. |
 
 These are controller primitives, not automatic GitHub integration. A GitHub
 controller must independently establish that no job is running or queued and
