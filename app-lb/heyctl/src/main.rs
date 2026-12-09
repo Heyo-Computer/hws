@@ -683,6 +683,19 @@ mod tests {
         assert_eq!(args.resource, "web");
         assert_eq!(args.git_ref.as_deref(), Some("v2.1"));
         assert!(args.wait);
+        assert_eq!(args.build_timeout, None);
+        assert_eq!(
+            args.timeout,
+            4 * 3600,
+            "--wait outlasts the server's longest build"
+        );
+
+        let cli =
+            Cli::try_parse_from(["heyctl", "build", "web", "--build-timeout", "5400"]).unwrap();
+        let Command::Build(args) = cli.command.as_ref().unwrap() else {
+            panic!("expected build");
+        };
+        assert_eq!(args.build_timeout, Some(5400));
     }
 
     #[test]

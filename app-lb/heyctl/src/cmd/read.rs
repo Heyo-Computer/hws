@@ -1370,6 +1370,9 @@ fn describe_one(d: &DeploymentStatus, metrics: Option<&MetricsResponse>) {
             if let Some(mb) = build.image_size_mb {
                 output::field("Rootfs size", format!("{mb} MB"));
             }
+            if let Some(secs) = build.timeout_secs {
+                output::field("Build limit", format!("{secs}s"));
+            }
             // A reference, not a value: the credential itself is only ever
             // resolved server-side, when a build runs.
             output::field(

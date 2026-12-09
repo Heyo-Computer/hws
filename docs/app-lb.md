@@ -155,7 +155,8 @@ HTTP-01 validation needs the proxy on port 80. To bind 80/443 as a non-root user
 | `APP_LB_MOUNTS_DIR` | `/var/lib/app-lb/mounts` | Unpacked guest-mount trees. Must be writable by app-lb and readable by heyvmd. Checked at startup. |
 | `APP_LB_MOUNT_TTL_SECS` | `86400` | How long a mount tree that no deployment names is kept. `0` keeps them indefinitely. |
 | `APP_LB_UPDATE_SHELL` | `/bin/sh` | Shell used to run `update.commands`. |
-| `APP_LB_BUILD_TIMEOUT_SECS` | `1800` | Time limit for one build step or update command. |
+| `APP_LB_BUILD_TIMEOUT_SECS` | `1800` | Time limit for one build step or update command, and the default limit for an image build. |
+| `APP_LB_BUILD_TIMEOUT_MAX_SECS` | `14400` | The longest image build a deployment (`build.timeout_secs`) or a single `POST …/build {"timeout_secs": N}` may ask for. |
 | `APP_LB_HEYVM_HOME` | unset | `HOME` for the `heyvm` and `art` child processes. |
 
 ### Disks and workspaces

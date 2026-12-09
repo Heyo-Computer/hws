@@ -346,6 +346,15 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
             "string",
             "null"
           ]
+        },
+        "timeout_secs": {
+          "description": "How long the image build (`heyvm mvm build`: docker build, export, ext4) may run before it is killed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       }
     },
@@ -661,7 +670,7 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
       "description": "How a *static* (proxy_pass) deployment's backend is updated: a working directory on the app-lb host, and commands to run in it. (Call applb_spec_schema with block \"UpdateSpec\" for the full shape; everything it accepted is still accepted.)"
     },
     "VmSpec": {
-      "description": "The VM template. (10 more fields — correlated_creates, env_from, image_download_url, image_sha256, image_size_bytes, mounts, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
+      "description": "The VM template. (11 more fields — correlated_creates, env_from, image_artifact, image_download_url, image_sha256, image_size_bytes, mounts, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
       "type": "object",
       "properties": {
         "disk_size_gb": {
@@ -766,7 +775,7 @@ export const DEPLOYMENT_SPEC_FULL = {
   "type": "object",
   "properties": {
     "account_id": {
-      "description": "The heyo account that pays for this deployment's VMs, and the user who\nregistered it. Stamped by app-lb from the caller's federated grant (the\nnamespace's owning account) on every register and update, overriding\nwhatever the body said; an operator or local-token caller keeps what it\nsent, which on a self-hosted app-lb is usually nothing. Passed to the\ndaemon on every VM create so the sandbox is metered to the right\naccount — including the replacements the autoscaler boots with no\ncaller present.",
+      "description": "The heyo account that pays for this deployment's VMs, and the user who\nregistered it. Stamped from the federated grant, or from the recorded\nnamespace owner for namespace-scoped app tokens (with no user identity),\non register and update, overriding the body. Operators and tokens without\na namespace scope keep what they sent, usually nothing. Passed to the\ndaemon on every VM create so the sandbox is metered to the right\naccount — including the replacements the autoscaler boots with no\ncaller present.",
       "type": [
         "string",
         "null"
@@ -1241,6 +1250,15 @@ export const DEPLOYMENT_SPEC_FULL = {
             "string",
             "null"
           ]
+        },
+        "timeout_secs": {
+          "description": "How long the image build (`heyvm mvm build`: docker build, export, ext4)\nmay run before it is killed. Unset uses the host's\n`APP_LB_BUILD_TIMEOUT_SECS` (1800 by default). A value above the host's\n`APP_LB_BUILD_TIMEOUT_MAX_SECS` (4 hours by default) is refused when the\nbuild starts, not trimmed. `POST …/build {\"timeout_secs\": N}` overrides\nit for one build. Not part of the build key: a longer limit does not\nmake a different image.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       }
     },
@@ -2349,6 +2367,17 @@ export const DEPLOYMENT_SPEC_FULL = {
           "type": [
             "string",
             "null"
+          ]
+        },
+        "image_artifact": {
+          "description": "Published build output, pinned by digest and bound to `image` through\n`image_name`. Separate from the deployment's artifact/build inputs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactSpec"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "image_download_url": {

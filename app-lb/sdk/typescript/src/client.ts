@@ -1123,11 +1123,25 @@ export class Heyctl {
   // -- jobs -----------------------------------------------------------------
 
   startBuild(id: string, ref?: string, signal?: AbortSignal): Promise<JobRecord> {
-    // Always a body with a content-type, even when empty: app-lb takes these as
-    // an optional JSON body, and axum silently swallows a malformed or untyped
-    // one into the default rather than rejecting it.
+    return this.startBuildWith(id, { ref }, signal);
+  }
+
+  /**
+   * {@link startBuild} with a limit for this build only: `timeoutSecs` replaces
+   * the deployment's `build.timeout_secs` or the host default, and the host
+   * refuses one above its ceiling. Unknown request fields are refused too.
+   */
+  startBuildWith(
+    id: string,
+    options: { ref?: string; timeoutSecs?: number },
+    signal?: AbortSignal,
+  ): Promise<JobRecord> {
+    // Always a body with a content-type, even when empty.
+    const body: Record<string, unknown> = {};
+    if (options.ref) body.ref = options.ref;
+    if (options.timeoutSecs !== undefined) body.timeout_secs = options.timeoutSecs;
     return this.request("POST", `/deployments/${seg(id)}/build`, {
-      body: ref ? { ref } : {},
+      body,
       kind: "deployment",
       name: id,
       signal,

@@ -1115,6 +1115,21 @@ impl Raw<'_> {
         block_on(&self.client.rt, self.client.inner.raw().start_build(id, git_ref))?
     }
 
+    pub fn start_build_with(
+        &self,
+        id: &str,
+        git_ref: Option<&str>,
+        timeout_secs: Option<u64>,
+    ) -> Result<Value> {
+        block_on(
+            &self.client.rt,
+            self.client
+                .inner
+                .raw()
+                .start_build_with(id, git_ref, timeout_secs),
+        )?
+    }
+
     pub fn start_pull(&self, id: &str, r: Option<&str>, force: bool) -> Result<Value> {
         block_on(&self.client.rt, self.client.inner.raw().start_pull(id, r, force))?
     }

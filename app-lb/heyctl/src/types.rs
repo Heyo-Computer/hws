@@ -507,6 +507,9 @@ pub struct BuildSpec {
     pub context: Option<String>,
     pub image_name: Option<String>,
     pub image_size_mb: Option<u64>,
+    /// How long the image build may run, in seconds. Unset is the host's
+    /// default.
+    pub timeout_secs: Option<u64>,
     pub auth: Option<SecretRef>,
 }
 

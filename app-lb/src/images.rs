@@ -1735,7 +1735,7 @@ impl ImageCatalog {
             )));
             return true;
         }
-        match jobs.start_build(id, None, false) {
+        match jobs.start_build(id, None, false, None) {
             Ok(job) => {
                 tracing::info!(deployment = %id, image = name, job = %job.id, "image is on no store this host can reach; building it here");
                 d.set_image_wait(Some(format!(

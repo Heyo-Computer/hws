@@ -479,6 +479,15 @@
             "string",
             "null"
           ]
+        },
+        "timeout_secs": {
+          "description": "How long the image build (`heyvm mvm build`: docker build, export, ext4)\nmay run before it is killed. Unset uses the host's\n`APP_LB_BUILD_TIMEOUT_SECS` (1800 by default). A value above the host's\n`APP_LB_BUILD_TIMEOUT_MAX_SECS` (4 hours by default) is refused when the\nbuild starts, not trimmed. `POST …/build {\"timeout_secs\": N}` overrides\nit for one build. Not part of the build key: a longer limit does not\nmake a different image.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       }
     },

@@ -178,6 +178,7 @@ fn vm_spec() -> DeploymentSpec {
             context: Some(".".into()),
             image_name: Some("agent-base".into()),
             image_size_mb: Some(4096),
+            timeout_secs: None,
             auth: Some(crate::secrets::SecretRef {
                 namespace: None,
                 secret: "github".into(),

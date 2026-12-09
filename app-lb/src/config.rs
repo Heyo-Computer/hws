@@ -250,6 +250,12 @@ pub struct LbConfig {
     /// build slot forever.
     #[serde(default = "default_build_timeout_secs")]
     pub build_timeout_secs: u64,
+    /// The most a deployment's `build.timeout_secs`, or a one-off
+    /// `POST …/build {"timeout_secs": N}`, may ask for
+    /// (`APP_LB_BUILD_TIMEOUT_MAX_SECS`, 4 hours). Never below
+    /// `build_timeout_secs`.
+    #[serde(default = "default_build_timeout_max_secs")]
+    pub build_timeout_max_secs: u64,
     /// `HOME` for the `heyvm` child, when app-lb does not run as the same user
     /// as heyvmd. It decides where the built image lands
     /// (`$HOME/.heyo/images/firecracker/<name>.ext4`) — and the daemon only
@@ -291,6 +297,9 @@ fn default_update_shell() -> String {
 }
 fn default_build_timeout_secs() -> u64 {
     1800
+}
+fn default_build_timeout_max_secs() -> u64 {
+    4 * 3600
 }
 fn default_acme_dir() -> String {
     "/var/lib/app-lb/acme".into()
@@ -341,6 +350,7 @@ impl Default for LbConfig {
             strip_cookies: Vec::new(),
             update_shell: default_update_shell(),
             build_timeout_secs: default_build_timeout_secs(),
+            build_timeout_max_secs: default_build_timeout_max_secs(),
             heyvm_home: None,
         }
     }
@@ -1973,6 +1983,15 @@ pub struct BuildSpec {
     /// to the manifest's `heyvm.size_mb` annotation before heyvm's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_size_mb: Option<u64>,
+    /// How long the image build (`heyvm mvm build`: docker build, export, ext4)
+    /// may run before it is killed. Unset uses the host's
+    /// `APP_LB_BUILD_TIMEOUT_SECS` (1800 by default). A value above the host's
+    /// `APP_LB_BUILD_TIMEOUT_MAX_SECS` (4 hours by default) is refused when the
+    /// build starts, not trimmed. `POST …/build {"timeout_secs": N}` overrides
+    /// it for one build. Not part of the build key: a longer limit does not
+    /// make a different image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     /// Credential, as a reference into the secret store. What it *is* depends on
     /// the source, which is why it is one field: a git token for a private `repo`,
     /// or the `ART_API_KEY` of a gated `store`.
@@ -2047,6 +2066,10 @@ impl BuildSpec {
             (Some(_), Some(_)) => return Err(SpecError::BothBuildSources),
             (None, None) => return Err(SpecError::NoBuildSource),
             _ => {}
+        }
+
+        if self.timeout_secs == Some(0) {
+            return Err(SpecError::ZeroBuildTimeout);
         }
 
         if let Some(repo) = &self.repo {
@@ -4732,6 +4755,8 @@ pub enum SpecError {
     /// build from.
     NoBuildSource,
     EmptyBuildStore,
+    /// `build.timeout_secs: 0`, which would kill every build at once.
+    ZeroBuildTimeout,
     UnsupportedBuildStore(String),
     /// `build.store` was set without a `build.ref`. A store has no default
     /// branch to fall back to.
@@ -5317,6 +5342,10 @@ impl std::fmt::Display for SpecError {
                  and `build.ref` for a Dockerfile manifest in an artifact store"
             ),
             Self::EmptyBuildStore => write!(f, "build.store must not be empty"),
+            Self::ZeroBuildTimeout => write!(
+                f,
+                "build.timeout_secs must be at least 1; leave it out to use the host's limit"
+            ),
             Self::UnsupportedBuildStore(s) => write!(
                 f,
                 "build.store {s:?} is not a usable store: give either an `art serve` URL \
@@ -6025,6 +6054,7 @@ impl DeploymentSpec {
                     ("build.dockerfile", build.dockerfile.is_some()),
                     ("build.image_name", build.image_name.is_some()),
                     ("build.image_size_mb", build.image_size_mb.is_some()),
+                    ("build.timeout_secs", build.timeout_secs.is_some()),
                 ] {
                     if set {
                         return Err(SpecError::NotForSites(field));
@@ -7089,6 +7119,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_zero_build_timeout_is_refused() {
+        let zero = BuildSpec { timeout_secs: Some(0), ..build_spec() };
+        assert!(matches!(zero.validate(), Err(SpecError::ZeroBuildTimeout)));
+        let set = BuildSpec { timeout_secs: Some(5400), ..build_spec() };
+        set.validate().unwrap();
+    }
+
     fn build_spec() -> BuildSpec {
         BuildSpec {
             repo: Some("https://github.com/acme/web.git".into()),
@@ -7098,6 +7136,7 @@ mod tests {
             context: None,
             image_name: None,
             image_size_mb: None,
+            timeout_secs: None,
             auth: None,
         }
     }
@@ -7112,6 +7151,7 @@ mod tests {
             context: None,
             image_name: None,
             image_size_mb: None,
+            timeout_secs: None,
             auth: None,
         }
     }

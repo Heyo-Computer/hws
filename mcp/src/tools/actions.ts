@@ -927,13 +927,17 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
           .string()
           .optional()
           .describe("branch, commit, tag or digest to build instead of the spec's; one-off"),
+        timeout_secs: z.number().int().optional().describe("one-off build limit, seconds"),
       },
       handler: async (a) =>
         json(
           await clients.applb({
             method: "POST",
             path: `/deployments/${enc(String(a.id))}/build`,
-            body: a.git_ref === undefined ? {} : { ref: a.git_ref },
+            body: {
+              ...(a.git_ref === undefined ? {} : { ref: a.git_ref }),
+              ...(a.timeout_secs === undefined ? {} : { timeout_secs: a.timeout_secs }),
+            },
           }),
         ),
     },

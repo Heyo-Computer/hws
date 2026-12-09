@@ -297,6 +297,12 @@ fn config_from_env() -> LbConfig {
             _ => panic!("APP_LB_BUILD_TIMEOUT_SECS must be a positive number of seconds, got {v:?}"),
         }
     }
+    if let Ok(v) = std::env::var("APP_LB_BUILD_TIMEOUT_MAX_SECS") {
+        match v.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => cfg.build_timeout_max_secs = secs,
+            _ => panic!("APP_LB_BUILD_TIMEOUT_MAX_SECS must be a positive number of seconds, got {v:?}"),
+        }
+    }
     if let Ok(v) = std::env::var("APP_LB_HEYVM_HOME") {
         cfg.heyvm_home = Some(v);
     }
@@ -1309,6 +1315,10 @@ fn main() {
             mounts: mount_store.clone(),
             shell: cfg.update_shell.clone(),
             timeout: std::time::Duration::from_secs(cfg.build_timeout_secs),
+            // A ceiling below the default would refuse the default itself.
+            max_build_timeout: std::time::Duration::from_secs(
+                cfg.build_timeout_max_secs.max(cfg.build_timeout_secs),
+            ),
             home: cfg.heyvm_home.clone(),
             sites_dir: Some(cfg.sites_dir.clone().into()),
         },

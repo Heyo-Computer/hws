@@ -816,6 +816,10 @@ pub struct SetBuildArgs {
     /// contents.
     #[arg(long = "size-mb", value_name = "MB")]
     pub image_size_mb: Option<u64>,
+    /// How long every image build of this deployment may run, in seconds
+    /// (`build.timeout_secs`). At most the host's ceiling, 4 hours by default.
+    #[arg(long = "build-timeout", value_name = "SECS")]
+    pub build_timeout: Option<u64>,
     /// Credential: a stored secret, as `NAME` or `NAME/KEY` (default key
     /// `token`). A git token for --repo, or the store's ART_API_KEY for --store.
     #[arg(long = "secret", value_name = "NAME[/KEY]")]
@@ -830,7 +834,7 @@ pub struct SetBuildArgs {
     /// Remove the build source entirely; the deployment keeps its current image.
     #[arg(long, conflicts_with_all = [
         "repo", "store", "git_ref", "dockerfile", "build_context", "image_name",
-        "image_size_mb", "secret", "username", "no_auth",
+        "image_size_mb", "build_timeout", "secret", "username", "no_auth",
     ])]
     pub clear: bool,
 
@@ -857,13 +861,14 @@ pub fn set_build(ctx: &Ctx, args: &SetBuildArgs) -> Result<()> {
         || args.build_context.is_some()
         || args.image_name.is_some()
         || args.image_size_mb.is_some()
+        || args.build_timeout.is_some()
         || args.secret.is_some()
         || args.no_auth;
     if !touched {
         bail!(
             "nothing to set — pass --repo or --store, --ref, --dockerfile, --context, \
-             --image-name, --size-mb, --secret or --no-auth (or --clear to remove the \
-             build source)"
+             --image-name, --size-mb, --build-timeout, --secret or --no-auth (or --clear \
+             to remove the build source)"
         );
     }
 
@@ -914,6 +919,9 @@ pub fn set_build(ctx: &Ctx, args: &SetBuildArgs) -> Result<()> {
         }
         if let Some(mb) = args.image_size_mb {
             build.insert("image_size_mb".into(), Value::from(mb));
+        }
+        if let Some(secs) = args.build_timeout {
+            build.insert("timeout_secs".into(), Value::from(secs));
         }
         if let Some(auth) = &auth {
             build.insert("auth".into(), auth.clone());
@@ -2117,14 +2125,25 @@ pub struct BuildArgs {
     #[arg(long)]
     pub logs: bool,
 
-    #[arg(long, value_name = "SECS", default_value_t = 1800)]
+    /// Server-side limit for this build only, in seconds, in place of the
+    /// deployment's `build.timeout_secs` or the host default. The host refuses
+    /// one above its ceiling (`APP_LB_BUILD_TIMEOUT_MAX_SECS`, 4 hours).
+    #[arg(long = "build-timeout", value_name = "SECS")]
+    pub build_timeout: Option<u64>,
+
+    /// How long --wait waits here. The build itself is limited server-side
+    /// (see --build-timeout); this only stops watching it.
+    #[arg(long, value_name = "SECS", default_value_t = 4 * 3600)]
     pub timeout: u64,
 }
 
 pub fn build(ctx: &Ctx, args: &BuildArgs) -> Result<()> {
     let id = deployment_name(&args.resource)?;
 
-    let started = ctx.client.raw().start_build(&id, args.git_ref.as_deref())?;
+    let started =
+        ctx.client
+            .raw()
+            .start_build_with(&id, args.git_ref.as_deref(), args.build_timeout)?;
 
     if ctx.out.is_machine() && !(args.wait || args.logs) {
         let record: JobRecord = serde_json::from_value(started.clone()).unwrap_or_default();

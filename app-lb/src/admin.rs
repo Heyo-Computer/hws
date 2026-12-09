@@ -8628,7 +8628,11 @@ async fn delete_secret(
 
 // -- jobs ------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
+/// Unknown fields are refused, not dropped: a request that asked for something
+/// this endpoint does not do (a longer timeout, before `timeout_secs` existed)
+/// must hear so, rather than start a build that silently ignores it.
+#[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields)]
 struct BuildRequest {
     /// Build this ref instead of the spec's. A one-off: the stored `build.ref`
     /// is left alone, so a hotfix tag doesn't quietly become the new default.
@@ -8638,6 +8642,22 @@ struct BuildRequest {
     /// same commit and inputs and running — for a base image that moved.
     #[serde(default)]
     force: bool,
+    /// Limit for this build only, in seconds, in place of the deployment's
+    /// `build.timeout_secs` or the host default; at most the host's
+    /// `APP_LB_BUILD_TIMEOUT_MAX_SECS`.
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// An empty body is the defaults; anything else must parse, whole. Not
+/// `Option<Json<_>>`, which turns every malformed body into the defaults.
+fn parse_build_request(body: &[u8]) -> Result<BuildRequest, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(BuildRequest::default());
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        format!("invalid build request: {e}; accepted fields are `ref`, `force` and `timeout_secs`")
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -8700,10 +8720,13 @@ fn job_start_error(e: StartError) -> Response {
 async fn start_build(
     State(state): State<AdminState>,
     Path(id): Path<String>,
-    body: Option<Json<BuildRequest>>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    match state.jobs.start_build(&id, req.git_ref, req.force) {
+    let req = match parse_build_request(&body) {
+        Ok(req) => req,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    match state.jobs.start_build(&id, req.git_ref, req.force, req.timeout_secs) {
         Ok(record) => {
             tracing::info!(deployment = %id, job = %record.id, "image build started");
             (StatusCode::ACCEPTED, Json(record)).into_response()
@@ -10700,6 +10723,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_build_request_with_a_field_it_does_not_know_is_refused_not_ignored() {
+        assert_eq!(parse_build_request(b"").unwrap().timeout_secs, None, "no body is the defaults");
+        assert!(!parse_build_request(b" \n").unwrap().force);
+        let req = parse_build_request(br#"{"ref":"v2","force":true,"timeout_secs":5400}"#).unwrap();
+        assert_eq!((req.git_ref.as_deref(), req.force, req.timeout_secs), (Some("v2"), true, Some(5400)));
+        // What the customer sent before `timeout_secs` existed: a build that
+        // silently ran under 1800s. It must be a 400 that says what is accepted.
+        let e = parse_build_request(br#"{"timeout": 7200}"#).unwrap_err();
+        assert!(e.contains("unknown field `timeout`") && e.contains("timeout_secs"), "{e}");
+        assert!(parse_build_request(b"{not json").is_err(), "a malformed body is not the defaults");
+        assert!(parse_build_request(br#"{"timeout_secs": -1}"#).is_err());
+    }
+
+    #[test]
     fn preset_tweaks_merge_over_the_heyo_jwks_policy() {
         let body: CreateProviderBody = serde_json::from_value(serde_json::json!({
             "name": "heyo", "namespace": "acme", "preset": "heyo-jwks",
@@ -11007,7 +11044,8 @@ mod tests {
             let jobs = Arc::new(Jobs::new(crate::jobs::JobConfig {
                 work_dir: root.join("jobs"), heyvm_bin: "heyvm".into(), art_bin: "art".into(),
                 images_dir: root.join("images"), git_bin: "git".into(), mounts,
-                shell: "sh".into(), timeout: std::time::Duration::ZERO, home: None, sites_dir: None,
+                shell: "sh".into(), timeout: std::time::Duration::ZERO,
+                max_build_timeout: std::time::Duration::ZERO, home: None, sites_dir: None,
             }, registry.clone(), autoscaler.clone(), secrets.clone(), None));
             let disks = Arc::new(crate::disks::DiskStore::new(crate::disks::DiskConfig {
                 state_path: root.join("disks.json"), ttl_secs: 0, sweep_secs: 60,

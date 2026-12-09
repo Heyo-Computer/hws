@@ -375,6 +375,8 @@ pub enum StartError {
     },
     AlreadyRunning(String),
     BadRef(String),
+    /// A build asked for a limit of 0 or above the host's ceiling.
+    BadTimeout(String),
     ConflictingOperation(String),
     Persistence(String),
 }
@@ -468,6 +470,7 @@ impl std::fmt::Display for StartError {
                 "a job for deployment {id:?} is already running; wait for it to finish"
             ),
             Self::BadRef(r) => write!(f, "{r}"),
+            Self::BadTimeout(r) => write!(f, "{r}"),
             Self::ConflictingOperation(id) => write!(f, "operation_id {id:?} was already used with different artifact or deployment configuration"),
             Self::Persistence(e) => write!(f, "could not durably record deployment operation: {e}"),
         }
@@ -487,6 +490,8 @@ fn is_sha256_digest(value: &str) -> bool {
 /// in the image name): the build spec, and the guest init app-lb adds to a
 /// Dockerfile that has none, which changes when app-lb does.
 fn build_key(spec: &BuildSpec) -> String {
+    // The limit decides whether a build finishes, never what it makes.
+    let spec = BuildSpec { timeout_secs: None, ..spec.clone() };
     fingerprint(&serde_json::json!({ "spec": spec, "guest_init": guest_init::SCRIPT }))
 }
 
@@ -592,6 +597,9 @@ pub struct JobConfig {
     /// Shell that host-update commands are run through.
     pub shell: String,
     pub timeout: Duration,
+    /// The longest image build a spec or request may ask for
+    /// (`APP_LB_BUILD_TIMEOUT_MAX_SECS`); `timeout` is the default.
+    pub max_build_timeout: Duration,
     /// `HOME` for child processes, when app-lb and heyvmd run as different users.
     pub home: Option<String>,
     /// app-lb's own directory for site roots (`APP_LB_SITES_DIR`). A site
@@ -784,6 +792,7 @@ impl Jobs {
         deployment_id: &str,
         ref_override: Option<String>,
         force: bool,
+        timeout_override: Option<u64>,
     ) -> Result<JobRecord, StartError> {
         let deployment = self.claimable(deployment_id, JobKind::ImageBuild)?;
         let Some(mut spec) = deployment.spec.build.clone() else {
@@ -792,6 +801,7 @@ impl Jobs {
                 kind: JobKind::ImageBuild,
             });
         };
+        let build_timeout = self.build_timeout(timeout_override.or(spec.timeout_secs))?;
         if let Some(r) = ref_override {
             // A one-off ref does not touch the stored spec — `POST …/build
             // {"ref": "v2.1"}` builds that tag without making it the default.
@@ -826,8 +836,28 @@ impl Jobs {
                 }
             }
         }, move |jobs, job_id, deployment_id| async move {
-            jobs.run_build(&job_id, &deployment_id, &spec, force).await
+            jobs.run_build(&job_id, &deployment_id, &spec, force, build_timeout).await
         })
+    }
+
+    /// The limit one image build runs under: what it asked for (the request,
+    /// else `build.timeout_secs`), else the host default. Asking for more than
+    /// the host allows is refused up front, before a build that would be cut
+    /// short anyway takes the deployment's build slot.
+    fn build_timeout(&self, requested: Option<u64>) -> Result<Duration, StartError> {
+        let max = self.cfg.max_build_timeout;
+        match requested {
+            None => Ok(self.cfg.timeout),
+            Some(0) => Err(StartError::BadTimeout(
+                "timeout_secs must be at least 1; leave it out to use the host's limit".into(),
+            )),
+            Some(secs) if Duration::from_secs(secs) > max => Err(StartError::BadTimeout(format!(
+                "timeout_secs {secs} is above this host's limit of {}s \
+                 (APP_LB_BUILD_TIMEOUT_MAX_SECS); ask for at most that",
+                max.as_secs()
+            ))),
+            Some(secs) => Ok(Duration::from_secs(secs)),
+        }
     }
 
     /// Pull a managed deployment's guest rootfs from an artifact store, then
@@ -1287,6 +1317,7 @@ impl Jobs {
         deployment_id: &str,
         spec: &BuildSpec,
         force: bool,
+        build_timeout: Duration,
     ) -> Result<String, String> {
         if let Some(site) = self.registry.get(deployment_id).and_then(|d| d.spec.site.clone()) {
             return self.run_site_build(job_id, deployment_id, spec, &site).await;
@@ -1382,7 +1413,8 @@ impl Jobs {
         // Pointed at app-lb's own scratch, not the daemon's data directory:
         // the image reaches the daemon by upload, not by sharing a filesystem.
         cmd.env("MVM_DATA_DIR", &self.cfg.images_dir);
-        self.step(job_id, "heyvm", cmd, self.cfg.timeout).await?;
+        self.log(job_id, format!("image build limit: {}s", build_timeout.as_secs()));
+        self.step(job_id, "heyvm", cmd, build_timeout).await?;
 
         // -- upload ----------------------------------------------------------
         let built = self
@@ -3000,6 +3032,7 @@ mod tests {
             context: None,
             image_name: None,
             image_size_mb: None,
+            timeout_secs: None,
             auth: None,
         }
     }
@@ -3009,6 +3042,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_build_runs_under_its_own_limit_within_the_hosts_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_with_timeout(dir.path(), Duration::from_secs(1800));
+        assert_eq!(jobs.build_timeout(None).unwrap(), Duration::from_secs(1800), "unset is the host default");
+        assert_eq!(jobs.build_timeout(Some(5400)).unwrap(), Duration::from_secs(5400));
+        assert_eq!(jobs.build_timeout(Some(4 * 3600)).unwrap(), Duration::from_secs(4 * 3600), "the ceiling itself is allowed");
+        let over = jobs.build_timeout(Some(4 * 3600 + 1)).unwrap_err().to_string();
+        assert!(over.contains("14400s") && over.contains("APP_LB_BUILD_TIMEOUT_MAX_SECS"), "{over}");
+        assert!(matches!(jobs.build_timeout(Some(0)), Err(StartError::BadTimeout(_))));
+    }
+
+    #[test]
+    fn a_build_limit_is_not_part_of_the_image_it_makes() {
+        let spec = build_spec();
+        let longer = BuildSpec { timeout_secs: Some(5400), ..build_spec() };
+        assert_eq!(build_key(&spec), build_key(&longer), "raising the limit must not rebuild or rename the image");
     }
 
     fn jobs_at(dir: &Path) -> Arc<Jobs> {
@@ -3039,7 +3091,8 @@ mod tests {
         Arc::new(Jobs::new(JobConfig {
             work_dir: dir.join("work"), heyvm_bin: "heyvm".into(), art_bin: "art".into(),
             images_dir: dir.join("images"), git_bin: "git".into(), mounts, shell: "sh".into(),
-            timeout, home: None, sites_dir: Some(dir.join("sites")),
+            timeout, max_build_timeout: timeout.max(Duration::from_secs(4 * 3600)),
+            home: None, sites_dir: Some(dir.join("sites")),
         }, registry, autoscaler, secrets, None))
     }
 
@@ -3271,7 +3324,7 @@ mod tests {
         builder.registry.upsert(spec);
         // Without a store the build still lands, on this host only: a host
         // not configured for the store keeps building as it always did.
-        let local = builder.run_build("build", "web", &build, false).await.unwrap();
+        let local = builder.run_build("build", "web", &build, false, Duration::from_secs(600)).await.unwrap();
         let vm = builder.registry.get("web").unwrap().spec.vm.clone().unwrap();
         assert_eq!(vm.image.as_deref(), Some(local.as_str()));
         assert!(vm.image_artifact.is_none(), "nothing was published");
@@ -3284,7 +3337,7 @@ mod tests {
         // A public repository is never pushed to, and a push the store
         // refuses is not a failed build: both roll out a host-only image.
         data.public.store(true, Ordering::SeqCst);
-        builder.run_build("build", "web", &build, false).await.unwrap();
+        builder.run_build("build", "web", &build, false, Duration::from_secs(600)).await.unwrap();
         assert!(data.blobs.lock().unwrap().is_empty());
         assert!(builder.registry.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact.is_none());
         data.public.store(false, Ordering::SeqCst);
@@ -3292,11 +3345,11 @@ mod tests {
         // which is not a reason to refuse (art creates repositories private).
         assert!(data.tags.lock().unwrap().is_empty());
         data.fail_tag.store(true, Ordering::SeqCst);
-        builder.run_build("build", "web", &build, false).await.unwrap();
+        builder.run_build("build", "web", &build, false, Duration::from_secs(600)).await.unwrap();
         assert_eq!(data.blobs.lock().unwrap().len(), 1, "the 404 repository check let the push through");
         assert!(builder.registry.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact.is_none());
         data.fail_tag.store(false, Ordering::SeqCst);
-        let image = builder.run_build("build", "web", &build, false).await.unwrap();
+        let image = builder.run_build("build", "web", &build, false, Duration::from_secs(600)).await.unwrap();
         let published = builder.registry.get("web").unwrap().spec.clone();
         published.validate().unwrap();
         let artifact = published.vm.as_ref().unwrap().image_artifact.clone().unwrap();
@@ -3350,7 +3403,7 @@ mod tests {
         // Forced rebuilds of the same source cannot mutate an existing name
         // or drop the retention tag for a revision another deployment uses.
         write_cli("private rootfs v2");
-        let next = builder.run_build("build", "web", &build, true).await.unwrap();
+        let next = builder.run_build("build", "web", &build, true, Duration::from_secs(600)).await.unwrap();
         assert_ne!(next, image);
         assert_eq!(data.images.lock().unwrap().get(&("builder".into(), image)).unwrap(), b"private rootfs v1");
         assert_eq!(data.tags.lock().unwrap().len(), 2);
@@ -3394,7 +3447,7 @@ mod tests {
         jobs.registry.upsert(spec.clone());
         let build = spec.build.clone().unwrap();
 
-        let out = jobs.run_build("job", "docs", &build, false).await.unwrap();
+        let out = jobs.run_build("job", "docs", &build, false, Duration::from_secs(600)).await.unwrap();
         assert!(out.starts_with("2 files"), "{out}");
         assert_eq!(std::fs::read_to_string(root.join("index.html")).unwrap(), "v1");
         assert!(root.join("css/app.css").is_file());
@@ -3402,13 +3455,13 @@ mod tests {
 
         std::fs::write(src.join("dist/index.html"), "v2").unwrap();
         git(&["commit", "-qam", "v2"]);
-        jobs.run_build("job", "docs", &build, false).await.unwrap();
+        jobs.run_build("job", "docs", &build, false, Duration::from_secs(600)).await.unwrap();
         assert_eq!(std::fs::read_to_string(root.join("index.html")).unwrap(), "v2");
 
         std::fs::remove_file(src.join("dist/index.html")).unwrap();
         git(&["commit", "-qam", "drop index"]);
         let err = jobs
-            .run_build("job", "docs", &build, false)
+            .run_build("job", "docs", &build, false, Duration::from_secs(600))
             .await
             .unwrap_err();
         assert!(err.contains("build.context"), "{err}");

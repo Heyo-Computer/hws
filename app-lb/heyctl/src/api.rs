@@ -1543,7 +1543,24 @@ impl Raw<'_> {
     }
 
     pub async fn start_build(&self, id: &str, git_ref: Option<&str>) -> Result<Value> {
-        let body = git_ref.map_or_else(|| json!({}), |r| json!({ "ref": r }));
+        self.start_build_with(id, git_ref, None).await
+    }
+
+    /// [`start_build`](Self::start_build) with a limit for this build only, in
+    /// seconds (`timeout_secs`); the server refuses one above its ceiling.
+    pub async fn start_build_with(
+        &self,
+        id: &str,
+        git_ref: Option<&str>,
+        timeout_secs: Option<u64>,
+    ) -> Result<Value> {
+        let mut body = json!({});
+        if let Some(r) = git_ref {
+            body["ref"] = json!(r);
+        }
+        if let Some(secs) = timeout_secs {
+            body["timeout_secs"] = json!(secs);
+        }
         self.0
             .read(
                 Request::new(Method::Post, format!("/deployments/{}/build", seg(id))).json(body),
