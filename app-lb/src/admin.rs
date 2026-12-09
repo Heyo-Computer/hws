@@ -5367,6 +5367,13 @@ async fn update(
     }
 
     stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    let change = state.registry.change_guard().await;
+    // Resolve the effective VM template before deciding whether to roll it or
+    // returning its validator. Omitting a known image reference is not a VM edit.
+    state.registry.inherit_image_artifact(&mut spec);
+    if let Err(e) = spec.validate() {
+        return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
     let response_etag = match deployment_etag(&spec) {
         Ok(etag) => etag,
         Err(e) => {
@@ -5374,7 +5381,6 @@ async fn update(
             return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to serialize deployment ETag").into_response();
         }
     };
-    let change = state.registry.change_guard().await;
     let Some(old) = state.registry.get(&id) else {
         return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     };
@@ -11533,6 +11539,47 @@ mod tests {
                 })).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
                 assert!(body.to_string().contains("five fields"), "{body}");
+            }
+
+            #[tokio::test]
+            async fn an_inherited_image_reference_preserves_the_pool_and_response_etag() {
+                let f = fixture(true).await;
+                let digest = "a".repeat(64);
+                let image = format!("published-{digest}");
+                let spec = json!({
+                    "id": "web", "routes": [],
+                    "vm": {"driver": "firecracker", "port": 8080, "image": image,
+                        "image_artifact": {"store": "https://art.example", "ref": digest,
+                            "image_name": image}},
+                    "scaling": {"min_replicas": 1}
+                });
+                assert_eq!(call(&f, "POST", "/deployments", spec).await.0, StatusCode::CREATED);
+                let d = f.registry.get("web").unwrap();
+                let old = Arc::new(crate::deployment::VmBackend::new(
+                    "sb-old".into(), "127.0.0.1:9".parse().unwrap(),
+                ));
+                d.set_backends(vec![old.clone()]);
+                let mut body = serde_json::to_value(&d.spec).unwrap();
+                body["vm"].as_object_mut().unwrap().remove("image_artifact");
+                let mut etag = deployment_etag(&d.spec).unwrap();
+                for _ in 0..2 {
+                    let request = Request::builder().method("PUT").uri("/deployments/web")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::IF_MATCH, &etag)
+                        .body(Body::from(body.to_string())).unwrap();
+                    let mut app = router(f.state.clone());
+                    std::future::poll_fn(|cx| {
+                        <Router as Service<Request<Body>>>::poll_ready(&mut app, cx)
+                    }).await.unwrap();
+                    let response = app.call(request).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    etag = response.headers()[header::ETAG].to_str().unwrap().to_owned();
+                    let current = f.registry.get("web").unwrap();
+                    assert!(current.state().rollout_progress.is_none(), "omission must not roll the VM");
+                    assert!(Arc::ptr_eq(&current.backends()[0], &old));
+                    assert!(current.spec.vm.as_ref().unwrap().image_artifact.is_some());
+                    assert_eq!(etag, deployment_etag(&current.spec).unwrap());
+                }
             }
 
             /// A new template keeps the pool and rolls it; a rollout-policy

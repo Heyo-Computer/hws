@@ -1194,6 +1194,10 @@ pub struct VmSpec {
     /// Defaults to `ubuntu:24.04` daemon-side when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Published build output, pinned by digest and bound to `image` through
+    /// `image_name`. Separate from the deployment's artifact/build inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_artifact: Option<ArtifactSpec>,
     /// How the VM's root filesystem relates to its image.
     ///
     /// `copy` (the default) boots from a private copy of the image that heyvm
@@ -4626,6 +4630,7 @@ pub enum SpecError {
     ArtifactOnStaticDeployment,
     /// Both `build` and `artifact` were set; both claim to produce `vm.image`.
     BothImageSources,
+    BadBuiltImageReference,
     /// A managed deployment declared an `update` block; its backend is a VM, not
     /// a process on this host.
     UpdateOnManagedDeployment,
@@ -5019,6 +5024,8 @@ impl std::fmt::Display for SpecError {
                 "a static (proxy_pass) deployment cannot declare `artifact`: it has no guest \
                  image to pull a rootfs into, it forwards to upstreams somebody else runs"
             ),
+            Self::BadBuiltImageReference => write!(f,
+                "vm.image_artifact must name a remote store and a SHA-256 blob digest, with image_name equal to vm.image ending in -<digest>, and no grow_gb or strip_components"),
             Self::BothImageSources => write!(
                 f,
                 "a deployment sets both `build` and `artifact`: pick one — both rewrite \
@@ -5581,6 +5588,9 @@ impl DeploymentSpec {
             out.extend(a.auth.as_mut());
         }
         if let Some(vm) = &mut self.vm {
+            if let Some(artifact) = &mut vm.image_artifact {
+                out.extend(artifact.auth.as_mut());
+            }
             for m in &mut vm.mounts {
                 out.extend(m.auth.as_mut());
             }
@@ -5621,6 +5631,7 @@ impl DeploymentSpec {
                 .and_then(|w| w.auth.as_ref()),
         ];
         if let Some(vm) = &self.vm {
+            refs.push(vm.image_artifact.as_ref().and_then(|a| a.auth.as_ref()));
             refs.extend(vm.mounts.iter().map(|m| m.auth.as_ref()));
         }
         let mut ids: Vec<String> = refs.into_iter().flatten().map(|r| r.secret.clone()).collect();
@@ -6077,6 +6088,19 @@ impl DeploymentSpec {
 
         if let Some(vm) = &self.vm {
             // Managed: validate the VM template and scaling policy.
+            if let Some(artifact) = &vm.image_artifact {
+                artifact.validate(false)?;
+                if !artifact.is_remote()
+                    || !crate::store_gateway::is_digest(&artifact.artifact_ref)
+                    || artifact.image_name != vm.image
+                    || !vm.image.as_ref().is_some_and(|image| image.ends_with(&format!("-{}", artifact.artifact_ref)))
+                    || artifact.grow_gb.is_some()
+                    || artifact.strip_components.is_some()
+                    || vm.driver.heyvm().is_none()
+                {
+                    return Err(SpecError::BadBuiltImageReference);
+                }
+            }
             match vm.driver {
                 Driver::Firecracker | Driver::Kvm => {}
                 Driver::Lxc => self.validate_lxc(vm)?,
@@ -7030,6 +7054,7 @@ mod tests {
             }],
             vm: Some(VmSpec {
                 correlated_creates: false,
+                image_artifact: None,
                 env_from: vec![],
                 workspace_archive: None,
                 image_download_url: None,
@@ -7636,6 +7661,29 @@ mod tests {
             image_name: None,
             strip_components: None,
         }
+    }
+
+    #[test]
+    fn a_built_image_reference_is_bound_to_immutable_bytes_and_its_catalog_name() {
+        let digest = "a".repeat(64);
+        let image = format!("web-commit-{digest}");
+        let mut s = spec();
+        let vm = s.vm.as_mut().unwrap();
+        vm.image = Some(image.clone());
+        vm.image_artifact = Some(ArtifactSpec {
+            artifact_ref: digest, image_name: Some(image), ..artifact_spec()
+        });
+        s.build = Some(build_spec());
+        assert_eq!(s.validate(), Ok(()), "build inputs coexist with the published output");
+        let original = s.clone();
+        for (field, value) in [("ref", "latest"), ("store", "/host-only"), ("image_name", "other-image")] {
+            let mut json = serde_json::to_value(&original).unwrap();
+            json["vm"]["image_artifact"][field] = value.into();
+            let invalid: DeploymentSpec = serde_json::from_value(json).unwrap();
+            assert_eq!(invalid.validate(), Err(SpecError::BadBuiltImageReference), "{field}");
+        }
+        s.vm.as_mut().unwrap().image = Some("other-image".into());
+        assert_eq!(s.validate(), Err(SpecError::BadBuiltImageReference));
     }
 
     #[test]

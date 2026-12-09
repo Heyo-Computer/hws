@@ -1727,9 +1727,41 @@ one already gone.
 rootfs needs a local `docker`, `mke2fs` (e2fsprogs) and `fakeroot`, and the
 daemon's own build route has no live log. `heyvm mvm build` is run with
 `MVM_DATA_DIR` pointed at `APP_LB_IMAGES_DIR`, so the image lands in app-lb's
-scratch rather than anywhere the daemon reads; app-lb then uploads it into the
-daemon's catalog (`PUT /images/<name>`) and removes the local copy. Nothing
+scratch rather than anywhere the daemon reads; app-lb publishes it privately,
+then uploads it into the daemon's catalog (`PUT /images/<name>`) and removes the local copy. Nothing
 about where the daemon keeps its images is assumed.
+
+**A completed VM build requires the shared artifact store.** Configure the
+`artifacts` plugin or `APP_LB_ARTIFACT_STORE` and
+`APP_LB_ARTIFACT_STORE_API_KEY` on every participating host. The CLI still uses
+`--local-only`: app-lb owns publication and never uses heyvm's cloud publication
+path. The output is retained under `<namespace>/app-lb-builds:<full blob SHA-256>`.
+That repository must remain private; app-lb refuses an existing public repository
+and never changes its visibility. Each revision keeps its own retention tag.
+
+Publication and remote verification precede daemon upload and rollout. A store
+failure fails the job, leaves the old deployment unchanged, and retains the
+build file at the path in the error for diagnosis. A failure to persist the
+deployment after replacement starts is reported as requiring reconciliation.
+Unpublished legacy builds are not eligible for build reuse and must be rebuilt.
+
+The persisted `vm.image_artifact` carries the store URL, immutable blob `ref`,
+and exact `image_name`, separately from `build` and `artifact` inputs. It contains
+no credential value. Reusing `vm.image` in another deployment in the same
+namespace copies this reference from the local/fleet deployment snapshot.
+The receiving host downloads and verifies the bytes through the existing
+authenticated artifact pull before admitting a VM, including pinned placements.
+Failed downloads block creation and retry with backoff. A rollout with a published
+image also waits for that image before retiring old replicas, including at zero
+desired replicas or with the `recreate` strategy. An unavailable image inventory
+keeps that protection in place. All hosts must recognize
+the same store URL (or configure `APP_LB_ARTIFACT_STORE_ALIASES`).
+
+For reuse after the source deployment is removed or before fleet discovery has
+observed it, carry the full `vm.image_artifact` alongside `vm.image` explicitly.
+Image-name inheritance never searches another namespace. Existing digest access
+follows the artifact gateway's authorization policy. This does not retroactively
+distribute old host-only images or change placement to prefer a cached image.
 
 **Builds need the `docker` group.** `heyvm mvm build` shells out to `docker`,
 whose socket is `root:docker` at `0660`, and the
@@ -1769,11 +1801,13 @@ which app-lb passes to the heyvm child as an explicit `HOME` and docker prefers
 over the passwd lookup. It affects only the child's own configuration; the
 built image is placed by `MVM_DATA_DIR`, as above, and uploaded.
 
-**Image names carry the commit.** Each build produces `<name>-<short sha>`
+**Image names carry the input and output identity.** Each build produces
+`<name>-<short commit>-<full blob SHA-256>`
 (`<name>` defaults to the deployment id, override with `build.image_name`), so
 the running spec answers "what is deployed?" with something you can look up in
-the repo. Old images stay on disk — `heyvm mvm images` lists them, and pruning
-them is manual.
+the repo. A forced rebuild with different bytes gets a different name, leaving
+deployments of the earlier revision unchanged. Published images participate in
+the artifact-backed image cache and can be fetched again after eviction.
 
 **Finding the Dockerfile.** With `build.dockerfile` set, that path is used and a
 miss is an error. Without it, app-lb looks for `Dockerfile` at the context root,
@@ -1838,10 +1872,9 @@ no longer ships — the same failure `git clean -xffdq` prevents on the repo pat
 arriving by a different route. For the same reason the `Dockerfile` sits *beside*
 the context rather than in it, so a `COPY` cannot reach it.
 
-**Image names carry the manifest digest**, the way a repo build's carry the
-commit: `<name>-<12 hex>`. Both are the input's identity, not the output's — a
-`docker build` is not reproducible, so the image is named after what it was made
-*from*.
+**Image names carry both digests:** `<name>-<12 manifest hex>-<full blob SHA-256>`.
+The manifest identifies the recipe; the blob digest identifies the result even
+when rebuilding that recipe produces different bytes.
 
 **Context contents are refused, not sanitized.** The archive is unpacked under
 the same rules as a site bundle: no absolute paths, no `..`, and no symlinks,

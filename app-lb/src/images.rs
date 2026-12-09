@@ -1330,7 +1330,12 @@ impl ImageCatalog {
             .ok_or_else(|| ImageError::NotFound(name.into()))
     }
 
-    async fn store_key(&self, auth: Option<&SecretRef>) -> Result<Option<String>, String> {
+    async fn store_key(&self, auth: Option<&SecretRef>, store: &str, reference: &str) -> Result<Option<String>, String> {
+        if let Some(jobs) = self.jobs() {
+            // Catalog records carry immutable digests, never another
+            // namespace's mutable tag. Use the same lending policy as jobs.
+            return jobs.store_key_or_lent(auth, store, "", reference);
+        }
         match auth {
             None => Ok(None),
             Some(r) => self
@@ -1348,7 +1353,7 @@ impl ImageCatalog {
                 let (Some(store), Some(digest)) = (&record.store, &record.digest) else {
                     return Err("no recorded store".into());
                 };
-                let key = self.store_key(record.auth.as_ref()).await?;
+                let key = self.store_key(record.auth.as_ref(), store, digest).await?;
                 // The catalog file is the grown image; the blob is not, so
                 // only an ungrown image's size says anything about the blob.
                 let size = record
@@ -1376,7 +1381,7 @@ impl ImageCatalog {
                     .await
                     .map_err(|e| format!("heyvm: {e}"))?
                     .ok_or("heyvm no longer has it")?;
-                let key = self.store_key(self.cfg.offload_store_key.as_ref()).await?;
+                let key = self.store_key(self.cfg.offload_store_key.as_ref(), store, "").await?;
                 let tag = offload_tag(&record.name);
                 let (digest, _) = self
                     .puller
@@ -1407,7 +1412,7 @@ impl ImageCatalog {
         let (Some(store), Some(digest)) = (record.store.clone(), record.digest.clone()) else {
             return Err(format!("image {name:?} has no recorded copy to thaw from"));
         };
-        let key = self.store_key(record.auth.as_ref()).await?;
+        let key = self.store_key(record.auth.as_ref(), &store, &digest).await?;
         let spec = ArtifactSpec {
             store,
             artifact_ref: digest.clone(),
@@ -1437,14 +1442,14 @@ impl ImageCatalog {
         Ok(())
     }
 
-    /// Pull a `spread` deployment's image, pinned by digest, into the name
+    /// Pull a deployment's image, pinned by digest, into the name
     /// its spec gives. That spec is the fleet's, and the host that wrote it
     /// chose the name (a candidate rollout's is named for its generation), so
     /// a host without the image takes it under that name rather than
     /// rewriting the spec for every host with a name of its own.
     async fn fetch_as(&self, name: &str, artifact: &ArtifactSpec) -> Result<(), String> {
         let _held = self.busy.lock().await;
-        let key = self.store_key(artifact.auth.as_ref()).await?;
+        let key = self.store_key(artifact.auth.as_ref(), &artifact.store, &artifact.artifact_ref).await?;
         let mut log = |line: String| tracing::info!(image = name, "fetch: {line}");
         let pulled = self
             .puller
@@ -1469,7 +1474,7 @@ impl ImageCatalog {
     /// its spec pins, never by tag, so every host mounts the same bytes.
     /// Only the tree lands; the spec is the fleet's and stays as it is.
     async fn fetch_mount(&self, mount: &MountSpec, digest: &str) -> Result<(), String> {
-        let key = self.store_key(mount.auth.as_ref()).await?;
+        let key = self.store_key(mount.auth.as_ref(), &mount.store, digest).await?;
         let pinned = MountSpec {
             artifact_ref: digest.to_string(),
             ..mount.clone()
@@ -1589,8 +1594,9 @@ impl ImageCatalog {
                     return true;
                 }
                 Ok(false) => {}
-                // heyvm unreachable: the create will say so, on its own path.
-                Err(_) => return true,
+                // Published replacements must not retire the old pool while
+                // inventory is unavailable. Legacy creates report their own error.
+                Err(_) => return vm.image_artifact.is_none(),
             },
             // No image at all: heyvm's default, unless the spec means to pull.
             None if !has_artifact => return true,
@@ -1626,7 +1632,8 @@ impl ImageCatalog {
             }
             return false;
         }
-        let pinned = d.spec.artifact.clone().filter(|a| {
+        let pinned = vm.image_artifact.clone().or_else(|| d.spec.artifact.clone()
+            .filter(|_| crate::fleet_placement::spreads(&d.spec))).filter(|a| {
             !a.store.trim().is_empty()
                 && a.artifact_ref.len() == 64
                 && a.artifact_ref
@@ -1634,14 +1641,13 @@ impl ImageCatalog {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
         if let (Some(name), Some(artifact)) = (image.clone(), pinned)
-            && crate::fleet_placement::spreads(&d.spec)
         {
             if self.thawing.lock().unwrap().insert(name.clone()) {
-                tracing::info!(deployment = %id, image = %name, "a spread deployment's image is not on heyvm; pulling it under its spec's name");
+                tracing::info!(deployment = %id, image = %name, "deployment image is not on heyvm; pulling its pinned artifact");
                 let me = self.clone();
                 tokio::spawn(async move {
                     if let Err(e) = me.fetch_as(&name, &artifact).await {
-                        tracing::warn!(image = %name, error = %e, "pulling a spread deployment's image failed");
+                        tracing::warn!(image = %name, error = %e, "pulling deployment image failed; VM creation remains blocked");
                     }
                     me.thawing.lock().unwrap().remove(&name);
                 });

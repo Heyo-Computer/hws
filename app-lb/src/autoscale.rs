@@ -1013,6 +1013,14 @@ impl Autoscaler {
         if !progress.is_active() {
             return false;
         }
+        // A published replacement must be available before retiring any old
+        // replica, even when the scaling target is zero or policy is recreate.
+        if d.spec.vm.as_ref().is_some_and(|vm| vm.image_artifact.is_some()) {
+            let Some(images) = self.images.get() else { return true; };
+            if !images.ensure_image(d).await {
+                return true;
+            }
+        }
         let policy = d.spec.effective_rollout();
         let current = d.current_revision();
         let now = now_secs();
@@ -3596,6 +3604,7 @@ mod tests {
             }],
             vm: Some(VmSpec {
                 correlated_creates: false,
+                image_artifact: None,
                 env_from: vec![],
                 workspace_archive: None,
                 image_download_url: None,
@@ -5631,6 +5640,42 @@ mod tests {
 
         fn progress(registry: &Registry) -> crate::deployment::RolloutProgress {
             registry.get("demo").unwrap().state().rollout_progress.clone().expect("a rollout")
+        }
+
+        #[tokio::test]
+        async fn an_unavailable_published_image_does_not_retire_the_old_pool() {
+            for strategy in [crate::config::RolloutStrategy::Rolling, crate::config::RolloutStrategy::Recreate] {
+                let (scaler, registry, fake, old) = seeded(1).await;
+                let dir = tempfile::tempdir().unwrap();
+                let vms = VmManager::new(Some("http://127.0.0.1:1".into()), None,
+                    crate::mounts::MountStore::new(dir.path().join("mounts"), 0)).unwrap();
+                let catalog = crate::images::ImageCatalog::new(
+                    Default::default(), crate::images::ImageStore::new(dir.path().join("images")),
+                    vms.clone(), registry.clone(),
+                    Arc::new(crate::secrets::SecretStore::new(dir.path().join("secrets.json"), None)),
+                    crate::artifact::Puller::new("art".into(), dir.path().join("scratch"), None, vms),
+                );
+                scaler.set_images(catalog);
+                let mut next = edited(&registry.get("demo").unwrap().spec, "v2");
+                // At zero desired replicas, the old implementation drains the
+                // healthy pool without ever trying scale_up's image gate.
+                next.scaling.min_replicas = 0;
+                next.rollout.strategy = strategy;
+                let digest = "a".repeat(64);
+                let image = format!("published-{digest}");
+                let vm = next.vm.as_mut().unwrap();
+                vm.image = Some(image.clone());
+                vm.image_artifact = Some(serde_json::from_value(serde_json::json!({
+                    "store": "http://127.0.0.1:1", "ref": digest, "image_name": image
+                })).unwrap());
+                let d = registry.roll(next, false).unwrap();
+                assert!(scaler.step_rollout(&d).await);
+                assert_eq!(d.backends().len(), 1);
+                assert_eq!(d.backends()[0].sandbox_id, old[0]);
+                assert!(!d.backends()[0].is_draining());
+                assert!(fake.killed.lock().unwrap().is_empty());
+                assert!(progress(&registry).is_active());
+            }
         }
 
         #[tokio::test]

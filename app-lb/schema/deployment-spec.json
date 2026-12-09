@@ -1589,6 +1589,17 @@
             "null"
           ]
         },
+        "image_artifact": {
+          "description": "Published build output, pinned by digest and bound to `image` through\n`image_name`. Separate from the deployment's artifact/build inputs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "image_download_url": {
           "description": "Where the daemon may fetch `image` from when it does not already hold\nit: a public-image catalog URL, with the size and digest the daemon\nverifies the download against. Filled in by cloud's namespace door\nfrom its catalog and passed to the daemon untouched; a spec written by\nhand against a local daemon leaves all three unset.",
           "type": [

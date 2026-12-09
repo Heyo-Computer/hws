@@ -427,6 +427,40 @@ impl Puller {
         }
     }
 
+    /// Publish a build privately, with a retention tag for every immutable
+    /// revision. Never change repository visibility on the customer's behalf.
+    pub async fn publish_build(
+        &self,
+        store: &str,
+        namespace: &str,
+        path: &Path,
+        api_key: &str,
+    ) -> Result<(String, u64), String> {
+        let repo = format!("{namespace}/app-lb-builds");
+        let url = format!("{}/repos/{repo}", store.trim_end_matches('/'));
+        let response = self.http.get(&url).header("x-api-key", api_key)
+            .send().await.map_err(|e| format!("checking build repository: {e}"))?;
+        match response.status() {
+            reqwest::StatusCode::NOT_FOUND => {}, // New repositories are private.
+            status if status.is_success() => {
+                let metadata: serde_json::Value = response.json().await
+                    .map_err(|e| format!("reading build repository visibility: {e}"))?;
+                if metadata.get("public").and_then(|v| v.as_bool()) != Some(false) {
+                    return Err(format!("{repo} is not private; refusing to publish a customer build"));
+                }
+            }
+            status => return Err(format!("checking build repository answered {status}")),
+        }
+        let (digest, _) = sha256_file(path).await?;
+        let tag = format!("{repo}:{digest}");
+        let (stored, size) = self.push_image(store, path, &tag, Some(api_key)).await?;
+        if stored != digest {
+            return Err("build image changed during publication".into());
+        }
+        self.verify_blob(store, &digest, Some(api_key), Some(size)).await?;
+        Ok((digest, size))
+    }
+
     /// Put the file at `path` into `store` and point `tag` at it, returning
     /// the digest the store recorded — the offload of an image that came from
     /// a build and so exists nowhere else.
@@ -450,7 +484,14 @@ impl Puller {
                 .map_err(|e| format!("could not open {}: {e}", path.display()))?;
             let body = reqwest::Body::from(file);
             let url = format!("{base}/blobs/{digest}");
-            let mut req = self.http.put(&url).body(body);
+            // reqwest's read timeout starts while the body is still being
+            // sent. A multi-GB image needs an upload budget, not the pull
+            // client's 60-second read timeout.
+            let upload = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(Duration::from_secs(3600))
+                .build().map_err(|e| format!("image upload client: {e}"))?;
+            let mut req = upload.put(&url).body(body);
             if let Some(k) = api_key {
                 req = req.header("x-api-key", k);
             }
