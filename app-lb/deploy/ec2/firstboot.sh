@@ -2,24 +2,33 @@
 # First boot of the app-lb host AMI (app-lb-host.pkr.hcl): turn the baked image
 # into a running single-server app-lb host. Run once by heyo-firstboot.service.
 #
-# Reads plain KEY=value lines from EC2 user-data (IMDSv2). Only these keys are
-# accepted; anything else is rejected, and nothing is eval'd:
+# Reads plain KEY=value lines from EC2 user-data (IMDSv2). Every key is
+# optional, and so is the user-data itself: with none, the host comes up on
+# plain HTTP at its own address. Only these keys are accepted; anything else
+# is rejected, and nothing is eval'd:
 #
-#   HOST_ID=edge1                          required, short lowercase name
-#   DOMAIN=edge1.example.com               required, deploy base domain
-#   ACME_EMAIL=ops@example.com             required, Let's Encrypt contact
-#   DASHBOARD_PASSWORD_PARAM=/heyo/app-lb/edge1/dashboard-password   required
-#   DAEMON_API_KEY_PARAM=/heyo/app-lb/edge1/daemon-api-key           optional
-#   OBS_TOKEN_PARAM=/heyo/app-lb/edge1/obs-token                     optional
-#   PUBLIC_IP=203.0.113.4                  optional, default IMDS public-ipv4
-#   ACME_STAGING=1                         optional
-#   ROUTE53_ZONE_ID=Z0123…                 optional: wildcard cert for DOMAIN
-#                                          over DNS-01 (the role must be able
-#                                          to write that zone; launch.sh does it)
+#   HOST_ID=edge1                          short lowercase name; default the instance id
+#   DOMAIN=edge1.example.com               deploy base domain; with ACME_EMAIL, turns on HTTPS
+#   ACME_EMAIL=ops@example.com             Let's Encrypt contact; needed exactly when DOMAIN is set
+#   DASHBOARD_PASSWORD_SECRET=arn:aws:secretsmanager:…   Secrets Manager secret (a plain string)
+#   DASHBOARD_PASSWORD_PARAM=/heyo/app-lb/edge1/dashboard-password   or an SSM SecureString
+#   DAEMON_API_KEY_PARAM=/heyo/app-lb/edge1/daemon-api-key
+#   OBS_TOKEN_PARAM=/heyo/app-lb/edge1/obs-token
+#   PUBLIC_IP=203.0.113.4                  default IMDS public-ipv4
+#   ACME_STAGING=1
+#   ROUTE53_ZONE_ID=Z0123…                 wildcard cert for DOMAIN over DNS-01
+#                                          (the role must be able to write that
+#                                          zone; launch.sh and the CloudFormation
+#                                          template grant it)
 #
-# Secrets never travel in user-data: the *_PARAM keys name SSM parameters
-# (SecureString), read with the instance role. The daemon API key only guards
-# heyvmd on loopback, so when no parameter is given one is generated here.
+# Secrets never travel in user-data: the *_SECRET and *_PARAM keys name
+# Secrets Manager secrets and SSM parameters, read with the instance role.
+# With neither password key, a password is generated here and written to
+# /root/heyo-credentials (0600). The daemon API key only guards heyvmd on
+# loopback, so when no parameter is given one is generated too.
+#
+# Without DOMAIN the host serves plain HTTP only, and the dashboard is routed
+# at the instance's address. heyo-set-domain switches it to HTTPS later.
 #
 # On success it writes /var/lib/heyo/firstboot.done and never runs again.
 
@@ -46,9 +55,12 @@ token="$(curl -fsS -X PUT --max-time 5 -H 'X-aws-ec2-metadata-token-ttl-seconds:
 imds() { curl -fsS --max-time 5 -H "X-aws-ec2-metadata-token: $token" "$IMDS/latest/$1"; }
 
 HOST_ID=""; DOMAIN=""; ACME_EMAIL=""; PUBLIC_IP=""; ACME_STAGING=""; ROUTE53_ZONE_ID=""
-DASHBOARD_PASSWORD_PARAM=""; DAEMON_API_KEY_PARAM=""; OBS_TOKEN_PARAM=""
+DASHBOARD_PASSWORD_SECRET=""; DASHBOARD_PASSWORD_PARAM=""; DAEMON_API_KEY_PARAM=""; OBS_TOKEN_PARAM=""
+CREDENTIALS=/root/heyo-credentials
 
-userdata="$(imds user-data)" || die "no user-data; see app-lb/deploy/ec2/README.md for the expected keys"
+# IMDS answers 404 when the instance was launched without user-data.
+userdata="$(imds user-data 2>/dev/null)" || userdata=""
+[ -n "$userdata" ] || info "no user-data: defaults throughout (plain HTTP, generated password)"
 # Read line by line; tolerate CRLF, blank lines and comments.
 old_ifs="$IFS"
 while IFS= read -r line || [ -n "$line" ]; do
@@ -63,6 +75,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         PUBLIC_IP) PUBLIC_IP="$val" ;;
         ACME_STAGING) ACME_STAGING="$val" ;;
         ROUTE53_ZONE_ID) ROUTE53_ZONE_ID="$val" ;;
+        DASHBOARD_PASSWORD_SECRET) DASHBOARD_PASSWORD_SECRET="$val" ;;
         DASHBOARD_PASSWORD_PARAM) DASHBOARD_PASSWORD_PARAM="$val" ;;
         DAEMON_API_KEY_PARAM) DAEMON_API_KEY_PARAM="$val" ;;
         OBS_TOKEN_PARAM) OBS_TOKEN_PARAM="$val" ;;
@@ -73,11 +86,14 @@ $userdata
 EOF
 IFS="$old_ifs"
 
-[ -n "$HOST_ID" ] || die "user-data is missing HOST_ID"
-[ -n "$DOMAIN" ] || die "user-data is missing DOMAIN"
-[ -n "$ACME_EMAIL" ] || die "user-data is missing ACME_EMAIL"
-[ -n "$DASHBOARD_PASSWORD_PARAM" ] || die "user-data is missing DASHBOARD_PASSWORD_PARAM"
+if [ -n "$DOMAIN" ] && [ -z "$ACME_EMAIL" ]; then die "user-data sets DOMAIN but not ACME_EMAIL (Let's Encrypt needs a contact)"; fi
+if [ -z "$DOMAIN" ] && [ -n "$ACME_EMAIL" ]; then die "user-data sets ACME_EMAIL but not DOMAIN"; fi
+if [ -z "$DOMAIN" ] && [ -n "$ROUTE53_ZONE_ID" ]; then die "user-data sets ROUTE53_ZONE_ID but not DOMAIN"; fi
+if [ -n "$DASHBOARD_PASSWORD_SECRET" ] && [ -n "$DASHBOARD_PASSWORD_PARAM" ]; then die "user-data sets both DASHBOARD_PASSWORD_SECRET and DASHBOARD_PASSWORD_PARAM; choose one"; fi
 case "$ROUTE53_ZONE_ID" in *[!A-Z0-9]*) die "ROUTE53_ZONE_ID must look like Z0123456789ABC" ;; esac
+if [ -z "$HOST_ID" ]; then
+    HOST_ID="$(imds meta-data/instance-id)" || die "cannot read the instance id from IMDS"
+fi
 
 if [ -z "$PUBLIC_IP" ]; then
     PUBLIC_IP="$(imds meta-data/public-ipv4 2>/dev/null)" || PUBLIC_IP=""
@@ -91,10 +107,32 @@ param() {
         || die "cannot read SSM parameter $1 (instance role needs ssm:GetParameter and kms:Decrypt; see iam-policy.json)"
 }
 
-info "secrets from SSM ($AWS_REGION)"
+secret() {
+    aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text \
+        || die "cannot read secret $1 (instance role needs secretsmanager:GetSecretValue on it)"
+}
+
 umask 077
-password="$(param "$DASHBOARD_PASSWORD_PARAM")"
-[ -n "$password" ] || die "SSM parameter $DASHBOARD_PASSWORD_PARAM is empty"
+if [ -n "$DASHBOARD_PASSWORD_SECRET" ]; then
+    info "dashboard password from Secrets Manager ($AWS_REGION)"
+    password="$(secret "$DASHBOARD_PASSWORD_SECRET")"
+    [ -n "$password" ] || die "secret $DASHBOARD_PASSWORD_SECRET is empty"
+elif [ -n "$DASHBOARD_PASSWORD_PARAM" ]; then
+    info "dashboard password from SSM ($AWS_REGION)"
+    password="$(param "$DASHBOARD_PASSWORD_PARAM")"
+    [ -n "$password" ] || die "SSM parameter $DASHBOARD_PASSWORD_PARAM is empty"
+else
+    # 24 characters from [A-Za-z0-9]; only root can read the file.
+    password="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+    {
+        echo "# Generated by heyo-firstboot. The app-lb dashboard sign-in."
+        echo "user=heyo"
+        echo "password=$password"
+    } > "$CREDENTIALS.tmp"
+    chmod 0600 "$CREDENTIALS.tmp"
+    mv "$CREDENTIALS.tmp" "$CREDENTIALS"
+    info "generated a dashboard password: sudo cat $CREDENTIALS"
+fi
 if [ -n "$DAEMON_API_KEY_PARAM" ]; then
     daemon_key="$(param "$DAEMON_API_KEY_PARAM")"
 else
@@ -146,14 +184,21 @@ done
 
 # Standalone single-server host: `heyvm --api` serves the sandbox API with no
 # Heyo login (heyvmd would need one); see bootstrap-host.sh --vm-api.
-set -- --stage configure --vm-api heyvm --id "$HOST_ID" --domain "$DOMAIN" --public-ip "$PUBLIC_IP" --acme-email "$ACME_EMAIL"
-case "$ACME_STAGING" in 1|true|yes) set -- "$@" --acme-staging ;; esac
-info "configuring host $HOST_ID ($DOMAIN, $PUBLIC_IP)"
+set -- --stage configure --vm-api heyvm --id "$HOST_ID" --public-ip "$PUBLIC_IP"
+if [ -n "$DOMAIN" ]; then
+    set -- "$@" --domain "$DOMAIN" --acme-email "$ACME_EMAIL"
+    case "$ACME_STAGING" in 1|true|yes) set -- "$@" --acme-staging ;; esac
+    url="https://admin.$DOMAIN/"
+else
+    set -- "$@" --no-tls
+    url="http://$PUBLIC_IP/"
+fi
+info "configuring host $HOST_ID (${DOMAIN:-no domain}, $PUBLIC_IP)"
 sh "$BOOTSTRAP" "$@"
 
 install -d -m0755 "$(dirname "$STAMP")"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$STAMP"
-info "first boot complete"
+info "first boot complete: dashboard $url (user heyo)"
 }
 
 main "$@"

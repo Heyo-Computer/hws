@@ -32,14 +32,14 @@ variable "instance_type" {
 # digest) together, deliberately. bootstrap-host.sh enforces every digest.
 variable "app_lb_tag" {
   type        = string
-  description = "Tag of hub.heyo.work/heyo/app-lb."
-  default     = "0.4.0"
+  description = "Tag of hub.heyo.work/heyo/app-lb. CI tags every release by its short revision."
+  default     = "d34eb2d"
 }
 
 variable "app_lb_digest" {
   type        = string
   description = "sha256 of the app-lb blob the tag must resolve to."
-  default     = "fd5888dcd4e925a7de8fc4d54bdfdd37ea8b44c5c52b919395bcd7f08a6d3450"
+  default     = "5efc18b7d97e6afa99a40736827fe715bb913e0214c0458f06a1fdd2ca32de93"
 }
 
 variable "heyvm_version" {
@@ -81,6 +81,12 @@ variable "git_revision" {
   default     = "unknown"
 }
 
+variable "encrypt_boot" {
+  type        = bool
+  description = "Encrypt the AMI's snapshot with the account's default EBS key. An encrypted AMI cannot be made public or listed on AWS Marketplace, so public builds leave this off."
+  default     = false
+}
+
 variable "volume_size_gb" {
   type    = number
   default = 40
@@ -91,14 +97,15 @@ locals {
 }
 
 source "amazon-ebs" "app_lb_host" {
-  region        = var.region
-  instance_type = var.instance_type
-  ssh_username  = "ubuntu"
-  ami_name      = "${var.ami_name_prefix}-${local.timestamp}"
-  imds_support  = "v2.0"
+  region          = var.region
+  instance_type   = var.instance_type
+  ssh_username    = "ubuntu"
+  ami_name        = "${var.ami_name_prefix}-${local.timestamp}"
+  ami_description = "Heyo app-lb host (app-lb ${var.app_lb_tag}, heyvm ${var.heyvm_version}, Firecracker ${var.firecracker_version}, Ubuntu 24.04). Needs NestedVirtualization=enabled on C8i/M8i/R8i, or .metal. Built from ${var.git_revision}."
+  imds_support    = "v2.0"
 
-  # The AMI's snapshot is encrypted with the account's default EBS key.
-  encrypt_boot = true
+  # Off for public and Marketplace images, which must be unencrypted.
+  encrypt_boot = var.encrypt_boot
 
   # The temporary SSH security group admits only the machine running Packer.
   temporary_security_group_source_public_ip = true
@@ -151,6 +158,10 @@ build {
     destination = "/tmp/firstboot.sh"
   }
   provisioner "file" {
+    source      = "${path.root}/heyo-set-domain.sh"
+    destination = "/tmp/heyo-set-domain.sh"
+  }
+  provisioner "file" {
     source      = "${path.root}/heyo-firstboot.service"
     destination = "/tmp/heyo-firstboot.service"
   }
@@ -158,6 +169,16 @@ build {
   # Wait for cloud-init's own apt run so ours does not race the dpkg lock.
   provisioner "shell" {
     inline = ["cloud-init status --wait >/dev/null || true"]
+  }
+
+  # Current security updates, so the image passes AWS Marketplace's CVE scan.
+  provisioner "shell" {
+    execute_command = "sudo {{ .Vars }} sh -eu '{{ .Path }}'"
+    inline = [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -qq",
+      "apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade >/dev/null",
+    ]
   }
 
   provisioner "shell" {
@@ -199,6 +220,7 @@ build {
     execute_command = "sudo {{ .Vars }} sh -eu '{{ .Path }}'"
     inline = [
       "install -m0755 /tmp/firstboot.sh /usr/local/sbin/heyo-firstboot",
+      "install -m0755 /tmp/heyo-set-domain.sh /usr/local/sbin/heyo-set-domain",
       "install -m0644 /tmp/heyo-firstboot.service /etc/systemd/system/heyo-firstboot.service",
       "systemctl daemon-reload",
       "systemctl enable heyo-firstboot.service",
@@ -209,14 +231,20 @@ build {
     ]
   }
 
-  # Generalize: no host identity, keys or logs carried into instances.
+  # Generalize: no host identity, keys, credentials or logs carried into
+  # instances. The SSH rules are AWS Marketplace's AMI policy: no password or
+  # root logins, and no authorized key but the one a buyer launches with.
   provisioner "shell" {
     execute_command = "sudo {{ .Vars }} sh -eu '{{ .Path }}'"
     inline = [
-      "rm -f /tmp/bootstrap-host.sh /tmp/firstboot.sh /tmp/heyo-firstboot.service",
+      "rm -f /tmp/bootstrap-host.sh /tmp/firstboot.sh /tmp/heyo-set-domain.sh /tmp/heyo-firstboot.service",
       "rm -f /var/lib/heyo/firstboot.done",
       "apt-get clean && rm -rf /var/lib/apt/lists/*",
       "rm -f /etc/ssh/ssh_host_*",
+      "printf '%s\\n' '# Installed by app-lb-host.pkr.hcl (AWS Marketplace AMI policy).' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitRootLogin no' > /etc/ssh/sshd_config.d/60-heyo.conf",
+      "passwd -l root",
+      "rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys",
+      "rm -f /root/.bash_history /home/*/.bash_history /root/.lesshst /root/.viminfo",
       "truncate -s 0 /etc/machine-id",
       "rm -f /var/lib/dbus/machine-id",
       "find /var/log -type f -exec truncate -s 0 {} +",

@@ -7,18 +7,25 @@ don't need a `.metal` instance.
 
 ```sh
 app-lb/deploy/ec2/build-ami.sh --region us-west-2               # once per release
+app-lb/deploy/ec2/publish-ami.sh ami-…                          # public, every C8i region
 app-lb/deploy/ec2/launch.sh --host edge1 --domain us-west.heyo.work \
     --acme-email ops@heyo.computer --route53-zone Z07907081HGPDGJ740C8L
 app-lb/deploy/ec2/teardown.sh --host edge1                      # when done
 ```
 
+Anyone else launches the public AMI with the CloudFormation template in
+`marketplace/` (see [Public AMI and AWS Marketplace](#public-ami-and-aws-marketplace)).
+
 | File | Purpose |
 | --- | --- |
 | `build-ami.sh` | Runs Packer, locally or in docker. Refuses a dirty worktree and stamps the AMI with the commit it was built from. |
-| `app-lb-host.pkr.hcl` | Ubuntu 24.04 plus `.ci/bootstrap-host.sh --stage install` at pinned, verified versions, plus AWS CLI v2. Snapshot is encrypted. |
+| `app-lb-host.pkr.hcl` | Ubuntu 24.04, fully updated, plus `.ci/bootstrap-host.sh --stage install` at pinned, verified versions, plus AWS CLI v2. Unencrypted by default (`-var encrypt_boot=true` for a private image), so it can be made public. No password or root SSH login, no authorized keys. |
+| `publish-ami.sh` | Copies an AMI to every region that offers C8i, makes each copy public, and writes `marketplace/ami-map.json` and the template's `AWSAMIRegionMap`. |
 | `launch.sh` | Creates the SSM secret, IAM role, security group, Elastic IP, DNS records and instance for one host, all tagged `heyo:host=<id>`. |
 | `teardown.sh` | Lists everything tagged `heyo:host=<id>`, confirms, then deletes it. Also prunes old AMIs. |
-| `firstboot.sh` + `heyo-firstboot.service` | Run once per instance. Read user-data and SSM, write `/etc/app-lb/env` and `/etc/heyvm/env`, then run `bootstrap-host.sh --stage configure`. |
+| `firstboot.sh` + `heyo-firstboot.service` | Run once per instance. Read user-data (all of it optional), SSM or Secrets Manager, write `/etc/app-lb/env` and `/etc/heyvm/env`, then run `bootstrap-host.sh --stage configure`. |
+| `heyo-set-domain.sh` | Installed as `heyo-set-domain`. Moves a running host to a domain and HTTPS, or to another domain. |
+| `marketplace/` | The CloudFormation template buyers launch with, and the AWS Marketplace listing draft. |
 
 The image holds no host identity and no secrets. Every per-host setting
 arrives at first boot.
@@ -67,13 +74,15 @@ every digest:
 
 | Component | Version | Verified against |
 | --- | --- | --- |
-| app-lb | `app_lb_tag` 0.4.0 | `app_lb_digest`, the hub manifest and the tarball's `SHA256SUMS` |
+| app-lb | `app_lb_tag` d34eb2d (CI's revision tag; the binary reports 0.4.0) | `app_lb_digest`, the hub manifest and the tarball's `SHA256SUMS` |
 | heyvm, heyvmd | `heyvm_version` 0.64.1 | `heyvm_sha256` (the channel publishes no checksum, so we pin one) |
 | heyctl | `heyctl_version` 0.2.0 | `heyctl_digest` |
 | Firecracker | `firecracker_version` v1.16.1 | the release's `.sha256.txt` |
 
 To bump a release, change its version and digest together, for example
-`-var app_lb_tag=0.5.0 -var app_lb_digest=<sha256>`. To find an app-lb digest,
+`-var app_lb_tag=<short-sha> -var app_lb_digest=<sha256>`, and commit it before
+a public build. CI tags every app-lb release on the hub by its 7-character
+revision, and moves `latest` once it merges. To find an app-lb digest,
 run `curl -fsSL https://hub.heyo.work/manifests/heyo/app-lb:<tag>`. For heyvm,
 run `sha256sum` on the tarball. The AMI's `heyo:*` tags record the pins, and
 `/etc/heyo/image-manifest` on the image records what was actually installed.
@@ -134,27 +143,52 @@ user `heyo`. Read the password with
 
 ### Launching by hand
 
-`launch.sh` is the reference. If you launch any other way, pass these lines as
-user-data. Only these keys are accepted.
+`launch.sh` is the reference. If you launch any other way, pass `KEY=value`
+lines as user-data. Every key is optional, and so is the user-data; only these
+keys are accepted.
 
 ```
-HOST_ID=edge1
-DOMAIN=us-west.heyo.work
+HOST_ID=edge1                      (default: the instance id)
+DOMAIN=us-west.heyo.work           (with ACME_EMAIL: HTTPS; without both: plain HTTP)
 ACME_EMAIL=ops@heyo.computer
-DASHBOARD_PASSWORD_PARAM=/heyo/app-lb/edge1/dashboard-password
-# optional:
-# PUBLIC_IP=203.0.113.4            (default: IMDS public-ipv4, falling back to local-ipv4)
-# ROUTE53_ZONE_ID=Z0123…           (wildcard certificate over DNS-01)
-# DAEMON_API_KEY_PARAM=…           (default: generated on the host)
-# OBS_TOKEN_PARAM=…
-# ACME_STAGING=1
+DASHBOARD_PASSWORD_SECRET=arn:aws:secretsmanager:…   (a plain-string secret)
+DASHBOARD_PASSWORD_PARAM=/heyo/app-lb/edge1/dashboard-password   (or an SSM SecureString)
+PUBLIC_IP=203.0.113.4              (default: IMDS public-ipv4, falling back to local-ipv4)
+ROUTE53_ZONE_ID=Z0123…             (wildcard certificate over DNS-01)
+DAEMON_API_KEY_PARAM=…             (default: generated on the host)
+OBS_TOKEN_PARAM=…
+ACME_STAGING=1
 ```
 
-The instance role must be able to read the named parameters (`ssm:GetParameter`
-plus `kms:Decrypt` through SSM). With `ROUTE53_ZONE_ID`, it also needs
+With neither password key, first boot generates a password and writes it to
+`/root/heyo-credentials` (0600). The instance role must be able to read what
+the keys name (`ssm:GetParameter` plus `kms:Decrypt` through SSM, or
+`secretsmanager:GetSecretValue`). With `ROUTE53_ZONE_ID`, it also needs
 `route53:ChangeResourceRecordSets`, `route53:GetChange` and
-`route53:TestDNSAnswer`. Parameter values must not contain `"`, `\`, `$`, a
-backtick or a newline.
+`route53:TestDNSAnswer`. Values must not contain `"`, `\`, `$`, a backtick or a
+newline.
+
+### No domain: plain HTTP, then `heyo-set-domain`
+
+Without `DOMAIN` the host binds port 80 only, with no ACME, and routes the
+dashboard at its own address: `http://<public-ip>/`. The dashboard password
+then crosses the network unencrypted, so either restrict port 80, or reach the
+dashboard through Session Manager instead:
+
+```sh
+aws ssm start-session --region <region> --target <instance-id> \
+  --document-name AWS-StartPortForwardingSession \
+  --parameters portNumber=9090,localPortNumber=9090    # then http://localhost:9090/
+```
+
+To switch to HTTPS later, point `<domain>` and `*.<domain>` at the host and run:
+
+```sh
+sudo heyo-set-domain --domain apps.example.com --acme-email ops@example.com \
+    [--route53-zone Z0123…]    # the instance role must be able to write that zone
+```
+
+The dashboard moves to `https://admin.<domain>` and deployments are kept.
 
 ## Tear down
 
@@ -215,6 +249,38 @@ yourself. A retry replaces the units the failed attempt wrote. To reconfigure
 a host that already succeeded, remove `/var/lib/heyo/firstboot.done` and start
 the service again. In that case existing units are kept, and new ones are
 written as `.conf.new` (see `bootstrap-host.sh`).
+
+## Public AMI and AWS Marketplace
+
+AWS can't make an encrypted AMI public, and Marketplace rejects encrypted
+snapshots, so public images are built with the default `encrypt_boot = false`.
+Instances still get an encrypted root volume: the template asks for one at
+launch.
+
+```sh
+ami="$(app-lb/deploy/ec2/build-ami.sh --region us-west-2)"
+app-lb/deploy/ec2/publish-ami.sh "$ami"          # asks before sharing publicly
+```
+
+`publish-ami.sh` finds every region that offers `c8i.large`, copies the AMI
+there, keeping its name, description and tags, and grants launch permission
+to everyone. In each region where "block public access for AMIs" is on, it
+lifts the block, shares the AMI and turns the block back on. It then rewrites
+`marketplace/ami-map.json` and the template's `AWSAMIRegionMap`. Commit both.
+
+`marketplace/heyo-app-lb-host.cfn.yaml` is the launch path for everyone
+outside Heyo. It holds the one setting an AMI cannot carry,
+`CpuOptions.NestedVirtualization: enabled`, in a launch template, and it
+creates:
+- a security group;
+- an instance role with Session Manager access;
+- a Secrets Manager dashboard password;
+- an optional Elastic IP;
+- with a Route 53 zone, the DNS records.
+
+Its outputs give the dashboard URL and the commands to read the password and
+open a shell. `marketplace/LISTING.md` is the Marketplace listing draft and
+checklist.
 
 ## Scope
 

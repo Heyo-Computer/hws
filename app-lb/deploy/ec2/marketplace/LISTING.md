@@ -1,0 +1,96 @@
+# AWS Marketplace listing: Heyo app-lb host (draft)
+
+A free AMI product with a CloudFormation delivery option. Items marked
+**TODO** need the seller account owner.
+
+## Product
+
+| Field | Value |
+| --- | --- |
+| Product type | AMI, single AMI with CloudFormation template |
+| Pricing | Free (buyers pay only for EC2 and other AWS resources) |
+| Title | Heyo app-lb: microVM app host |
+| Short description | One EC2 instance that runs your apps in Firecracker microVMs behind a built-in load balancer, with automatic HTTPS. |
+| Categories | DevOps; Infrastructure software |
+| Operating system | Ubuntu 24.04 LTS (x86_64) |
+| Seller name, logo, support contact | **TODO** |
+| EULA | Standard Contract for AWS Marketplace (SCMP) |
+| Refund policy | Free product: no charges to refund. |
+
+### Long description
+
+Heyo app-lb turns one EC2 instance into a complete application host. app-lb is
+the load balancer and deployment controller. It runs each app in its own
+Firecracker microVM on the same instance, using EC2 nested virtualization, so
+no bare-metal instance is needed.
+
+- **Deploying apps:** deploy from the dashboard or with the `heyctl` CLI.
+- **Scaling:** app-lb scales microVMs with traffic, health-checks them, and drains them on update.
+- **Isolation:** every app gets its own kernel, which is stronger than containers sharing one.
+- **HTTPS:** app-lb gets Let's Encrypt certificates automatically once you give it a domain. With a Route 53 zone, one wildcard certificate covers every app.
+- **No domain needed to start:** without one, the host serves plain HTTP at its address.
+
+### Highlights
+
+1. Firecracker microVM isolation on a regular EC2 instance (C8i, M8i or R8i).
+2. A built-in load balancer with automatic HTTPS and a web dashboard.
+3. Up and serving in minutes, from one CloudFormation stack.
+
+## Version
+
+| Field | Value |
+| --- | --- |
+| Version title | the app-lb revision, for example `d34eb2d` |
+| Release notes | from the AMI description (`publish-ami.sh` keeps it) |
+| AMI | the us-west-2 id in `ami-map.json` |
+| Ingestion role | `arn:aws:iam::<seller-account>:role/AwsMarketplaceAmiIngestion` (**TODO**: create it with the Marketplace-provided trust policy) |
+| OS user name | `ubuntu` |
+| Scanning port | 22 |
+| Delivery option | CloudFormation: `heyo-app-lb-host.cfn.yaml` (Marketplace replaces `AWSAMIRegionMap` with its own copies) |
+| Instance types | exactly the template's `InstanceType` list; default `c8i.large` |
+| Regions | the regions in `ami-map.json` |
+
+### Security group (as recommended to buyers)
+
+| Port | Source | Why |
+| --- | --- | --- |
+| 80/tcp | `HttpCidr` (0.0.0.0/0) | apps, the no-domain dashboard, ACME HTTP-01 |
+| 443/tcp | `HttpCidr` | HTTPS once a domain is set |
+| 22/tcp | `SshCidr` (closed by default) | optional; Session Manager needs no open port |
+
+### Usage instructions
+
+1. Launch with the CloudFormation option and choose a VPC and public subnet.
+   Leave **Domain** empty to start on plain HTTP, or give a domain, an email,
+   and optionally a Route 53 zone for HTTPS.
+2. Wait for the stack and about 3 minutes of first boot. Open the
+   **DashboardUrl** output and sign in as `heyo`. The password command is the
+   **DashboardPassword** output.
+3. Deploy an app: in the dashboard, or with
+   `heyctl --context local apply -f app.json` on the host (the **Shell**
+   output opens one).
+4. Add HTTPS later: point `<domain>` and `*.<domain>` at the **PublicAddress**
+   output and run `sudo heyo-set-domain --domain <domain> --acme-email <email>`.
+
+If first boot fails, the instance's system log, and
+`journalctl -u heyo-firstboot` on the host, say why. Launching outside the
+template without nested virtualization fails with a `/dev/kvm is missing`
+message.
+
+## Pre-submission checklist (AMI policy)
+
+- [ ] Snapshot unencrypted and AMI public (`publish-ami.sh` checks both).
+- [ ] No password or root SSH login (`/etc/ssh/sshd_config.d/60-heyo.conf`),
+      root password locked, no `authorized_keys`, no shell history.
+- [ ] Packages current at build time (`apt-get upgrade` in the build).
+- [ ] No credentials in the image or the template. The password is generated
+      per stack in Secrets Manager.
+- [ ] IMDSv2 required (image and launch template).
+- [ ] Self-service AMI scan passes in the Marketplace Management Portal.
+- [ ] **Risk check before the full listing:**
+  - Confirm the portal offers C8i, C8i-flex, M8i, M8i-flex and R8i as product instance types.
+  - Confirm a Marketplace-hosted template may set `CpuOptions.NestedVirtualization`.
+
+  If either fails, fall back to `.metal` types plus CLI launch instructions.
+- [ ] Limited visibility first: allowlist a second AWS account, subscribe,
+      deploy the stack with defaults, then request public visibility.
