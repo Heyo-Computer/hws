@@ -8,17 +8,17 @@ Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Instance }
-        Parameters: [InstanceType, VolumeSizeGb, VpcId, SubnetId, AllocateElasticIp]
+        Parameters: [ImageId, InstanceType, VolumeSizeGb, VpcId, SubnetId]
       - Label: { default: Access }
         Parameters: [HttpCidr, SshCidr, KeyName]
       - Label: { default: Domain and HTTPS (optional) }
         Parameters: [Domain, AcmeEmail, Route53ZoneId]
     ParameterLabels:
+      ImageId: { default: AMI }
       InstanceType: { default: Instance type }
       VolumeSizeGb: { default: Root volume size (GiB) }
       VpcId: { default: VPC }
       SubnetId: { default: Public subnet }
-      AllocateElasticIp: { default: Allocate an Elastic IP }
       HttpCidr: { default: Allowed HTTP/HTTPS source }
       SshCidr: { default: Allowed SSH source }
       KeyName: { default: SSH key pair }
@@ -27,6 +27,11 @@ Metadata:
       Route53ZoneId: { default: Route 53 hosted zone ID }
 
 Parameters:
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      The Heyo app-lb host AMI for this region. AWS Marketplace fills this in; otherwise
+      take the id for your region from marketplace/ami-map.json.
   InstanceType:
     Type: String
     Default: c8i.large
@@ -68,11 +73,6 @@ Parameters:
   SubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: A public subnet of that VPC (a route to an internet gateway).
-  AllocateElasticIp:
-    Type: String
-    Default: "true"
-    AllowedValues: ["true", "false"]
-    Description: A stable address, so DNS records and the dashboard URL survive a stop and start.
   HttpCidr:
     Type: String
     Default: 0.0.0.0/0
@@ -82,7 +82,7 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: ^$|^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
-    Description: Leave empty to keep port 22 closed; Session Manager gives a shell without it.
+    Description: Leave empty to keep port 22 closed; Session Manager gives a shell without it. 0.0.0.0/0 is refused.
   KeyName:
     Type: String
     Default: ""
@@ -109,6 +109,10 @@ Parameters:
       A records and the host gets one wildcard certificate over DNS-01.
 
 Rules:
+  SshNotOpenToTheWorld:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SshCidr, 0.0.0.0/0]]
+        AssertDescription: Port 22 may not be open to 0.0.0.0/0. Give your own address range, or leave it empty and use Session Manager.
   DomainNeedsEmail:
     RuleCondition: !Not [!Equals [!Ref Domain, ""]]
     Assertions:
@@ -125,21 +129,11 @@ Rules:
       - Assert: !Not [!Equals [!Ref Domain, ""]]
         AssertDescription: A Route 53 zone is used only with a domain.
 
-Mappings:
-  # Written by publish-ami.sh from ami-map.json; AWS Marketplace replaces
-  # these ids with its own copies when the template is attached to a version.
-  # BEGIN AWSAMIRegionMap
-  AWSAMIRegionMap:
-    us-west-2:
-      AMI: ami-00000000000000000
-  # END AWSAMIRegionMap
-
 Conditions:
   HasDomain: !Not [!Equals [!Ref Domain, ""]]
   HasZone: !Not [!Equals [!Ref Route53ZoneId, ""]]
   HasSsh: !Not [!Equals [!Ref SshCidr, ""]]
   HasKey: !Not [!Equals [!Ref KeyName, ""]]
-  HasEip: !Equals [!Ref AllocateElasticIp, "true"]
 
 Resources:
   DashboardPassword:
@@ -169,6 +163,13 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref DashboardPassword
+              # First boot attaches the stack's Elastic IP to whichever
+              # instance the Auto Scaling group started.
+              - Effect: Allow
+                Action: ec2:AssociateAddress
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${ElasticIp.AllocationId}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
               - !If
                 - HasZone
                 - Effect: Allow
@@ -204,7 +205,6 @@ Resources:
 
   ElasticIp:
     Type: AWS::EC2::EIP
-    Condition: HasEip
     Properties:
       Domain: vpc
       Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}" }]
@@ -213,7 +213,7 @@ Resources:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateData:
-        ImageId: !FindInMap [AWSAMIRegionMap, !Ref "AWS::Region", AMI]
+        ImageId: !Ref ImageId
         InstanceType: !Ref InstanceType
         KeyName: !If [HasKey, !Ref KeyName, !Ref "AWS::NoValue"]
         IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
@@ -229,15 +229,14 @@ Resources:
             Ebs: { VolumeSize: !Ref VolumeSizeGb, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
         NetworkInterfaces:
           - DeviceIndex: 0
-            SubnetId: !Ref SubnetId
             Groups: [!GetAtt SecurityGroup.GroupId]
             AssociatePublicIpAddress: true
         TagSpecifications:
           - ResourceType: instance
             Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}" }]
         # KEY=value lines for heyo-firstboot. Empty values mean "not set".
-        # With an Elastic IP its address is passed in, because first boot can
-        # run before the association replaces the launch-time public address.
+        # First boot attaches the Elastic IP itself (EIP_ALLOCATION_ID) and
+        # serves at its address (PUBLIC_IP).
         UserData:
           Fn::Base64: !Sub
             - |
@@ -245,22 +244,24 @@ Resources:
               ACME_EMAIL=${AcmeEmail}
               ROUTE53_ZONE_ID=${Route53ZoneId}
               DASHBOARD_PASSWORD_SECRET=${DashboardPassword}
-              PUBLIC_IP=${Address}
-            - Address: !If [HasEip, !Ref ElasticIp, ""]
+              EIP_ALLOCATION_ID=${AllocationId}
+              PUBLIC_IP=${ElasticIp}
+            - AllocationId: !GetAtt ElasticIp.AllocationId
 
-  Instance:
-    Type: AWS::EC2::Instance
+  # One instance. The group replaces it if EC2 reports it impaired; the
+  # replacement is a fresh host (deployments are re-applied, not migrated).
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
+      MinSize: "1"
+      MaxSize: "1"
+      DesiredCapacity: "1"
+      VPCZoneIdentifier: [!Ref SubnetId]
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
-
-  ElasticIpAssociation:
-    Type: AWS::EC2::EIPAssociation
-    Condition: HasEip
-    Properties:
-      AllocationId: !GetAtt ElasticIp.AllocationId
-      InstanceId: !Ref Instance
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}", PropagateAtLaunch: true }
 
   DomainRecord:
     Type: AWS::Route53::RecordSet
@@ -270,7 +271,7 @@ Resources:
       Name: !Sub "${Domain}."
       Type: A
       TTL: "300"
-      ResourceRecords: [!If [HasEip, !Ref ElasticIp, !GetAtt Instance.PublicIp]]
+      ResourceRecords: [!Ref ElasticIp]
 
   WildcardRecord:
     Type: AWS::Route53::RecordSet
@@ -280,7 +281,7 @@ Resources:
       Name: !Sub "*.${Domain}."
       Type: A
       TTL: "300"
-      ResourceRecords: [!If [HasEip, !Ref ElasticIp, !GetAtt Instance.PublicIp]]
+      ResourceRecords: [!Ref ElasticIp]
 
 Outputs:
   DashboardUrl:
@@ -288,22 +289,19 @@ Outputs:
     Value: !If
       - HasDomain
       - !Sub https://admin.${Domain}/
-      - !Sub
-        - http://${Address}/
-        - Address: !If [HasEip, !Ref ElasticIp, !GetAtt Instance.PublicIp]
+      - !Sub http://${ElasticIp}/
   DashboardPassword:
     Description: Prints the dashboard password (or open this secret in the Secrets Manager console and choose "Retrieve secret value").
     Value: !Sub aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DashboardPassword} --query SecretString --output text
   PublicAddress:
-    Value: !If [HasEip, !Ref ElasticIp, !GetAtt Instance.PublicIp]
+    Value: !Ref ElasticIp
   DnsRecords:
     Condition: HasDomain
     Description: Create these if the stack did not (no Route 53 zone given).
-    Value: !Sub
-      - "${Domain} A ${Address}; *.${Domain} A ${Address}"
-      - Address: !If [HasEip, !Ref ElasticIp, !GetAtt Instance.PublicIp]
+    Value: !Sub "${Domain} A ${ElasticIp}; *.${Domain} A ${ElasticIp}"
   Shell:
-    Description: A root-capable shell through Session Manager, no SSH needed.
-    Value: !Sub aws ssm start-session --region ${AWS::Region} --target ${Instance}
-  FirstBootLog:
-    Value: !Sub aws ssm start-session --region ${AWS::Region} --target ${Instance}, then journalctl -u heyo-firstboot
+    Description: A root-capable shell through Session Manager, no SSH needed. First boot logs with journalctl -u heyo-firstboot.
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region} --target $(aws autoscaling describe-auto-scaling-groups
+      --region ${AWS::Region} --auto-scaling-group-names ${AutoScalingGroup}
+      --query 'AutoScalingGroups[0].Instances[0].InstanceId' --output text)

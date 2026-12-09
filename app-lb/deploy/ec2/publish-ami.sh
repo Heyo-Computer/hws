@@ -12,8 +12,8 @@
 # lifted. Where it is on, this lifts it, shares the AMI with everyone, and
 # turns it back on — AMIs already public stay public under the block.
 #
-# Writes marketplace/ami-map.json ({"region": "ami-…"}) and rewrites the
-# CloudFormation template's AWSAMIRegionMap to match. Asks before sharing anything publicly; --yes skips that.
+# Writes marketplace/ami-map.json ({"region": "ami-…"}): the ImageId to pass
+# the CloudFormation template in each region. Asks before sharing anything publicly; --yes skips that.
 # Set AWS_CLI to use another AWS CLI command, as for launch.sh.
 
 set -eu
@@ -148,19 +148,6 @@ mkdir -p "$here/marketplace"
 info "wrote $out"
 cat "$out"
 
-# The template's AWSAMIRegionMap, between its BEGIN/END markers.
-template="$here/marketplace/heyo-app-lb-host.cfn.yaml"
-{
-    sed '/# BEGIN AWSAMIRegionMap/q' "$template"
-    printf '  AWSAMIRegionMap:\n'
-    # shellcheck disable=SC2086 # deliberate: a word list of region/AMI ids
-    for pair in $(printf '%s\n' $map | sort); do
-        printf '    %s:\n      AMI: %s\n' "${pair%%=*}" "${pair#*=}"
-    done
-    sed -n '/# END AWSAMIRegionMap/,$p' "$template"
-} > "$template.tmp"
-mv "$template.tmp" "$template"
-info "updated AWSAMIRegionMap in $template"
 }
 
 main "$@"

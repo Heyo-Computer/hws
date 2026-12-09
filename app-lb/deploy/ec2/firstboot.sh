@@ -15,6 +15,9 @@
 #   DAEMON_API_KEY_PARAM=/heyo/app-lb/edge1/daemon-api-key
 #   OBS_TOKEN_PARAM=/heyo/app-lb/edge1/obs-token
 #   PUBLIC_IP=203.0.113.4                  default IMDS public-ipv4
+#   EIP_ALLOCATION_ID=eipalloc-…           attach this Elastic IP to the instance
+#                                          first (role needs ec2:AssociateAddress);
+#                                          pair it with PUBLIC_IP=<its address>
 #   ACME_STAGING=1
 #   ROUTE53_ZONE_ID=Z0123…                 wildcard cert for DOMAIN over DNS-01
 #                                          (the role must be able to write that
@@ -54,7 +57,7 @@ token="$(curl -fsS -X PUT --max-time 5 -H 'X-aws-ec2-metadata-token-ttl-seconds:
     || die "IMDSv2 token request failed"
 imds() { curl -fsS --max-time 5 -H "X-aws-ec2-metadata-token: $token" "$IMDS/latest/$1"; }
 
-HOST_ID=""; DOMAIN=""; ACME_EMAIL=""; PUBLIC_IP=""; ACME_STAGING=""; ROUTE53_ZONE_ID=""
+HOST_ID=""; DOMAIN=""; ACME_EMAIL=""; PUBLIC_IP=""; ACME_STAGING=""; ROUTE53_ZONE_ID=""; EIP_ALLOCATION_ID=""
 DASHBOARD_PASSWORD_SECRET=""; DASHBOARD_PASSWORD_PARAM=""; DAEMON_API_KEY_PARAM=""; OBS_TOKEN_PARAM=""
 CREDENTIALS=/root/heyo-credentials
 
@@ -75,6 +78,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         PUBLIC_IP) PUBLIC_IP="$val" ;;
         ACME_STAGING) ACME_STAGING="$val" ;;
         ROUTE53_ZONE_ID) ROUTE53_ZONE_ID="$val" ;;
+        EIP_ALLOCATION_ID) EIP_ALLOCATION_ID="$val" ;;
         DASHBOARD_PASSWORD_SECRET) DASHBOARD_PASSWORD_SECRET="$val" ;;
         DASHBOARD_PASSWORD_PARAM) DASHBOARD_PASSWORD_PARAM="$val" ;;
         DAEMON_API_KEY_PARAM) DAEMON_API_KEY_PARAM="$val" ;;
@@ -91,6 +95,9 @@ if [ -z "$DOMAIN" ] && [ -n "$ACME_EMAIL" ]; then die "user-data sets ACME_EMAIL
 if [ -z "$DOMAIN" ] && [ -n "$ROUTE53_ZONE_ID" ]; then die "user-data sets ROUTE53_ZONE_ID but not DOMAIN"; fi
 if [ -n "$DASHBOARD_PASSWORD_SECRET" ] && [ -n "$DASHBOARD_PASSWORD_PARAM" ]; then die "user-data sets both DASHBOARD_PASSWORD_SECRET and DASHBOARD_PASSWORD_PARAM; choose one"; fi
 case "$ROUTE53_ZONE_ID" in *[!A-Z0-9]*) die "ROUTE53_ZONE_ID must look like Z0123456789ABC" ;; esac
+case "$EIP_ALLOCATION_ID" in ''|eipalloc-[0-9a-f]*) ;; *) die "EIP_ALLOCATION_ID must look like eipalloc-0123abcd" ;; esac
+case "$EIP_ALLOCATION_ID" in eipalloc-*[!0-9a-f]*) die "EIP_ALLOCATION_ID must look like eipalloc-0123abcd" ;; esac
+if [ -n "$EIP_ALLOCATION_ID" ] && [ -z "$PUBLIC_IP" ]; then die "user-data sets EIP_ALLOCATION_ID without PUBLIC_IP (the Elastic IP's address)"; fi
 if [ -z "$HOST_ID" ]; then
     HOST_ID="$(imds meta-data/instance-id)" || die "cannot read the instance id from IMDS"
 fi
@@ -101,6 +108,16 @@ if [ -z "$PUBLIC_IP" ]; then
 fi
 AWS_REGION="$(imds meta-data/placement/region)" || die "cannot read the region from IMDS"
 export AWS_REGION
+
+# An Auto Scaling group cannot attach an Elastic IP, so the instance does.
+# --allow-reassociation takes it over from a replaced instance.
+if [ -n "$EIP_ALLOCATION_ID" ]; then
+    instance_id="$(imds meta-data/instance-id)" || die "cannot read the instance id from IMDS"
+    info "attaching Elastic IP $EIP_ALLOCATION_ID ($PUBLIC_IP)"
+    aws ec2 associate-address --allocation-id "$EIP_ALLOCATION_ID" --instance-id "$instance_id" \
+        --allow-reassociation --output text >/dev/null \
+        || die "cannot attach Elastic IP $EIP_ALLOCATION_ID (instance role needs ec2:AssociateAddress on it)"
+fi
 
 param() {
     aws ssm get-parameter --with-decryption --name "$1" --query Parameter.Value --output text \

@@ -20,7 +20,7 @@ Anyone else launches the public AMI with the CloudFormation template in
 | --- | --- |
 | `build-ami.sh` | Runs Packer, locally or in docker. Refuses a dirty worktree and stamps the AMI with the commit it was built from. |
 | `app-lb-host.pkr.hcl` | Ubuntu 24.04, fully updated, plus `.ci/bootstrap-host.sh --stage install` at pinned, verified versions, plus AWS CLI v2. Unencrypted by default (`-var encrypt_boot=true` for a private image), so it can be made public. No password or root SSH login, no authorized keys. |
-| `publish-ami.sh` | Copies an AMI to every region that offers C8i, makes each copy public, and writes `marketplace/ami-map.json` and the template's `AWSAMIRegionMap`. |
+| `publish-ami.sh` | Copies an AMI to every region that offers C8i, makes each copy public, and writes `marketplace/ami-map.json`. |
 | `launch.sh` | Creates the SSM secret, IAM role, security group, Elastic IP, DNS records and instance for one host, all tagged `heyo:host=<id>`. |
 | `teardown.sh` | Lists everything tagged `heyo:host=<id>`, confirms, then deletes it. Also prunes old AMIs. |
 | `firstboot.sh` + `heyo-firstboot.service` | Run once per instance. Read user-data (all of it optional), SSM or Secrets Manager, write `/etc/app-lb/env` and `/etc/heyvm/env`, then run `bootstrap-host.sh --stage configure`. |
@@ -154,6 +154,7 @@ ACME_EMAIL=ops@heyo.computer
 DASHBOARD_PASSWORD_SECRET=arn:aws:secretsmanager:…   (a plain-string secret)
 DASHBOARD_PASSWORD_PARAM=/heyo/app-lb/edge1/dashboard-password   (or an SSM SecureString)
 PUBLIC_IP=203.0.113.4              (default: IMDS public-ipv4, falling back to local-ipv4)
+EIP_ALLOCATION_ID=eipalloc-…       (attach this Elastic IP first; set PUBLIC_IP to its address)
 ROUTE53_ZONE_ID=Z0123…             (wildcard certificate over DNS-01)
 DAEMON_API_KEY_PARAM=…             (default: generated on the host)
 OBS_TOKEN_PARAM=…
@@ -265,21 +266,26 @@ app-lb/deploy/ec2/publish-ami.sh "$ami"          # asks before sharing publicly
 `publish-ami.sh` finds every region that offers `c8i.large`, copies the AMI
 there, keeping its name, description and tags, and grants launch permission
 to everyone. In each region where "block public access for AMIs" is on, it
-lifts the block, shares the AMI and turns the block back on. It then rewrites
-`marketplace/ami-map.json` and the template's `AWSAMIRegionMap`. Commit both.
+lifts the block, shares the AMI and turns the block back on. It then writes
+`marketplace/ami-map.json`, the per-region AMI ids. Commit it.
 
 `marketplace/heyo-app-lb-host.cfn.yaml` is the launch path for everyone
-outside Heyo. It holds the one setting an AMI cannot carry,
-`CpuOptions.NestedVirtualization: enabled`, in a launch template, and it
-creates:
+outside Heyo. It takes the AMI as its `ImageId` parameter: Marketplace fills
+it in, and anyone else uses their region's id from `ami-map.json`. It holds
+the one setting an AMI cannot carry, `CpuOptions.NestedVirtualization:
+enabled`, in a launch template. It runs the instance in an Auto Scaling group
+of one, as Marketplace asks for, and creates:
 - a security group;
 - an instance role with Session Manager access;
 - a Secrets Manager dashboard password;
-- an optional Elastic IP;
+- an Elastic IP, which first boot attaches itself (`EIP_ALLOCATION_ID`), since
+  a group can't;
 - with a Route 53 zone, the DNS records.
 
-Its outputs give the dashboard URL and the commands to read the password and
-open a shell. `marketplace/LISTING.md` is the Marketplace listing draft and
+If EC2 reports the instance impaired, the group replaces it with a fresh host
+on the same address. Deployments are re-applied, not migrated. The outputs
+give the dashboard URL and the commands to read the password and open a
+shell. `marketplace/LISTING.md` is the Marketplace listing draft and
 checklist.
 
 ## Scope

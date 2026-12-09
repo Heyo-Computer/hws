@@ -61,7 +61,7 @@ no bare-metal instance is needed.
 | Ingestion role | `arn:aws:iam::677866966701:role/AwsMarketplaceAmiIngestion`. It trusts `assets.marketplace.amazonaws.com` and has the AWS managed policy `AWSMarketplaceAmiIngestion` attached. Created 2026-12-09. |
 | OS user name | `ubuntu` |
 | Scanning port | 22 |
-| Delivery option | CloudFormation: `heyo-app-lb-host.cfn.yaml` (Marketplace replaces `AWSAMIRegionMap` with its own copies) |
+| Delivery option | CloudFormation: `heyo-app-lb-host.cfn.yaml`, hosted in S3. `TemplateSources[].ParameterName` is `ImageId`; Marketplace no longer accepts AMI mappings for new versions. An architecture diagram (1560×878 PNG, in S3) is required. |
 | Instance types | exactly the template's `InstanceType` list; default `c8i.large` |
 | Regions | the regions in `ami-map.json` |
 
