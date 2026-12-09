@@ -770,6 +770,8 @@ fn metrics_response_is_stable() {
                     cold_start_timeout_secs: 120,
                     boot_failures: 3,
                     boot_backoff_secs: Some(240),
+                    last_boot_error: None,
+                    image_wait: None,
                     schedules: vec![ScheduleStatus {
                         name: "weekday-agents".into(),
                         cron: "0 9 * * 1-5".into(),
@@ -867,6 +869,8 @@ fn a_site_view_carries_its_root_and_spa_flag() {
                 cold_start_timeout_secs: 120,
                 boot_failures: 0,
                 boot_backoff_secs: None,
+                last_boot_error: None,
+                image_wait: None,
                 schedules: Vec::new(),
                 woken_until: None,
             },

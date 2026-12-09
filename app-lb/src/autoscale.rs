@@ -1596,6 +1596,7 @@ impl Autoscaler {
                         error = %e,
                         "giving up on VM",
                     );
+                    d.set_last_boot_error(now_secs(), format!("VM {} after {age}s: {e}", p.sandbox_id));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM failed to boot", d.spec.id),
@@ -1680,6 +1681,10 @@ impl Autoscaler {
                      can try again",
                 );
                 self.metrics.record_boot_timeout(&d.spec.id);
+                d.set_last_boot_error(
+                    now_secs(),
+                    format!("VM {} never became ready inside its {boot_timeout}s boot timeout", p.sandbox_id),
+                );
                 self.feed.issue(
                     &d.spec,
                     format!("{}: VM failed to boot", d.spec.id),
@@ -2200,6 +2205,7 @@ impl Autoscaler {
                     // sent every investigation to the guest image, which in this
                     // failure mode never runs at all.
                     self.metrics.record_create_failure(&d.spec.id, &e.to_string());
+                    d.set_last_boot_error(now_secs(), format!("create failed: {e}"));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM create failed", d.spec.id),

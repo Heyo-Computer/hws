@@ -1114,6 +1114,11 @@ impl Jobs {
 
     /// The shared checks every job start makes: the deployment exists and is the
     /// right kind for this job.
+    /// Whether a job for `deployment_id` is running now.
+    pub fn is_busy(&self, deployment_id: &str) -> bool {
+        self.running.lock().expect("job slot mutex poisoned").contains(deployment_id)
+    }
+
     fn claimable(
         &self,
         deployment_id: &str,
@@ -1288,9 +1293,11 @@ impl Jobs {
         }
         let namespace = self.registry.get(deployment_id)
             .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?.spec.namespace.clone();
-        let store = self.global_store.get().and_then(|s| s.current())
-            .filter(|s| s.has_key())
-            .ok_or("image builds require a private global artifact store and its API key; configure the artifacts plugin or APP_LB_ARTIFACT_STORE and APP_LB_ARTIFACT_STORE_API_KEY")?;
+        // A private global store with a key publishes the build for the
+        // fleet. Without one the build stays on this host, as every build did
+        // before publishing existed: a host that is not configured for the
+        // store must not lose the ability to build at all.
+        let store = self.global_store.get().and_then(|s| s.current()).filter(|s| s.has_key());
         let prepared = match spec.source().ok_or_else(|| {
             // Unreachable through the admin API, which validates on registration
             // and on a ref override. Reachable by hand-editing the state file.
@@ -1393,22 +1400,50 @@ impl Jobs {
                 )
             })?
             .len();
-        self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
-        let (digest, _) = self.puller.publish_build(store.base(), &namespace, &built, store.key().unwrap())
-            .await.map_err(|e| format!("could not publish built image; existing deployment unchanged, build retained at {}: {e}", built.display()))?;
+        // Publishing is for the rest of the fleet; this host does not need it
+        // to run the build. A store that is down or refuses the push leaves
+        // the image on this host only, exactly as before publishing existed,
+        // rather than failing a build that succeeded.
+        let published = match &store {
+            Some(store) => {
+                self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
+                match self.puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
+                    Ok((digest, _)) => Some((store.base().to_string(), digest)),
+                    Err(e) => {
+                        tracing::warn!(deployment = %deployment_id, job = %job_id, error = %e,
+                            "could not publish a built image; it stays on this host only");
+                        self.log(job_id, format!(
+                            "could not publish the image ({e}); it stays on this host only, and another \
+                             fleet host that runs this deployment will build it again"
+                        ));
+                        None
+                    }
+                }
+            }
+            None => {
+                self.log(job_id, "no private global artifact store is configured; the image stays on this host only".to_string());
+                None
+            }
+        };
+        let digest = match &published {
+            Some((_, digest)) => digest.clone(),
+            None => crate::artifact::sha256_file(&built).await?.0,
+        };
         // Never replace bytes under a name another deployment already uses.
         let image = format!("{image}-{digest}");
-        let artifact = ArtifactSpec {
-            store: store.base().to_string(), artifact_ref: digest.clone(),
+        let artifact = published.map(|(store, digest)| ArtifactSpec {
+            store, artifact_ref: digest,
             image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
-        };
+        });
         self.update_record(job_id, |r| {
             r.image = Some(image.clone());
-            r.store = Some(artifact.store.clone());
-            r.artifact_ref = Some(digest.clone());
             r.digest = Some(digest.clone());
+            if let Some(artifact) = &artifact {
+                r.store = Some(artifact.store.clone());
+                r.artifact_ref = Some(digest.clone());
+            }
         });
-        self.log(job_id, format!("published {}#{digest}; uploading {image} to the daemon", store.base()));
+        self.log(job_id, format!("uploading {image} to the daemon"));
         let installed = self
             .autoscaler
             .vms()
@@ -1418,11 +1453,14 @@ impl Jobs {
         let _ = tokio::fs::remove_file(&built).await;
         self.log(job_id, format!("installed as {} on the daemon", installed.path));
         if let Some(images) = self.images.get() {
-            images.note_pulled(&image, &digest, &artifact, installed.size_bytes, false);
+            match &artifact {
+                Some(artifact) => images.note_pulled(&image, &digest, artifact, installed.size_bytes, false),
+                None => images.note_built(&image, installed.size_bytes),
+            }
         }
 
         // -- roll out --------------------------------------------------------
-        self.roll_out(job_id, deployment_id, &image, Some((&namespace, artifact))).await?;
+        self.roll_out(job_id, deployment_id, &image, artifact.map(|a| (namespace.as_str(), a))).await?;
         Ok(image)
     }
 
@@ -1435,10 +1473,15 @@ impl Jobs {
             .registry
             .get(deployment_id)
             .and_then(|d| d.spec.vm.as_ref().and_then(|vm| {
-                let artifact = vm.image_artifact.as_ref()?;
                 let current = vm.image.as_ref()?;
-                (current == &format!("{image}-{}", artifact.artifact_ref))
-                    .then(|| current.clone())
+                // `<image>-<digest>`: published (the reference names that
+                // digest) or kept on this host (no reference).
+                let digest = current.strip_prefix(image)?.strip_prefix('-')?;
+                let bound = match &vm.image_artifact {
+                    Some(artifact) => artifact.artifact_ref == digest,
+                    None => crate::store_gateway::is_digest(digest),
+                };
+                bound.then(|| current.clone())
             }));
         let running = running?;
         let history = self.history.lock().expect("job history mutex poisoned");
@@ -3051,6 +3094,20 @@ mod tests {
         jobs.set_images(catalog);
 
         assert_eq!(jobs.built_and_running("job-2", "web", "web-abc123", &key), Some(image));
+        // A build kept on this host (no store, or a refused publish) is reused
+        // the same way: its name still carries the digest.
+        let kept = format!("web-abc123-{}", "b".repeat(64));
+        let mut local = jobs.registry.get("web").unwrap().spec.clone();
+        local.vm.as_mut().unwrap().image = Some(kept.clone());
+        local.vm.as_mut().unwrap().image_artifact = None;
+        jobs.registry.upsert(local);
+        let mut done = JobRecord::new("job-0".into(), "web".into(), JobKind::ImageBuild);
+        done.status = JobStatus::Succeeded;
+        done.image = Some(kept.clone());
+        done.build_key = Some(key.clone());
+        jobs.history.lock().unwrap().push_back(done);
+        jobs.images.get().unwrap().note_built(&kept, 1);
+        assert_eq!(jobs.built_and_running("job-2", "web", "web-abc123", &key), Some(kept));
         assert!(jobs.built_and_running("job-2", "web", "web-abc123", "other-inputs").is_none());
         assert!(
             jobs.built_and_running("job-2", "web", "web-def456", &key).is_none(),
@@ -3073,6 +3130,57 @@ mod tests {
         other.dockerfile = Some("Dockerfile.prod".into());
         assert_eq!(build_key(&build_spec()), build_key(&build_spec()));
         assert_ne!(build_key(&build_spec()), build_key(&other));
+    }
+
+    /// A deployment whose image is on no store this host can reach builds it
+    /// once, holds creates while that build runs, says so in its status, and
+    /// lets creates fail with the daemon's reason once the build is over
+    /// without producing it: never a silent `ready: 0, pending: 0`.
+    #[tokio::test]
+    async fn a_missing_image_with_no_published_copy_is_built_once_here() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let daemon = Router::new().route("/images/:name", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, daemon).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_with_daemon(dir.path(), Duration::from_secs(30), &base);
+        let vms = jobs.autoscaler.vms().clone();
+        let catalog = crate::images::ImageCatalog::new(
+            crate::images::ImagesConfig::default(),
+            crate::images::ImageStore::new(dir.path().join("images.d")),
+            vms.clone(), jobs.registry.clone(), jobs.secrets.clone(),
+            Puller::new("art".into(), dir.path().join("scratch"), None, vms),
+        );
+        catalog.set_jobs(&jobs);
+        jobs.set_images(catalog.clone());
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        // Built on another host, before builds were published.
+        spec.vm.as_mut().unwrap().image = Some("web-built-elsewhere".into());
+        spec.build = Some(BuildSpec {
+            repo: Some(dir.path().join("no-such-repo").to_string_lossy().into_owned()),
+            ..build_spec()
+        });
+        let d = jobs.registry.upsert(spec);
+
+        assert!(!catalog.ensure_image(&d).await, "held while the build may bring the image");
+        let wait = d.image_wait().expect("the status says why");
+        assert!(wait.contains("building it here"), "{wait}");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while jobs.is_busy("web") { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("the build finishes");
+        let builds = jobs.history.lock().unwrap().iter()
+            .filter(|r| r.deployment == "web" && r.kind == JobKind::ImageBuild).count();
+        assert_eq!(builds, 1);
+        // The build failed: creates go ahead and report the daemon's error,
+        // and no second build starts on the next attempts.
+        assert!(catalog.ensure_image(&d).await);
+        assert!(catalog.ensure_image(&d).await);
+        let builds = jobs.history.lock().unwrap().iter()
+            .filter(|r| r.deployment == "web" && r.kind == JobKind::ImageBuild).count();
+        assert_eq!(builds, 1, "one automatic build per missing image");
+        server.abort();
     }
 
     /// Exercise the build orchestration without Docker: a tiny CLI fixture
@@ -3160,23 +3268,33 @@ mod tests {
         spec.artifact = None;
         spec.build = Some(serde_json::from_value(serde_json::json!({"repo":src,"ref":"main"})).unwrap());
         let build = spec.build.clone().unwrap();
-        let old = builder.registry.upsert(spec);
-        let error = builder.run_build("build", "web", &build, false).await.unwrap_err();
-        assert!(error.contains("private global artifact store"), "{error}");
+        builder.registry.upsert(spec);
+        // Without a store the build still lands, on this host only: a host
+        // not configured for the store keeps building as it always did.
+        let local = builder.run_build("build", "web", &build, false).await.unwrap();
+        let vm = builder.registry.get("web").unwrap().spec.vm.clone().unwrap();
+        assert_eq!(vm.image.as_deref(), Some(local.as_str()));
+        assert!(vm.image_artifact.is_none(), "nothing was published");
+        assert!(local.ends_with("-d3f675651c2752d96b7d3c490dc73ac4704c29e099502c5e189de4ca30875dfc"), "{local}");
+        assert!(data.blobs.lock().unwrap().is_empty());
         let global = || Arc::new(crate::store_gateway::StoreSlot::new(Some(
             crate::store_gateway::GlobalStore::new(&format!("{base}/store"), Some("private-test-key".into())).unwrap()
         )));
         builder.set_global_store(global());
-        // Public repositories and incomplete publication must not replace the
-        // existing VM template or install a host-only image.
+        // A public repository is never pushed to, and a push the store
+        // refuses is not a failed build: both roll out a host-only image.
         data.public.store(true, Ordering::SeqCst);
-        assert!(builder.run_build("build", "web", &build, false).await.unwrap_err().contains("not private"));
+        builder.run_build("build", "web", &build, false).await.unwrap();
         assert!(data.blobs.lock().unwrap().is_empty());
+        assert!(builder.registry.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact.is_none());
         data.public.store(false, Ordering::SeqCst);
+        // The namespace's first build: its repository does not exist yet,
+        // which is not a reason to refuse (art creates repositories private).
+        assert!(data.tags.lock().unwrap().is_empty());
         data.fail_tag.store(true, Ordering::SeqCst);
-        assert!(builder.run_build("build", "web", &build, false).await.unwrap_err().contains("503"));
-        assert!(Arc::ptr_eq(&old, &builder.registry.get("web").unwrap()));
-        assert!(data.images.lock().unwrap().is_empty());
+        builder.run_build("build", "web", &build, false).await.unwrap();
+        assert_eq!(data.blobs.lock().unwrap().len(), 1, "the 404 repository check let the push through");
+        assert!(builder.registry.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact.is_none());
         data.fail_tag.store(false, Ordering::SeqCst);
         let image = builder.run_build("build", "web", &build, false).await.unwrap();
         let published = builder.registry.get("web").unwrap().spec.clone();

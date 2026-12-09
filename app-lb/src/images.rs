@@ -761,10 +761,14 @@ struct Snapshot {
     refs: BTreeMap<String, Vec<Reference>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ThawState {
     attempts: u32,
     next_at: u64,
+    /// The missing image this deployment already started a build for. One
+    /// automatic build per image: a build that fails is the deployment's to
+    /// fix, not something to rerun on every backoff.
+    built_for: Option<String>,
 }
 
 pub struct ImageCatalog {
@@ -1591,6 +1595,7 @@ impl ImageCatalog {
             Some(name) => match self.present(name).await {
                 Ok(true) => {
                     self.thaws.lock().unwrap().remove(&id);
+                    d.set_image_wait(None);
                     return true;
                 }
                 Ok(false) => {}
@@ -1604,11 +1609,18 @@ impl ImageCatalog {
         }
 
         let now = now_secs();
+        let built_already = {
+            let thaws = self.thaws.lock().unwrap();
+            image.is_some() && thaws.get(&id).is_some_and(|s| s.built_for == image)
+        };
+        // Its one build has run and the image is still missing: creates go
+        // ahead and fail with the daemon's reason, between backoffs too.
+        let gave_up = built_already && !self.jobs().is_some_and(|j| j.is_busy(&id));
         {
             let mut thaws = self.thaws.lock().unwrap();
             let state = thaws.entry(id.clone()).or_default();
             if now < state.next_at {
-                return false;
+                return gave_up;
             }
             state.attempts = state.attempts.saturating_add(1);
             state.next_at = now + (30u64 << (state.attempts - 1).min(6)).min(1800);
@@ -1644,10 +1656,22 @@ impl ImageCatalog {
         {
             if self.thawing.lock().unwrap().insert(name.clone()) {
                 tracing::info!(deployment = %id, image = %name, "deployment image is not on heyvm; pulling its pinned artifact");
+                d.set_image_wait(Some(format!(
+                    "pulling image {name} from {} before creating a VM",
+                    artifact.store
+                )));
                 let me = self.clone();
+                let d = d.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = me.fetch_as(&name, &artifact).await {
-                        tracing::warn!(image = %name, error = %e, "pulling deployment image failed; VM creation remains blocked");
+                    match me.fetch_as(&name, &artifact).await {
+                        Ok(()) => d.set_image_wait(None),
+                        Err(e) => {
+                            tracing::warn!(image = %name, error = %e, "pulling deployment image failed; VM creation remains blocked");
+                            d.set_image_wait(Some(format!(
+                                "image {name} is not on this host and pulling it from {} failed; retrying with backoff: {e}",
+                                artifact.store
+                            )));
+                        }
                     }
                     me.thawing.lock().unwrap().remove(&name);
                 });
@@ -1672,8 +1696,61 @@ impl ImageCatalog {
             }
             return false;
         }
+        // Missing, with no copy anywhere this host knows of: a build that
+        // exists only on another fleet host, or one from before builds were
+        // published. A deployment that can build makes it here, once.
+        if let (Some(name), Some(_)) = (image, d.spec.build.as_ref()) {
+            return self.build_missing(d, &name);
+        }
         // Missing, not ours to fetch: let the create fail and report it.
         true
+    }
+
+    /// Start one build of a deployment whose `vm.image` is on no store this
+    /// host can reach. `false` while that build may still bring the image (no
+    /// VM is created from a name the daemon does not have); `true` once it
+    /// has run and the image is still missing, so the create fails with the
+    /// daemon's own reason and the boot backoff takes over.
+    fn build_missing(&self, d: &Arc<Deployment>, name: &str) -> bool {
+        let id = &d.spec.id;
+        let Some(jobs) = self.jobs() else {
+            return true;
+        };
+        let first = {
+            let mut thaws = self.thaws.lock().unwrap();
+            let state = thaws.entry(id.clone()).or_default();
+            if state.built_for.as_deref() == Some(name) {
+                false
+            } else {
+                state.built_for = Some(name.to_string());
+                true
+            }
+        };
+        if !first {
+            if jobs.is_busy(id) {
+                return false;
+            }
+            d.set_image_wait(Some(format!(
+                "image {name} is not on this host and no copy is published; the build started for it did not produce it (see the deployment's jobs)"
+            )));
+            return true;
+        }
+        match jobs.start_build(id, None, false) {
+            Ok(job) => {
+                tracing::info!(deployment = %id, image = name, job = %job.id, "image is on no store this host can reach; building it here");
+                d.set_image_wait(Some(format!(
+                    "image {name} is not on this host and no copy is published; building it here (job {})",
+                    job.id
+                )));
+                false
+            }
+            Err(crate::jobs::StartError::AlreadyRunning(_)) => false,
+            Err(e) => {
+                tracing::warn!(deployment = %id, error = %e, "could not start the build a missing image needs");
+                d.set_image_wait(Some(format!("image {name} is not on this host, and starting a build for it failed: {e}")));
+                true
+            }
+        }
     }
 }
 

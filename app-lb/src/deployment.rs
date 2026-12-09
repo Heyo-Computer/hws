@@ -669,6 +669,12 @@ pub struct Deployment {
     /// Epoch seconds before which the autoscaler must not create VMs for this
     /// deployment. See [`boot_backoff_secs`].
     boot_backoff_until: AtomicU64,
+    /// Why the last VM that failed to boot failed, and when: the daemon's
+    /// own words, so `GET /deployments/:id` says what the log says.
+    last_boot_error: std::sync::Mutex<Option<(u64, String)>>,
+    /// What the pool is waiting on before it can create a VM at all — an
+    /// image being pulled or built — set by the image catalog.
+    image_wait: std::sync::Mutex<Option<String>>,
 }
 
 /// The replica count `policy` asks for under `demand` (in-flight plus
@@ -713,6 +719,8 @@ impl Deployment {
             state_change_lock: Mutex::new(()),
             boot_failures: AtomicU64::new(0),
             boot_backoff_until: AtomicU64::new(0),
+            last_boot_error: std::sync::Mutex::new(None),
+            image_wait: std::sync::Mutex::new(None),
         }
     }
 
@@ -1010,6 +1018,7 @@ impl Deployment {
     /// and any embargo end. Returns whether there was a streak to clear, so the
     /// recovery is logged once rather than on every routine promotion.
     pub fn note_boot_success(&self) -> bool {
+        *self.last_boot_error.lock().unwrap() = None;
         self.boot_backoff_until.store(0, Ordering::Relaxed);
         self.boot_failures.swap(0, Ordering::Relaxed) != 0
     }
@@ -1026,6 +1035,25 @@ impl Deployment {
     /// because every spec write builds a fresh `Deployment` — by any edit.
     pub fn boot_failure_streak(&self) -> u64 {
         self.boot_failures.load(Ordering::Relaxed)
+    }
+
+    /// Record why a VM failed to boot. Kept until a VM passes its health check.
+    pub fn set_last_boot_error(&self, now: u64, error: String) {
+        *self.last_boot_error.lock().unwrap() = Some((now, error));
+    }
+
+    /// The last boot failure's time (seconds since the epoch) and reason.
+    pub fn last_boot_error(&self) -> Option<(u64, String)> {
+        self.last_boot_error.lock().unwrap().clone()
+    }
+
+    /// Say (or stop saying) what the pool waits on before it can create a VM.
+    pub fn set_image_wait(&self, wait: Option<String>) {
+        *self.image_wait.lock().unwrap() = wait;
+    }
+
+    pub fn image_wait(&self) -> Option<String> {
+        self.image_wait.lock().unwrap().clone()
     }
 }
 

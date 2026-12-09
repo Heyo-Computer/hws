@@ -821,6 +821,13 @@ export interface PoolStatus {
    * clears it.
    */
   boot_backoff_secs: number | null;
+  /**
+   * The last failed boot's reason, in the daemon's words, until a VM passes
+   * its health check. Absent while nothing is failing.
+   */
+  last_boot_error?: { at: number; error: string };
+  /** What the pool waits on before it can create a VM: its image being pulled or built. */
+  image_wait?: string;
   /** `scaling.schedules` with each one's next wake; absent when there are none. */
   schedules?: ScheduleStatus[];
   /** When a manual wake holding the pool ends, while one is in force. */
