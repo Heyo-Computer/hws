@@ -89,7 +89,7 @@ no bare-metal instance is needed.
 
 | Port | Source | Why |
 | --- | --- | --- |
-| 80/tcp | `HttpCidr` (0.0.0.0/0) | apps, the no-domain dashboard, ACME HTTP-01 |
+| 80/tcp | `HttpCidr` (no default; the buyer chooses) | apps, the no-domain dashboard, ACME HTTP-01 |
 | 443/tcp | `HttpCidr` | HTTPS once a domain is set |
 | 22/tcp | `SshCidr` (closed by default) | optional; Session Manager needs no open port |
 
