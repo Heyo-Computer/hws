@@ -292,6 +292,8 @@ struct AdminState {
     plugin_frame_html: Arc<str>,
     /// The network topology console, with the display name already substituted.
     network_html: Arc<str>,
+    /// The display name, for the top bar outside a namespace (`topbar.rs`).
+    app_name: Arc<str>,
     /// How to turn a deployment's hostname into a link, given where the data
     /// plane actually listens.
     public_url: PublicUrl,
@@ -461,6 +463,7 @@ impl AdminApi {
                 namespace_plugins_html,
                 plugin_frame_html,
                 network_html,
+                app_name: Arc::from(name.as_str()),
                 public_url,
                 feed,
                 deploy_base_domain: deploy_base_domain
@@ -2667,9 +2670,26 @@ async fn delete_rule(State(state): State<AdminState>, Path(id): Path<String>) ->
 /// plane does. The dashboard card links here and keeps its summary.
 async fn siem_console(
     State(state): State<AdminState>,
+    Query(q): Query<PageQuery>,
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<Caller>>,
 ) -> impl IntoResponse {
-    Html(render_page(&state, &state.siem_html, &headers))
+    let caller = caller.map(|axum::Extension(c)| c);
+    let namespace = page_namespace(q.namespace.as_deref(), caller.as_ref());
+    let bar = render_topbar(
+        &state,
+        &headers,
+        caller.as_ref(),
+        namespace.as_deref(),
+        crate::topbar::Page::Security,
+        "",
+        "",
+    );
+    Html(render_page(
+        &state,
+        &state.siem_html.replace("{{TOPBAR}}", &bar),
+        &headers,
+    ))
 }
 
 // ---- disks ----------------------------------------------------------------
@@ -3480,12 +3500,24 @@ async fn namespace_plugin_console(
     State(state): State<AdminState>,
     Path(ns): Path<String>,
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<Caller>>,
 ) -> Response {
     if let Some(r) = bad_namespace(&ns) {
         return r;
     }
+    let caller = caller.map(|axum::Extension(c)| c);
+    let bar = render_topbar(
+        &state,
+        &headers,
+        caller.as_ref(),
+        Some(&ns),
+        crate::topbar::Page::NamespacePlugins,
+        "",
+        "",
+    );
     let page = render_page(&state, &state.namespace_plugins_html, &headers)
-        .replace("{{NAMESPACE}}", &html_escape(&ns));
+        .replace("{{NAMESPACE}}", &html_escape(&ns))
+        .replace("{{TOPBAR}}", &bar);
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
@@ -3497,6 +3529,7 @@ async fn namespace_plugin_frame(
     State(state): State<AdminState>,
     Path((ns, id)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<Caller>>,
 ) -> Response {
     if let Some(r) = bad_namespace(&ns) {
         return r;
@@ -3508,8 +3541,19 @@ async fn namespace_plugin_frame(
         )
         .into_response();
     };
+    let caller = caller.map(|axum::Extension(c)| c);
+    let bar = render_topbar(
+        &state,
+        &headers,
+        caller.as_ref(),
+        Some(&ns),
+        crate::topbar::Page::NamespacePlugins,
+        "",
+        "",
+    );
     let page = render_page(&state, &state.plugin_frame_html, &headers)
         .replace("{{NAMESPACE}}", &html_escape(&ns))
+        .replace("{{TOPBAR}}", &bar)
         .replace("{{PLUGIN_ID}}", &html_escape(view.id))
         .replace("{{PLUGIN_NAME}}", &html_escape(view.name));
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
@@ -3525,9 +3569,27 @@ async fn namespace_plugin_frame(
 /// it must work with whatever credentials the browser already has.
 async fn network_console(
     State(state): State<AdminState>,
+    Query(q): Query<PageQuery>,
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<Caller>>,
 ) -> impl IntoResponse {
-    Html(render_page(&state, &state.network_html, &headers))
+    let caller = caller.map(|axum::Extension(c)| c);
+    let namespace = page_namespace(q.namespace.as_deref(), caller.as_ref());
+    let bar = render_topbar(
+        &state,
+        &headers,
+        caller.as_ref(),
+        namespace.as_deref(),
+        crate::topbar::Page::Network,
+        r#"<a class="btn btn-sm" id="scope-toggle" hidden></a>
+      <span class="pill"><span class="dot" id="livedot"></span><span id="updated">connecting…</span></span>"#,
+        r#"<button class="btn btn-sm" id="pausebtn">Pause</button>"#,
+    );
+    Html(render_page(
+        &state,
+        &state.network_html.replace("{{TOPBAR}}", &bar),
+        &headers,
+    ))
 }
 
 // ---- the event feed -------------------------------------------------------
@@ -4854,6 +4916,7 @@ async fn directory(
 
 async fn dashboard(
     State(state): State<AdminState>,
+    Query(q): Query<PageQuery>,
     headers: axum::http::HeaderMap,
     caller: Option<axum::Extension<Caller>>,
 ) -> impl IntoResponse {
@@ -4873,19 +4936,30 @@ async fn dashboard(
         .filter(|ns| crate::config::is_valid_namespace(ns))
         .unwrap_or_default()
         .to_string();
+    let caller = caller.map(|axum::Extension(c)| c);
+    let namespace = page_namespace(q.namespace.as_deref(), caller.as_ref());
+    // `uptime`, `livedot` and `updated` keep their ids: the poll loop writes
+    // into all three.
+    let bar = render_topbar(
+        &state,
+        &headers,
+        caller.as_ref(),
+        namespace.as_deref(),
+        crate::topbar::Page::Dashboard,
+        r#"<span class="sub" id="uptime">—</span>
+      <span class="pill"><span class="dot" id="livedot"></span><span id="updated">connecting…</span></span>"#,
+        r#"<button class="btn btn-sm" id="pausebtn">Pause</button>"#,
+    );
     let html = state
         .dashboard_html
         .replace("{{MULTI_SERVER}}", if multi_server { "true" } else { "false" })
         .replace("{{CONFINED}}", if confined_caller { "true" } else { "false" })
-        .replace("{{SCOPE_NAMESPACE}}", &scope_ns);
-    let page = if let Some(axum::Extension(Caller::Federated(grant))) = caller {
-        let name = crate::heyo_ui::escape(grant.subject.email.as_deref().unwrap_or(&grant.subject.user_id));
-        render_page(&state, &html.replace("{{WHO}}", &name), &headers)
-    } else { render_page(&state, &html, &headers) };
-    let sign_out = if browser_login::session(&headers, &axum::http::Method::GET).ok().flatten().is_some() {
-        "<form method=\"post\" action=\"/logout\"><button class=\"btn btn-sm\">Sign out</button></form>"
-    } else { "" };
-    ([(header::CACHE_CONTROL, "no-store")], Html(page.replace("{{SESSION_ACTION}}", sign_out)))
+        .replace("{{SCOPE_NAMESPACE}}", &scope_ns)
+        .replace("{{TOPBAR}}", &bar);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(render_page(&state, &html, &headers)),
+    )
 }
 
 /// Fill the per-request half of a page: the theme, and who is signed in.
@@ -4909,6 +4983,79 @@ fn render_page(state: &AdminState, page: &str, headers: &axum::http::HeaderMap) 
     page.replace("{{HTML_ATTRS}}", &state.ui_cookies.attrs(cookies))
         .replace("{{WHO}}", &who)
         .replace("{{HOME_URL}}", &state.home_url.as_deref().map(html_escape).unwrap_or_default())
+}
+
+/// `?namespace=` on a console page.
+#[derive(Debug, Default, Deserialize)]
+struct PageQuery {
+    namespace: Option<String>,
+}
+
+/// The namespace a console page is about: the one in its URL, or else the one
+/// namespace a confined caller has. Validated, because it goes into links.
+fn page_namespace(query: Option<&str>, caller: Option<&Caller>) -> Option<String> {
+    query
+        .filter(|ns| crate::config::is_valid_namespace(ns))
+        .or_else(|| caller.and_then(|c| c.sole_namespace()))
+        .filter(|ns| crate::config::is_valid_namespace(ns))
+        .map(str::to_string)
+}
+
+/// Who is signed in, for the bar: a federated grant's email, or else the
+/// identity headers app-lb's own gate set. Shown, never trusted.
+fn who_for(headers: &axum::http::HeaderMap, caller: Option<&Caller>) -> String {
+    if let Some(Caller::Federated(grant)) = caller {
+        return grant
+            .subject
+            .email
+            .clone()
+            .unwrap_or_else(|| grant.subject.user_id.clone());
+    }
+    crate::heyo_ui::identity_from(|n| headers.get(n).and_then(|v| v.to_str().ok()))
+        .map(|i| i.display().to_string())
+        .unwrap_or_default()
+}
+
+/// A console page's top bar ([`crate::topbar`]), the same on every page for
+/// the same caller and namespace. `status_html` and `tray_html` are the page's
+/// own controls, trusted.
+fn render_topbar(
+    state: &AdminState,
+    headers: &axum::http::HeaderMap,
+    caller: Option<&Caller>,
+    namespace: Option<&str>,
+    page: crate::topbar::Page,
+    status_html: &str,
+    tray_html: &str,
+) -> String {
+    let session = if browser_login::session(headers, &axum::http::Method::GET)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        "<form method=\"post\" action=\"/logout\"><button class=\"btn btn-sm\">Sign out</button></form>"
+    } else {
+        ""
+    };
+    let who = who_for(headers, caller);
+    let namespace_plugins = namespace.is_some_and(|ns| {
+        state
+            .plugins
+            .namespace_plugins(ns)
+            .iter()
+            .any(|p| p.enabled)
+    });
+    crate::topbar::render(&crate::topbar::Bar {
+        app_name: &state.app_name,
+        page,
+        namespace,
+        fleet: caller.is_none_or(|c| c.covers_fleet()),
+        namespace_plugins,
+        who: &who,
+        status_html,
+        tray_html,
+        session_html: session,
+    })
 }
 
 /// `GET /__ui/*path` — the platform stylesheet, theme script and fonts.
@@ -13745,17 +13892,23 @@ mod tests {
                 String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
             };
 
-            let page = body(dashboard(State(f.state.clone()), axum::http::HeaderMap::new(),
+            let page = body(dashboard(State(f.state.clone()), Query(PageQuery::default()), axum::http::HeaderMap::new(),
                 Some(axum::Extension(ns_caller.clone()))).await.into_response()).await;
             assert!(!page.contains("{{MULTI_SERVER}}") && !page.contains("{{CONFINED}}") && !page.contains("{{SCOPE_NAMESPACE}}"));
             assert!(page.contains(r#"const MULTI_SERVER = "false" === "true";"#), "no gateways here");
             assert!(page.contains(r#"const CALLER_CONFINED = "true" === "true";"#));
             assert!(page.contains(r#"NS_RE.test("team-a")"#), "the namespace is stamped for plain /dashboard");
+            // The bar is the namespace's, drawn by the server, with no fleet pages in it.
+            assert!(page.contains(r#"<span class="topbar-app">Namespace team-a</span>"#), "the namespace bar");
+            assert!(page.contains(r#"href="/siem?namespace=team-a""#));
+            assert!(!page.contains(r#"href="/storage""#) && !page.contains(r#"href="/releases""#));
+            assert!(!page.contains("{{TOPBAR}}"));
 
-            let op = body(dashboard(State(f.state.clone()), axum::http::HeaderMap::new(),
+            let op = body(dashboard(State(f.state.clone()), Query(PageQuery::default()), axum::http::HeaderMap::new(),
                 Some(axum::Extension(Caller::Operator))).await.into_response()).await;
             assert!(op.contains(r#"const CALLER_CONFINED = "false" === "true";"#));
             assert!(op.contains(r#"NS_RE.test("")"#));
+            assert!(op.contains(r#"href="/storage""#) && op.contains(r#"href="/releases""#), "the fleet's bar");
 
             let metrics = |c: Caller| {
                 metrics_snapshot(State(f.state.clone()), Query(MetricsQuery::default()), Some(axum::Extension(c)))
@@ -15216,6 +15369,20 @@ mod tests {
         /// the `<html>` tag in the first byte. A page that lost it would render
         /// dark for somebody who chose light and only correct itself when the
         /// script ran — the flash this design exists to avoid.
+        fn test_topbar() -> String {
+            crate::topbar::render(&crate::topbar::Bar {
+                app_name: "app-lb",
+                page: crate::topbar::Page::Dashboard,
+                namespace: None,
+                fleet: true,
+                namespace_plugins: false,
+                who: "ops@example.com",
+                status_html: "",
+                tray_html: "",
+                session_html: "",
+            })
+        }
+
         #[test]
         fn every_page_carries_the_per_request_placeholders() {
             for (name, page) in [
@@ -15228,8 +15395,10 @@ mod tests {
                 ("plugin frame", PLUGIN_FRAME_HTML),
             ] {
                 assert!(page.contains("{{HTML_ATTRS}}"), "{name} lost the theme attributes");
-                assert!(page.contains("{{WHO}}"), "{name} lost the identity slot");
+                // The identity is in the shared bar where a page has one.
+                assert!(page.contains("{{WHO}}") || page.contains("{{TOPBAR}}"), "{name} lost the identity slot");
                 let rendered = page
+                    .replace("{{TOPBAR}}", &test_topbar())
                     .replace("{{APP_NAME}}", "app-lb")
                     .replace("{{HTML_ATTRS}}", r#"data-theme="light""#)
                     .replace("{{WHO}}", "ops@example.com")
@@ -15263,6 +15432,7 @@ mod tests {
                 ("namespace plugins", NAMESPACE_PLUGINS_HTML),
                 ("plugin frame", PLUGIN_FRAME_HTML),
             ] {
+                let page = &page.replace("{{TOPBAR}}", &test_topbar());
                 assert!(page.contains(r#"href="/__ui/heyo.css""#), "{name} does not load the shared sheet");
                 assert!(page.contains(r#"src="/__ui/theme.js""#), "{name} does not load the shared toggle");
                 assert!(page.contains("data-theme-toggle"), "{name} has no theme control");
@@ -15496,7 +15666,20 @@ mod tests {
     mod page_consistency {
         use super::*;
 
-        fn pages() -> [(&'static str, &'static str); 8] {
+        /// Each page as an operator sees it: the pages that take the shared
+        /// bar (`topbar.rs`) get the fleet's.
+        fn pages() -> Vec<(&'static str, String)> {
+            let bar = crate::topbar::render(&crate::topbar::Bar {
+                app_name: "app-lb",
+                page: crate::topbar::Page::Dashboard,
+                namespace: None,
+                fleet: true,
+                namespace_plugins: false,
+                who: "",
+                status_html: "",
+                tray_html: "",
+                session_html: "",
+            });
             [
                 ("dashboard", DASHBOARD_HTML),
                 ("directory", DIRECTORY_HTML),
@@ -15507,6 +15690,9 @@ mod tests {
                 ("namespace plugins", NAMESPACE_PLUGINS_HTML),
                 ("plugin frame", PLUGIN_FRAME_HTML),
             ]
+            .into_iter()
+            .map(|(name, html)| (name, html.replace("{{TOPBAR}}", &bar)))
+            .collect()
         }
 
         /// The native plugins' pages sit inside the plugin console's frame, so
@@ -15599,7 +15785,7 @@ mod tests {
                 );
                 // And nothing may set it afterwards: a page that also assigned
                 // `data-theme` from script would fight the server and flash.
-                let body = html.split_once("</head>").map(|(_, b)| b).unwrap_or(html);
+                let body = html.split_once("</head>").map(|(_, b)| b).unwrap_or(&html);
                 assert!(
                     !body.contains("setAttribute(\"data-theme\""),
                     "{name} sets the theme from its own script",

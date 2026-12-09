@@ -22,6 +22,7 @@
   /* The plugin's page fills everything under the bar: the frame is the page. */
   html, body { height: 100%; }
   body { margin: 0; display: flex; flex-direction: column; }
+  .topbar { flex: none; }
   .chrome { padding: 16px 24px 0; flex: none; }
   .crumbs { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     font-size: 13px; color: var(--text-2); margin: 0 0 10px; }
@@ -38,23 +39,8 @@
 </style>
 </head>
 <body>
+{{TOPBAR}}
 <div class="chrome">
-<header class="topbar">
-    <a class="topbar-brand" href="/"><span>heyo</span><span class="topbar-app">{{APP_NAME}}</span></a>
-    <nav class="topbar-nav">
-      <a href="/">Directory</a>
-      <a href="/dashboard">Dashboard</a>
-      <a href="/siem">Security</a>
-      <a href="/storage" data-fleet-only>Disks</a>
-      <a href="/plugins" data-fleet-only>Plugins</a>
-      <a href="/network">Network</a>
-      <a href="/metrics">Metrics</a>
-    </nav>
-    <div class="topbar-right">
-      <span class="topbar-user">{{WHO}}</span>
-      <button class="theme-toggle" type="button" data-theme-toggle><span data-theme-label>theme</span></button>
-    </div>
-  </header>
   <div class="crumbs">
     <a href="/namespaces/{{NAMESPACE}}/plugin-console">← Plugins</a>
     <span>Namespace <strong>{{NAMESPACE}}</strong> · {{PLUGIN_NAME}}</span>
@@ -140,6 +126,12 @@ async function render() {
   // Same origin, so the frame carries this session. The proxy only lets the
   // page be framed by app-lb and talk to app-lb.
   const src = base + "/" + p.dashboard;
+  // Asked first, because a frame shows whatever comes back: a plugin's service
+  // that does not know the namespace yet answers a bare 404 page, which reads
+  // as a broken product rather than as "not ready yet".
+  const probe = await fetch(src, { headers: { accept: "text/html" }, cache: "no-store" })
+    .catch(() => null);
+  if (!probe || !probe.ok) return unavailable(p, probe);
   const frame = document.createElement("iframe");
   frame.title = p.name + " for " + NS;
   frame.src = src;
@@ -147,6 +139,46 @@ async function render() {
   const pop = document.getElementById("popout");
   pop.href = src;
   pop.hidden = false;
+}
+
+// What to do next, per plugin, said where the dashboard would have been.
+const NEXT_STEPS = {
+  ci: "Once it loads, register a repository there and mint a submit token for it; "
+    + "every push you submit then runs that repository's workflows here.",
+};
+
+// The plugin is installed but its page did not come back. Say why in words,
+// and what to do, rather than framing the service's error page.
+async function unavailable(p, resp) {
+  let detail = "";
+  if (resp) {
+    const text = await resp.text().catch(() => "");
+    try { const d = JSON.parse(text); detail = d.error || d.message || ""; } catch (_) {}
+  }
+  const status = resp ? resp.status : 0;
+  let message;
+  if (status === 404) {
+    message = p.name + " is installed in " + NS + ", but its service has not picked the install up yet. "
+      + "It checks for new installs about every 30 seconds, so try again in a minute. "
+      + "If this persists, the region's " + p.name + " service is not reaching this load balancer: "
+      + "ask the operator to check it.";
+  } else if (status === 409) {
+    message = "The operator has switched " + p.name + " on but has not finished configuring it on this host"
+      + (detail ? " (" + detail + ")" : "") + ". Ask the operator to complete its configuration.";
+  } else if (status === 401 || status === 403) {
+    message = "This session cannot open " + p.name + " for " + NS + ". Sign in again, or ask a namespace admin for access.";
+  } else {
+    message = p.name + "'s service is not answering right now ("
+      + (status ? "HTTP " + status : "no response") + (detail ? ": " + detail : "")
+      + "). Try again shortly; if it persists, ask the operator to check it.";
+  }
+  if (NEXT_STEPS[p.id] && status !== 401 && status !== 403) message += " " + NEXT_STEPS[p.id];
+  const retry = document.createElement("button");
+  retry.className = "act";
+  retry.type = "button";
+  retry.textContent = "Try again";
+  retry.addEventListener("click", () => { main.replaceChildren(); say("Loading…"); render(); });
+  say(message, retry);
 }
 
 render();

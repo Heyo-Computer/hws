@@ -55,11 +55,6 @@
      one peach thing on the page compete with it. */
   .wrap { max-width: 1200px; margin: 0 auto; padding: 24px 20px 64px; }
 
-  @media (max-width: 720px) {
-    .topbar { flex-wrap: wrap; height: auto; padding: 8px 12px; gap: 8px; }
-    .topbar-brand { white-space: normal; overflow-wrap: anywhere; }
-    .topbar-right { flex-wrap: wrap; white-space: normal; }
-  }
 
   header.top {
     display: flex; align-items: baseline; flex-wrap: wrap; gap: 12px 20px;
@@ -315,27 +310,6 @@
 body[data-tier="view"] #local-view button:not(#dep-prev):not(#dep-next),
 body[data-tier="view"] [data-admin-only] { display: none; }
 #ns-banner a { margin-left: .5em; }
-/* The topbar tray: the session's controls, folded behind one button. */
-.topbar-tray { position: relative; }
-.topbar-tray > summary { list-style: none; display: inline-flex; }
-.topbar-tray > summary::-webkit-details-marker { display: none; }
-.topbar-tray[open] > summary { border-color: var(--border-accent); color: var(--text-primary); }
-.tray-panel {
-  position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
-  display: flex; flex-direction: column; align-items: stretch; gap: 8px;
-  min-width: 180px; padding: 10px;
-  background: var(--bg-panel); border: 1px solid var(--border-color);
-  box-shadow: 0 8px 24px var(--shadow);
-}
-.tray-panel .topbar-user { display: block; max-width: 30ch; }
-.tray-panel .topbar-user:empty { display: none; }
-.tray-panel form, .tray-panel .btn, .tray-panel .theme-toggle { width: 100%; }
-.tray-panel .theme-toggle { justify-content: center; }
-.tray-nav { display: flex; flex-direction: column; }
-.tray-nav:empty { display: none; }
-.tray-nav a { padding: 6px 4px; color: var(--text-secondary); white-space: nowrap; }
-.tray-nav a:hover { color: var(--text-primary); background: var(--bg-elevated); }
-.tray-nav:not(:empty) { padding-bottom: 8px; border-bottom: 1px solid var(--border-color); }
 /* The "Get started" card a namespace user sees first: three numbered steps. */
 #get-started ol { margin: 0; padding-left: 1.4em; display: grid; gap: 18px; }
 #get-started .gs-step { display: block; margin-bottom: 4px; }
@@ -343,6 +317,8 @@ body[data-tier="view"] [data-admin-only] { display: none; }
 #get-started textarea { min-height: 14em; resize: vertical; }
 #get-started #gs-mcp-json { min-height: 9em; }
 #get-started details { margin-top: 6px; }
+.tk-copy { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+#modal-body input.mono, #modal-body textarea.mono { width: 100%; margin-top: 6px; }
 #get-started .gs-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 #get-started .gs-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 #get-started .gs-head h2 { margin: 0; font-size: 15px; }
@@ -406,43 +382,8 @@ table.nsdir td.rowactions a.btn { display: inline-block; text-decoration: none; 
      the choice did not survive a hop to ci or app-obs. See ui/theme.js. -->
 </head>
 <body>
+{{TOPBAR}}
 <div class="wrap">
-<header class="topbar">
-    <a class="topbar-brand" href="/"><span>heyo</span><span class="topbar-app">{{APP_NAME}}</span></a>
-    <button class="topbar-toggle" type="button" aria-expanded="false" aria-controls="topbar-nav" aria-label="Toggle navigation"><span class="bars"><span></span></span></button>
-    <nav class="topbar-nav" id="topbar-nav">
-      <a href="/" data-local-nav>Directory</a>
-      <a href="/dashboard" aria-current="page">Dashboard</a>
-      <a href="/releases" data-fleet-only>Releases</a>
-      <a href="/vm-recovery" data-fleet-only>VM recovery</a>
-      <a href="/siem" data-local-nav>Security</a>
-      <a href="/storage" data-local-nav data-fleet-only>Disks</a>
-      <a href="/plugins" data-local-nav data-fleet-only>Plugins</a>
-      <a href="/network" id="network-nav">Network</a>
-      <a href="/metrics" data-local-nav>Metrics</a>
-      <a href="#" id="plugins-nav" hidden>Plugins</a>
-      <a href="#get-started" id="gs-open" hidden>Get started</a>
-    </nav>
-    <div class="topbar-right">
-      <!-- `uptime`, `livedot` and `updated` keep their ids: the poll loop
-           writes into all three, and a tidier bar that stopped updating would
-           be the wrong trade. -->
-      <span class="sub" id="uptime">—</span>
-      <span class="pill"><span class="dot" id="livedot"></span><span id="updated">connecting…</span></span>
-      <!-- The tray: everything that is not navigation or the live status,
-           so the bar fits however many pages the nav carries. -->
-      <details class="topbar-tray" id="topbar-tray">
-        <summary class="topbar-toggle tray-toggle" aria-label="More" title="More"><span aria-hidden="true">⋯</span></summary>
-        <div class="tray-panel">
-          <nav class="tray-nav" id="tray-nav" aria-label="More pages"></nav>
-          <span class="topbar-user">{{WHO}}</span>
-          <button class="btn btn-sm" id="pausebtn">Pause</button>
-          <button class="theme-toggle" type="button" data-theme-toggle><span data-theme-label>theme</span></button>
-          {{SESSION_ACTION}}
-        </div>
-      </details>
-    </div>
-  </header>
 
   <div class="card" id="ns-banner" hidden role="status"></div>
 
@@ -682,15 +623,8 @@ const SHOW_SERVERS = MULTI_SERVER && !namespaceView;
 if (namespaceView) {
   document.querySelectorAll("[data-fleet-only]").forEach(el => el.hidden = true);
 }
-// Keep the namespace on links that lead back into narrowing pages, so a click
-// away and back does not drop it from the URL.
-if (pinnedNamespace) {
-  document.querySelectorAll('.topbar-nav a[href^="/"], .topbar-brand').forEach(a => {
-    const u = new URL(a.getAttribute("href"), location.origin);
-    if (!u.searchParams.has("namespace")) u.searchParams.set("namespace", pinnedNamespace);
-    a.setAttribute("href", u.pathname + u.search + u.hash);
-  });
-}
+// Inside a namespace the server draws the bar already carrying it (topbar.rs),
+// the same bar the namespace's other pages show, so nothing here rewrites it.
 // One server's page never shows the cross-server sections, and never polls them.
 document.querySelectorAll("[data-control-plane]").forEach(el => el.hidden = localView);
 if (nsAcrossServers) {
@@ -702,10 +636,11 @@ document.getElementById("local-view").hidden = !localView;
 // is a local one.
 document.querySelectorAll("[data-local-nav]").forEach(el =>
   el.hidden = !localView || (namespaceView && el.hasAttribute("data-fleet-only")));
-document.querySelector(".topbar-brand").href = pinnedNamespace
-  ? "/dashboard?namespace=" + encodeURIComponent(pinnedNamespace) : "/dashboard";
-document.querySelector(".topbar-app").textContent = pinnedNamespace
-  ? "Namespace " + pinnedNamespace : namespaceView ? "Your namespaces" : localView ? location.host : "Control plane";
+if (!pinnedNamespace) {
+  document.querySelector(".topbar-brand").href = "/dashboard";
+  document.querySelector(".topbar-app").textContent =
+    namespaceView ? "Your namespaces" : localView ? location.host : "Control plane";
+}
 document.title = pinnedNamespace ? "Namespace " + pinnedNamespace + " · Heyo"
   : localView ? location.host + " · Heyo" : "Heyo control plane";
 document.getElementById("local-title").textContent = namespaceView
@@ -715,23 +650,8 @@ document.getElementById("local-view").setAttribute("aria-label", namespaceView ?
 document.getElementById("uptime").hidden = !localView || namespaceView;
 // The global topology is the default away from a local view; a local page
 // keeps its own gateway's picture.
-document.getElementById("network-nav").href = localView ? "/network?view=local" : "/network";
+if (!pinnedNamespace) document.getElementById("network-nav").href = localView ? "/network?view=local" : "/network";
 
-// Hamburger menu: collapse the nav on narrow screens. The open/closed state
-// lives on the nav (`.open`) and is mirrored to the button's `aria-expanded`
-// so assistive tech reads it correctly. Clicking a link or escaping closes it.
-(function setupNavToggle() {
-  const btn = document.querySelector(".topbar-toggle");
-  const nav = document.querySelector(".topbar-nav");
-  if (!btn || !nav) return;
-  const close = () => { nav.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
-  btn.addEventListener("click", () => {
-    const open = nav.classList.toggle("open");
-    btn.setAttribute("aria-expanded", String(open));
-  });
-  nav.addEventListener("click", (e) => { if (e.target.closest("a")) close(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
-})();
 // The tray: on a wide screen, nav links that do not fit in the bar move into
 // it, last first, rather than being clipped. A narrow screen has the
 // hamburger instead, so there every link stays in the nav.
@@ -2132,6 +2052,8 @@ function showMintedToken(t) {
      </div>
      <input id="tk-secret" class="mono" readonly value="${esc(t.token)}"
             style="width:100%" onclick="this.select()">
+     <div class="tk-copy"><button class="btn mini" type="button" onclick="copyText($('tk-secret').value)">Copy token</button></div>
+     ${t.admin !== "none" ? `<div style="margin-top:10px">${tokenEnvHtml("tk-env", t.token)}</div>` : ""}
      ${t.fleet && fleetServers.length
         ? `<div class="note" style="margin-top:10px">Valid on every server mirroring this
              control plane: ${fleetServers.map(g => `<code>${esc(g.id)}</code>`).join(", ")}.
@@ -2140,8 +2062,7 @@ function showMintedToken(t) {
      ${mcpUrl && t.admin === "admin"
         ? `<div class="note" style="margin-top:10px">
              Add it to Claude Code as the <code>${esc(mcpName())}</code> MCP server:
-             <input class="mono" readonly style="width:100%;margin-top:6px"
-                    onclick="this.select()" value="${esc(mcpInstallCommand(mcpUrl, t.token))}">
+             ${tokenCommandHtml("tk-mcp", mcpInstallCommand(mcpUrl, "$" + TOKEN_ENV), mcpInstallCommand(mcpUrl, t.token))}
            </div>`
         : ""}
      ${t.admin === "none"
@@ -2155,9 +2076,7 @@ function showMintedToken(t) {
            </div>`
         : `<div class="note" style="margin-top:10px">
              Use it from the CLI — this creates a context and verifies it in one step:
-             <input class="mono" readonly style="width:100%;margin-top:6px"
-                    onclick="this.select()"
-                    value="heyctl login --server ${esc(location.origin)} --token ${esc(t.token)}">
+             ${(c => tokenCommandHtml("tk-heyctl", c.agent, c.human))(heyctlLoginCommands(t.token))}
              <div style="margin-top:6px">Reaching this hostname with a token also needs
                <code>app-token</code> in this deployment's <code>auth.provider</code>;
                without it the sign-in gate answers first and heyctl reports that the
@@ -3379,11 +3298,74 @@ function mcpName() {
   return (onboardingInfo && onboardingInfo.mcp && onboardingInfo.mcp.name) || "heyo";
 }
 
+// ---- commands that carry a token -----------------------------------------
+// A token pasted into an agent's chat is a leaked token: it sits in the
+// transcript, and a careful agent refuses it and asks for a rotation. So each
+// command that needs the token comes in two forms. The agent's reads it from
+// $HEYO_TOKEN, which the person sets in their own terminal; the human's has it
+// inline, for running by hand. The field shows the agent's, so the secret is
+// on screen once, in the token field, and nowhere else.
+const TOKEN_ENV = "HEYO_TOKEN";
+const tokenCmds = new Map();   // field id -> { agent, human }
+
+// `human` is "" before a token exists, which disables its button. With
+// `humanOnly` there is no agent form: the line itself is the secret's.
+function tokenCommandHtml(id, agent, human, { multiline = false, humanOnly = false } = {}) {
+  tokenCmds.set(id, { agent, human });
+  const field = multiline
+    ? `<textarea id="${id}" class="mono" readonly spellcheck="false">${esc(agent)}</textarea>`
+    : `<input id="${id}" class="mono" readonly onclick="this.select()" value="${esc(agent)}">`;
+  const agentBtn = humanOnly ? "" :
+    `<button class="btn mini" type="button" data-token-cmd="${id}" data-variant="agent"
+             title="Reads the token from $${TOKEN_ENV}: safe to give to an agent">Copy for agent</button>`;
+  return `${field}
+    <div class="tk-copy">${agentBtn}
+      <button class="btn mini" type="button" data-token-cmd="${id}" data-variant="human"
+              ${human ? `title="Has the token in it: run it yourself, never paste it into a chat"`
+                      : `disabled title="Mint a token first"`}>Copy for human</button>
+    </div>`;
+}
+
+// The line that puts the token where the agent's commands look for it. It has
+// the secret in it, so it is for the person's own terminal.
+function tokenEnvHtml(id, token) {
+  return `<div class="note">Before handing a command to an agent, run this in the terminal you
+      start the agent from, so the token never enters the chat:</div>
+    ${tokenCommandHtml(id, `export ${TOKEN_ENV}=…`, token ? `export ${TOKEN_ENV}=${token}` : "",
+      { humanOnly: true })}`;
+}
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-token-cmd]");
+  if (!b || b.disabled) return;
+  const c = tokenCmds.get(b.dataset.tokenCmd);
+  if (!c) return;
+  const text = b.dataset.variant === "human" ? c.human : c.agent;
+  try { await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch {
+    // An insecure origin can refuse the clipboard. Then the version asked for
+    // goes into the field, selected, so it can still be copied by hand.
+    const el = $(b.dataset.tokenCmd);
+    if (el) { el.value = text; el.select(); }
+    toast("Selected — copy with your keyboard");
+  }
+});
+
+// `--token-stdin` rather than `--token "$HEYO_TOKEN"`: an argument shows in `ps`.
+function heyctlLoginCommands(token) {
+  const server = location.origin;
+  return {
+    agent: `printenv ${TOKEN_ENV} | heyctl login --server ${server} --token-stdin`,
+    human: token ? `heyctl login --server ${server} --token ${token}` : "",
+  };
+}
+
 function mcpInstallCommand(url, token) {
   return `claude mcp add --transport http ${mcpName()} ${url} --header "Authorization: Bearer ${token}"`;
 }
 
-// The same server for any client that reads an `mcpServers` JSON file.
+// The same server for any client that reads an `mcpServers` JSON file. The
+// agent's form says `${HEYO_TOKEN}`, which Claude Code expands in .mcp.json.
 function mcpClientConfig(url, token) {
   return JSON.stringify({ mcpServers: { [mcpName()]: {
     type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
@@ -3408,19 +3390,11 @@ async function copyText(text) {
   catch { toast("Could not copy — select the text instead"); }
 }
 
-async function copyFrom(id) {
-  const el = $(id);
-  if (!el) return;
-  el.select();
-  try { await navigator.clipboard.writeText(el.value); toast("Copied"); }
-  catch { toast("Selected — copy with your keyboard"); }
-}
-
 function renderGetStarted() {
   const card = $("get-started");
   const info = onboardingInfo;
   if (!pinnedNamespace || !info) { card.hidden = true; return; }
-  $("gs-open").hidden = false;
+  if ($("gs-open")) $("gs-open").hidden = false;
   fitNav();
   // An unconfined admin looking into an empty namespace is visiting, not
   // onboarding: the card waits for the nav link rather than opening itself.
@@ -3431,7 +3405,6 @@ function renderGetStarted() {
 
   const hubUrl = info.hub && info.hub.url;
   const mcpUrl = info.mcp && info.mcp.url;
-  const token = mintedSecret || "applb_…";
   const tiles = GUIDES.map((g, i) => `
           <div class="gs-tile">
             <h3>${esc(g.title)}</h3>
@@ -3462,17 +3435,23 @@ function renderGetStarted() {
       <li><strong class="gs-step">Add the Heyo MCP server to Claude Code</strong>
         ${mcpUrl
           ? `${mintedSecret ? "" : `<div class="note"><strong>Mint a token in step 1 first.</strong>
-               The command below fills it in; until then it shows <code>applb_…</code>.</div>`}
-             Endpoint: <code>${esc(mcpUrl)}</code>. Run this in a terminal:
-             <input id="gs-mcp" class="mono" readonly value="${esc(mcpInstallCommand(mcpUrl, token))}">
-             <div class="gs-row"><button class="btn mini" data-copy="gs-mcp">Copy command</button></div>
+               Until then only the agent's version of each command can be copied.</div>`}
+             Endpoint: <code>${esc(mcpUrl)}</code>.
+             ${tokenEnvHtml("gs-env", mintedSecret)}
+             <div class="note" style="margin-top:8px">Then add the server. <strong>Copy for agent</strong> reads the
+               token from <code>$${TOKEN_ENV}</code>, so it is safe to paste into a chat;
+               <strong>Copy for human</strong> has the token in it, for running yourself.</div>
+             ${tokenCommandHtml("gs-mcp", mcpInstallCommand(mcpUrl, "$" + TOKEN_ENV),
+                 mintedSecret ? mcpInstallCommand(mcpUrl, mintedSecret) : "")}
              <div class="note">Then restart Claude Code and run <code>/mcp</code>:
                <code>${esc(mcpName())}</code> should be listed as connected. To check it end to end, ask
                Claude to <em>run heyo_status on the ${esc(mcpName())} MCP server</em>.</div>
              <details><summary class="note">Another MCP client that takes a URL and headers (Cursor, for one)</summary>
-               <textarea id="gs-mcp-json" class="mono" readonly spellcheck="false">${esc(mcpClientConfig(mcpUrl, token))}</textarea>
-               <div class="gs-row"><button class="btn mini" data-copy="gs-mcp-json">Copy config</button>
-                 <span class="note">Add it to the client's <code>mcpServers</code> settings.</span></div>
+               ${tokenCommandHtml("gs-mcp-json", mcpClientConfig(mcpUrl, "${" + TOKEN_ENV + "}"),
+                   mintedSecret ? mcpClientConfig(mcpUrl, mintedSecret) : "", { multiline: true })}
+               <div class="note">Add it to the client's <code>mcpServers</code> settings. The agent's version
+                 says <code>\${${TOKEN_ENV}}</code>, which Claude Code expands; check how your client reads
+                 environment variables, or use the human's.</div>
              </details>
              <div class="note">The token is the server's whole authority: it acts only in
                <code>${esc(info.namespace)}</code>. With it you get the app-lb tools (<code>applb_*</code>),
@@ -3490,8 +3469,6 @@ function renderGetStarted() {
 }
 
 $("get-started").addEventListener("click", (e) => {
-  const copy = e.target.closest("[data-copy]");
-  if (copy) { copyFrom(copy.dataset.copy); return; }
   const guide = e.target.closest("[data-guide]");
   if (guide && onboardingInfo) { copyText(guidePrompt(GUIDES[+guide.dataset.guide], onboardingInfo.namespace)); return; }
   if (e.target.closest("#gs-dismiss")) { gsDismiss(); return; }
@@ -3499,7 +3476,7 @@ $("get-started").addEventListener("click", (e) => {
     openNewToken({ name: "claude-code-" + pinnedNamespace, admin: "admin" });
   }
 });
-$("gs-open").addEventListener("click", (e) => {
+$("gs-open")?.addEventListener("click", (e) => {
   e.preventDefault();
   gsWanted = true;
   gsHidden = false;
@@ -3528,22 +3505,10 @@ async function applyNamespaceTier() {
     : who.data.namespaces ? who.data.namespaces[pinnedNamespace]
     : who.data.namespace === pinnedNamespace ? who.data.admin_scope : undefined;
   document.body.dataset.tier = tier || "none";
-  if (tier) { showPluginsNav(); return; }
+  if (tier) return;
   const banner = $("ns-banner");
   banner.textContent = "This session cannot reach namespace " + pinnedNamespace + ".";
   banner.hidden = false;
-}
-
-// A Plugins button in the nav, to the namespace's plugin console (install,
-// open a dashboard), when this host offers namespaces any plugin at all.
-async function showPluginsNav() {
-  const ns = encodeURIComponent(pinnedNamespace);
-  const res = await api("GET", "namespaces/" + ns + "/plugins").catch(() => ({ ok: false }));
-  if (!res.ok || !Array.isArray(res.data) || !res.data.some(p => p.enabled)) return;
-  const a = $("plugins-nav");
-  a.href = "namespaces/" + ns + "/plugin-console";
-  a.hidden = false;
-  fitNav();
 }
 
 applyNamespaceTier();

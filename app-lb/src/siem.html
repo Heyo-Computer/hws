@@ -52,9 +52,10 @@
      sheet; only this page's own padding is left. A local `font:` here
      would put one app back on a system sans while the other four kept
      the product face. */
-  body { padding: 28px 24px 72px; }
+  /* The page's padding, not the body's: the shared bar runs edge to edge. */
+  body > .wrap { padding: 28px 24px 72px; }
   .wrap { max-width: 1100px; margin: 0 auto; }
-  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  header:not(.topbar) { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
   h1 { font-size: 20px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
   .lede { color: var(--text-2); margin: 0 0 22px; }
   .links { margin-left: auto; display: flex; gap: 14px; align-items: baseline; }
@@ -212,24 +213,8 @@
      the choice did not survive a hop to ci or app-obs. See ui/theme.js. -->
 </head>
 <body>
+{{TOPBAR}}
 <div class="wrap">
-<header class="topbar">
-    <a class="topbar-brand" href="/"><span>heyo</span><span class="topbar-app">{{APP_NAME}}</span></a>
-    <button class="topbar-toggle" type="button" aria-expanded="false" aria-controls="topbar-nav" aria-label="Toggle navigation"><span class="bars"><span></span></span></button>
-    <nav class="topbar-nav" id="topbar-nav">
-      <a href="/">Directory</a>
-      <a href="/dashboard">Dashboard</a>
-      <a href="/siem" aria-current="page">Security</a>
-      <a href="/storage">Disks</a>
-      <a href="/plugins">Plugins</a>
-      <a href="/network">Network</a>
-      <a href="/metrics">Metrics</a>
-    </nav>
-    <div class="topbar-right">
-      <span class="topbar-user">{{WHO}}</span>
-      <button class="theme-toggle" type="button" data-theme-toggle><span data-theme-label>theme</span></button>
-    </div>
-  </header>
   <p class="lede" id="lede">Loading…</p>
 
   <div class="flash" id="flash"></div>
@@ -286,40 +271,7 @@
 
 <script>
 "use strict";
-// A caller inside a namespace wall: the fleet's Disks and Plugins pages
-// refuse it, so Disks goes and Plugins leads to its namespace's console.
-(function () {
-  fetch("/whoami", { headers: { accept: "application/json" }, cache: "no-store" })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (who) {
-      if (!who || who.fleet) return;
-      var pinned = new URLSearchParams(location.search).get("namespace");
-      var granted = Object.keys(who.namespaces || {});
-      var ns = pinned || who.namespace || (granted.length === 1 ? granted[0] : "");
-      document.querySelectorAll('.topbar-nav a[href="/storage"]').forEach(function (a) { a.hidden = true; });
-      document.querySelectorAll('.topbar-nav a[href="/plugins"]').forEach(function (a) {
-        if (ns) a.href = "/namespaces/" + encodeURIComponent(ns) + "/plugin-console";
-        else a.hidden = true;
-      });
-    })
-    .catch(function () {});
-})();
 
-// Hamburger menu: collapse the nav on narrow screens. The open/closed state
-// lives on the nav (`.open`) and is mirrored to the button's `aria-expanded`
-// so assistive tech reads it correctly. Clicking a link or escaping closes it.
-(function setupNavToggle() {
-  var btn = document.querySelector(".topbar-toggle");
-  var nav = document.querySelector(".topbar-nav");
-  if (!btn || !nav) return;
-  var close = function () { nav.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
-  btn.addEventListener("click", function () {
-    var open = nav.classList.toggle("open");
-    btn.setAttribute("aria-expanded", String(open));
-  });
-  nav.addEventListener("click", function (e) { if (e.target.closest("a")) close(); });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape") close(); });
-})();
 
 // Every interpolation below goes through this. The strings on this page are
 // attacker-shaped by definition — a path, a user agent, a query parameter name —

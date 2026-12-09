@@ -23,7 +23,8 @@
     --success-text: var(--success);
   }
   * { box-sizing: border-box; }
-  body { padding: 28px 24px 72px; }
+  /* The page's padding, not the body's: the shared bar runs edge to edge. */
+  body > .wrap { padding: 28px 24px 72px; }
   .wrap { max-width: 1180px; margin: 0 auto; }
   .lede { color: var(--text-2); margin: 0 0 22px; }
   .banner { font-size: 13px; color: var(--text-2); margin: 0 0 14px; }
@@ -61,23 +62,8 @@
 </style>
 </head>
 <body>
+{{TOPBAR}}
 <div class="wrap">
-<header class="topbar">
-    <a class="topbar-brand" href="/"><span>heyo</span><span class="topbar-app">{{APP_NAME}}</span></a>
-    <nav class="topbar-nav">
-      <a href="/">Directory</a>
-      <a href="/dashboard">Dashboard</a>
-      <a href="/siem">Security</a>
-      <a href="/storage" data-fleet-only>Disks</a>
-      <a href="/plugins" data-fleet-only>Plugins</a>
-      <a href="/network">Network</a>
-      <a href="/metrics">Metrics</a>
-    </nav>
-    <div class="topbar-right">
-      <span class="topbar-user">{{WHO}}</span>
-      <button class="theme-toggle" type="button" data-theme-toggle><span data-theme-label>theme</span></button>
-    </div>
-  </header>
   <p class="banner" id="banner">Namespace <strong>{{NAMESPACE}}</strong>
     <a href="/dashboard?namespace={{NAMESPACE}}">Dashboard</a></p>
   <p class="lede">Plugins this host offers namespaces. The operator switches each one on for the

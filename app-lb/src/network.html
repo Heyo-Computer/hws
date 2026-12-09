@@ -179,26 +179,7 @@
 </style>
 </head>
 <body>
-<header class="topbar">
-    <a class="topbar-brand" href="/"><span>heyo</span><span class="topbar-app">{{APP_NAME}}</span></a>
-    <button class="topbar-toggle" type="button" aria-expanded="false" aria-controls="topbar-nav" aria-label="Toggle navigation"><span class="bars"><span></span></span></button>
-    <nav class="topbar-nav" id="topbar-nav">
-      <a href="/">Directory</a>
-      <a href="/dashboard">Dashboard</a>
-      <a href="/siem">Security</a>
-      <a href="/storage">Disks</a>
-      <a href="/plugins">Plugins</a>
-      <a href="/network" aria-current="page">Network</a>
-      <a href="/metrics">Metrics</a>
-    </nav>
-    <div class="topbar-right">
-      <a class="btn btn-sm" id="scope-toggle" hidden></a>
-      <span class="pill"><span class="dot" id="livedot"></span><span id="updated">connecting…</span></span>
-      <span class="topbar-user">{{WHO}}</span>
-      <button class="btn btn-sm" id="pausebtn">Pause</button>
-      <button class="theme-toggle" type="button" data-theme-toggle><span data-theme-label>theme</span></button>
-    </div>
-</header>
+{{TOPBAR}}
 
 <div id="stage">
   <canvas id="topo"></canvas>
@@ -225,24 +206,6 @@
 
 <script>
 "use strict";
-// A caller inside a namespace wall: the fleet's Disks and Plugins pages
-// refuse it, so Disks goes and Plugins leads to its namespace's console.
-(function () {
-  fetch("/whoami", { headers: { accept: "application/json" }, cache: "no-store" })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (who) {
-      if (!who || who.fleet) return;
-      var pinned = new URLSearchParams(location.search).get("namespace");
-      var granted = Object.keys(who.namespaces || {});
-      var ns = pinned || who.namespace || (granted.length === 1 ? granted[0] : "");
-      document.querySelectorAll('.topbar-nav a[href="/storage"]').forEach(function (a) { a.hidden = true; });
-      document.querySelectorAll('.topbar-nav a[href="/plugins"]').forEach(function (a) {
-        if (ns) a.href = "/namespaces/" + encodeURIComponent(ns) + "/plugin-console";
-        else a.hidden = true;
-      });
-    })
-    .catch(function () {});
-})();
 // Two scopes. Global (the default on a control plane): `GET /fleet/network`
 // laid out region → server (with its ingress addresses) → deployments → VMs,
 // polled every five seconds. Local (`?view=local`, or wherever the fleet view
@@ -252,21 +215,6 @@ const forceLocal = pageParams.get("view") === "local";
 const GLOBAL_REFRESH_MS = 5000;
 let globalMode = false;
 
-// Hamburger menu: collapse the nav on narrow screens. The open/closed state
-// lives on the nav (`.open`) and is mirrored to the button's `aria-expanded`
-// so assistive tech reads it correctly. Clicking a link or escaping closes it.
-(function setupNavToggle() {
-  var btn = document.querySelector(".topbar-toggle");
-  var nav = document.querySelector(".topbar-nav");
-  if (!btn || !nav) return;
-  var close = function () { nav.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
-  btn.addEventListener("click", function () {
-    var open = nav.classList.toggle("open");
-    btn.setAttribute("aria-expanded", String(open));
-  });
-  nav.addEventListener("click", function (e) { if (e.target.closest("a")) close(); });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape") close(); });
-})();
 // Poll cadence matches the dashboard: the network moves at the same rate the
 // pool gauges do, so a faster poll would animate nothing the eye can tell apart
 // while doubling the request load on /metrics.

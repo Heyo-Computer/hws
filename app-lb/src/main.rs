@@ -69,6 +69,7 @@ mod runtime;
 mod schedule;
 mod secrets;
 mod siem;
+mod topbar;
 mod site;
 mod store_gateway;
 mod tls;
