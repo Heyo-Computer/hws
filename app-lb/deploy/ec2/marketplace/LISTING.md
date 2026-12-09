@@ -3,6 +3,21 @@
 A free AMI product with a CloudFormation delivery option. Items marked
 **TODO** need the seller account owner.
 
+**Product:** `prod-6jg3aosfmu3rc`, an `AmiProduct` in seller account
+677866966701, still a Draft as of 2026-12-09. Its title, descriptions, logo
+and support contact were filled in through the portal, and those values
+supersede the suggestions below. It has no version yet.
+
+**Live-tested 2026-12-09** in us-west-2 with `ami-0e7a4b745ae3c658f`
+(revision abb62fb):
+- A stack with defaults served HTTP, signed in with the Secrets Manager
+  password, and ran a Firecracker app (50/50 requests).
+- `heyo-set-domain` moved that host to HTTPS without losing deployments.
+- A stack with a domain and Route 53 zone got a production wildcard
+  certificate on first boot.
+- A launch without nested virtualization logged the `/dev/kvm` error to the
+  console.
+
 ## Product
 
 | Field | Value |
@@ -42,8 +57,8 @@ no bare-metal instance is needed.
 | --- | --- |
 | Version title | the app-lb revision, for example `d34eb2d` |
 | Release notes | from the AMI description (`publish-ami.sh` keeps it) |
-| AMI | the us-west-2 id in `ami-map.json` |
-| Ingestion role | `arn:aws:iam::<seller-account>:role/AwsMarketplaceAmiIngestion` (**TODO**: create it with the Marketplace-provided trust policy) |
+| AMI | the **us-east-1** id in `ami-map.json`. Marketplace ingests from us-east-1 only: the `AWSMarketplaceAmiIngestion` managed policy grants snapshot access there alone. |
+| Ingestion role | `arn:aws:iam::677866966701:role/AwsMarketplaceAmiIngestion`. It trusts `assets.marketplace.amazonaws.com` and has the AWS managed policy `AWSMarketplaceAmiIngestion` attached. Created 2026-12-09. |
 | OS user name | `ubuntu` |
 | Scanning port | 22 |
 | Delivery option | CloudFormation: `heyo-app-lb-host.cfn.yaml` (Marketplace replaces `AWSAMIRegionMap` with its own copies) |
