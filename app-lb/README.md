@@ -1751,7 +1751,10 @@ no credential value. Reusing `vm.image` in another deployment in the same
 namespace copies this reference from the local/fleet deployment snapshot.
 The receiving host downloads and verifies the bytes through the existing
 authenticated artifact pull before admitting a VM, including pinned placements.
-Failed downloads block creation and retry with backoff. All hosts must recognize
+Failed downloads block creation and retry with backoff. A rollout with a published
+image also waits for that image before retiring old replicas, including at zero
+desired replicas or with the `recreate` strategy. An unavailable image inventory
+keeps that protection in place. All hosts must recognize
 the same store URL (or configure `APP_LB_ARTIFACT_STORE_ALIASES`).
 
 For reuse after the source deployment is removed or before fleet discovery has

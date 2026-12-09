@@ -1594,8 +1594,9 @@ impl ImageCatalog {
                     return true;
                 }
                 Ok(false) => {}
-                // heyvm unreachable: the create will say so, on its own path.
-                Err(_) => return true,
+                // Published replacements must not retire the old pool while
+                // inventory is unavailable. Legacy creates report their own error.
+                Err(_) => return vm.image_artifact.is_none(),
             },
             // No image at all: heyvm's default, unless the spec means to pull.
             None if !has_artifact => return true,

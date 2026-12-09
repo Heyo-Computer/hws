@@ -553,7 +553,7 @@ impl Registry {
 
     /// Carry a published image's immutable source when another deployment in
     /// the same namespace names it. Fleet snapshots include remote builders.
-    fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
+    pub(crate) fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
         let Some(vm) = spec.vm.as_mut() else { return; };
         if vm.image_artifact.is_some() || spec.artifact.is_some() { return; }
         let Some(image) = vm.image.as_ref() else { return; };
