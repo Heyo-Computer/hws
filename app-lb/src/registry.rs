@@ -551,6 +551,20 @@ impl Registry {
         specs
     }
 
+    /// Carry a published image's immutable source when another deployment in
+    /// the same namespace names it. Fleet snapshots include remote builders.
+    fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
+        let Some(vm) = spec.vm.as_mut() else { return; };
+        if vm.image_artifact.is_some() || spec.artifact.is_some() { return; }
+        let Some(image) = vm.image.as_ref() else { return; };
+        vm.image_artifact = self.all_specs().iter()
+            .filter(|source| source.namespace == spec.namespace)
+            .filter_map(|source| source.vm.as_ref())
+            .filter(|source| source.image.as_ref() == Some(image))
+            .filter_map(|source| source.image_artifact.clone())
+            .find(|artifact| artifact.image_name.as_ref() == Some(image));
+    }
+
     /// Every sandbox a deployment on this host has adopted in place — the set
     /// the daemon boundary refuses to destroy (`VmManager::set_protected`).
     pub fn adopted_ids(&self) -> HashSet<String> {
@@ -744,6 +758,7 @@ impl Registry {
     /// replacement: replaying a deployment must not silently put a maintenance
     /// target back into service.
     pub fn upsert(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
+        self.inherit_image_artifact(&mut spec);
         let previous = self.get(&spec.id);
         if let Some(old)=previous.as_ref().filter(|d|d.state().retirement.is_some()) {return old.clone();}
         if previous.as_ref().is_some_and(|old|
@@ -939,7 +954,8 @@ impl Registry {
     /// Only valid where [`rolls_in_place`] holds; the caller decides.
     ///
     /// [`update`]: Self::update
-    pub fn roll(&self, spec: DeploymentSpec, restart: bool) -> Option<Arc<Deployment>> {
+    pub fn roll(&self, mut spec: DeploymentSpec, restart: bool) -> Option<Arc<Deployment>> {
+        self.inherit_image_artifact(&mut spec);
         let old = self.get(&spec.id)?;
         if old.state().retirement.is_some() {
             return None;
@@ -1504,6 +1520,7 @@ mod tests {
             routes,
             vm: Some(VmSpec {
                 correlated_creates: false,
+                image_artifact: None,
                 env_from: vec![],
                 workspace_archive: None,
                 image_download_url: None,

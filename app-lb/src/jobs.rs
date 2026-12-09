@@ -4,9 +4,9 @@
 //! deployment, and are polled through the same records:
 //!
 //! * **`image-build`** (managed deployments) — get a Dockerfile onto this host,
-//!   hand it to `heyvm mvm build`, then rewrite `vm.image` to the image that
-//!   produced, which recycles the pool onto it. heyvm has no build API, so this
-//!   is app-lb driving child processes.
+//!   hand it to `heyvm mvm build`, publish the result privately, then rewrite
+//!   `vm.image` and `vm.image_artifact` to the immutable output and recycle
+//!   the pool onto it. app-lb drives the build through child processes.
 //!
 //!   Two ways in, and only the first few steps differ: `git fetch` a repo and
 //!   find a Dockerfile inside it, or fetch a Dockerfile manifest from an
@@ -505,6 +505,7 @@ fn deployment_config_fingerprint(spec: &crate::config::DeploymentSpec) -> String
     let mut normalized = spec.clone();
     if let Some(vm) = normalized.vm.as_mut() {
         vm.image = None;
+        vm.image_artifact = None;
     }
     if let Some(artifact) = normalized.artifact.as_mut() {
         artifact.artifact_ref.clear();
@@ -705,7 +706,7 @@ impl Jobs {
     /// answers it. One rule for `artifact` pulls and store builds alike, so a
     /// private repository in a namespace's own corner of the store never needs
     /// an admin key stored as a secret.
-    fn store_key_or_lent(
+    pub(crate) fn store_key_or_lent(
         &self,
         auth: Option<&crate::secrets::SecretRef>,
         store: &str,
@@ -1073,6 +1074,7 @@ impl Jobs {
         if pulled.digest != artifact.artifact_ref { return Err("rootfs blob differs from pinned manifest".into()); }
         let vm = prepared.vm.as_mut().ok_or("managed VM required")?;
         vm.image = Some(pulled.image);
+        vm.image_artifact = None;
         vm.image_download_url = None;
         vm.image_sha256 = None;
         vm.image_size_bytes = None;
@@ -1284,6 +1286,11 @@ impl Jobs {
         if let Some(site) = self.registry.get(deployment_id).and_then(|d| d.spec.site.clone()) {
             return self.run_site_build(job_id, deployment_id, spec, &site).await;
         }
+        let namespace = self.registry.get(deployment_id)
+            .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?.spec.namespace.clone();
+        let store = self.global_store.get().and_then(|s| s.current())
+            .filter(|s| s.has_key())
+            .ok_or("image builds require a private global artifact store and its API key; configure the artifacts plugin or APP_LB_ARTIFACT_STORE and APP_LB_ARTIFACT_STORE_API_KEY")?;
         let prepared = match spec.source().ok_or_else(|| {
             // Unreachable through the admin API, which validates on registration
             // and on a ref override. Reachable by hand-editing the state file.
@@ -1311,7 +1318,7 @@ impl Jobs {
         // recycled a pool already running it: a customer editing only
         // start_command paid a 2.2 GB rebuild and a second VM replacement on
         // every deploy. `force` is for a base image that moved upstream.
-        if !force && self.built_and_running(job_id, deployment_id, &image, &key) {
+        if !force && let Some(image) = self.built_and_running(job_id, deployment_id, &image, &key) {
             self.log(
                 job_id,
                 format!(
@@ -1320,7 +1327,7 @@ impl Jobs {
                      true}} rebuilds anyway)"
                 ),
             );
-            self.update_record(job_id, |r| r.reused = true);
+            self.update_record(job_id, |r| { r.reused = true; r.image = Some(image.clone()); });
             return Ok(image);
         }
 
@@ -1351,8 +1358,8 @@ impl Jobs {
             .arg(&prepared.context)
             .arg("-n")
             .arg(&image)
-            // Never upload: the image is consumed by the daemon on this host,
-            // and a cloud push would need credentials app-lb does not have.
+            // app-lb publishes through its private artifact store below;
+            // heyvm must not publish through its separate cloud credentials.
             .arg("--local-only")
             .current_dir(&prepared.context);
         // The spec wins over the manifest's annotation, which is only a default
@@ -1386,7 +1393,22 @@ impl Jobs {
                 )
             })?
             .len();
-        self.log(job_id, format!("uploading {} ({size} bytes) to the daemon", built.display()));
+        self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
+        let (digest, _) = self.puller.publish_build(store.base(), &namespace, &built, store.key().unwrap())
+            .await.map_err(|e| format!("could not publish built image; existing deployment unchanged, build retained at {}: {e}", built.display()))?;
+        // Never replace bytes under a name another deployment already uses.
+        let image = format!("{image}-{digest}");
+        let artifact = ArtifactSpec {
+            store: store.base().to_string(), artifact_ref: digest.clone(),
+            image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
+        };
+        self.update_record(job_id, |r| {
+            r.image = Some(image.clone());
+            r.store = Some(artifact.store.clone());
+            r.artifact_ref = Some(digest.clone());
+            r.digest = Some(digest.clone());
+        });
+        self.log(job_id, format!("published {}#{digest}; uploading {image} to the daemon", store.base()));
         let installed = self
             .autoscaler
             .vms()
@@ -1396,11 +1418,11 @@ impl Jobs {
         let _ = tokio::fs::remove_file(&built).await;
         self.log(job_id, format!("installed as {} on the daemon", installed.path));
         if let Some(images) = self.images.get() {
-            images.note_built(&image, installed.size_bytes);
+            images.note_pulled(&image, &digest, &artifact, installed.size_bytes, false);
         }
 
         // -- roll out --------------------------------------------------------
-        self.roll_out(job_id, deployment_id, &image).await?;
+        self.roll_out(job_id, deployment_id, &image, Some((&namespace, artifact))).await?;
         Ok(image)
     }
 
@@ -1408,38 +1430,40 @@ impl Jobs {
     /// runs `image`, a build that succeeded made it from the same inputs, and
     /// the daemon still has it. An image this host cannot vouch for (no
     /// inventory) is rebuilt.
-    fn built_and_running(&self, job_id: &str, deployment_id: &str, image: &str, key: &str) -> bool {
+    fn built_and_running(&self, job_id: &str, deployment_id: &str, image: &str, key: &str) -> Option<String> {
         let running = self
             .registry
             .get(deployment_id)
-            .and_then(|d| d.spec.vm.as_ref().and_then(|vm| vm.image.clone()))
-            .is_some_and(|current| current == image);
-        if !running {
-            return false;
-        }
+            .and_then(|d| d.spec.vm.as_ref().and_then(|vm| {
+                let artifact = vm.image_artifact.as_ref()?;
+                let current = vm.image.as_ref()?;
+                (current == &format!("{image}-{}", artifact.artifact_ref))
+                    .then(|| current.clone())
+            }));
+        let running = running?;
         let history = self.history.lock().expect("job history mutex poisoned");
         // A rollout operation's build proves its own readiness; never skip one.
         if history
             .iter()
             .any(|r| r.id == job_id && r.operation_id.is_some())
         {
-            return false;
+            return None;
         }
         let built = history.iter().any(|r| {
             r.deployment == deployment_id
                 && r.kind == JobKind::ImageBuild
                 && r.status == JobStatus::Succeeded
-                && r.image.as_deref() == Some(image)
+                && r.image.as_deref() == Some(running.as_str())
                 && r.build_key.as_deref() == Some(key)
         });
         drop(history);
-        built
+        (built
             && self.images.get().is_some_and(|catalog| {
                 catalog
                     .store()
-                    .get(image)
+                    .get(&running)
                     .is_some_and(|r| r.tier == crate::images::Tier::Local)
-            })
+            })).then_some(running)
     }
 
     /// Where app-lb keeps the site roots it manages, if anywhere.
@@ -1730,6 +1754,7 @@ impl Jobs {
         job_id: &str,
         deployment_id: &str,
         image: &str,
+        artifact: Option<(&str, ArtifactSpec)>,
     ) -> Result<Arc<Deployment>, String> {
         let change = self.registry.change_guard().await;
         let Some(old) = self.registry.get(deployment_id) else {
@@ -1739,6 +1764,11 @@ impl Jobs {
             ));
         };
         if crate::rollout::reserved(&old) { return Err("candidate rollout reserves this deployment".into()); }
+        if let Some((namespace, _)) = &artifact
+            && *namespace != old.spec.namespace
+        {
+            return Err("deployment namespace changed during the build; published image was not rolled out".into());
+        }
         if self.autoscaler.workspaces().recovery_active(deployment_id) {
             return Err("workspace recovery reserves this deployment".into());
         }
@@ -1761,6 +1791,13 @@ impl Jobs {
         };
         let previous = vm.image.clone();
         vm.image = Some(image.to_string());
+        let published_build = artifact.is_some();
+        vm.image_artifact = artifact.map(|(_, artifact)| artifact);
+        if published_build {
+            vm.image_download_url = None;
+            vm.image_sha256 = None;
+            vm.image_size_bytes = None;
+        }
 
         // An ordinary pool rolls in place. Under a new restart generation
         // always: the same image name may hold new bytes (see above), so an
@@ -1791,6 +1828,10 @@ impl Jobs {
             ));
         });
         if let Some(error) = persistence_error {
+            if published_build {
+                self.update_record(job_id, |r| r.reconciliation_required = true);
+                return Err(format!("build published and replacement started, but deployment reference could not be persisted; reconciliation required: {error}"));
+            }
             let correlated = self.history.lock().expect("job history mutex poisoned")
                 .iter().any(|r| r.id == job_id && r.operation_id.is_some());
             if correlated {
@@ -1873,7 +1914,7 @@ impl Jobs {
         // Unconditional, exactly as a build's is. A pull that reused an image
         // already on disk still has to roll: the running VMs hold a copy of
         // whatever rootfs they booted from, which is not necessarily this one.
-        let replacement = self.roll_out(job_id, deployment_id, &pulled.image).await?;
+        let replacement = self.roll_out(job_id, deployment_id, &pulled.image, None).await?;
         let correlated = self.history.lock().expect("job history mutex poisoned")
             .iter().any(|r| r.id == job_id && r.operation_id.is_some());
         if correlated {
@@ -2932,10 +2973,14 @@ mod tests {
     }
 
     fn jobs_with_timeout(dir: &Path, timeout: Duration) -> Arc<Jobs> {
+        jobs_with_daemon(dir, timeout, "http://127.0.0.1:1")
+    }
+
+    fn jobs_with_daemon(dir: &Path, timeout: Duration, daemon: &str) -> Arc<Jobs> {
         let registry = Arc::new(Registry::new(dir.join("state.json")));
         let secrets = Arc::new(SecretStore::new(dir.join("secrets.json"), None));
         let mounts = crate::mounts::MountStore::new(dir.join("mounts"), 0);
-        let vms = crate::vm::VmManager::new(Some("http://127.0.0.1:1".into()), None, mounts.clone()).unwrap();
+        let vms = crate::vm::VmManager::new(Some(daemon.into()), None, mounts.clone()).unwrap();
         let workspaces = Arc::new(crate::workspace::Workspaces::new(
             crate::workspace::WorkspaceConfig {
                 root: dir.join("workspaces"), tar_bin: "tar".into(), aws_bin: "aws".into(),
@@ -2964,12 +3009,17 @@ mod tests {
         let dir = scratch("build-reuse");
         let jobs = jobs_at(&dir);
         let mut spec = deployment_spec();
-        spec.vm.as_mut().unwrap().image = Some("web-abc123".into());
+        let digest = "a".repeat(64);
+        let image = format!("web-abc123-{digest}");
+        spec.vm.as_mut().unwrap().image = Some(image.clone());
+        spec.vm.as_mut().unwrap().image_artifact = Some(serde_json::from_value(serde_json::json!({
+            "store": "https://art.example", "ref": digest, "image_name": image
+        })).unwrap());
         jobs.registry.upsert(spec);
         let key = build_key(&build_spec());
         let mut done = JobRecord::new("job-1".into(), "web".into(), JobKind::ImageBuild);
         done.status = JobStatus::Succeeded;
-        done.image = Some("web-abc123".into());
+        done.image = Some(image.clone());
         done.build_key = Some(key.clone());
         jobs.history.lock().unwrap().push_back(done);
         jobs.history.lock().unwrap().push_back(JobRecord::new(
@@ -2979,7 +3029,7 @@ mod tests {
         ));
 
         assert!(
-            !jobs.built_and_running("job-2", "web", "web-abc123", &key),
+            jobs.built_and_running("job-2", "web", "web-abc123", &key).is_none(),
             "no image inventory: nothing vouches for the image being here"
         );
 
@@ -2997,13 +3047,13 @@ mod tests {
             jobs.secrets.clone(),
             crate::artifact::Puller::new("art".into(), dir.join("scratch"), None, vms),
         );
-        catalog.note_built("web-abc123", 1);
+        catalog.note_built(&image, 1);
         jobs.set_images(catalog);
 
-        assert!(jobs.built_and_running("job-2", "web", "web-abc123", &key));
-        assert!(!jobs.built_and_running("job-2", "web", "web-abc123", "other-inputs"));
+        assert_eq!(jobs.built_and_running("job-2", "web", "web-abc123", &key), Some(image));
+        assert!(jobs.built_and_running("job-2", "web", "web-abc123", "other-inputs").is_none());
         assert!(
-            !jobs.built_and_running("job-2", "web", "web-def456", &key),
+            jobs.built_and_running("job-2", "web", "web-def456", &key).is_none(),
             "a new commit builds"
         );
 
@@ -3011,7 +3061,7 @@ mod tests {
         spec.vm.as_mut().unwrap().image = Some("web-older".into());
         jobs.registry.upsert(spec);
         assert!(
-            !jobs.built_and_running("job-2", "web", "web-abc123", &key),
+            jobs.built_and_running("job-2", "web", "web-abc123", &key).is_none(),
             "an image the pool is not running is rolled out, so it is not skipped"
         );
         std::fs::remove_dir_all(dir).ok();
@@ -3023,6 +3073,170 @@ mod tests {
         other.dockerfile = Some("Dockerfile.prod".into());
         assert_eq!(build_key(&build_spec()), build_key(&build_spec()));
         assert_ne!(build_key(&build_spec()), build_key(&other));
+    }
+
+    /// Exercise the build orchestration without Docker: a tiny CLI fixture
+    /// emits bytes; independent HTTP catalogs stand in for two heyvmd hosts.
+    #[tokio::test]
+    async fn built_images_are_private_pinned_and_downloadable_on_another_host() {
+        use axum::{Router, Json, extract::{Path as AxPath, State}, http::{StatusCode, HeaderMap}, response::IntoResponse, routing::get};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Default)]
+        struct Store {
+            public: AtomicBool,
+            fail_tag: AtomicBool,
+            blobs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+            tags: Mutex<std::collections::HashMap<String, String>>,
+            images: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+        }
+        let data = Arc::new(Store::default());
+        let store_api = Router::new()
+            .route("/repos/*repo", get(|State(s): State<Arc<Store>>| async move {
+                let public = s.public.load(Ordering::SeqCst);
+                if !public && s.tags.lock().unwrap().is_empty() {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Json(serde_json::json!({"public": public})).into_response()
+            }))
+            .route("/blobs/:digest", get(|State(s): State<Arc<Store>>, AxPath(d): AxPath<String>| async move {
+                match s.blobs.lock().unwrap().get(&d) {
+                    Some(bytes) => bytes.clone().into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }).put(|State(s): State<Arc<Store>>, AxPath(d): AxPath<String>, body: axum::body::Bytes| async move {
+                assert_eq!(crate::artifact::sha256_hex(&body), d);
+                s.blobs.lock().unwrap().insert(d, body.to_vec());
+                StatusCode::CREATED
+            }))
+            .route("/tags/*tag", axum::routing::put(|State(s): State<Arc<Store>>, AxPath(tag): AxPath<String>, body: String| async move {
+                if s.fail_tag.load(Ordering::SeqCst) { return StatusCode::SERVICE_UNAVAILABLE; }
+                s.tags.lock().unwrap().insert(tag, body);
+                StatusCode::OK
+            }))
+            .layer(axum::middleware::from_fn(|headers: HeaderMap, req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let key = headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                    .or_else(|| headers.get("authorization").and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer ")));
+                if key != Some("private-test-key") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                next.run(req).await
+            }));
+        let app = Router::new().nest("/store", store_api)
+            .route("/:host/images/:name", get(|State(s): State<Arc<Store>>, AxPath((host, name)): AxPath<(String, String)>| async move {
+                match s.images.lock().unwrap().get(&(host, name.clone())) {
+                    Some(bytes) => Json(serde_json::json!({"name":name,"path":"/fake/image.ext4","size_bytes":bytes.len(),"modified_at":1})).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }).put(|State(s): State<Arc<Store>>, AxPath((host, name)): AxPath<(String, String)>, body: axum::body::Bytes| async move {
+                s.images.lock().unwrap().insert((host, name.clone()), body.to_vec());
+                Json(serde_json::json!({"name":name,"path":"/fake/image.ext4","size_bytes":body.len(),"modified_at":1}))
+            })).with_state(data.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("Dockerfile"), "FROM scratch\nCOPY init.sh /init.sh\n").unwrap();
+        std::fs::write(src.join("init.sh"), "#!/bin/sh\n").unwrap();
+        for args in [vec!["init", "-q", "-b", "main"], vec!["add", "."], vec!["commit", "-qm", "fixture"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&src).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test").env("GIT_AUTHOR_EMAIL", "test@test")
+                .env("GIT_COMMITTER_NAME", "test").env("GIT_COMMITTER_EMAIL", "test@test")
+                .status().unwrap().success());
+        }
+        let cli = dir.path().join("heyvm-fixture");
+        let write_cli = |bytes: &str| {
+            std::fs::write(&cli, format!("#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -n ]; then shift; name=$1; fi; shift; done\nmkdir -p \"$MVM_DATA_DIR/images/firecracker\"\nprintf '%s' '{bytes}' > \"$MVM_DATA_DIR/images/firecracker/$name.ext4\"\n")).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_cli("private rootfs v1");
+        let mut builder = jobs_with_daemon(&dir.path().join("builder"), Duration::from_secs(30), &format!("{base}/builder"));
+        Arc::get_mut(&mut builder).unwrap().cfg.heyvm_bin = cli.to_string_lossy().into_owned();
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(serde_json::from_value(serde_json::json!({"repo":src,"ref":"main"})).unwrap());
+        let build = spec.build.clone().unwrap();
+        let old = builder.registry.upsert(spec);
+        let error = builder.run_build("build", "web", &build, false).await.unwrap_err();
+        assert!(error.contains("private global artifact store"), "{error}");
+        let global = || Arc::new(crate::store_gateway::StoreSlot::new(Some(
+            crate::store_gateway::GlobalStore::new(&format!("{base}/store"), Some("private-test-key".into())).unwrap()
+        )));
+        builder.set_global_store(global());
+        // Public repositories and incomplete publication must not replace the
+        // existing VM template or install a host-only image.
+        data.public.store(true, Ordering::SeqCst);
+        assert!(builder.run_build("build", "web", &build, false).await.unwrap_err().contains("not private"));
+        assert!(data.blobs.lock().unwrap().is_empty());
+        data.public.store(false, Ordering::SeqCst);
+        data.fail_tag.store(true, Ordering::SeqCst);
+        assert!(builder.run_build("build", "web", &build, false).await.unwrap_err().contains("503"));
+        assert!(Arc::ptr_eq(&old, &builder.registry.get("web").unwrap()));
+        assert!(data.images.lock().unwrap().is_empty());
+        data.fail_tag.store(false, Ordering::SeqCst);
+        let image = builder.run_build("build", "web", &build, false).await.unwrap();
+        let published = builder.registry.get("web").unwrap().spec.clone();
+        published.validate().unwrap();
+        let artifact = published.vm.as_ref().unwrap().image_artifact.clone().unwrap();
+        // Independently checked with sha256sum, not derived from the publisher.
+        let digest = "d3f675651c2752d96b7d3c490dc73ac4704c29e099502c5e189de4ca30875dfc".to_string();
+        assert_eq!(artifact.artifact_ref, digest);
+        assert_eq!(artifact.image_name.as_deref(), Some(image.as_str()));
+        assert_eq!(data.tags.lock().unwrap().get(&format!("ci/app-lb-builds:{digest}")), Some(&digest));
+        assert_eq!(reqwest::get(format!("{base}/store/blobs/{digest}")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let restored = Registry::new(dir.path().join("builder/state.json"));
+        restored.load().unwrap();
+        assert_eq!(restored.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact, Some(artifact.clone()));
+
+        let receiver_dir = dir.path().join("receiver");
+        let receiver = jobs_with_daemon(&receiver_dir, Duration::from_secs(30), &format!("{base}/receiver"));
+        receiver.set_global_store(global());
+        receiver.registry.set_foreign_for_test(vec![published]);
+        let mut reused = deployment_spec();
+        reused.id = "suesca".into();
+        reused.artifact = None;
+        reused.vm.as_mut().unwrap().image = Some(image.clone());
+        reused.placement = Some(crate::config::Placement::pinned("us4"));
+        let deployment = receiver.registry.upsert(reused.clone());
+        assert_eq!(deployment.spec.vm.as_ref().unwrap().image_artifact, Some(artifact.clone()));
+        assert_eq!(receiver.registry.roll(reused.clone(), false).unwrap().spec.vm.as_ref().unwrap().image_artifact, Some(artifact.clone()));
+        assert!(receiver.puller.pull_as(&image, &artifact, Some("wrong-key"), &mut |_| {}).await.is_err());
+        data.blobs.lock().unwrap().insert(digest.clone(), b"corrupt rootfs!!".to_vec());
+        assert!(receiver.puller.pull_as(&image, &artifact, Some("private-test-key"), &mut |_| {}).await.is_err());
+        assert!(!data.images.lock().unwrap().contains_key(&("receiver".into(), image.clone())));
+        data.blobs.lock().unwrap().insert(digest.clone(), b"private rootfs v1".to_vec());
+        let vms = receiver.autoscaler.vms().clone();
+        let catalog = crate::images::ImageCatalog::new(
+            crate::images::ImagesConfig::default(), crate::images::ImageStore::new(receiver_dir.join("images.d")),
+            vms.clone(), receiver.registry.clone(), receiver.secrets.clone(),
+            Puller::new("art".into(), receiver_dir.join("scratch"), None, vms),
+        );
+        catalog.set_jobs(&receiver);
+        receiver.set_images(catalog.clone());
+        assert!(!catalog.ensure_image(&deployment).await, "creation waits for the download");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if catalog.store().get(&image).is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(catalog.ensure_image(&deployment).await);
+        assert_eq!(data.images.lock().unwrap().get(&("receiver".into(), image.clone())).unwrap(), b"private rootfs v1");
+        reused.id = "other-namespace".into();
+        reused.namespace = "other".into();
+        assert!(receiver.registry.upsert(reused).spec.vm.as_ref().unwrap().image_artifact.is_none());
+        // Forced rebuilds of the same source cannot mutate an existing name
+        // or drop the retention tag for a revision another deployment uses.
+        write_cli("private rootfs v2");
+        let next = builder.run_build("build", "web", &build, true).await.unwrap();
+        assert_ne!(next, image);
+        assert_eq!(data.images.lock().unwrap().get(&("builder".into(), image)).unwrap(), b"private rootfs v1");
+        assert_eq!(data.tags.lock().unwrap().len(), 2);
+        server.abort();
     }
 
     /// A site built from a repo: the checkout's `context` lands in the root
@@ -3184,7 +3398,7 @@ mod tests {
         jobs.history.lock().unwrap().push_back(record);
         spec.vm.as_mut().unwrap().image = Some("concurrent-image".into());
         let concurrent = jobs.registry.upsert(spec);
-        assert!(jobs.roll_out("job", "web", "stale-image").await.err().unwrap().contains("changed since"));
+        assert!(jobs.roll_out("job", "web", "stale-image", None).await.err().unwrap().contains("changed since"));
         assert!(Arc::ptr_eq(&jobs.registry.get("web").unwrap(), &concurrent));
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -1106,6 +1106,7 @@ mod tests {
             }],
             vm: Some(VmSpec {
                 correlated_creates: false,
+                image_artifact: None,
                 env_from: vec![],
                 workspace_archive: None,
                 image_download_url: None,
