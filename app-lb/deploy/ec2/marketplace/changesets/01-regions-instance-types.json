@@ -1,0 +1,69 @@
+{
+  "Catalog": "AWSMarketplace",
+  "ChangeSetName": "Regions and instance types",
+  "ChangeSet": [
+    {
+      "ChangeType": "AddRegions",
+      "Entity": {
+        "Type": "AmiProduct@1.0",
+        "Identifier": "prod-6jg3aosfmu3rc"
+      },
+      "DetailsDocument": {
+        "Regions": [
+          "ap-northeast-1",
+          "ap-northeast-2",
+          "ap-south-1",
+          "ap-southeast-1",
+          "ap-southeast-2",
+          "ca-central-1",
+          "eu-central-1",
+          "eu-north-1",
+          "eu-west-1",
+          "eu-west-2",
+          "eu-west-3",
+          "sa-east-1",
+          "us-east-1",
+          "us-east-2",
+          "us-west-1",
+          "us-west-2"
+        ]
+      }
+    },
+    {
+      "ChangeType": "AddInstanceTypes",
+      "Entity": {
+        "Type": "AmiProduct@1.0",
+        "Identifier": "prod-6jg3aosfmu3rc"
+      },
+      "DetailsDocument": {
+        "InstanceTypes": [
+          "c8i.large",
+          "c8i.xlarge",
+          "c8i.2xlarge",
+          "c8i.4xlarge",
+          "c8i.8xlarge",
+          "c8i-flex.large",
+          "c8i-flex.xlarge",
+          "c8i-flex.2xlarge",
+          "c8i-flex.4xlarge",
+          "c8i-flex.8xlarge",
+          "m8i.large",
+          "m8i.xlarge",
+          "m8i.2xlarge",
+          "m8i.4xlarge",
+          "m8i.8xlarge",
+          "m8i-flex.large",
+          "m8i-flex.xlarge",
+          "m8i-flex.2xlarge",
+          "m8i-flex.4xlarge",
+          "m8i-flex.8xlarge",
+          "r8i.large",
+          "r8i.xlarge",
+          "r8i.2xlarge",
+          "r8i.4xlarge",
+          "r8i.8xlarge"
+        ]
+      }
+    }
+  ]
+}

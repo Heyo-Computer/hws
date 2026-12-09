@@ -1,0 +1,47 @@
+{
+  "Catalog": "AWSMarketplace",
+  "ChangeSetName": "Version 0eb3d6c",
+  "ChangeSet": [
+    {
+      "ChangeType": "AddDeliveryOptions",
+      "Entity": {
+        "Type": "AmiProduct@1.0",
+        "Identifier": "prod-6jg3aosfmu3rc"
+      },
+      "DetailsDocument": {
+        "Version": {
+          "VersionTitle": "0eb3d6c (app-lb d34eb2d)",
+          "ReleaseNotes": "First release: app-lb d34eb2d, heyvm 0.64.1, Firecracker v1.16.1 on Ubuntu 24.04. One EC2 instance with nested virtualization runs app-lb and Firecracker microVMs, with automatic Let's Encrypt certificates once a domain is set."
+        },
+        "DeliveryOptions": [
+          {
+            "DeliveryOptionTitle": "Heyo app-lb host (CloudFormation)",
+            "Details": {
+              "DeploymentTemplateDeliveryOptionDetails": {
+                "ShortDescription": "One EC2 instance with nested virtualization running app-lb and Firecracker microVMs, with its security group, IAM role, Elastic IP and generated dashboard password.",
+                "LongDescription": "Creates a launch template with NestedVirtualization enabled (C8i, M8i or R8i), a one-instance Auto Scaling group, a security group (80/443; SSH closed unless you allow a range), an instance role with Session Manager access, an Elastic IP, and a dashboard password in AWS Secrets Manager. With a domain and Route 53 zone it also creates the DNS records and the host gets one wildcard certificate over DNS-01.",
+                "UsageInstructions": "Launch with this CloudFormation option; a plain AMI launch cannot enable the nested virtualization the host needs.\n\n1. Choose a VPC and a public subnet. Leave Domain empty to start on plain HTTP, or give a domain and a Let's Encrypt email (and optionally a Route 53 hosted zone ID, for DNS records and one wildcard certificate).\n2. When the stack completes, allow about 3 minutes for first boot. Open the DashboardUrl output and sign in as user heyo; the DashboardPassword output prints the password from AWS Secrets Manager.\n3. Open a shell without SSH with the Shell output (AWS Systems Manager Session Manager), then deploy apps from the dashboard or with: sudo heyctl --context local apply -f app.json\n4. To add HTTPS later, point <domain> and *.<domain> at the PublicAddress output and run: sudo heyo-set-domain --domain <domain> --acme-email <email>\n\nIf first boot fails, run journalctl -u heyo-firstboot on the instance or view the instance's system log.",
+                "RecommendedInstanceType": "c8i.large",
+                "ArchitectureDiagram": "https://heyo-marketplace-677866966701.s3.amazonaws.com/cfn/0eb3d6c/architecture.png",
+                "Template": "https://heyo-marketplace-677866966701.s3.amazonaws.com/cfn/0eb3d6c/heyo-app-lb-host.cfn.yaml",
+                "TemplateSources": [
+                  {
+                    "ParameterName": "ImageId",
+                    "AmiSource": {
+                      "AmiId": "ami-0b92ad7338c7037b6",
+                      "AccessRoleArn": "arn:aws:iam::677866966701:role/AwsMarketplaceAmiIngestion",
+                      "UserName": "ubuntu",
+                      "OperatingSystemName": "UBUNTU",
+                      "OperatingSystemVersion": "24.04"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "Intent": "APPLY"
+}

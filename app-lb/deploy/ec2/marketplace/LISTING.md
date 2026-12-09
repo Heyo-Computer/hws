@@ -8,7 +8,27 @@ A free AMI product with a CloudFormation delivery option. Items marked
 and support contact were filled in through the portal, and those values
 supersede the suggestions below. It has no version yet.
 
-**Live-tested 2026-12-09** in us-west-2 with `ami-0e7a4b745ae3c658f`
+**Published 2026-12-09:** `heyo-app-lb-host-20261209-222947`, built from
+0eb3d6c, is public in the 16 regions listed in `ami-map.json`. The us-east-1
+copy is `ami-0b92ad7338c7037b6`.
+
+**Applied to the product (2026-12-09):**
+`changesets/01-regions-instance-types.json` (16 regions and 25 C8i, M8i and
+R8i types; Marketplace accepted them all).
+`changesets/02-version-0eb3d6c.json` adds the CloudFormation-only version. It
+uses the template and diagram, which are public-read under
+`https://heyo-marketplace-677866966701.s3.amazonaws.com/cfn/0eb3d6c/`; the
+rest of that bucket is not public. Run a change set with
+`aws marketplace-catalog start-change-set --region us-east-1 --cli-input-json file://…`.
+
+**Live-tested again 2026-12-09 with the Auto Scaling template**
+(`ami-079a2c7667a853178`):
+- The defaults stack and the domain-plus-zone stack both worked.
+- The instance attached its own Elastic IP.
+- When the instance was terminated, the replacement took over the address and
+  served within about 2 minutes.
+
+**Earlier live test, 2026-12-09** in us-west-2 with `ami-0e7a4b745ae3c658f`
 (revision abb62fb):
 - A stack with defaults served HTTP, signed in with the Secrets Manager
   password, and ran a Firecracker app (50/50 requests).
