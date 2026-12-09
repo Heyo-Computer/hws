@@ -3271,7 +3271,7 @@ async fn register_tunnel(
     {
         spec.placement = Some(crate::config::Placement::pinned(host));
     }
-    stamp_owner(&mut spec, caller);
+    stamp_owner(&mut spec, caller, &state.namespaces);
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -4935,14 +4935,6 @@ fn warn_about(spec: &DeploymentSpec) {
     }
 }
 
-/// Who pays for `spec`'s VMs, decided by the credential rather than the body.
-///
-/// A federated caller is a heyo customer, and its deployment is metered to the
-/// account that owns the namespace it lands in — the grant says which, and the
-/// body is overridden so a client cannot bill its namespace to somebody else.
-/// An operator, a local token or an ungated caller keeps what the body said:
-/// on a self-hosted app-lb there is no meter, and on the managed one those are
-/// the platform's own hands.
 /// Fill in the namespace a confined caller could have named but didn't.
 ///
 /// A credential that reaches exactly one namespace should not have to repeat it
@@ -5020,10 +5012,26 @@ fn assume_site_root(spec: &mut DeploymentSpec, sites_dir: Option<&std::path::Pat
     site.root = dir.join(ns).join(spec.id.trim()).display().to_string();
 }
 
-pub(crate) fn stamp_owner(spec: &mut DeploymentSpec, caller: Option<&Caller>) {
-    if let Some(Caller::Federated(g)) = caller {
-        spec.account_id = g.account_for(&spec.namespace).map(str::to_string);
-        spec.user_id = Some(g.subject.user_id.clone());
+/// Confined callers cannot choose a billing identity in the deployment body.
+/// Federated grants carry one; namespace tokens use the recorded namespace
+/// owner and carry no user identity. An unowned namespace stays unattributed,
+/// including on self-hosted installations. Operator credentials and tokens
+/// without a namespace wall retain their explicit attribution behavior.
+pub(crate) fn stamp_owner(
+    spec: &mut DeploymentSpec,
+    caller: Option<&Caller>,
+    namespaces: &crate::namespaces::NamespaceStore,
+) {
+    match caller {
+        Some(Caller::Federated(g)) => {
+            spec.account_id = g.account_for(&spec.namespace).map(str::to_string);
+            spec.user_id = Some(g.subject.user_id.clone());
+        }
+        Some(Caller::Token(t)) if t.namespace.is_some() => {
+            spec.account_id = namespaces.get(&spec.namespace).and_then(|ns| ns.owner_account.clone());
+            spec.user_id = None;
+        }
+        _ => {}
     }
 }
 
@@ -5204,7 +5212,7 @@ async fn register(
             return err(StatusCode::FORBIDDEN, out_of_scope(&id)).into_response();
         }
     }
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0));
+    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     // Replacing a deployment abandons its old pool; tear it down explicitly so
     // the VMs don't linger until their TTL.
     //
@@ -5358,7 +5366,7 @@ async fn update(
         .into_response();
     }
 
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0));
+    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     let response_etag = match deployment_etag(&spec) {
         Ok(etag) => etag,
         Err(e) => {
@@ -12441,6 +12449,97 @@ mod tests {
             }
 
             #[tokio::test]
+            async fn namespace_token_billing_uses_recorded_owner_on_create_and_update() {
+                use serde_json::{Value, json};
+                let f = gated().await;
+                let (status, body) = send(&f, "PUT", "/namespaces/team-a/owner", &operator(),
+                    json!({"owner_account": "acc-team-a"}).to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let auth = format!("Bearer {}", token(&f, "team-a"));
+
+                // Missing ownership, explicit nulls, and fabricated identities
+                // all resolve to the recorded owner, even with an inferred namespace.
+                for ownership in [json!({}), json!({"account_id": null, "user_id": null}),
+                    json!({"account_id": "acc-other", "user_id": "user-other"})] {
+                    let mut spec = json!({"id": "billed", "routes": [{"host": "billed.example"}],
+                        "upstreams": ["127.0.0.1:1"]});
+                    spec.as_object_mut().unwrap().extend(ownership.as_object().unwrap().clone());
+                    for (method, path) in [("POST", "/deployments"), ("PUT", "/deployments/billed")] {
+                        let (status, body) = send(&f, method, path, &auth, spec.to_string()).await;
+                        assert!(status.is_success(), "{method}: {status} {body}");
+                        let (status, body) = send(&f, "GET", "/deployments/billed", &auth, String::new()).await;
+                        assert_eq!(status, StatusCode::OK, "{body}");
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(body["spec"]["namespace"], "team-a");
+                        assert_eq!(body["spec"]["account_id"], "acc-team-a");
+                        assert!(body["spec"]["user_id"].is_null());
+                    }
+                }
+                // A pre-fix record is unchanged by merely reading it. A normal
+                // spec update through the namespace token supplies attribution.
+                let legacy = static_spec("legacy", "team-a", "legacy.example");
+                assert!(send(&f, "POST", "/deployments", &operator(), legacy.clone()).await.0.is_success());
+                let (_, body) = send(&f, "GET", "/deployments/legacy", &auth, String::new()).await;
+                assert!(serde_json::from_str::<Value>(&body).unwrap()["spec"]["account_id"].is_null());
+                assert!(send(&f, "PUT", "/deployments/legacy", &auth, legacy).await.0.is_success());
+                let (_, body) = send(&f, "GET", "/deployments/legacy", &auth, String::new()).await;
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["spec"]["account_id"], "acc-team-a");
+
+                let (status, _) = send(&f, "PUT", "/namespaces/team-a/owner", &auth,
+                    json!({"owner_account": "acc-other"}).to_string()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+
+            #[tokio::test]
+            async fn namespace_token_billing_without_owner_never_accepts_body_identity() {
+                use serde_json::{Value, json};
+                let f = gated().await;
+                for ns in ["undeclared", "unowned", "default"] {
+                    if ns == "unowned" {
+                        assert!(send(&f, "POST", "/namespaces", &operator(),
+                            json!({"name": ns}).to_string()).await.0.is_success());
+                    }
+                    let auth = format!("Bearer {}", token(&f, ns));
+                    let mut spec: Value = serde_json::from_str(&static_spec(ns, ns, &format!("{ns}.example"))).unwrap();
+                    spec["account_id"] = json!("acc-other");
+                    spec["user_id"] = json!("user-other");
+                    for method in ["POST", "PUT"] {
+                        let path = if method == "POST" { "/deployments".into() } else { format!("/deployments/{ns}") };
+                        let (status, body) = send(&f, method, &path, &auth, spec.to_string()).await;
+                        assert!(status.is_success(), "{status} {body}");
+                        let (_, body) = send(&f, "GET", &format!("/deployments/{ns}"), &auth, String::new()).await;
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        assert!(body["spec"]["account_id"].is_null(), "{body}");
+                        assert!(body["spec"]["user_id"].is_null(), "{body}");
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn operator_and_unconfined_token_billing_remains_explicit() {
+                use serde_json::{Value, json};
+                let mut f = gated().await;
+                let (_, raw) = f.state.tokens.mint(NewToken { tunnel: false, fleet: false,
+                    name: "operator automation".into(), admin: AdminScope::Admin,
+                    namespace: None, deployments: vec!["*".into()], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                for auth in [operator(), format!("Bearer {raw}"), String::new()] {
+                    if auth.is_empty() { f.state.gate_admin = false; f.state.gate_view = false; }
+                    let mut spec: Value = serde_json::from_str(&static_spec("explicit", "team-a", "explicit.example")).unwrap();
+                    spec["account_id"] = json!("acc-explicit");
+                    spec["user_id"] = json!("user-explicit");
+                    for (method, path) in [("POST", "/deployments"), ("PUT", "/deployments/explicit")] {
+                        let (status, body) = send(&f, method, path, &auth, spec.to_string()).await;
+                        assert!(status.is_success(), "{status} {body}");
+                        let (_, body) = send(&f, "GET", "/deployments/explicit", &auth, String::new()).await;
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(body["spec"]["account_id"], "acc-explicit");
+                        assert_eq!(body["spec"]["user_id"], "user-explicit");
+                    }
+                }
+            }
+
+            #[tokio::test]
             async fn a_namespace_cannot_route_a_host_another_namespace_routes() {
                 let f = gated().await;
                 let (status, body) = send(&f, "POST", "/deployments", &operator(), static_spec("shop", "team-a", "shop.example.com")).await;
@@ -12485,6 +12584,9 @@ mod tests {
             #[tokio::test]
             async fn a_tunnel_token_registers_its_tunnel_and_nothing_else() {
                 let f = with_tunnels().await;
+                let (status, out) = send(&f, "PUT", "/namespaces/sam/owner", &operator(),
+                    serde_json::json!({"owner_account": "acc-sam"}).to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{out}");
                 let auth = tunnel_token(&f, "sam", &["desktop"]);
                 let key = iroh::SecretKey::generate();
                 let body = registration(&key, &key, "sam", "desktop", "admin.test", &["desktop--sam.us2.heyo.work"]);
@@ -12493,6 +12595,10 @@ mod tests {
                 let out: serde_json::Value = serde_json::from_str(&out).unwrap();
                 assert_eq!(out["urls"][0], "https://desktop--sam.us2.heyo.work");
                 assert_eq!(out["dialer_ids"][0], f.state.tunnels.as_ref().unwrap().id());
+                let (_, out) = send(&f, "GET", "/deployments/desktop", &operator(), String::new()).await;
+                let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(out["spec"]["account_id"], "acc-sam");
+                assert!(out["spec"]["user_id"].is_null());
                 let d = f.registry.get("desktop").unwrap();
                 assert_eq!(d.spec.namespace, "sam");
                 assert_eq!(d.spec.tunnel.as_ref().unwrap().node_id, key.public().to_string());
@@ -14242,6 +14348,47 @@ mod tests {
             }
 
             #[tokio::test]
+            async fn forwarded_namespace_token_billing_uses_destination_owner() {
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                };
+                let p = pair_with(true, gate, gate).await;
+                let (_, raw) = p.a.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: true, name: "namespace automation".into(),
+                    admin: crate::tokens::AdminScope::Admin, namespace: Some("team-a".into()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                p.b.state.tokens.replace_mirror("us4", p.a.state.tokens.fleet_export(now_secs())).unwrap();
+                let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("operator:password"));
+                let (status, _, body) = send(&p.b_url, "PUT", "/namespaces/team-a/owner",
+                    &[("authorization", &basic)], Some(json!({"owner_account": "acc-team-a"}))).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+
+                let auth = format!("Bearer {raw}");
+                let mut proposed = serde_json::to_value(spec("billed", "us5")).unwrap();
+                proposed.as_object_mut().unwrap().remove("namespace");
+                proposed["account_id"] = json!("acc-other");
+                proposed["user_id"] = json!("user-other");
+                for method in ["POST", "PUT"] {
+                    let path = if method == "POST" { "/deployments" } else { "/deployments/billed" };
+                    let (status, h, body) = send(&p.a_url, method, path,
+                        &[("authorization", &auth)], Some(proposed.clone())).await;
+                    assert!(status.is_success(), "{status} {body}");
+                    assert_eq!(served_by(&h), Some("us5"));
+                    let (status, _, body) = send(&p.b_url, "GET", "/deployments/billed",
+                        &[("authorization", &auth)], None).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(body["spec"]["account_id"], "acc-team-a");
+                    assert!(body["spec"]["user_id"].is_null());
+                    // Model the normal deployment-directory refresh so PUT
+                    // takes the existing deployment's forwarding path.
+                    p.a.registry.set_foreign_for_test(vec![p.b.registry.get("billed").unwrap().spec.clone()]);
+                }
+            }
+
+            #[tokio::test]
             async fn a_foreign_deployment_is_read_changed_scaled_and_removed_through_any_host() {
                 let p = pair(true, |_| {}).await;
                 let (status, h, body) = send(&p.a_url, "GET", "/deployments/web", &[], None).await;
@@ -15928,29 +16075,33 @@ mod tests {
         /// bill its namespace to another account by naming one.
         #[test]
         fn a_federated_register_is_metered_to_the_namespace_owner() {
+            let dir = tempfile::tempdir().unwrap();
+            let namespaces = crate::namespaces::NamespaceStore::new(dir.path());
             let g = grant(&[("team-a", AdminScope::Admin)], false);
             let mut spec = spec_in("team-a", Some("acc-somebody-else"));
-            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())));
+            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces);
             assert_eq!(spec.account_id.as_deref(), Some("acc-team-a"));
             assert_eq!(spec.user_id.as_deref(), Some("u1"));
 
             // A fleet admin deploying into a namespace it holds no grant for
             // (its own account is the fallback) is still stamped, not skipped.
             let mut spec = spec_in("team-b", None);
-            stamp_owner(&mut spec, Some(&Caller::Federated(g)));
+            stamp_owner(&mut spec, Some(&Caller::Federated(g)), &namespaces);
             assert_eq!(spec.account_id.as_deref(), Some("acc-own"));
         }
 
         /// The platform's own hands keep what they sent — including nothing.
         #[test]
         fn an_operator_register_keeps_the_body_owner() {
+            let dir = tempfile::tempdir().unwrap();
+            let namespaces = crate::namespaces::NamespaceStore::new(dir.path());
             for caller in [None, Some(Caller::Operator), Some(Caller::Ungated)] {
                 let mut spec = spec_in("team-a", Some("acc-explicit"));
-                stamp_owner(&mut spec, caller.as_ref());
+                stamp_owner(&mut spec, caller.as_ref(), &namespaces);
                 assert_eq!(spec.account_id.as_deref(), Some("acc-explicit"));
                 assert_eq!(spec.user_id, None);
                 let mut spec = spec_in("team-a", None);
-                stamp_owner(&mut spec, caller.as_ref());
+                stamp_owner(&mut spec, caller.as_ref(), &namespaces);
                 assert_eq!(spec.account_id, None);
             }
         }

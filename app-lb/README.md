@@ -4815,12 +4815,33 @@ app-lb's own daemon credential. The daemon honours the fields only from a
 trusted caller: on a managed fleet `APP_LB_DAEMON_API_KEY` must be the daemon's
 internal key or a platform-admin key, or every create is refused.
 
-An operator, a local token or an ungated caller keeps what the body said —
-usually nothing. A self-hosted app-lb therefore stamps nothing and sends
-nothing; its specs and create bodies are byte-for-byte what they were. An auth
-service that predates `namespaces[]` still works: the caller's own account is
-used, with a warning, which is right for a user in one account and wrong for a
-user in several.
+Namespace-scoped app tokens also override body attribution on deployment
+registration and spec updates, including tunnel registration/refresh. Their
+`account_id` comes from the namespace's recorded `owner_account`, after resolving
+an omitted namespace. Their `user_id` is cleared: an app token does not identify
+a verified human user. If the namespace has no recorded owner (including an
+undeclared namespace or `default`), both fields are unset; a caller-supplied
+account is never a fallback. Self-hosted namespaces need no billing owner and
+continue to work without one.
+
+Forwarded calls keep the original credential. The destination authenticates it
+and applies the same rule, including for mirrored fleet tokens. Its namespace
+store must contain the trusted owner; token mirroring alone does not distribute
+namespace ownership. Fleet namespace-store synchronization supplies that state
+within a configured fleet. Separate gateways need their own managed ownership
+configuration.
+
+An operator, a token without a namespace scope, or an ungated caller keeps what
+the body said, usually nothing. Federated behavior is unchanged: an auth service
+that predates `namespaces[]` uses the caller's own account, with a warning, which
+is right for a user in one account and wrong for a user in several.
+
+This does not migrate existing deployment records, relabel running VMs, rewrite
+historical usage, or backcharge accounts. An existing unattributed record stays
+that way until an authorized spec update or registration stamps it. Subsequent
+VM creates use the stamped spec; an in-place spec update need not replace
+already-running VMs. Repairing existing records or VM attribution requires a
+separately reviewed operational change after verifying the namespace owner.
 
 ### Namespace owners
 

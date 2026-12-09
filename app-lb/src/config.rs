@@ -3878,10 +3878,10 @@ pub struct DeploymentSpec {
     #[serde(default = "default_namespace", skip_serializing_if = "is_default_namespace")]
     pub namespace: String,
     /// The heyo account that pays for this deployment's VMs, and the user who
-    /// registered it. Stamped by app-lb from the caller's federated grant (the
-    /// namespace's owning account) on every register and update, overriding
-    /// whatever the body said; an operator or local-token caller keeps what it
-    /// sent, which on a self-hosted app-lb is usually nothing. Passed to the
+    /// registered it. Stamped from the federated grant, or from the recorded
+    /// namespace owner for namespace-scoped app tokens (with no user identity),
+    /// on register and update, overriding the body. Operators and tokens without
+    /// a namespace scope keep what they sent, usually nothing. Passed to the
     /// daemon on every VM create so the sandbox is metered to the right
     /// account — including the replacements the autoscaler boots with no
     /// caller present.
