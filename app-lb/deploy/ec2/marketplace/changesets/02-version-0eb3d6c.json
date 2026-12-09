@@ -1,6 +1,6 @@
 {
   "Catalog": "AWSMarketplace",
-  "ChangeSetName": "Version 0eb3d6c (template ecde01b)",
+  "ChangeSetName": "Version 0eb3d6c template ecde01b",
   "ChangeSet": [
     {
       "ChangeType": "AddDeliveryOptions",
