@@ -1478,12 +1478,27 @@ pub struct PoolStatus {
     /// boot-failure backoff holds it off; `None` when it may create one now.
     /// Any spec write clears it.
     pub boot_backoff_secs: Option<u64>,
+    /// The last failed boot's reason, in the daemon's words, until a VM
+    /// passes its health check.
+    pub last_boot_error: Option<BootError>,
+    /// What the pool waits on before it can create a VM: its image being
+    /// pulled or built on this host.
+    pub image_wait: Option<String>,
     /// `scaling.schedules` with each one's next wake; empty when none.
     pub schedules: Vec<ScheduleStatus>,
     /// When a manual wake holding the pool ends, while one is in force.
     pub woken_until: Option<u64>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// When a VM last failed to boot, and why.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct BootError {
+    /// Seconds since the epoch.
+    pub at: u64,
+    pub error: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

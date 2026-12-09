@@ -449,6 +449,10 @@ impl Puller {
                     return Err(format!("{repo} is not private; refusing to publish a customer build"));
                 }
             }
+            // No such repository yet: the first build in a namespace. The
+            // tag pushed below creates it, and art creates repositories
+            // private, so there is no visibility to check.
+            reqwest::StatusCode::NOT_FOUND => {}
             status => return Err(format!("checking build repository answered {status}")),
         }
         let (digest, _) = sha256_file(path).await?;
@@ -2164,7 +2168,7 @@ pub fn human(n: u64) -> String {
 }
 
 /// The SHA-256 and length of a file, read once in 1 MiB chunks.
-async fn sha256_file(path: &Path) -> Result<(String, u64), String> {
+pub(crate) async fn sha256_file(path: &Path) -> Result<(String, u64), String> {
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(path)
         .await

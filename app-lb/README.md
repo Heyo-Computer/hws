@@ -1731,19 +1731,23 @@ scratch rather than anywhere the daemon reads; app-lb publishes it privately,
 then uploads it into the daemon's catalog (`PUT /images/<name>`) and removes the local copy. Nothing
 about where the daemon keeps its images is assumed.
 
-**A completed VM build requires the shared artifact store.** Configure the
-`artifacts` plugin or `APP_LB_ARTIFACT_STORE` and
+**A completed VM build is published to the shared artifact store when there is
+one.** Configure the `artifacts` plugin or `APP_LB_ARTIFACT_STORE` and
 `APP_LB_ARTIFACT_STORE_API_KEY` on every participating host. The CLI still uses
 `--local-only`: app-lb owns publication and never uses heyvm's cloud publication
 path. The output is retained under `<namespace>/app-lb-builds:<full blob SHA-256>`.
 That repository must remain private; app-lb refuses an existing public repository
-and never changes its visibility. Each revision keeps its own retention tag.
+and never changes its visibility. A namespace's first build creates it, private,
+as art creates every repository. Each revision keeps its own retention tag.
 
-Publication and remote verification precede daemon upload and rollout. A store
-failure fails the job, leaves the old deployment unchanged, and retains the
-build file at the path in the error for diagnosis. A failure to persist the
-deployment after replacement starts is reported as requiring reconciliation.
-Unpublished legacy builds are not eligible for build reuse and must be rebuilt.
+Publication and remote verification precede daemon upload and rollout. Publishing
+is for the rest of the fleet, not for the host that built the image, so it never
+fails a build. With no store configured, or when the store refuses or cannot take
+the push, the image is named `<image>-<SHA-256>` as usual, rolled out on this host
+only, and recorded without `vm.image_artifact`; the job log says which. A failure
+to persist the deployment after replacement starts is reported as requiring
+reconciliation. Unpublished legacy builds are not eligible for build reuse and
+must be rebuilt.
 
 The persisted `vm.image_artifact` carries the store URL, immutable blob `ref`,
 and exact `image_name`, separately from `build` and `artifact` inputs. It contains
@@ -1762,6 +1766,17 @@ observed it, carry the full `vm.image_artifact` alongside `vm.image` explicitly.
 Image-name inheritance never searches another namespace. Existing digest access
 follows the artifact gateway's authorization policy. This does not retroactively
 distribute old host-only images or change placement to prefer a cached image.
+
+**A missing image with no published copy is built where it runs.** When a
+deployment's `vm.image` is not on its host and nothing can supply it (no
+`vm.image_artifact`, no `artifact`, not offloaded here), a deployment with a
+`build` block starts one build on that host and creates no VM until it
+finishes. That covers a host-only build from another fleet host, or one from
+before builds were published. If that build does not produce the image, creates
+go ahead and fail with the daemon's reason; no second build starts for the same
+image. `GET /deployments/:id` says what the pool is waiting on (`pool.image_wait`)
+and why the last VM failed to boot (`pool.last_boot_error`, until a VM passes
+its health check), and `heyctl get` prints both.
 
 **Builds need the `docker` group.** `heyvm mvm build` shells out to `docker`,
 whose socket is `root:docker` at `0660`, and the

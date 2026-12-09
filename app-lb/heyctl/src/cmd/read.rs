@@ -1694,6 +1694,12 @@ fn describe_one(d: &DeploymentStatus, metrics: Option<&MetricsResponse>) {
             // The backoff, because it is the one state where nothing is wrong
             // *right now* and still nothing happens: `pending: 0, ready: 0`
             // for up to an hour reads as a platform that cannot boot.
+            if let Some(wait) = &view.pool.image_wait {
+                output::field("Waiting on", wait.clone());
+            }
+            if let Some(e) = &view.pool.last_boot_error {
+                output::field("Last boot error", e.error.clone());
+            }
             if let Some(wait) = view.pool.boot_backoff_secs {
                 output::field(
                     "Boot backoff",

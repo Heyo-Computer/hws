@@ -1701,6 +1701,15 @@ struct PoolStatus {
     /// ready: 0` — indistinguishable from a platform that cannot boot at all.
     /// Any spec write (even a scaling patch that changes nothing) clears it.
     boot_backoff_secs: Option<u64>,
+    /// The last failed boot's reason, in the daemon's words — a missing
+    /// image, a guest that never answered health — until a VM passes its
+    /// health check. Absent for a pool with nothing failing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_boot_error: Option<BootErrorView>,
+    /// What the pool waits on before it can create a VM: its image being
+    /// pulled from the namespace's hub copy or built on this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_wait: Option<String>,
     /// `scaling.schedules`, each with its next wake and the hold it has in
     /// force now. Absent for a deployment with no schedules.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2024,9 +2033,18 @@ fn pool_status_of(d: &Arc<crate::deployment::Deployment>) -> PoolStatus {
         cold_start_timeout_secs: d.spec.scaling.cold_start_timeout_secs,
         boot_failures: d.boot_failure_streak(),
         boot_backoff_secs: d.boot_backoff_remaining(now_secs()),
+        last_boot_error: d.last_boot_error().map(|(at, error)| BootErrorView { at, error }),
+        image_wait: d.image_wait(),
         schedules: schedule_status_of(d),
         woken_until: d.demand_lease_until(crate::schedule::MANUAL_LEASE),
     }
+}
+
+#[derive(Debug, Serialize)]
+struct BootErrorView {
+    /// Seconds since the epoch.
+    at: u64,
+    error: String,
 }
 
 /// The booting VMs of a deployment, oldest first.
