@@ -939,6 +939,58 @@ impl Registry {
         Some(new)
     }
 
+    /// Record where a running image's bytes are published (`vm.image_artifact`)
+    /// without replacing a replica. The field is part of the VM template, so a
+    /// plain [`update`](Self::update) would make every replica stale and roll
+    /// the pool onto the very bytes it already runs. Here every replica of the
+    /// old revision is re-stamped with the new one instead.
+    ///
+    /// Refused (`None`) unless only `image_artifact` changes, the image is
+    /// unchanged, and no rollout is in flight: mid-rollout, which replicas are
+    /// "the old revision" is exactly what must not be rewritten.
+    pub fn record_image_artifact(&self, id: &str, artifact: crate::config::ArtifactSpec) -> Option<Arc<Deployment>> {
+        let old = self.get(id)?;
+        if old.state().retirement.is_some()
+            || old.state().rollout_progress.as_ref().is_some_and(|p| p.is_active())
+        {
+            return None;
+        }
+        let vm = old.spec.vm.as_ref()?;
+        if vm.image_artifact.is_some() || vm.image.as_deref() != artifact.image_name.as_deref() {
+            return None;
+        }
+        let mut spec = old.spec.clone();
+        spec.vm.as_mut()?.image_artifact = Some(artifact);
+        let old_revision = old.current_revision();
+        let new = self.update(spec)?;
+        let revision = new.current_revision();
+        for b in new.backends().iter() {
+            if b.revision().as_deref() == Some(old_revision.as_str()) {
+                b.set_revision(Some(revision.clone()));
+            }
+        }
+        let pending: Vec<_> = new
+            .pending()
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.revision.as_deref() == Some(old_revision.as_str()) {
+                    p.revision = Some(revision.clone());
+                }
+                p
+            })
+            .collect();
+        new.set_pending(pending);
+        new.mutate_state(|s| {
+            for r in s.revisions.values_mut() {
+                if *r == old_revision {
+                    *r = revision.clone();
+                }
+            }
+        });
+        Some(new)
+    }
+
     /// Swap in a spec whose VM template changed **without emptying the pool**,
     /// and start a rolling replacement of the replicas it now makes stale.
     ///

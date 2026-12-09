@@ -1350,6 +1350,12 @@ fn main() {
     image_catalog.set_jobs(&jobs);
     jobs.set_images(image_catalog.clone());
     jobs.set_global_store(store_slot.clone());
+    // Off unless asked for: a host's first pass uploads every host-only image
+    // it runs (us5: 68 images, ~65 GB). `POST /deployments/:id/publish-image`
+    // publishes one on demand either way.
+    if matches!(std::env::var("APP_LB_PUBLISH_HOST_IMAGES").as_deref(), Ok("1" | "true" | "yes" | "on")) {
+        jobs.spawn_publish_backfill();
+    }
     autoscaler.set_images(image_catalog.clone());
 
     // ACME runs only when a contact address is configured. Its `Notify` goes to

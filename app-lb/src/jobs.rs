@@ -621,6 +621,9 @@ pub struct Jobs {
     durable_error: Option<String>,
     /// Deployment ids with a job in flight.
     running: Mutex<HashSet<String>>,
+    /// When each deployment's host-only image may next be tried for
+    /// publication, after a failed attempt (see [`Jobs::publish_host_image`]).
+    publish_retry_at: Mutex<std::collections::HashMap<String, u64>>,
     /// Mirrors step output into app-obs, so a transcript outlives this process's
     /// bounded in-memory history. `None` when log shipping is off.
     obs: Option<crate::obs::LogSink>,
@@ -676,9 +679,133 @@ impl Jobs {
             durable_dir,
             durable_error,
             running: Mutex::new(HashSet::new()),
+            publish_retry_at: Mutex::new(std::collections::HashMap::new()),
             obs,
             images: std::sync::OnceLock::new(),
             global_store: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Publish the image a deployment runs when it exists only on this host:
+    /// one built here before builds were published (#385), or whose publish
+    /// failed. Another fleet host that places a replica, or a new deployment
+    /// in the namespace naming the same image (which inherits the artifact),
+    /// then pulls these bytes instead of rebuilding them from scratch.
+    ///
+    /// `Ok(None)` when there is nothing to do: not a built VM image, already
+    /// published, a job running, no keyed store, or the image is not in this
+    /// host's daemon. The bytes are read from the daemon's own image file:
+    /// app-lb runs beside heyvmd, and the file is the image, byte for byte.
+    /// Recording the artifact never rolls the pool (see
+    /// [`Registry::record_image_artifact`]).
+    pub async fn publish_host_image(self: &Arc<Self>, deployment_id: &str) -> Result<Option<String>, String> {
+        let Some(deployment) = self.registry.get(deployment_id) else { return Ok(None) };
+        let Some(image) = host_only_image(&deployment.spec).map(str::to_string) else { return Ok(None) };
+        // Recording is refused mid-rollout, so do not upload gigabytes for it.
+        if deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active()) {
+            return Ok(None);
+        }
+        let Some(store) = self.global_store.get().and_then(|s| s.current()).filter(|s| s.has_key()) else {
+            return Ok(None);
+        };
+        // The build slot, so no build or pull replaces the image mid-upload.
+        {
+            let mut running = self.running.lock().expect("job slot mutex poisoned");
+            if crate::rollout::reserved(&deployment) || !running.insert(deployment_id.to_string()) {
+                return Ok(None);
+            }
+        }
+        let _slot = JobSlot { jobs: self.clone(), deployment: deployment_id.to_string() };
+        let Some(info) = self.autoscaler.vms().image(&image).await.map_err(|e| format!("heyvm: {e}"))? else {
+            return Ok(None);
+        };
+        let path = std::path::PathBuf::from(&info.path);
+        let size = tokio::fs::metadata(&path).await
+            .map_err(|e| format!("cannot read {image} at {}: {e}", path.display()))?.len();
+        tracing::info!(deployment = %deployment_id, %image, bytes = size,
+            "publishing a host-only image to the private artifact store");
+        let namespace = deployment.spec.namespace.clone();
+        let (digest, _) = self.puller
+            .publish_build(store.base(), &namespace, &path, store.key().unwrap_or_default())
+            .await?;
+        let artifact = ArtifactSpec {
+            store: store.base().to_string(), artifact_ref: digest.clone(),
+            image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
+        };
+        let _change = self.registry.change_guard().await;
+        // Re-read: the spec may have moved on while the bytes uploaded.
+        let current = self.registry.get(deployment_id)
+            .ok_or_else(|| format!("deployment {deployment_id:?} was removed while its image was publishing"))?;
+        if current.spec.namespace != namespace || host_only_image(&current.spec) != Some(image.as_str()) {
+            return Err(format!("deployment {deployment_id:?} changed while {image} was publishing; not recorded"));
+        }
+        self.registry.record_image_artifact(deployment_id, artifact)
+            .ok_or_else(|| format!("deployment {deployment_id:?} is rolling out; {image} is published but not yet recorded"))?;
+        if let Err(e) = self.registry.persist_one(deployment_id) {
+            tracing::error!(deployment = %deployment_id, error = %e, "failed to persist a recorded image artifact");
+        }
+        tracing::info!(deployment = %deployment_id, %image, %digest, "host-only image published; other fleet hosts pull it");
+        Ok(Some(digest))
+    }
+
+    /// Why `POST /deployments/:id/publish-image` cannot start now, or the
+    /// image it would publish. The upload itself runs in the background.
+    pub fn publishable(&self, deployment_id: &str) -> Result<String, StartError> {
+        let deployment = self.registry.get(deployment_id)
+            .ok_or_else(|| StartError::NoDeployment(deployment_id.to_string()))?;
+        let spec = &deployment.spec;
+        let image = host_only_image(spec).ok_or_else(|| StartError::BadRef(
+            match spec.vm.as_ref() {
+                Some(vm) if vm.image_artifact.is_some() => format!("{deployment_id:?} already runs a published image"),
+                _ => format!("{deployment_id:?} does not run an image app-lb built here (it needs `build`, `vm.image` and no `artifact`)"),
+            },
+        ))?;
+        if self.global_store.get().and_then(|s| s.current()).filter(|s| s.has_key()).is_none() {
+            return Err(StartError::BadRef("no private global artifact store with a key is configured on this host".into()));
+        }
+        if self.is_busy(deployment_id)
+            || crate::rollout::reserved(&deployment)
+            || deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active())
+        {
+            return Err(StartError::AlreadyRunning(deployment_id.to_string()));
+        }
+        Ok(image.to_string())
+    }
+
+    /// Publish host-only images in the background, one deployment at a time:
+    /// a first pass shortly after startup, then every ten minutes for
+    /// whatever failed or appeared since. A failure waits an hour.
+    pub fn spawn_publish_backfill(self: &Arc<Self>) {
+        let jobs = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            loop {
+                jobs.publish_backfill_pass().await;
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+        });
+    }
+
+    async fn publish_backfill_pass(self: &Arc<Self>) {
+        let mut ids: Vec<String> = self.registry.deployments().iter()
+            .filter(|(_, d)| host_only_image(&d.spec).is_some())
+            .map(|(id, _)| id.to_string())
+            .collect();
+        ids.sort();
+        for id in ids {
+            let due = self.publish_retry_at.lock().unwrap().get(&id).is_none_or(|at| *at <= now_secs());
+            if !due {
+                continue;
+            }
+            match self.publish_host_image(&id).await {
+                Ok(_) => {
+                    self.publish_retry_at.lock().unwrap().remove(&id);
+                }
+                Err(e) => {
+                    tracing::warn!(deployment = %id, error = %e, "could not publish a host-only image; retrying in an hour");
+                    self.publish_retry_at.lock().unwrap().insert(id, now_secs() + 3600);
+                }
+            }
         }
     }
 
@@ -2651,6 +2778,20 @@ impl Jobs {
     }
 }
 
+/// The image a deployment runs from bytes that exist only on its host: a VM
+/// image that app-lb built (`build`, not a pulled `artifact` or a hand-placed
+/// image) with no published copy recorded.
+fn host_only_image(spec: &crate::config::DeploymentSpec) -> Option<&str> {
+    if spec.build.is_none() || spec.artifact.is_some() || spec.site.is_some() {
+        return None;
+    }
+    let vm = spec.vm.as_ref()?;
+    if vm.image_artifact.is_some() {
+        return None;
+    }
+    vm.image.as_deref().filter(|name| crate::images::is_catalog_name(name))
+}
+
 /// Frees a deployment's job slot however the task ends, panic included.
 struct JobSlot {
     jobs: Arc<Jobs>,
@@ -3238,6 +3379,130 @@ mod tests {
 
     /// Exercise the build orchestration without Docker: a tiny CLI fixture
     /// emits bytes; independent HTTP catalogs stand in for two heyvmd hosts.
+    /// A deployment running an image built before builds were published:
+    /// its bytes reach the store, the spec records them, and no replica of
+    /// the same bytes is marked stale by the template change.
+    #[tokio::test]
+    async fn a_host_only_image_is_published_without_rolling_the_pool() {
+        use axum::{Router, Json, extract::{Path as AxPath, State}, http::{StatusCode, HeaderMap}, response::IntoResponse, routing::get};
+        #[derive(Default)]
+        struct Store {
+            blobs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+            tags: Mutex<std::collections::HashMap<String, String>>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image_file = dir.path().join("web-old.ext4");
+        std::fs::write(&image_file, "rootfs built before #385").unwrap();
+        let data = Arc::new(Store::default());
+        let store_api = Router::new()
+            .route("/repos/*repo", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/blobs/:digest", get(|State(s): State<Arc<Store>>, AxPath(d): AxPath<String>| async move {
+                match s.blobs.lock().unwrap().get(&d) {
+                    Some(bytes) => bytes.clone().into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }).put(|State(s): State<Arc<Store>>, AxPath(d): AxPath<String>, body: axum::body::Bytes| async move {
+                assert_eq!(crate::artifact::sha256_hex(&body), d);
+                s.blobs.lock().unwrap().insert(d, body.to_vec());
+                StatusCode::CREATED
+            }))
+            .route("/tags/*tag", axum::routing::put(|State(s): State<Arc<Store>>, AxPath(tag): AxPath<String>, body: String| async move {
+                s.tags.lock().unwrap().insert(tag, body);
+                StatusCode::OK
+            }))
+            .layer(axum::middleware::from_fn(|headers: HeaderMap, req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let key = headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                    .or_else(|| headers.get("authorization").and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer ")));
+                if key != Some("private-test-key") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                next.run(req).await
+            }));
+        let path = image_file.to_string_lossy().into_owned();
+        let app = Router::new().nest("/store", store_api)
+            .route("/daemon/images/:name", get(move |AxPath(name): AxPath<String>| {
+                let path = path.clone();
+                async move {
+                    if name != "web-old" { return StatusCode::NOT_FOUND.into_response(); }
+                    Json(serde_json::json!({"name":name,"path":path,"size_bytes":24,"modified_at":1})).into_response()
+                }
+            }))
+            .with_state(data.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let jobs = jobs_with_daemon(&dir.path().join("lb"), Duration::from_secs(30), &format!("{base}/daemon"));
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(build_spec());
+        spec.vm.as_mut().unwrap().image = Some("web-old".into());
+        let d = jobs.registry.upsert(spec);
+        let old_revision = d.current_revision();
+        d.mutate_state(|s| { s.revisions.insert("sb-running".into(), old_revision.clone()); });
+
+        // No keyed store: nothing to publish to, and nothing changes.
+        assert_eq!(jobs.publish_host_image("web").await.unwrap(), None);
+        assert!(jobs.publishable("web").unwrap_err().to_string().contains("no private global artifact store"));
+        jobs.set_global_store(Arc::new(crate::store_gateway::StoreSlot::new(Some(
+            crate::store_gateway::GlobalStore::new(&format!("{base}/store"), Some("private-test-key".into())).unwrap()
+        ))));
+
+        // Mid-rollout, which replicas are old must not be rewritten: nothing
+        // is uploaded or recorded, and the next pass tries again.
+        jobs.registry.get("web").unwrap().mutate_state(|s| {
+            s.rollout_progress = Some(crate::deployment::RolloutProgress::new(old_revision.clone(), Default::default(), 1));
+        });
+        assert_eq!(jobs.publish_host_image("web").await.unwrap(), None);
+        assert!(data.blobs.lock().unwrap().is_empty());
+        assert!(jobs.registry.get("web").unwrap().spec.vm.as_ref().unwrap().image_artifact.is_none());
+        assert!(jobs.registry.record_image_artifact("web", serde_json::from_value(serde_json::json!({
+            "store": "https://art.example", "ref": "0".repeat(64), "image_name": "web-old"
+        })).unwrap()).is_none(), "the registry refuses too, whoever asks");
+        jobs.registry.get("web").unwrap().mutate_state(|s| { s.rollout_progress = None; });
+
+        assert_eq!(jobs.publishable("web").unwrap(), "web-old");
+        let digest = jobs.publish_host_image("web").await.unwrap().expect("published");
+        assert_eq!(digest, crate::artifact::sha256_hex(b"rootfs built before #385"));
+        assert_eq!(data.tags.lock().unwrap().get(&format!("ci/app-lb-builds:{digest}")), Some(&digest));
+        let d = jobs.registry.get("web").unwrap();
+        let vm = d.spec.vm.as_ref().unwrap();
+        assert_eq!(vm.image.as_deref(), Some("web-old"), "the image keeps its name");
+        let artifact = vm.image_artifact.clone().unwrap();
+        assert_eq!((artifact.artifact_ref.as_str(), artifact.image_name.as_deref()), (digest.as_str(), Some("web-old")));
+        assert_ne!(d.current_revision(), old_revision, "image_artifact is part of the template");
+        let stamped = d.state().revisions.get("sb-running").cloned();
+        assert!(!d.is_stale(stamped.as_deref()), "the running replica already has these bytes");
+        assert!(jobs.running.lock().unwrap().is_empty(), "the build slot is released");
+
+        // Published once: a later pass has nothing to do, and a deployment in
+        // the namespace naming the same image inherits the artifact.
+        assert_eq!(jobs.publish_host_image("web").await.unwrap(), None);
+        assert!(jobs.publishable("web").unwrap_err().to_string().contains("already runs a published image"));
+        assert!(matches!(jobs.publishable("nope"), Err(StartError::NoDeployment(_))));
+        let mut probe = deployment_spec();
+        probe.id = "probe".into();
+        probe.artifact = None;
+        probe.vm.as_mut().unwrap().image = Some("web-old".into());
+        let probe = jobs.registry.upsert(probe);
+        assert_eq!(probe.spec.vm.as_ref().unwrap().image_artifact, Some(artifact));
+        server.abort();
+    }
+
+    #[test]
+    fn only_a_built_unpublished_vm_image_is_host_only() {
+        let mut spec = deployment_spec();
+        assert_eq!(host_only_image(&spec), None, "a pulled artifact is already in a store");
+        spec.artifact = None;
+        assert_eq!(host_only_image(&spec), None, "an image app-lb did not build is not its to publish");
+        spec.build = Some(build_spec());
+        assert_eq!(host_only_image(&spec), Some("old"));
+        spec.vm.as_mut().unwrap().image_artifact = Some(serde_json::from_value(serde_json::json!({
+            "store": "https://art.example", "ref": "0".repeat(64), "image_name": "old"
+        })).unwrap());
+        assert_eq!(host_only_image(&spec), None, "already published");
+    }
+
     #[tokio::test]
     async fn built_images_are_private_pinned_and_downloadable_on_another_host() {
         use axum::{Router, Json, extract::{Path as AxPath, State}, http::{StatusCode, HeaderMap}, response::IntoResponse, routing::get};
