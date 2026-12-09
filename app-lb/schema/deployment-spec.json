@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "account_id": {
-      "description": "The heyo account that pays for this deployment's VMs, and the user who\nregistered it. Stamped by app-lb from the caller's federated grant (the\nnamespace's owning account) on every register and update, overriding\nwhatever the body said; an operator or local-token caller keeps what it\nsent, which on a self-hosted app-lb is usually nothing. Passed to the\ndaemon on every VM create so the sandbox is metered to the right\naccount — including the replacements the autoscaler boots with no\ncaller present.",
+      "description": "The heyo account that pays for this deployment's VMs, and the user who\nregistered it. Stamped from the federated grant, or from the recorded\nnamespace owner for namespace-scoped app tokens (with no user identity),\non register and update, overriding the body. Operators and tokens without\na namespace scope keep what they sent, usually nothing. Passed to the\ndaemon on every VM create so the sandbox is metered to the right\naccount — including the replacements the autoscaler boots with no\ncaller present.",
       "type": [
         "string",
         "null"
