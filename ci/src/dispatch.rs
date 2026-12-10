@@ -7801,13 +7801,14 @@ jobs:
         use crate::vm_cleanup::{handoff, reconcile};
         use axum::{Json, Router, extract::{Path, State}, http::StatusCode, response::IntoResponse, routing::{get, post}};
         #[derive(Default)]
-        struct Remote { stopped: bool, removed: bool, wrong: bool, lost: bool, ineffective: bool, stops: usize, deletes: usize }
+        struct Remote { stopped: bool, removed: bool, wrong: bool, lost: bool, ineffective: bool, stops: usize, deletes: usize, slow: bool }
         let remote = Arc::new(std::sync::Mutex::new(Remote::default()));
         let app = Router::new()
             .route("/storage", get(|| async { Json(json!({"free_bytes":1u64 << 50})) }))
             .route("/capabilities", get(|| async { Json(json!({"supportedDrivers":["firecracker"]})) }))
             .route("/deployed-sandboxes/{id}", get(|State(remote): State<Arc<std::sync::Mutex<Remote>>>, Path(id): Path<String>| async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let slow = remote.lock().unwrap().slow;
+                tokio::time::sleep(if slow { Duration::from_secs(21) } else { Duration::from_millis(20) }).await;
                 let r = remote.lock().unwrap();
                 if r.removed { return StatusCode::NOT_FOUND.into_response(); }
                 Json(json!({"id":if r.wrong { "another-vm".to_string() } else { id },
@@ -7828,7 +7829,7 @@ jobs:
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let workspace = tempfile::tempdir().unwrap();
         let d = test_dispatcher(workspace.path()).await;
-        for scenario in ["lost-stop", "ineffective-stop", "wrong-id", "changed-owner", "changed-attempt", "cancel", "destroy-loss", "concurrent"] {
+        for scenario in ["lost-stop", "ineffective-stop", "wrong-id", "changed-owner", "changed-attempt", "cancel", "destroy-loss", "concurrent", "slow-removed", "operator-recovery"] {
             *remote.lock().unwrap() = Remote::default();
             let workflow = crate::workflow::Workflow::parse("cleanup.yml", "jobs:\n  build:\n    steps: [{run: echo test}]\n").unwrap();
             let plan = crate::plan::Plan::build(&workflow).unwrap();
@@ -7870,15 +7871,30 @@ jobs:
                 "ineffective-stop" => remote.lock().unwrap().ineffective = true,
                 "wrong-id" => remote.lock().unwrap().wrong = true,
                 "destroy-loss" => { let mut r = remote.lock().unwrap(); r.stopped = true; r.lost = true; }
+                "slow-removed" => { let mut r = remote.lock().unwrap(); r.removed = true; r.slow = true; }
                 "changed-owner" => { sqlx::query("UPDATE ci_vm_pool SET claimed_by_job=NULL WHERE sandbox_id=$1").bind(&sandbox).execute(d.store.pool()).await.unwrap(); }
                 "changed-attempt" => { sqlx::query("UPDATE ci_job SET attempt=2 WHERE id=$1").bind(&job.id).execute(d.store.pool()).await.unwrap(); }
                 _ => {}
             }
-            if scenario == "concurrent" {
+            if scenario == "operator-recovery" {
+                // The serving controller predates migration 062. Recovery must
+                // unblock its upgrade without applying the newer migrations.
+                sqlx::query("ALTER TABLE ci_vm_cleanup DROP COLUMN requeue_reason").execute(d.store.pool()).await.unwrap();
+                let recovery_store = Store::connect(&std::env::var("CI_TEST_DATABASE_URL").unwrap(), workspace.path().join("recovery"), Duration::from_secs(30)).await.unwrap();
+                let boots: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_executor_boot").fetch_one(d.store.pool()).await.unwrap();
+                assert!(crate::vm_cleanup::recover(&recovery_store, &d.runners, &d.vms, "not-owned").await.is_err());
+                remote.lock().unwrap().wrong = true;
+                assert!(crate::vm_cleanup::recover(&recovery_store, &d.runners, &d.vms, &sandbox).await.is_err());
+                assert_eq!(remote.lock().unwrap().stops, 0);
+                remote.lock().unwrap().wrong = false;
+                crate::vm_cleanup::recover(&recovery_store, &d.runners, &d.vms, &sandbox).await.unwrap();
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_executor_boot").fetch_one(d.store.pool()).await.unwrap(), boots);
+                sqlx::query("ALTER TABLE ci_vm_cleanup ADD COLUMN requeue_reason TEXT").execute(d.store.pool()).await.unwrap();
+            } else if scenario == "concurrent" {
                 let (a,b) = tokio::join!(reconcile(&d), reconcile(&d)); a.unwrap(); b.unwrap();
                 assert_eq!(remote.lock().unwrap().stops, 1);
             } else { reconcile(&d).await.unwrap(); }
-            if !matches!(scenario, "cancel" | "concurrent") {
+            if !matches!(scenario, "cancel" | "concurrent" | "slow-removed" | "operator-recovery") {
                 let error: Option<String> = sqlx::query_scalar("SELECT last_error FROM ci_vm_cleanup WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap();
                 assert!(error.is_some(), "retry must explain failure: {scenario}");
                 assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM ci_vm_pool WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), "claimed");
@@ -7895,6 +7911,8 @@ jobs:
             }
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_vm_cleanup WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), 0);
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_host_work WHERE job_id=$1").bind(&job.id).fetch_one(d.store.pool()).await.unwrap(), 0);
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_event_outbox WHERE job_id=$1 AND event_type='ci.vm.cleanup.v1' AND payload->>'sandbox_id'=$2")
+                .bind(&job.id).bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), 1);
             let status: Option<String> = sqlx::query_scalar("SELECT status FROM ci_vm_pool WHERE sandbox_id=$1").bind(&sandbox).fetch_optional(d.store.pool()).await.unwrap();
             assert_eq!(status, None, "even legacy reuse handoffs must delete the VM");
             let report: serde_json::Value = sqlx::query_scalar("SELECT payload FROM ci_debug_report WHERE job_id=$1 AND sandbox_id=$2")

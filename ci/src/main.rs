@@ -106,6 +106,22 @@ async fn main() {
             }
             return;
         }
+        if args[0] == "--reconcile-vm-cleanup" && args.len() == 2 {
+            let result: anyhow::Result<()> = async {
+                let config = Arc::new(Config::from_env()?);
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
+                let runners = runners::Runners::new(config);
+                vm_cleanup::recover(&store, &runners, &Vms::new(), &args[1]).await
+            }.await;
+            match result {
+                Ok(()) => println!("VM removal verified and cleanup recorded; original job outcome preserved."),
+                Err(error) => {
+                    eprintln!("VM cleanup unresolved: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if args[0] == "--recover-controller-attribution" && args.len() == 2 {
             let result: anyhow::Result<()> = async {
                 let recovery = serde_json::from_slice(&std::fs::read(&args[1])?)?;

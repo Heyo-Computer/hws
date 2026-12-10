@@ -1125,10 +1125,20 @@ VMs also require confirmed removal before CI forgets their pool record.
 Cleanup retries during normal operation and controller drain, including after
 controller restart. A failed request evicts the cached runner connection and
 records its error and next retry time. Each pass handles one due obligation with
-a 20-second timeout; the background loop runs every 30 seconds. Concurrent
+a 90-second timeout covering connection setup and the complete stop/delete/readback
+sequence; the background loop runs every 30 seconds. Concurrent
 workers serialize on the durable obligation. Expired leases do not make these
 VMs available to another job. Controller deployment messages name cleanup VMs
 blocking drain; confirmed cleanup releases that barrier automatically.
+
+If an older serving controller cannot finish cleanup, run a verified newer binary
+with `ci --reconcile-vm-cleanup SANDBOX_ID` and the controller's existing managed
+service configuration. This starts no server or executor and uses the same
+ownership checks and authenticated runner discovery as background cleanup. It
+requires a pending durable handoff; it cannot clear arbitrary claims or substitute
+an operator-supplied daemon URL. A missing or busy handoff is reported as unresolved.
+Success records a `ci.vm.cleanup.v1` audit event atomically with releasing ownership,
+preserving the original job outcome. It does not mark a rollout or sanity check passed.
 
 Placement also evicts its cached runner connection when a capacity measurement
 fails, so the next delivery redials instead of repeating a request over a dead

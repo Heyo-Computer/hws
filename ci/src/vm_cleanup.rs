@@ -1,9 +1,13 @@
 //! Durable post-execution cleanup. Terminal job status alone never authorizes it.
-use crate::{dispatch::Dispatcher, store::{JobStatus, Store}, vm::VmError};
+use crate::{dispatch::Dispatcher, runners::Runners, store::{JobStatus, Store}, vm::{VmError, Vms}};
 use anyhow::{Result, ensure};
 use heyo_sdk::{HeyoError, SandboxStatus};
 use sqlx::Row;
 use std::time::Duration;
+
+// One attempt includes connection setup, status, stop, delete, and readback.
+// The former 20-second budget could cancel a healthy sequence on every retry.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Why a job goes back to pending instead of finishing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,8 +142,8 @@ pub async fn reconcile(d: &Dispatcher) -> Result<()> {
         // the blocked operation rather than hiding every failure as verification.
         let mut phase = "begin ownership transaction";
         let started = std::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(20), finish(d, &sandbox, &mut phase)).await;
-        let error = match result { Ok(Ok(())) => continue, Ok(Err(e)) => format!("{phase}: {e}"), Err(_) => format!("cleanup timed out during {phase}") };
+        let result = tokio::time::timeout(CLEANUP_TIMEOUT, finish(&d.store, &d.runners, &d.vms, &sandbox, &mut phase)).await;
+        let error = match result { Ok(Ok(_)) => continue, Ok(Err(e)) => format!("{phase}: {e}"), Err(_) => format!("cleanup timed out during {phase}") };
         let runner: String = row.get("runner_hd_id");
         tracing::warn!(%sandbox, %runner, %phase, elapsed_ms = started.elapsed().as_millis() as u64,
             %error, "VM cleanup unresolved; retaining claim and retrying");
@@ -152,11 +156,24 @@ pub async fn reconcile(d: &Dispatcher) -> Result<()> {
     Ok(())
 }
 
-async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Result<()> {
-    let mut tx = d.store.pool().begin().await?;
+/// Operator-run use of the same durable cleanup, without starting an executor.
+/// A sandbox name alone cannot authorize deletion: the pending handoff must exist.
+pub async fn recover(store: &Store, runners: &Runners, vms: &Vms, sandbox: &str) -> Result<()> {
+    let mut phase = "begin ownership transaction";
+    let result = tokio::time::timeout(CLEANUP_TIMEOUT, finish(store, runners, vms, sandbox, &mut phase)).await;
+    match result {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => anyhow::bail!("cleanup intent is missing or busy; inspect its recorded outcome"),
+        Ok(Err(error)) => anyhow::bail!("{phase}: {error}"),
+        Err(_) => anyhow::bail!("cleanup timed out during {phase}; ownership retained"),
+    }
+}
+
+async fn finish(store: &Store, runners: &Runners, vms: &Vms, sandbox: &str, phase: &mut &'static str) -> Result<bool> {
+    let mut tx = store.pool().begin().await?;
     *phase = "lock cleanup intent";
     let Some(c) = sqlx::query("SELECT * FROM ci_vm_cleanup WHERE sandbox_id=$1 FOR UPDATE SKIP LOCKED")
-        .bind(sandbox).fetch_optional(&mut *tx).await? else { return Ok(()) };
+        .bind(sandbox).fetch_optional(&mut *tx).await? else { return Ok(false) };
     let job: String = c.get("job_id"); let runner: String = c.get("runner_hd_id"); let attempt: i32 = c.get("attempt");
     *phase = "verify pool ownership";
     let p = sqlx::query("SELECT status,claimed_by_job,runner_hd_id FROM ci_vm_pool WHERE sandbox_id=$1 FOR UPDATE")
@@ -166,7 +183,13 @@ async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Resu
         && p.get::<String,_>("runner_hd_id") == runner, "cleanup pool ownership changed");
     *phase = "verify job ownership";
     let requeue: bool = c.get("requeue");
-    let requeue_reason: Option<String> = c.get("requeue_reason");
+    // Recovery can unblock a controller upgrade before migration 062 runs.
+    // Older handoffs only requeued for capacity; all ownership fields remain required.
+    let requeue_reason: Option<String> = match c.try_get("requeue_reason") {
+        Ok(reason) => reason,
+        Err(sqlx::Error::ColumnNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_job WHERE id=$1 AND attempt=$2 AND (status IN ('success','failure','skipped','cancelled') OR ($3 AND status='running'))) AND NOT EXISTS(SELECT 1 FROM ci_service_deployment s JOIN ci_host_maintenance h ON h.id=s.id WHERE s.job_id=$1)")
         .bind(&job).bind(attempt).bind(requeue).fetch_one(&mut *tx).await?;
     ensure!(valid, "cleanup job identity or lifecycle owner changed");
@@ -175,7 +198,7 @@ async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Resu
     *phase = "retain debug report";
     crate::debug_report::enqueue(&mut tx, &job, sandbox).await?;
     *phase = "open runner connection";
-    let vm = d.vms.open(d.runners.options_for(&runner).await?, sandbox.to_string()).await?;
+    let vm = vms.open(runners.options_for(&runner).await?, sandbox.to_string()).await?;
     *phase = "read initial VM status";
     let already_removed = match vm.info().await {
         Err(VmError::Daemon { source: HeyoError::NotFound(_), .. }) => true,
@@ -216,7 +239,13 @@ async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Resu
                 })).await?;
         }
     }
+    let job_row = sqlx::query("SELECT run_id,job_key FROM ci_job WHERE id=$1")
+        .bind(&job).fetch_one(&mut *tx).await?;
+    let event = Store::add_event(&mut tx, &job_row.get::<String,_>("run_id"), Some(&job), Some(&job_row.get::<String,_>("job_key")),
+        None, "ci.vm.cleanup.v1", "passed", None).await?;
+    sqlx::query("UPDATE ci_event_outbox SET payload=payload || jsonb_build_object('sandbox_id',$2::text,'runner_hd_id',$3::text,'attempt',$4::int) WHERE id=$1")
+        .bind(event).bind(sandbox).bind(&runner).bind(attempt).execute(&mut *tx).await?;
     *phase = "commit cleanup";
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
