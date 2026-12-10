@@ -252,7 +252,7 @@ pub async fn run_job(
         let run = d.store.get_run(&msg.run_id).await?
             .ok_or_else(|| anyhow::anyhow!("verification run is missing"))?;
         let mut resolved = if suite.secret_names().any(|name| name != "CI_APPLICATION_LIFECYCLE_TOKEN") {
-            d.secrets.resolve_run(&run,
+            d.secrets.resolve_run(&d.store, &run,
                 plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?
         } else {
             crate::secrets::Resolved::default()

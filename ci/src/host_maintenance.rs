@@ -396,7 +396,7 @@ pub fn spawn(d: Arc<Dispatcher>) {
                     let job = d.store.get_job(&row.get::<String,_>("job_id")).await?.ok_or_else(|| anyhow::anyhow!("missing maintenance job"))?;
                     let plan: JobPlan = serde_json::from_value(job.plan)?;
                     let run_row = d.store.get_run(&run).await?.ok_or_else(|| anyhow::anyhow!("missing maintenance run"))?;
-                    let resolved = d.secrets.resolve_run(&run_row, plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?;
+                    let resolved = d.secrets.resolve_run(&d.store, &run_row, plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?;
                     let token = resolved.secrets.get(&request.token_secret).filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("maintenance credential unavailable"))?;
                     poll(&d.store, &id, token, target.as_ref()).await
                 }.await;
@@ -446,7 +446,7 @@ pub async fn recover(d: &Dispatcher, run_id: &str, id: &str) -> Result<Value> {
     ensure!(sha == request.sha, "release provenance changed");
     let job = d.store.get_job(&job_id).await?.ok_or_else(|| anyhow::anyhow!("missing job"))?;
     let plan: JobPlan = serde_json::from_value(job.plan)?;
-    let resolved = d.secrets.resolve_run(&run, plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?;
+    let resolved = d.secrets.resolve_run(&d.store, &run, plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default")).await?;
     let token = resolved.secrets.get(&request.token_secret).filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("maintenance credential unavailable"))?;
     let response = client()?.get(format!("{}/internal/mvm-ctrl/backend-servers/host-heyvm/upgrade/{id}", endpoint(&request.target.cloud_url)?))

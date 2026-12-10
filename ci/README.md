@@ -2217,6 +2217,15 @@ retaining independent versions and deployment history. Targets and placements
 use the existing mappings described below; regions are targets within an
 environment. This is not an atomic multi-repository release.
 
+An operator may set `secret_namespace` on an environment or service to resolve
+promotion credentials through that namespace's existing app-lb CI plugin.
+The service value overrides the environment default. CI freezes this scope with
+the promotion and uses it for checkout, rollout, recovery and verification.
+Without it, existing fleet HeyoSecret resolution is unchanged. This does not
+grant tenant builds deployment authority or change `git submit`; promotion
+remains an operator action. Missing namespace bindings fail without falling back
+to fleet credentials.
+
 Optional `requires: [stage]` requires a settled successful promotion of the
 exact same service bundle in every named prerequisite. Both manual and automatic
 admissions enforce it. The same service must resolve to the same repository in

@@ -25,6 +25,9 @@ pub struct Policy {
     pub repository: String,
     #[serde(default)]
     pub workflow_id: String,
+    /// Operator-selected credential scope, not tenant deployment authority.
+    #[serde(default)]
+    pub secret_namespace: Option<String>,
     /// The same bundle must have completed successfully in these environments.
     #[serde(default)]
     pub requires: Vec<String>,
@@ -70,6 +73,8 @@ pub struct Rollout {
     /// Existing CI secrets scope; inherits the environment's legacy scope.
     #[serde(default)]
     pub workflow_id: String,
+    #[serde(default)]
+    pub secret_namespace: Option<String>,
     pub workflow: String,
     #[serde(default)]
     pub verification: BTreeMap<String, crate::release_verification::Suite>,
@@ -131,6 +136,9 @@ fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
     }
     if !rollout.workflow_id.is_empty() {
         resolved.workflow_id = rollout.workflow_id.clone();
+    }
+    if rollout.secret_namespace.is_some() {
+        resolved.secret_namespace = rollout.secret_namespace.clone();
     }
     resolved.workflow = rollout.workflow.clone();
     resolved.verification = rollout.verification.clone();
@@ -268,6 +276,9 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
 }
 
 fn plan(name: &str, policy: &Policy) -> Result<Plan> {
+    if let Some(namespace) = &policy.secret_namespace {
+        ensure!(crate::tenancy::valid_namespace(namespace), "invalid promotion secret namespace");
+    }
     if let Some(group) = &policy.serialization_group {
         ensure!(
             !group.is_empty() && group.len() <= 128
@@ -1190,11 +1201,13 @@ mod tests {
         stage.repository.clear();
         stage.workflow.clear();
         stage.mode = Mode::Automatic;
+        stage.secret_namespace = Some("operator-ci".into());
         stage.services = BTreeMap::from([
             ("auth".into(), rollout("private-repo")),
             ("ci".into(), rollout("public-repo")),
         ]);
         stage.services.get_mut("auth").unwrap().mode = Some(Mode::Manual);
+        stage.services.get_mut("auth").unwrap().secret_namespace = Some("auth-ci".into());
         let mut production = stage.clone();
         production.mode = Mode::Manual;
         production.requires = vec!["stage".into()];
@@ -1206,6 +1219,8 @@ mod tests {
         let (_, auth) = select(&config["stage"], Some("auth")).unwrap();
         let (_, ci) = select(&config["stage"], Some("ci")).unwrap();
         assert_eq!(auth.repository, "private-repo");
+        assert_eq!(auth.secret_namespace.as_deref(), Some("auth-ci"));
+        assert_eq!(ci.secret_namespace.as_deref(), Some("operator-ci"));
         assert_eq!(auth.mode, Mode::Manual);
         assert_eq!(ci.repository, "public-repo");
         assert_eq!(ci.mode, Mode::Automatic);
@@ -1263,12 +1278,18 @@ mod tests {
 
     #[test]
     fn service_selection_is_explicit_and_rejects_cross_service_bundles() {
+        for namespace in ["", "../other", "team/a", " team"] {
+            let mut invalid = policy();
+            invalid.secret_namespace = Some(namespace.into());
+            assert!(policies(Some(&serde_yaml::to_string(&BTreeMap::from([("production", invalid)])).unwrap())).is_err());
+        }
         let rollout = Rollout {
             repository: None,
             mode: None,
             requires: None,
             serialization_group: None,
             workflow_id: "scope".into(),
+            secret_namespace: None,
             workflow: policy().workflow,
             verification: BTreeMap::new(),
             service_targets: BTreeMap::new(),
@@ -1419,6 +1440,7 @@ mod tests {
             repository: "repo".into(),
             services: BTreeMap::new(),
             workflow_id: "platform".into(),
+            secret_namespace: None,
             requires: Vec::new(),
             serialization_group: None,
             mode: Mode::Manual,

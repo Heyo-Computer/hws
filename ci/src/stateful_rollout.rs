@@ -756,7 +756,7 @@ pub async fn recover(d: &Dispatcher, run_id: &str, id: &str) -> Result<()> {
         .get("CI_ENVIRONMENT")
         .map(String::as_str)
         .unwrap_or("default");
-    let resolved = d.secrets.resolve_run(&run, environment).await?;
+    let resolved = d.secrets.resolve_run(&d.store, &run, environment).await?;
     let token = resolved
         .secrets
         .get(&secret)

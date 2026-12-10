@@ -209,9 +209,29 @@ impl Secrets {
     /// Resolve a run's secrets and variables, wherever the run came from.
     pub async fn resolve_run(
         &self,
+        store: &crate::store::Store,
         run: &crate::store::Run,
         environment: &str,
     ) -> Result<Resolved, SecretsError> {
+        // Only an operator-admitted, persisted promotion may select a different
+        // credential scope. Tenant runs always keep their own namespace.
+        if run.namespace.is_empty() {
+            let namespace: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT policy->>'secret_namespace' FROM ci_release_service_promotion WHERE run_id=$1",
+            )
+            .bind(&run.id)
+            .fetch_optional(store.pool())
+            .await
+            .map_err(|_| SecretsError::AppLb("could not read frozen promotion credential scope".into()))?;
+            if let Some(Some(namespace)) = namespace {
+                if !crate::tenancy::valid_namespace(&namespace)
+                    || self.app_lb_url.is_none() || self.plugin_token.is_none()
+                {
+                    return Err(SecretsError::AppLb("promotion namespace credentials are not configured".into()));
+                }
+                return self.resolve_for(&namespace, &run.workflow_id, environment).await;
+            }
+        }
         self.resolve_for(&run.namespace, &run.workflow_id, environment)
             .await
     }
@@ -571,6 +591,57 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable CI_TEST_DATABASE_URL"]
+    async fn promotions_use_frozen_namespace_credentials_without_granting_tenant_authority() {
+        let base = std::env::var("CI_TEST_DATABASE_URL").unwrap();
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let schema = format!("promotion_secrets_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.unwrap();
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.query_pairs_mut().append_pair("options", &format!("-c search_path={schema}"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(url.as_str(), dir.path().join("logs"), Duration::from_secs(10)).await.unwrap();
+        store.migrate().await.unwrap();
+        sqlx::query("INSERT INTO ci_run(id,workflow_id,workflow_path,repo_url,git_ref,sha,status) VALUES('promotion','deploy','promotion.yml','repo','refs/heads/main','abc','queued')")
+            .execute(store.pool()).await.unwrap();
+        let mut run = store.get_run("promotion").await.unwrap().unwrap();
+        let heyosecret = stub_heyosecret(vec![("ci/deploy/prod/DEPLOY_TOKEN", vec![], "fleet-deploy-token")]).await;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = Secrets { app_lb_url: Some(stub_app_lb(asked.clone()).await), plugin_token: Some("plugin-token".into()), ..client(&heyosecret) };
+        // A run name or source label alone must not select namespace secrets.
+        let ordinary = s.resolve_run(&store, &run, "prod").await.unwrap();
+        assert_eq!(ordinary.secrets["DEPLOY_TOKEN"], "fleet-deploy-token");
+        sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by) VALUES('bundle','repo','bundle','{}','digest','test')")
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_service_environment(name,service,repository) VALUES('prod','auth','repo')")
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_service_promotion(run_id,environment,service,request_id,bundle_id,automatic,policy) VALUES('promotion','prod','auth','request','bundle',false,'{\"secret_namespace\":\"team-a\"}')")
+            .execute(store.pool()).await.unwrap();
+        let promoted = s.resolve_run(&store, &run, "prod").await.unwrap();
+        assert_eq!(promoted.secrets["DEPLOY_TOKEN"], "tenant-deploy-token");
+        assert_eq!(asked.lock().unwrap().last().unwrap(), &serde_json::json!({"namespace":"team-a","workflow":"deploy","environment":"prod"}));
+        assert!(run.namespace.is_empty(), "promotion remains an operator run");
+        // Even a persisted promotion scope must not override a tenant's identity.
+        run.namespace = "team-b".into();
+        assert!(s.resolve_run(&store, &run, "prod").await.is_err());
+        run.namespace.clear();
+        let unconfigured = Secrets { plugin_token: None, ..s.clone() };
+        assert!(unconfigured.resolve_run(&store, &run, "prod").await.is_err());
+        for namespace in ["team-b", "../team-a", ""] {
+            sqlx::query("UPDATE ci_release_service_promotion SET policy=jsonb_build_object('secret_namespace',$1::text) WHERE run_id='promotion'")
+                .bind(namespace).execute(store.pool()).await.unwrap();
+            assert!(s.resolve_run(&store, &run, "prod").await.is_err());
+        }
+        // Historical policies retain their fleet credential scope.
+        sqlx::query("UPDATE ci_release_service_promotion SET policy='{}' WHERE run_id='promotion'")
+            .execute(store.pool()).await.unwrap();
+        assert_eq!(s.resolve_run(&store, &run, "prod").await.unwrap().secrets["DEPLOY_TOKEN"], "fleet-deploy-token");
+        store.pool().close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
+        admin.close().await;
     }
 
     /// A tenant run's secrets come from its namespace in app-lb, never from
