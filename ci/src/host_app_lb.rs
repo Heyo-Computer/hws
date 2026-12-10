@@ -23,6 +23,37 @@ fn client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(20)).build()?)
 }
 
+/// Tries a call made before the rollout intent is saved gets, when the
+/// failure is a transport error (connect, TLS, reset, timeout).
+const PREFLIGHT_ATTEMPTS: u32 = 4;
+/// The first wait between them; each later one doubles (1 s, 2 s, 4 s).
+const PREFLIGHT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Run `call` again after a transport error, up to [`PREFLIGHT_ATTEMPTS`].
+///
+/// Before the intent is saved, nothing has been asked of the host, so a GET
+/// that never got through is safe to repeat. Without this, one lost connection
+/// (2026-12-03: us2 → us4, "error sending request") failed the whole release,
+/// while the polling after the intent already shrugs the same error off. Any
+/// other failure — a refusal, a digest mismatch — is returned at once.
+async fn retry_transport<T, F, Fut>(what: &str, backoff: Duration, mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(e) if attempt < PREFLIGHT_ATTEMPTS && e.is::<reqwest::Error>() => {
+                tracing::warn!(what, attempt, error = %format!("{e:#}"), "host rollout: transport error; retrying");
+                tokio::time::sleep(backoff * 2u32.pow(attempt - 1)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn fetch_bundle(store: &str, digest: &str, size: u64) -> Result<Vec<u8>> {
     ensure!(bundle::valid_sha(digest,64) && size <= bundle::LIMIT, "invalid validated artifact metadata");
     crate::cd::app_lb_endpoint(store).map_err(anyhow::Error::msg)?;
@@ -95,12 +126,15 @@ pub async fn deploy(d: &Dispatcher, msg: &JobMessage, plan: &crate::plan::JobPla
             && saved.request["revision"] == run.sha, "host rollout inputs changed on replay");
         saved
     } else {
-        let bytes = fetch_bundle(&store,blob,artifact.size_bytes).await?;
+        let bytes = retry_transport("artifact download", PREFLIGHT_BACKOFF,
+            || fetch_bundle(&store, blob, artifact.size_bytes)).await?;
         let binary = bundle::executable(&bytes, &run.sha).map_err(anyhow::Error::msg)?;
         let endpoint = format!("{}/deployments/{}/update/rollouts", target.url.trim_end_matches('/'), target.deployment);
-        let response = client()?.get(endpoint).bearer_auth(token).send().await?;
-        ensure!(response.status().is_success(), "host lacks correlated update support");
-        let snapshot: Value = response.json().await?;
+        let snapshot: Value = retry_transport("host update snapshot", PREFLIGHT_BACKOFF, || async {
+            let response = client()?.get(&endpoint).bearer_auth(token).send().await?;
+            ensure!(response.status().is_success(), "host lacks correlated update support");
+            Ok(response.json::<Value>().await?)
+        }).await?;
         ensure!(snapshot["protocol"] == "host-app-lb-v1" && snapshot["deployment"] == target.deployment && snapshot["namespace"] == target.namespace
             && snapshot["artifact_store"].as_str().map(|s| s.trim_end_matches('/')) == Some(store.as_str()) && snapshot["health_url"] == target.health_url,
             "host mapping identity differs from trusted CI mapping");
@@ -216,6 +250,47 @@ mod tests {
             "jobs:\n  deploy:\n    steps: [{uses: ci/rollout-host-app-lb, continue-on-error: true}]\n"] {
             assert!(crate::plan::Plan::build(&crate::workflow::Workflow::parse("host.yml",yaml).unwrap()).is_err());
         }
+    }
+
+    /// A transport error before the intent is saved is retried; anything else,
+    /// and a transport error past the last attempt, is not.
+    #[tokio::test]
+    async fn preflight_calls_retry_transport_errors_only() {
+        // A port nothing listens on: every request is a connect error.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        let tick = Duration::from_millis(1);
+
+        let calls = Arc::new(Mutex::new(0u32));
+        let c = calls.clone();
+        let out = retry_transport("test", tick, || {
+            let (c, dead) = (c.clone(), dead.clone());
+            async move {
+                let n = { let mut n = c.lock().unwrap(); *n += 1; *n };
+                if n < 3 { client()?.get(&dead).send().await?; }
+                Ok(n)
+            }
+        }).await.unwrap();
+        assert_eq!((out, *calls.lock().unwrap()), (3, 3), "two connect errors, then success");
+
+        *calls.lock().unwrap() = 0;
+        let c = calls.clone();
+        let err = retry_transport("test", tick, || {
+            let (c, dead) = (c.clone(), dead.clone());
+            async move { *c.lock().unwrap() += 1; client()?.get(&dead).send().await?; Ok(()) }
+        }).await.unwrap_err();
+        assert_eq!(*calls.lock().unwrap(), PREFLIGHT_ATTEMPTS, "gives up after the last attempt");
+        assert!(format!("{err:#}").contains("error sending request"), "{err:#}");
+
+        *calls.lock().unwrap() = 0;
+        let c = calls.clone();
+        let refused = retry_transport("test", tick, || {
+            let c = c.clone();
+            async move { *c.lock().unwrap() += 1; anyhow::bail!("host lacks correlated update support"); #[allow(unreachable_code)] Ok(()) }
+        }).await.unwrap_err();
+        assert_eq!(*calls.lock().unwrap(), 1, "a refusal is not retried");
+        assert!(refused.to_string().contains("correlated"));
     }
 
     #[tokio::test]
