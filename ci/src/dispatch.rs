@@ -1668,12 +1668,20 @@ impl Dispatcher {
             // commands, failure count, or terminal validation result here.
             return Ok(JobStatus::Running);
         }
-        let outcome = async {
+        // Up to and including checkout nothing of the job's own has run, so a
+        // failure here that is the infrastructure's, not the source's, may
+        // be retried on a fresh VM (below, once ownership is settled).
+        let prepared_vm = async {
             boot?;
             self.ensure_sized(&plan, &runner, &vm).await?;
-            self.checkout(msg, &plan, &vm).await?;
-            self.run_steps(msg, &plan, &vm, attempt).await
+            self.checkout(msg, &plan, &vm).await
         }.await;
+        let infra_failure = !plan.target.is_existing_vm()
+            && prepared_vm.as_ref().err().is_some_and(DispatchError::is_infrastructure_before_steps);
+        let outcome = match prepared_vm {
+            Ok(()) => self.run_steps(msg, &plan, &vm, attempt).await,
+            Err(e) => Err(e),
+        };
         // Durable maintenance owns strict VM stop/release and final job status.
         // Do not stop or repool here: another reconciler may already have done
         // so and that VM might now belong to a different job.
@@ -1700,6 +1708,19 @@ impl Dispatcher {
             self.runners.evict(&runner).await;
         }
 
+        if infra_failure && let Err(e) = &outcome {
+            let detail = format!("Retrying on a fresh VM: {e}");
+            let requeued = crate::vm_cleanup::retry_infrastructure(self, &msg.job_id, &runner, attempt,
+                vm.id(), &detail, self.config.heyvm.infra_retries).await
+                .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+            if requeued {
+                tracing::warn!(job = %plan.key, runner = %runner, vm = vm.id(), "requeued after an infrastructure failure: {e}");
+                if let Err(e) = crate::vm_cleanup::reconcile(self).await {
+                    tracing::warn!("could not reconcile VM cleanup: {e}");
+                }
+                return Ok(JobStatus::Running);
+            }
+        }
         let status = match &outcome {
             Ok(outputs) => {
                 // Cancellation can win after the final step. It must suppress
@@ -2772,10 +2793,17 @@ impl Dispatcher {
                 self.store
                     .finish_step(&sid, StepStatus::Failure, Some(out.exit_code), None)
                     .await?;
-                Err(DispatchError::Checkout(format!(
-                    "reconstructing the source exited {}",
-                    out.exit_code
-                )))
+                Err(if out.exit_code == CHECKOUT_UNREACHABLE {
+                    DispatchError::SourceUnreachable(format!("could not fetch {} after 3 attempts: the repository or the network was \
+                             unreachable, not a problem with the submitted source",
+                        run.repo_url))
+                } else { DispatchError::Checkout({
+                    let combined = masker.mask(&out.combined());
+                    match checkout_failure_line(&combined) {
+                        Some(line) => format!("reconstructing the source exited {}: {line}", out.exit_code),
+                        None => format!("reconstructing the source exited {}", out.exit_code),
+                    }
+                })})
             }
             Err(e) => {
                 let detail = masker.mask(&e.to_string());
@@ -3695,6 +3723,22 @@ fn production_repo_url(url: &str) -> bool {
         && !path.is_empty() && !path.starts_with('-')
 }
 
+/// Exit status of the checkout script when the repository could not be
+/// fetched at all, after its own retries: `EX_TEMPFAIL`. Every other non-zero
+/// status is a statement about the source (a missing base, a patch that does
+/// not apply, a tree or workflow mismatch) and is never retried.
+pub(crate) const CHECKOUT_UNREACHABLE: i32 = 75;
+
+/// The line that says why the checkout script failed: git's last `fatal:` or
+/// `error:`, else our own last `[ci]` line, so the job's error names the cause
+/// instead of a bare exit code (128 is every git fatal).
+fn checkout_failure_line(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.iter().rev().find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or_else(|| lines.iter().rev().find(|l| l.starts_with("[ci]")))
+        .map(|l| l.chars().take(300).collect())
+}
+
 fn checkout_script(workdir: &str, patch_path: &str, repo_url: &str, source: &crate::trigger::GitPatchSource, workflow: Option<(&str, &str)>) -> String {
     let wd = shell_quote(workdir.trim_end_matches('/'));
     let patch = shell_quote(patch_path);
@@ -3729,9 +3773,34 @@ git -c core.hooksPath=/nonexistent init --quiet {wd}
 git -C {wd} remote add origin {repo}
 # Fetch history/tags for builds using git describe. Never use a fetched branch
 # tip as the requested revision: the explicit checkout below remains mandatory.
-git -C {wd} fetch --quiet --tags origin '+refs/heads/*:refs/remotes/origin/*'
-if ! git -C {wd} cat-file -e {base}^{{commit}}; then
-    git -C {wd} fetch --quiet origin {base}
+# Retried: a forge or network blip here is not a property of the source, and
+# without a retry one dropped connection fails the job and its whole run.
+# Still failing after the last attempt exits {CHECKOUT_UNREACHABLE}, which the
+# controller reads as "the remote was unreachable", never as a bad source.
+attempt=1
+delay=${{CI_CHECKOUT_RETRY_DELAY:-10}}
+until git -C {wd} fetch --quiet --tags origin '+refs/heads/*:refs/remotes/origin/*'; do
+    if [ "$attempt" -ge 3 ]; then
+        echo "[ci] could not fetch from the repository after $attempt attempts" >&2
+        exit {CHECKOUT_UNREACHABLE}
+    fi
+    echo "[ci] fetching from the repository failed (attempt $attempt of 3); retrying in $((attempt * delay))s" >&2
+    sleep $((attempt * delay))
+    attempt=$((attempt + 1))
+done
+# The remote answered above, so a base revision it still will not serve after
+# the retries is a real error (not found, not ours), reported as such.
+if ! git -C {wd} cat-file -e {base}^{{commit}} 2>/dev/null; then
+    attempt=1
+    until git -C {wd} fetch --quiet origin {base}; do
+        if [ "$attempt" -ge 3 ]; then
+            echo "[ci] the repository did not serve base revision "{base}" after $attempt attempts" >&2
+            exit 1
+        fi
+        echo "[ci] fetching base revision "{base}" failed (attempt $attempt of 3); retrying in $((attempt * delay))s" >&2
+        sleep $((attempt * delay))
+        attempt=$((attempt + 1))
+    done
 fi
 git -C {wd} -c core.hooksPath=/nonexistent checkout --quiet --detach {base}
 test "$(git -C {wd} rev-parse HEAD)" = {base}
@@ -5242,6 +5311,10 @@ pub enum DispatchError {
     },
     /// The run was cancelled while this job was running.
     Cancelled(String),
+    /// The checkout fetched nothing after its retries: the repository or the
+    /// network was unreachable. Reported like a checkout failure, but it is
+    /// the infrastructure's, so the job is retried on a fresh VM.
+    SourceUnreachable(String),
     /// A VM cannot be swept: unknown, on another instance's host, or claimed.
     VmNotSweepable(String),
     /// A VM cannot be resized: unknown, on another instance's host, or not idle.
@@ -5307,6 +5380,19 @@ impl DispatchError {
     /// to reach the daemon, never anything the daemon answered. The holder of
     /// the runner id should evict its cached tunnel on this — a NAK'd retry
     /// that redials can succeed, one that reuses the dead local port cannot.
+    /// A failure before the job's first step that says nothing about the
+    /// submitted source: the VM would not boot or size (any `Vm` error from a
+    /// fresh VM, including a tunnel that dropped), or the checkout could not
+    /// reach the repository after its own retries. A bad patch, a missing
+    /// base, or a wrong workflow hash is a `Checkout` and is never retried.
+    pub fn is_infrastructure_before_steps(&self) -> bool {
+        match self {
+            Self::Vm(_) | Self::SourceUnreachable(_) => true,
+            Self::Image(e) => e.is_transport(),
+            _ => false,
+        }
+    }
+
     pub fn is_tunnel_failure(&self) -> bool {
         match self {
             Self::Vm(e) => e.is_transport(),
@@ -5513,7 +5599,7 @@ impl std::fmt::Display for DispatchError {
             Self::StepFailed(r) => write!(f, "{r}"),
             Self::ResultRecording { step, exit_code, error } => write!(f,
                 "result recording failed for {step}: command completed with exit code {exit_code}; command was not rerun; {error}"),
-            Self::Checkout(r) => write!(f, "checkout failed: {r}"),
+            Self::Checkout(r) | Self::SourceUnreachable(r) => write!(f, "checkout failed: {r}"),
             Self::Secrets(r) => write!(f, "{r}"),
             Self::Artifact(r) => write!(f, "{r}"),
             Self::Trigger(e) => write!(f, "{e}"),
@@ -5721,7 +5807,8 @@ mod tests {
             std::fs::write(&path, source.patch().unwrap()).unwrap();
             let script = checkout_script(workspace.to_str().unwrap(), path.to_str().unwrap(),
                 origin.to_str().unwrap(), source, hash.map(|hash| ("build.yml", hash)));
-            Command::new("sh").arg("-c").arg(script).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap()
+            Command::new("sh").arg("-c").arg(script).env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("CI_CHECKOUT_RETRY_DELAY", "0").output().unwrap()
         };
         let out = execute(&source, Some(&hash));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -5745,9 +5832,34 @@ mod tests {
         assert!(!execute(&source, Some(&hash)).status.success());
         assert!(!execute(&source, None).status.success());
         source.base_revision = "b".repeat(40);
-        assert!(!execute(&source, Some(&hash)).status.success());
+        let missing = execute(&source, Some(&hash));
+        assert!(!missing.status.success());
+        assert_ne!(missing.status.code(), Some(CHECKOUT_UNREACHABLE), "a base the remote lacks is not a network blip");
+        let missing_err = String::from_utf8_lossy(&missing.stderr);
+        assert!(missing_err.contains("attempt 2 of 3") && missing_err.contains("did not serve base revision"), "{missing_err}");
+        assert!(checkout_failure_line(&missing_err).is_some_and(|l| l.contains("did not serve base revision")
+            || l.starts_with("fatal:")), "{missing_err}");
         assert!(!execute(&source, None).status.success());
+        // An unreachable remote is retried, then named as such.
+        let path = root.join("source's patch");
+        std::fs::write(&path, source.patch().unwrap()).unwrap();
+        let script = checkout_script(workspace.to_str().unwrap(), path.to_str().unwrap(),
+            root.join("no-such-repository").to_str().unwrap(), &source, None);
+        let out = Command::new("sh").arg("-c").arg(script).env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("CI_CHECKOUT_RETRY_DELAY", "0").output().unwrap();
+        assert_eq!(out.status.code(), Some(CHECKOUT_UNREACHABLE), "{}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("attempt 1 of 3") && stderr.contains("attempt 2 of 3") && stderr.contains("after 3 attempts"), "{stderr}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkout_failure_line_prefers_git_fatal_over_progress() {
+        let out = "Initialized\n[ci] fetching from the repository failed (attempt 1 of 3)\nfatal: unable to access 'https://x/': Could not resolve host: x\n";
+        assert_eq!(checkout_failure_line(out).as_deref(), Some("fatal: unable to access 'https://x/': Could not resolve host: x"));
+        assert_eq!(checkout_failure_line("noise\n[ci] the repository did not serve base revision 'b'\n").as_deref(),
+            Some("[ci] the repository did not serve base revision 'b'"));
+        assert_eq!(checkout_failure_line("\n  \n"), None);
     }
 
     fn step(run: &str) -> Step {
@@ -6665,6 +6777,12 @@ mod tests {
             detail: "mkdir: cannot create directory '/workspace': Bad message".into(),
         });
         assert!(corrupt.indicates_guest_corruption());
+
+        assert!(!DispatchError::Checkout("reconstructing the source exited 128: fatal: bad object".into()).is_infrastructure_before_steps(),
+            "a source problem is never retried");
+        assert!(DispatchError::SourceUnreachable("could not fetch".into()).is_infrastructure_before_steps());
+        assert!(DispatchError::SourceUnreachable("could not fetch".into()).to_string().starts_with("checkout failed: "));
+        assert!(!DispatchError::StepFailed("exit 1".into()).is_infrastructure_before_steps());
 
         // The same output wrapped the way `checkout` reports it.
         let checkout = DispatchError::Checkout(
@@ -7851,6 +7969,48 @@ jobs:
                 message.ack().await.unwrap();
             }
             sqlx::query("DELETE FROM ci_runner_capacity_wait WHERE runner_hd_id='hd-local'").execute(d.store.pool()).await.unwrap();
+            sqlx::query("DELETE FROM ci_debug_report WHERE job_id=$1").bind(&job.id).execute(d.store.pool()).await.unwrap();
+            sqlx::query("DELETE FROM ci_run WHERE id=$1").bind(&run).execute(d.store.pool()).await.unwrap();
+        }
+        // An infrastructure failure before the first step requeues the job,
+        // without the runner backoff, until its retry budget is spent.
+        {
+            *remote.lock().unwrap() = Remote::default();
+            let workflow = crate::workflow::Workflow::parse("infra.yml", "jobs:\n  build:\n    uses: default\n    steps: [{run: echo test}]\n").unwrap();
+            let plan = crate::plan::Plan::build(&workflow).unwrap();
+            let run = crate::vm::new_id();
+            d.store.create_run(&run, &crate::store::RunRequest { repo_url: "https://example.test/repo.git".into(), ..Default::default() }, &plan).await.unwrap();
+            let job = d.store.jobs_of(&run).await.unwrap().remove(0);
+            let max = d.config.heyvm.infra_retries;
+            for n in 1..=max + 1 {
+                let sandbox = format!("sb-{run}-{n}");
+                let attempt = n as i32;
+                assert_eq!(d.store.claim_job_for_boot(&job.id, "hd-local", attempt, d.executor.boot_id()).await.unwrap(), JobClaim::Claimed);
+                d.store.start_job(&job.id, "hd-local", &sandbox, "fp", attempt).await.unwrap();
+                d.pool.register(&sandbox, "hd-local", "fp", "wf", None, &job.id, d.lease()).await.unwrap();
+                let requeued = crate::vm_cleanup::retry_infrastructure(&d, &job.id, "hd-local", attempt, &sandbox,
+                    "checkout failed: could not fetch", max).await.unwrap();
+                if n > max {
+                    assert!(!requeued, "the budget is bounded");
+                    assert_eq!(sqlx::query_scalar::<_,i32>("SELECT infra_retries FROM ci_job WHERE id=$1").bind(&job.id).fetch_one(d.store.pool()).await.unwrap(), max as i32,
+                        "a refused retry writes nothing");
+                    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_vm_cleanup WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), 0);
+                    crate::vm_cleanup::handoff(&d, &job.id, "hd-local", attempt, &sandbox, JobStatus::Failure, Some("checkout failed")).await.unwrap();
+                    sqlx::query("UPDATE ci_vm_cleanup SET next_attempt_at=now() WHERE sandbox_id=$1").bind(&sandbox).execute(d.store.pool()).await.unwrap();
+                    reconcile(&d).await.unwrap();
+                    assert_eq!(d.store.get_job(&job.id).await.unwrap().unwrap().status, "failure");
+                    break;
+                }
+                assert!(requeued);
+                assert_eq!(d.store.roll_up_run(&run).await.unwrap(), RunStatus::Running, "a retried infrastructure failure does not fail the run");
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_runner_capacity_wait WHERE runner_hd_id='hd-local'").fetch_one(d.store.pool()).await.unwrap(), 0,
+                    "an infrastructure retry does not back the runner off");
+                sqlx::query("UPDATE ci_vm_cleanup SET next_attempt_at=now() WHERE sandbox_id=$1").bind(&sandbox).execute(d.store.pool()).await.unwrap();
+                reconcile(&d).await.unwrap();
+                let row = d.store.get_job(&job.id).await.unwrap().unwrap();
+                assert_eq!(row.status, "pending");
+                assert!(row.sandbox_id.is_none() && row.executor_boot.is_none());
+            }
             sqlx::query("DELETE FROM ci_debug_report WHERE job_id=$1").bind(&job.id).execute(d.store.pool()).await.unwrap();
             sqlx::query("DELETE FROM ci_run WHERE id=$1").bind(&run).execute(d.store.pool()).await.unwrap();
         }

@@ -199,6 +199,11 @@ pub struct HeyvmConfig {
     ///
     /// Only running VMs are subject to TTL; durable cleanup owns deletion.
     pub vm_ttl: Duration,
+    /// How many times one job is put back in the queue after an
+    /// infrastructure failure before its first step: a fresh VM that would
+    /// not boot, a dropped VM tunnel, or a repository the checkout could not
+    /// reach (`CI_INFRA_RETRIES`, 2; `0` fails the job at once as before).
+    pub infra_retries: u32,
     /// Drive one local `heyvmd` directly instead of discovering hosts through
     /// the cloud.
     ///
@@ -486,6 +491,14 @@ impl Config {
                 Some(_) => Some(secs("CI_QUEUE_WAIT_SECS", 0)?),
             },
             vm_ttl: secs("CI_VM_TTL_SECONDS", 3600)?,
+            infra_retries: match opt("CI_INFRA_RETRIES") {
+                None => 2,
+                Some(raw) => raw.parse::<u32>().map_err(|e| ConfigError::BadValue {
+                    var: "CI_INFRA_RETRIES",
+                    value: raw.clone(),
+                    reason: e.to_string(),
+                })?,
+            },
             local_runner: opt("CI_LOCAL_RUNNER").map(|v| match v.as_str() {
                 "1" | "true" | "yes" | "on" => heyo_sdk::DEFAULT_LOCAL_BASE_URL.to_string(),
                 other => other.trim_end_matches('/').to_string(),
