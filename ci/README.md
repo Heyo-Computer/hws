@@ -312,6 +312,13 @@ completion; inspect the coordinated release run.
 Regional self-deployment is opt-in and supports **one retained-workspace
 Firecracker CI app per region**. Both regions remain active normally and share
 authoritative CI state. This does not implement database writer handoff.
+Updates retain the full-spec `If-Match` precondition. New rollout intents also
+record a configuration hash excluding only app-lb-owned `account_id` and
+`user_id`: app-lb may rewrite these for the updating credential, including a
+token scoped to an undeclared `default` namespace. Post-update verification
+still checks all other configuration, the replacement VM, revision, and binary
+hash. Older intents without this configuration hash retain their original strict
+comparison; upgrading CI does not silently change an already-approved intent.
 Configure the following through the service's HeyoSecret-backed
 configuration before enabling the workflow:
 

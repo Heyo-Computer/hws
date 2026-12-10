@@ -19,6 +19,10 @@ struct Request {
     previous_vm: String,
     previous_etag: String,
     desired_etag: String,
+    // app-lb owns attribution and may rewrite it for the updating credential.
+    // Older intents retain their full-spec check; do not reinterpret approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desired_configuration_etag: Option<String>,
     #[serde(default)]
     source_boot: Option<uuid::Uuid>,
 }
@@ -71,6 +75,15 @@ fn etag(spec: &Value) -> String {
     // Match app-lb independently of serde_json's transitive preserve_order feature.
     spec.sort_all_objects();
     format!("\"{}\"", hex::encode(Sha256::digest(serde_json::to_vec(&spec).expect("JSON serializes"))))
+}
+
+fn configuration_etag(spec: &Value) -> String {
+    let mut configuration = spec.clone();
+    if let Some(fields) = configuration.as_object_mut() {
+        fields.remove("account_id");
+        fields.remove("user_id");
+    }
+    etag(&configuration)
 }
 
 pub(crate) fn artifact_identity(bytes: &[u8], sha: &str) -> Result<String, String> {
@@ -263,7 +276,8 @@ pub async fn prepare(input: PreparationInputs<'_>) -> Result<PreparedRollout, St
     let wanted = desired_spec(spec.clone(), &digest, &sha)?;
     let request = Request { deployment: target.deployment.into(), base_url: base.into(), public_url: target.public_url.into(),
         artifact: digest, sha: sha.clone(), binary_sha256, previous_vm: vms[0]["sandbox_id"].as_str().ok_or("missing VM identity")?.into(),
-        previous_etag: etag(spec), desired_etag: etag(&wanted), source_boot: Some(target.source_boot) };
+        previous_etag: etag(spec), desired_etag: etag(&wanted),
+        desired_configuration_etag: Some(configuration_etag(&wanted)), source_boot: Some(target.source_boot) };
     let value = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     let hash = etag(&value);
     let mut tx = input.store.pool().begin().await.map_err(|e| e.to_string())?;
@@ -526,7 +540,9 @@ async fn reconcile_operation(d: &Dispatcher, id: &str, token: &str) -> Result<()
         // disappear here. The next pass (including after restart) observes GET.
         return Ok(());
     }
-    if tag != request.desired_etag {
+    let matches_desired = request.desired_configuration_etag.as_ref()
+        .map_or(tag == request.desired_etag, |expected| configuration_etag(&current["spec"]) == *expected);
+    if !matches_desired {
         if !attempted { return finish(d, &id, &run, false, "Controller configuration changed before deployment; no update submitted.").await; }
         return Err("controller specification diverged after submission; reconciliation required".into());
     }
@@ -607,6 +623,7 @@ mod tests {
             public_url: "https://ci.eu1.example/".into(), artifact: "a".repeat(64),
             sha: "8f3dc6d".into(), binary_sha256: "b".repeat(64), previous_vm: "old".into(),
             previous_etag: "before".into(), desired_etag: "after".into(),
+            desired_configuration_etag: None,
             source_boot: None,
         };
         assert_eq!(success_message(&request),
@@ -614,7 +631,7 @@ mod tests {
     }
 
     fn spec() -> Value {
-        json!({"id":"ci-test","routes":[{"host":"ci.example.test"}],
+        json!({"id":"ci-test","account_id":"original-account","user_id":"original-user","routes":[{"host":"ci.example.test"}],
             "scaling":{"min_replicas":1,"max_replicas":1,"warm_pool":0},
             "vm":{"driver":"firecracker","workspace":{"ref":"preserve-me"},
                 "env_vars":{"OTHER":"unchanged","CI_EXPECTED_SHA":"old","CI_NATS_URL":"nats://broker.internal:4222"},
@@ -791,6 +808,10 @@ mod tests {
             }
             r.puts.fetch_add(1, SeqCst);
             current["spec"] = spec;
+            // A token scoped to implicit default has no declared namespace
+            // owner and no user identity. app-lb removes both supplied fields.
+            current["spec"].as_object_mut().unwrap().remove("account_id");
+            current["spec"].as_object_mut().unwrap().remove("user_id");
             current["vms"] = json!([{"sandbox_id":"replacement-vm","healthy":true,"draining":false}]);
             // The mutation happened but the caller did not receive success.
             StatusCode::BAD_GATEWAY.into_response()
@@ -917,7 +938,8 @@ mod tests {
         let request = Request { deployment: "ci-test".into(), base_url: base.into(), public_url: base.into(),
             artifact: "blob".into(), sha: "source".into(), binary_sha256: "verified-binary".into(),
             previous_vm: "old-vm".into(), previous_etag: etag(&spec()),
-            desired_etag: etag(&desired_spec(spec(), "blob", "source").unwrap()), source_boot: Some(source_boot) };
+            desired_etag: etag(&desired_spec(spec(), "blob", "source").unwrap()),
+            desired_configuration_etag: Some(configuration_etag(&desired_spec(spec(), "blob", "source").unwrap())), source_boot: Some(source_boot) };
         sqlx::query("UPDATE ci_controller_rollout SET request=$1").bind(serde_json::to_value(request).unwrap())
             .execute(f.store.pool()).await.unwrap();
     }
@@ -966,6 +988,9 @@ mod tests {
         let restarted = dispatcher(&f, &base).await;
         assert!(restarted.executor.admission_permit().await.is_err());
         peer.executor.admission_permit().await.unwrap();
+        remote.snapshot.lock().unwrap()["spec"]["vm"]["env_vars"]["OTHER"] = json!("unexpected-edit");
+        assert!(reconcile(&restarted).await.unwrap_err().contains("specification diverged"));
+        remote.snapshot.lock().unwrap()["spec"]["vm"]["env_vars"]["OTHER"] = json!("unchanged");
         assert!(reconcile(&restarted).await.unwrap_err().contains("exact replacement"));
         assert_eq!(remote.puts.load(SeqCst), 1, "must not replace twice after a lost response");
         assert_eq!(f.store.get_run("run").await.unwrap().unwrap().status, "running");
