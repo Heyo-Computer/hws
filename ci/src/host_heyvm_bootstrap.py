@@ -389,9 +389,16 @@ def restart_runtime(host, target, before):
         time.sleep(0.1)
 
 
+def health_matches_target(health, target):
+    region = health.get("backendRegion", health.get("backend_region"))
+    return (health.get("backendId", health.get("backend_id")) == target["backend_server_id"]
+            and isinstance(region, str) and region.casefold() == target["region"].casefold()
+            and health.get("status") in ("ok", "healthy", "running"))
+
+
 def runtime_health(host, target):
     health = wait_for_health(host, target["local_health_url"])
-    if health.get("backendId", health.get("backend_id")) != target["backend_server_id"] or health.get("backendRegion", health.get("backend_region")) != target["region"] or health.get("status") not in ("ok", "healthy", "running"):
+    if not health_matches_target(health, target):
         raise ValueError("runtime health identity differs")
 
 
@@ -526,7 +533,7 @@ def install(target, req, binary, host=None):
         if not exact_regular(target["executable"], 0o755) or (not daemon and (not exact_regular(target["config_json_path"], 0o600) or not exact_regular(target["systemd_drop_in_path"], 0o644))): raise ValueError("installed ownership or mode verification failed")
         if not daemon and not host.environment_has(now["pid"], target["config_json_path"]): raise ValueError("service environment verification failed")
         health = wait_for_health(host, target["local_health_url"])
-        if health.get("backendId", health.get("backend_id")) != target["backend_server_id"] or health.get("backendRegion", health.get("backend_region")) != target["region"] or health.get("status") not in ("ok", "healthy", "running"):
+        if not health_matches_target(health, target):
             raise ValueError("health identity or API status differs")
         if wait_for_service(host, target, component) != now: raise ValueError("service changed during health verification")
         result = {"protocol": "host-heyvm-bootstrap-v1", "operation_id": req["operation_id"], "request_sha256": operation_hash,
@@ -603,7 +610,7 @@ def verify_existing(target, req, host=None):
         if now["disk_sha256"] != old["service"]["disk_sha256"] or now["running_sha256"] != old["service"]["running_sha256"]:
             raise ValueError("rollback predecessor executable differs")
         health = wait_for_health(host, target["local_health_url"])
-        if health.get("backendId", health.get("backend_id")) != target["backend_server_id"] or health.get("backendRegion", health.get("backend_region")) != target["region"] or health.get("status") not in ("ok", "healthy", "running"):
+        if not health_matches_target(health, target):
             raise ValueError("rollback health identity differs")
         if wait_for_service(host, target, req.get("component", "heyvm")) != now:
             raise ValueError("service changed during rollback verification")
@@ -622,7 +629,7 @@ def verify_existing(target, req, host=None):
         raise ValueError("current ownership or mode differs")
     if not daemon and not host.environment_has(now["pid"], target["config_json_path"]): raise ValueError("current environment differs")
     health = host.health(target["local_health_url"])
-    if health.get("backendId", health.get("backend_id")) != target["backend_server_id"] or health.get("backendRegion", health.get("backend_region")) != target["region"] or health.get("status") not in ("ok", "healthy", "running"):
+    if not health_matches_target(health, target):
         raise ValueError("current health identity differs")
     if wait_for_service(host, target, req.get("component", "heyvm")) != now: raise ValueError("service changed during verification")
     return expected

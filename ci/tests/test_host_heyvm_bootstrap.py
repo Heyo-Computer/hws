@@ -57,7 +57,7 @@ class FakeHost(b.Host):
         return True
     def health(self, _url):
         if self.fail == "health": self.fail=None; raise RuntimeError("health")
-        return {"status":"healthy","backendId":self.target["backend_server_id"],"backendRegion":self.target["region"]}
+        return {"status":"healthy","backendId":self.target["backend_server_id"],"backendRegion":self.target["region"].upper()}
 
 
 class SupervisorHost(FakeHost):
@@ -450,6 +450,18 @@ class Tests(unittest.TestCase):
                         self.assertEqual(b.verify_existing(target, req, host), result)
                         host.current = b"unrelated runtime"
                         with self.assertRaises(ValueError): b.verify_existing(target, req, host)
+
+    def test_install_rejects_different_or_missing_region(self):
+        from unittest.mock import patch
+        for region in ("us", "", None, 123):
+            with self.subTest(region=region), patch.object(FakeHost, "health", return_value={
+                "status": "healthy", "backendId": "backend", "backendRegion": region,
+            }):
+                temp,target,host,result,old,new=self.run_install()
+                try:
+                    self.assertEqual(result["status"], "rolled_back")
+                    self.assertEqual(host.current, old)
+                finally: temp.cleanup()
 
     def test_listener_startup_wait_is_bounded_and_does_not_hide_bad_identity(self):
         from unittest.mock import patch
