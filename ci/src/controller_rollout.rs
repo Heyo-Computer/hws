@@ -420,17 +420,98 @@ async fn finish(d: &Dispatcher, id: &str, run: &str, passed: bool, message: &str
     let mut tx = d.store.pool().begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT id FROM ci_run WHERE id=$1 FOR UPDATE")
         .bind(run).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+    finish_in(&mut tx, id, run, passed, message).await?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+async fn finish_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: &str, run: &str, passed: bool, message: &str) -> Result<(), String> {
     sqlx::query("UPDATE ci_service_deployment SET status=$2,phase='complete',message=$3,updated_at=now() WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM ci_regional_update WHERE id=$1)")
-        .bind(id).bind(if passed { "passed" } else { "failed" }).bind(message).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        .bind(id).bind(if passed { "passed" } else { "failed" }).bind(message).execute(&mut **tx).await.map_err(|e| e.to_string())?;
     let parent: Option<String> = sqlx::query_scalar("UPDATE ci_controller_rollout SET phase='complete',result=$2,message=$3,updated_at=now() WHERE id=$1 RETURNING deployment_record_id")
-        .bind(id).bind(if passed { "passed" } else { "failed" }).bind(message).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-    if parent.is_none() { Store::add_service_deployment_event(&mut tx, id).await.map_err(|e| e.to_string())?; }
-    Store::roll_up_run_in(&mut tx, run).await.map_err(|e| e.to_string())?;
+        .bind(id).bind(if passed { "passed" } else { "failed" }).bind(message).fetch_one(&mut **tx).await.map_err(|e| e.to_string())?;
+    if parent.is_none() { Store::add_service_deployment_event(tx, id).await.map_err(|e| e.to_string())?; }
+    Store::roll_up_run_in(tx, run).await.map_err(|e| e.to_string())?;
     // Reopen only boots paused by this exact rollout. A retired predecessor
     // stays retired; neither another region nor operator maintenance is changed.
     sqlx::query("UPDATE ci_executor_boot b SET draining=FALSE,maintenance_operation=NULL FROM ci_controller_rollout c WHERE c.id=$1 AND b.maintenance_operation=(c.request->>'source_boot')::uuid AND b.deployment_id=(c.request->>'base_url')||'/deployments/'||(c.request->>'deployment') AND NOT b.retired")
-        .bind(id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+        .bind(id).execute(&mut **tx).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Operator-run reconciliation; no server, executor registration or deployment.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionRecovery {
+    operation_id: String,
+    intent_hash: String,
+    original_attribution: std::collections::BTreeMap<String, Value>,
+}
+
+pub async fn recover_attribution(store: &Store, config: &crate::config::Config, recovery: AttributionRecovery) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    ensure!(recovery.original_attribution.keys().all(|k| matches!(k.as_str(), "account_id" | "user_id")), "only attribution fields may be reconstructed");
+    let mut tx = store.pool().begin().await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,734))")
+        .bind(&recovery.operation_id).fetch_one(&mut *tx).await?;
+    ensure!(acquired, "controller reconciliation is busy; retry the same recovery");
+    let run: String = sqlx::query_scalar("SELECT s.run_id FROM ci_controller_rollout c JOIN ci_service_deployment s ON s.id=COALESCE(c.deployment_record_id,c.id) WHERE c.id=$1")
+        .bind(&recovery.operation_id).fetch_one(&mut *tx).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM ci_run WHERE id=$1 FOR UPDATE")
+        .bind(&run).fetch_one(&mut *tx).await?;
+    ensure!(!matches!(status.as_str(), "cancelled" | "failure"), "run is no longer eligible");
+    let row = sqlx::query("SELECT * FROM ci_controller_rollout WHERE id=$1 FOR UPDATE")
+        .bind(&recovery.operation_id).fetch_one(&mut *tx).await?;
+    let recorded: Value = row.get("request");
+    ensure!(etag(&recorded) == recovery.intent_hash, "original intent hash mismatch");
+    let request: Request = serde_json::from_value(recorded)?;
+    ensure!(request.desired_configuration_etag.is_none(), "recovery is only for legacy attribution intents");
+    ensure!(config.controller_deployment.as_deref() == Some(request.deployment.as_str())
+        && config.controller_app_lb_url.as_deref().map(|v|v.trim_end_matches('/')) == Some(request.base_url.as_str())
+        && config.public_url.trim_end_matches('/') == request.public_url.trim_end_matches('/'), "recovery target does not match operator configuration");
+    let application: Option<String> = row.get("application_id");
+    ensure!(application == config.application_id, "recovery application mismatch");
+    if application.is_some() {
+        ensure!(row.get::<Option<String>,_>("activation_hash").as_deref() == Some(recovery.intent_hash.as_str()), "original activation missing or changed");
+    }
+    let evidence = serde_json::to_value(&recovery)?;
+    let phase: String = row.get("phase");
+    if phase == "complete" {
+        let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_event_outbox WHERE run_id=$1 AND event_type='ci.controller.attribution-recovered.v1' AND payload->'recovery'=$2)")
+            .bind(&run).bind(&evidence).fetch_one(&mut *tx).await?;
+        ensure!(row.get::<Option<String>,_>("result").as_deref() == Some("passed") && saved, "completed by another outcome");
+        return Ok(());
+    }
+    ensure!(matches!(phase.as_str(), "submitting" | "verifying"), "replacement has not been attempted");
+    let source = request.source_boot.context("source boot missing")?;
+    let retired: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_executor_boot WHERE boot_id=$1 AND retired AND deployment_id=$2)")
+        .bind(source).bind(format!("{}/deployments/{}", request.base_url, request.deployment)).fetch_one(&mut *tx).await?;
+    ensure!(retired, "original boot is not fenced");
+    let token = config.controller_app_lb_token.as_deref().filter(|s|!s.is_empty()).context("controller credential missing")?;
+    let current = snapshot_at(&request.base_url, &request.deployment, token).await.map_err(anyhow::Error::msg)?;
+    let mut original = current["spec"].clone();
+    let fields = original.as_object_mut().context("deployment spec missing")?;
+    fields.remove("account_id"); fields.remove("user_id");
+    fields.extend(recovery.original_attribution.clone());
+    ensure!(etag(&original) == request.desired_etag, "live configuration differs beyond original attribution");
+    let vms = current["vms"].as_array().context("VM inventory missing")?;
+    ensure!(vms.len() == 1 && vms[0]["sandbox_id"].as_str().is_some_and(|id| id != request.previous_vm)
+        && vms[0]["healthy"] == true && vms[0]["draining"] == false
+        && current["workspace"]["phase"] == "idle" && current["workspace"]["push_pending"] == false, "replacement VM or workspace is not ready");
+    let response = client().map_err(anyhow::Error::msg)?.get(format!("{}/healthz",request.public_url.trim_end_matches('/'))).send().await?;
+    ensure!(response.status().is_success()
+        && response.headers().get("x-ci-revision").and_then(|v|v.to_str().ok()) == Some(request.sha.as_str())
+        && response.headers().get("x-ci-binary-sha256").and_then(|v|v.to_str().ok()) == Some(request.binary_sha256.as_str()), "exact replacement binary is not serving");
+    let rechecked = snapshot_at(&request.base_url, &request.deployment, token).await.map_err(anyhow::Error::msg)?;
+    ensure!(rechecked["spec"] == current["spec"]
+        && rechecked["vms"].as_array().is_some_and(|v| v.len() == 1 && v[0]["sandbox_id"] == vms[0]["sandbox_id"]
+            && v[0]["healthy"] == true && v[0]["draining"] == false)
+        && rechecked["workspace"]["phase"] == "idle" && rechecked["workspace"]["push_pending"] == false,
+        "deployment changed during recovery; retry after inspection");
+    let event = Store::add_event(&mut tx, &run, None, None, None, "ci.controller.attribution-recovered.v1", "passed", None).await?;
+    sqlx::query("UPDATE ci_event_outbox SET payload=payload || jsonb_build_object('recovery',$2::jsonb,'observed_spec_etag',$3::text,'runtime_sandbox_id',$4::text,'binary_sha256',$5::text) WHERE id=$1")
+        .bind(event).bind(evidence).bind(etag(&current["spec"])).bind(vms[0]["sandbox_id"].as_str()).bind(&request.binary_sha256).execute(&mut *tx).await?;
+    finish_in(&mut tx, &recovery.operation_id, &run, true, &success_message(&request)).await.map_err(anyhow::Error::msg)?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -942,6 +1023,73 @@ mod tests {
             desired_configuration_etag: Some(configuration_etag(&desired_spec(spec(), "blob", "source").unwrap())), source_boot: Some(source_boot) };
         sqlx::query("UPDATE ci_controller_rollout SET request=$1").bind(serde_json::to_value(request).unwrap())
             .execute(f.store.pool()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL"]
+    async fn legacy_attribution_recovery_is_verified_atomic_and_replayable() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = fixture().await;
+        let (base, remote, server) = remote().await;
+        let d = dispatcher_with_application(&f, &base, true).await;
+        seed_request(&f, &base, d.executor.boot_id()).await;
+        sqlx::query("UPDATE ci_controller_rollout SET request=request-'desired_configuration_etag'")
+            .execute(f.store.pool()).await.unwrap();
+        let original: Value = sqlx::query_scalar("SELECT request FROM ci_controller_rollout WHERE id='op'")
+            .fetch_one(f.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_regional_update(id,application_id,authority,request,artifact_name) VALUES('op','ci',$1,'{}','ci')")
+            .bind(&base).execute(f.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_controller_rollout SET id='child',deployment_record_id='op',application_id='ci',activation_hash=$1")
+            .bind(etag(&original)).execute(f.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_controller_rollout(id,deployment_record_id,request,phase,application_id) VALUES('peer','op','{\"base_url\":\"https://peer.test\",\"deployment\":\"ci-peer\"}','prepared','ci')")
+            .execute(f.store.pool()).await.unwrap();
+        let recovery = || AttributionRecovery { operation_id: "child".into(), intent_hash: etag(&original),
+            original_attribution: std::collections::BTreeMap::from([
+                ("account_id".into(), json!("original-account")), ("user_id".into(), json!("original-user"))]) };
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("not been attempted"));
+        reconcile(&d).await.unwrap(); reconcile(&d).await.unwrap(); reconcile(&d).await.unwrap();
+        let restarted = dispatcher(&f, &base).await;
+        assert!(reconcile(&restarted).await.unwrap_err().contains("specification diverged"));
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("binary"));
+        remote.wrong_binary.store(false, SeqCst);
+        let mut lock = f.store.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('child',734))").execute(&mut *lock).await.unwrap();
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("busy"));
+        lock.rollback().await.unwrap();
+        sqlx::query("UPDATE ci_controller_rollout SET activation_hash='different' WHERE id='child'").execute(f.store.pool()).await.unwrap();
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("activation"));
+        sqlx::query("UPDATE ci_controller_rollout SET activation_hash=$1 WHERE id='child'").bind(etag(&original)).execute(f.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET status='cancelled' WHERE id='run'").execute(f.store.pool()).await.unwrap();
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("eligible"));
+        sqlx::query("UPDATE ci_run SET status='running' WHERE id='run'").execute(f.store.pool()).await.unwrap();
+        let mut wrong = recovery(); wrong.intent_hash = "wrong".into();
+        assert!(recover_attribution(&f.store, &d.config, wrong).await.is_err());
+        let mut wrong = recovery(); wrong.original_attribution.insert("user_id".into(),json!("wrong-user"));
+        assert!(recover_attribution(&f.store, &d.config, wrong).await.unwrap_err().to_string().contains("configuration"));
+        remote.snapshot.lock().unwrap()["spec"]["routes"] = json!([{"host":"changed.example"}]);
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.unwrap_err().to_string().contains("configuration"));
+        remote.snapshot.lock().unwrap()["spec"]["routes"] = spec()["routes"].clone();
+        sqlx::query("ALTER TABLE ci_event_outbox ADD CONSTRAINT reject_recovery CHECK (event_type <> 'ci.controller.attribution-recovered.v1')")
+            .execute(f.store.pool()).await.unwrap();
+        assert!(recover_attribution(&f.store, &d.config, recovery()).await.is_err());
+        assert!(restarted.executor.admission_permit().await.is_err());
+        sqlx::query("ALTER TABLE ci_event_outbox DROP CONSTRAINT reject_recovery").execute(f.store.pool()).await.unwrap();
+        recover_attribution(&f.store, &d.config, recovery()).await.unwrap();
+        recover_attribution(&f.store, &d.config, recovery()).await.unwrap();
+        let saved: Value = sqlx::query_scalar("SELECT request FROM ci_controller_rollout WHERE id='child'").fetch_one(f.store.pool()).await.unwrap();
+        assert_eq!(saved, original, "original approval is immutable");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_event_outbox WHERE event_type='ci.controller.attribution-recovered.v1'").fetch_one(f.store.pool()).await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(remote.puts.load(SeqCst), 1, "recovery must never redeploy");
+        assert!(restarted.executor.admission_permit().await.is_ok());
+        assert!(d.executor.effect_permit().await.is_err());
+        assert_eq!(f.store.service_deployments_of("run").await.unwrap()[0].status, "running", "parent and verification still must finish");
+        let peer: String = sqlx::query_scalar("SELECT phase FROM ci_controller_rollout WHERE id='peer'").fetch_one(f.store.pool()).await.unwrap();
+        assert_eq!(peer,"prepared");
+        let result: String = sqlx::query_scalar("SELECT result FROM ci_controller_rollout WHERE id='child'").fetch_one(f.store.pool()).await.unwrap();
+        assert_eq!(result,"passed");
+        assert!(remote.snapshot.lock().unwrap()["spec"].get("account_id").is_none());
+        server.abort();
     }
 
     #[tokio::test]

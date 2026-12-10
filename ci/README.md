@@ -319,6 +319,31 @@ token scoped to an undeclared `default` namespace. Post-update verification
 still checks all other configuration, the replacement VM, revision, and binary
 hash. Older intents without this configuration hash retain their original strict
 comparison; upgrading CI does not silently change an already-approved intent.
+
+For an already-attempted legacy rollout blocked only by attribution, the operator
+can run a verified newer CI binary as a one-shot managed task:
+`ci --recover-controller-attribution recovery.json`. This command does not start
+a CI server or register an executor, so it can run alongside the stalled older
+controller. Supply the target's existing managed CI configuration and database
+credentials through its service secret scope, never a repository build scope.
+Do not replace the serving binary just to run recovery.
+
+The JSON contains `operation_id` (the regional child, not its parent),
+`intent_hash` (the original approved intent hash), and `original_attribution`
+(an object containing only the original `account_id` and/or `user_id`; omit a
+key if it was absent). Obtain these from the recorded intent and reviewed
+pre-update evidence. The original values are used only to reconstruct the
+approved full-spec hash in memory; they are never written to app-lb.
+
+Recovery requires the original activation, a fenced predecessor, an idle
+replacement workspace, and the exact serving revision and executable hash.
+It rejects unrelated configuration drift and cancelled runs, checks the live
+deployment again before committing, and atomically records an audit event and
+the child outcome. Exact replay is safe. It preserves the original approval,
+does not complete the parent or another region, and does not replace the normal
+post-deployment sanity check. No database migration is required. Running this
+command is an explicit operational action, separate from publishing the fix.
+
 Configure the following through the service's HeyoSecret-backed
 configuration before enabling the workflow:
 

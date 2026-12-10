@@ -106,6 +106,22 @@ async fn main() {
             }
             return;
         }
+        if args[0] == "--recover-controller-attribution" && args.len() == 2 {
+            let result: anyhow::Result<()> = async {
+                let recovery = serde_json::from_slice(&std::fs::read(&args[1])?)?;
+                let config = Config::from_env()?;
+                let store = Store::connect(&config.database_url, config.log_dir.clone(), config.db_statement_timeout).await?;
+                controller_rollout::recover_attribution(&store, &config, recovery).await
+            }.await;
+            match result {
+                Ok(()) => println!("Controller attribution recovery verified and recorded; original approval preserved."),
+                Err(error) => {
+                    eprintln!("Controller recovery refused: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if matches!(args[0].as_str(), "--hold-executor-recovery" | "--transfer-executor-recovery") {
             eprintln!("{} is no longer supported; executor ownership is scoped to each process boot", args[0]);
             std::process::exit(2);
