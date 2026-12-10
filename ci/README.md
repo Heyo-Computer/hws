@@ -2303,7 +2303,10 @@ Unset credentials disable the endpoint. No admin or deployment permission is
 granted by this token. The GET query selects `environment`,
 `service`, `repository`, `revision`, and `artifact_sha256`; it returns 404 unless
 a completed successful promotion has matching deployment and verification
-evidence. Local bundle IDs need not match between controllers. The destination
+evidence for every deployment target. Historical runs with optional verification
+qualify when every target actually passed its frozen suite; the admission flag
+alone does not prove verification. Missing targets or mismatched suites are rejected.
+Local bundle IDs need not match between controllers. The destination
 resolves the bearer from its promotion credential scope, requires HTTPS without
 redirects, checks every selected identity, and saves the receipt with its promotion.
 Missing credentials, unavailable sources, and mismatched receipts stop admission

@@ -54,7 +54,20 @@ pub async fn export(store: &crate::store::Store, selection: Selection) -> Result
         WHERE h.environment=$1 AND h.service=$2 AND h.status='success'
         AND r.status='success' AND h.completed_at IS NOT NULL AND p.completed_at IS NOT NULL
         AND p.environment=h.environment AND p.service=h.service
-        AND p.policy->>'require_verification'='true'
+        AND EXISTS(SELECT 1 FROM ci_job d WHERE d.run_id=h.run_id
+            AND d.plan->'steps'->0->>'uses' <> 'ci/verify-deployment')
+        AND NOT EXISTS(
+            SELECT 1 FROM ci_job d WHERE d.run_id=h.run_id
+            AND d.plan->'steps'->0->>'uses' <> 'ci/verify-deployment'
+            AND NOT EXISTS(
+                SELECT 1 FROM ci_job j JOIN ci_step s ON s.job_id=j.id
+                JOIN ci_release_verification v ON v.step_id=s.id
+                WHERE j.run_id=h.run_id AND j.job_key='verify-' || d.job_key
+                AND j.status='success' AND s.status='success'
+                AND s.uses='ci/verify-deployment'
+                AND v.run_id=h.run_id AND v.revision=$4
+                AND v.suite=p.policy->'verification'->d.job_key
+                AND v.suite=(j.plan->'steps'->s.idx->'with'->>'suite')::jsonb))
         AND b.manifest->>'repository'=$3 AND h.revision=$4
         AND b.manifest->>'revision'=$4
         AND b.manifest->'components'->$2->>'sha256'=$5

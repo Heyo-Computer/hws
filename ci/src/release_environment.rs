@@ -2144,14 +2144,37 @@ mod tests {
         sqlx::query("UPDATE ci_release_service_promotion SET policy=jsonb_set(policy,'{require_verification}','true') WHERE run_id=$1")
             .bind(&source_run).execute(store.pool()).await.unwrap();
         assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(), "deployment success without verification is insufficient");
-        sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status)
-            SELECT 'receipt-step',id,99,'verify','ci/verify-deployment','success' FROM ci_job WHERE run_id=$1 LIMIT 1")
+        // Actual complete verification, including legacy optional suites, is
+        // evidence. The admission flag alone is neither necessary nor sufficient.
+        sqlx::query("UPDATE ci_release_service_promotion SET policy=policy ||
+            '{\"require_verification\":false,\"verification\":{\"first\":{},\"second\":{}}}'::jsonb WHERE run_id=$1")
             .bind(&source_run).execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO ci_release_verification(step_id,run_id,revision,suite,results)
-            SELECT s.id,$1,$2,'{}','[]' FROM ci_step s JOIN ci_job j ON j.id=s.job_id WHERE j.run_id=$1 LIMIT 1")
-            .bind(&source_run).bind(&selection.revision).execute(store.pool()).await.unwrap();
+        for target in ["first", "second"] {
+            let id = format!("receipt-{target}");
+            sqlx::query("INSERT INTO ci_job(id,run_id,job_key,base_id,display,status,plan)
+                VALUES($1,$2,$3,$3,$3,'success',$4)")
+                .bind(&id).bind(&source_run).bind(format!("verify-{target}"))
+                .bind(json!({"steps":[{"uses":"ci/verify-deployment","with":{"suite":"{}"}}]}))
+                .execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status)
+                VALUES($1,$1,0,'verify','ci/verify-deployment','success')")
+                .bind(&id).execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_release_verification(step_id,run_id,revision,suite,results)
+                VALUES($1,$2,$3,'{}','[]')")
+                .bind(&id).bind(&source_run).bind(&selection.revision).execute(store.pool()).await.unwrap();
+            if target == "first" {
+                assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(),
+                    "one verified target cannot cover an unverified target");
+            }
+        }
         let exported = crate::release_receipt::export(&store, selection.clone()).await.unwrap().unwrap();
         assert_eq!(exported.run_id, source_run);
+        sqlx::query("UPDATE ci_release_verification SET suite='{\"different\":true}' WHERE step_id='receipt-second'")
+            .execute(store.pool()).await.unwrap();
+        assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(),
+            "verification must match the frozen suite");
+        sqlx::query("UPDATE ci_release_verification SET suite='{}' WHERE step_id='receipt-second'")
+            .execute(store.pool()).await.unwrap();
         sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1")
             .bind(&source_run).execute(store.pool()).await.unwrap();
         assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(), "failed runs cannot supply passing evidence");
@@ -2163,7 +2186,7 @@ mod tests {
             assert!(crate::release_receipt::export(&store, serde_json::from_value(wrong).unwrap()).await.unwrap().is_none(), "{field}");
         }
         sqlx::query("DELETE FROM ci_release_verification WHERE run_id=$1").bind(&source_run).execute(store.pool()).await.unwrap();
-        sqlx::query("DELETE FROM ci_step WHERE id='receipt-step'").execute(store.pool()).await.unwrap();
+        sqlx::query("DELETE FROM ci_job WHERE id IN ('receipt-first','receipt-second')").execute(store.pool()).await.unwrap();
         sqlx::query("UPDATE ci_release_service_promotion SET policy=$2 WHERE run_id=$1")
             .bind(&source_run).bind(original_policy).execute(store.pool()).await.unwrap();
         sqlx::query("DELETE FROM ci_release_service_deployment WHERE id='receipt-fixture'")
