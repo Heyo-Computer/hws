@@ -1376,6 +1376,7 @@ fn security_response_is_stable() {
             alerts: vec![
                 Alert {
                     id: 41,
+                    identity: crate::siem::Identity::fixed("5f1c0a9e33b7d204", 214),
                     ts: 1_722_399_940_000,
                     last_ts: 1_722_399_998_000,
                     rule: "traffic.scanner",
@@ -1404,6 +1405,7 @@ fn security_response_is_stable() {
                 .into(),
                 Alert {
                     id: 43,
+                    identity: crate::siem::Identity::fixed("a83e6d0217c4f9b5", 312),
                     ts: 1_722_399_700_000,
                     last_ts: 1_722_399_990_000,
                     rule: "bot.ai-crawler",
@@ -1441,6 +1443,7 @@ fn security_response_is_stable() {
                 .into(),
                 Alert {
                     id: 42,
+                    identity: crate::siem::Identity::fixed("0c9d4be7a1f25368", 9),
                     ts: 1_722_399_980_000,
                     last_ts: 1_722_399_999_000,
                     rule: "auth.brute-force",

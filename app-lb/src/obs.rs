@@ -282,11 +282,7 @@ pub fn from_env() -> Result<Option<Obs>, String> {
         token: std::env::var("APP_LB_OBS_TOKEN")
             .ok()
             .filter(|t| !t.trim().is_empty()),
-        host: std::env::var("APP_LB_OBS_HOST")
-            .ok()
-            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty()),
+        host: host_name(),
         deployment: lb_deployment(std::env::var("APP_LB_OBS_DEPLOYMENT").ok().as_deref())?,
         queue_capacity: env_usize("APP_LB_OBS_QUEUE_CAPACITY", 8192),
         batch: env_usize("APP_LB_OBS_BATCH", 500),
@@ -305,6 +301,16 @@ pub fn from_env() -> Result<Option<Obs>, String> {
         },
         stats,
     }))
+}
+
+/// The name this host reports itself under: `APP_LB_OBS_HOST`, else
+/// `/etc/hostname`.
+pub fn host_name() -> Option<String> {
+    std::env::var("APP_LB_OBS_HOST")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
 }
 
 /// One log line, in app-obs's ingest shape. `host` is set once per batch by the

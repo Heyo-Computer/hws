@@ -274,7 +274,9 @@ async fn drain(
     flush_interval: Duration,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let mut ticker = tokio::time::interval(flush_interval);
+    // Ticks at least as often as the shortest per-table interval, or a security
+    // partition would wait for the general one regardless.
+    let mut ticker = tokio::time::interval(flush_interval.min(store::writer::SECURITY_FLUSH));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch = Vec::with_capacity(DRAIN_BATCH);
 

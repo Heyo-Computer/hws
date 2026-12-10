@@ -46,6 +46,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod security;
+
 /// The dashboard page. Self-contained — no external fetches — so it works on a
 /// host with no route to the internet, which is most of them.
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -114,6 +116,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/deployments/{id}/logs", get(logs))
         .route("/api/alerts", get(list_alerts).post(create_alert))
         .route("/api/alerts/{id}", delete(delete_alert))
+        .route("/api/security/events", get(security::events))
+        .route("/api/security/summary", get(security::summary))
         .route("/stats", get(stats))
         // One namespace's view, for app-lb's obs plugin. See the module docs.
         .route("/ns/{ns}", get(ns_redirect))
@@ -126,6 +130,8 @@ pub fn router(state: ApiState) -> Router {
             get(ns_list_alerts).post(ns_create_alert),
         )
         .route("/ns/{ns}/api/alerts/{id}", delete(ns_delete_alert))
+        .route("/ns/{ns}/api/security/events", get(security::ns_events))
+        .route("/ns/{ns}/api/security/summary", get(security::ns_summary))
         .route_layer(middleware::from_fn_with_state(
             state.api_token.clone(),
             require_api_token,
@@ -1131,6 +1137,8 @@ enum ApiError {
     /// A namespace route asked about something outside its namespace — or
     /// about nothing at all; the two answer alike.
     NotFound,
+    /// A parameter that cannot mean anything, said back to the caller.
+    BadRequest(String),
 }
 
 impl From<QueryError> for ApiError {
@@ -1143,6 +1151,13 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let error = match self {
             Self::Query(e) => e,
+            Self::BadRequest(message) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": message })),
+                )
+                    .into_response();
+            }
             Self::NotFound => {
                 return (
                     StatusCode::NOT_FOUND,

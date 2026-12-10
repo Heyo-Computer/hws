@@ -180,6 +180,43 @@ impl Plugin for ObsPlugin {
     fn namespace_routes(self: Arc<Self>) -> Router {
         Router::new().fallback(proxy).with_state(self)
     }
+
+    /// The fleet-wide security record, for the operator: every finding every
+    /// app-lb host shipped, unattributed ones included. A namespace reads its
+    /// own through `/namespaces/<ns>/plugins/obs/api/security/…` instead.
+    fn view_routes(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/security/events", axum::routing::get(security_events))
+            .route("/security/summary", axum::routing::get(security_summary))
+            .with_state(self)
+    }
+}
+
+async fn security_events(
+    axum::extract::State(p): axum::extract::State<Arc<ObsPlugin>>,
+    uri: axum::http::Uri,
+) -> Response {
+    p.proxy
+        .operator_get(&with_query("/api/security/events", &uri))
+        .await
+}
+
+async fn security_summary(
+    axum::extract::State(p): axum::extract::State<Arc<ObsPlugin>>,
+    uri: axum::http::Uri,
+) -> Response {
+    p.proxy
+        .operator_get(&with_query("/api/security/summary", &uri))
+        .await
+}
+
+/// The fixed upstream path plus the caller's query string, which app-obs
+/// parses as typed parameters and nothing else.
+fn with_query(path: &str, uri: &axum::http::Uri) -> String {
+    match uri.query() {
+        Some(q) if !q.is_empty() => format!("{path}?{q}"),
+        _ => path.to_string(),
+    }
 }
 
 async fn proxy(
@@ -320,6 +357,45 @@ mod tests {
             "/healthz",
         ] {
             assert_eq!(upstream_path("a", bad, false), None, "forwarded {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_reads_the_fleet_security_record_with_the_service_token() {
+        let url = fake_obs("obs-svc-sec").await;
+        let dir = TempDir::new("security");
+        let plugin = ObsPlugin::new(secrets_with("obs-svc-sec"));
+        let host = Arc::new(PluginHost::new(vec![plugin], PluginStore::new(&dir.0)));
+        host.set("obs", true, Some(configured(&url))).await.unwrap();
+        let (view, _) = host.routers();
+        for (path, upstream) in [
+            (
+                "/api/plugins/obs/security/events?after=0&severity=high",
+                "/api/security/events",
+            ),
+            ("/api/plugins/obs/security/summary", "/api/security/summary"),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            // axum's router is always ready, so `call` needs no `poll_ready`.
+            let resp = tower_service::Service::call(&mut view.clone(), req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["path"], upstream,
+                "the path is the plugin's, not the caller's"
+            );
+            assert_eq!(body["method"], "GET");
+            if path.contains('?') {
+                assert_eq!(body["query"], "after=0&severity=high");
+            }
         }
     }
 

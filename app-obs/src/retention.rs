@@ -64,8 +64,8 @@ impl Retention {
     pub fn sweep(&self, today: NaiveDate) -> std::io::Result<Swept> {
         let mut swept = Swept::default();
 
-        for table in ["logs", "metrics"] {
-            let table_dir = self.data_dir.join(table);
+        for table in crate::store::schema::Table::ALL {
+            let table_dir = self.data_dir.join(table.name());
             let Ok(deployments) = std::fs::read_dir(&table_dir) else {
                 continue; // nothing written for this table yet
             };

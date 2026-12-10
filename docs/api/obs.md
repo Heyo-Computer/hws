@@ -97,6 +97,33 @@ Rows are newest first. `source` is `stdout`, `stderr`, `console`, `access`, `sec
 
 To page back, pass `next_before_ms` as `before` until it comes back `null`. Because the boundary is inclusive, the next page can repeat lines from that millisecond; drop the ones you already have.
 
+## Security findings
+
+| Method and path | Tier | Crate |
+| --- | --- | --- |
+| `GET …/api/security/events` | View | Raw HTTP for now |
+| `GET …/api/security/summary` | View | Raw HTTP for now |
+
+The durable record of what app-lb's security monitor raised against this namespace's deployments: probes, scanners, brute force, AI crawlers and agents, spoofed bots. app-lb keeps only a few hundred recent findings in memory on each host (`GET /security`). This record spans every host and survives restarts. Findings are kept whether or not the namespace installed `obs`; installing it is what lets you read them here.
+
+A finding is stored as snapshots: one when it is raised, and another every 30 seconds or so while repeats fold into it. Every snapshot shares the finding's `event_id`, with a rising `seq` and `count`. Two read modes:
+
+- **List**, the default: each finding once, at its newest snapshot in the range, newest first. Takes `window`, `from`, `to`, `severity` (a minimum: `info`, `low`, `medium`, `high`, `critical`), `rule` (exact, or a prefix ending in `.` such as `auth.`), `deployment`, `class` (bot class, e.g. `ai-crawler`), `client`, `limit` (default 200, max 1000) and `before` (inclusive epoch ms, from `next_before_ms`). `truncated: true` means the scan stopped at 20,000 snapshots; narrow the range.
+- **Feed**, with `after`: every snapshot in the order app-obs received it. Start with `after=0` and pass back `next_after`. `more: true` means ask again at once. The feed runs `settle_ms` (25 s) behind ingest so it never skips a row that flushed late. Delivery is at-least-once, so key on `(event_id, seq)`. This is the mode for an agent polling for new findings.
+
+```json
+{"mode": "feed", "settle_ms": 25000, "more": false, "next_after": "1796942752015",
+ "settled_to": 1796942752015,
+ "events": [{"event_id": "aa11bb22cc33dd44", "seq": 3, "ts": 1796942770403,
+   "first_ts": 1796942740403, "ingested_ts": 1796942741410, "deployment": "web",
+   "namespace": "team-a", "rule": "web.secret-probe", "severity": "medium",
+   "title": "secret-file probe from 203.0.113.9", "count": 41,
+   "client": "203.0.113.9", "path": "/.env", "technique": "T1083", "host": "us5",
+   "ecs": {"source.ip": "203.0.113.9", "url.path": "/.env"}}]}
+```
+
+`summary` takes the list filters and returns `events`, `occurrences`, `by_severity`, `by_rule` and the ten `top_clients`. A `deployment` outside the namespace answers `404`. An operator reads the whole fleet, unattributed findings included, at `GET /api/plugins/obs/security/events` and `…/summary` on the admin API (view tier, fleet-wide credentials only).
+
 ## Alerts
 
 | Method and path | Tier | Crate |

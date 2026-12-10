@@ -1041,7 +1041,15 @@ export interface SecuritySummary {
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
 export interface SecurityAlert {
+  /** This host's ring position; restarts with app-lb. Key on `event_id`. */
   id: number;
+  /**
+   * The finding's own name, the same on every host and every snapshot, and in
+   * app-obs's durable record — what to quote when acting on it.
+   */
+  event_id: string;
+  /** Rises as repeats fold in; the newest snapshot has the highest. */
+  seq: number;
   /** Epoch millis of the first occurrence folded into this alert. */
   ts: number;
   last_ts: number;
