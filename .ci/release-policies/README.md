@@ -5,6 +5,25 @@ automatic staging with verification, then explicit production promotion of
 the same retained bundle with verification. Submission must not deploy to
 production. A successful merge is not proof that staging succeeded.
 
+## Today: manual production release with `git submit`
+
+Until the staged promotion below is activated, ci.us2 runs
+`us2-manual-production.yml` (installed as `/etc/ci/release-policies.yml`).
+For the heyo repository, a submission validates and merges but deploys
+nothing to production. A production deploy is an explicit, reviewed change
+to a release marker, submitted like any other change:
+
+```sh
+.ci/release/promote cloud "pool size fix"   # in heyo: auth, cloud, or both
+git submit
+```
+
+The marker is in its service's validation paths, so that submission builds
+the artifact, and the release job rolls it onto the US fleet after the merge.
+`ci.changes_known` guards the gate, so a submission whose diff cannot be read
+deploys nothing. The public repository's app-lb chain in the same file is
+unchanged (deploy-then-merge on any app-lb change).
+
 ## Reviewed operator inputs, not an activated deployment
 
 `production-submission.yml` supplies `CI_RELEASE_POLICIES` for both monorepos.
