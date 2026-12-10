@@ -727,6 +727,7 @@ Configuration is environment-only:
 | `APP_LB_UPDATE_SHELL` | `/bin/sh` | Shell a static deployment's `update.commands` run through |
 | `APP_LB_BUILD_TIMEOUT_SECS` | `1800` | Ceiling on one build step or update command, after which the child is killed; the default limit for an image build |
 | `APP_LB_BUILD_TIMEOUT_MAX_SECS` | `14400` | The most an image build may ask for with `build.timeout_secs` or `POST …/build {"timeout_secs": N}`; more is refused with a `400` |
+| `APP_LB_PUBLISH_HOST_IMAGES` | off | `1`: publish, in the background and one at a time, every image a deployment here runs that exists only on this host (built before builds were published), so other fleet hosts pull it instead of rebuilding. `POST /deployments/:id/publish-image` does one on demand either way |
 | `APP_LB_HEYVM_HOME` | *(unset)* | `HOME` for the `heyvm` and `art` children (their own config), when it should differ from app-lb's. A build's output no longer depends on it: `MVM_DATA_DIR` is pointed at `APP_LB_IMAGES_DIR` for the build and the image is uploaded from there |
 | `APP_LB_DISKS_PATH` | `app-lb-disks.json` | Where retention decisions persist |
 | `APP_LB_DISK_TTL_SECS` | `604800` (7 days) | How long an unclaimed disk survives. **`0` turns expiry off** |

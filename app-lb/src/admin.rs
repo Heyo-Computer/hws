@@ -8882,6 +8882,33 @@ async fn start_build(
     }
 }
 
+/// `POST /deployments/:id/publish-image` — push the image a deployment runs
+/// to the private global store when it exists only on this host (built here
+/// before builds were published), and record it as `vm.image_artifact`.
+///
+/// `202` once the upload has started; it can take minutes for a large image.
+/// Done when the deployment's `vm.image_artifact` appears. From then on another
+/// fleet host, or a new deployment in the namespace naming the same image,
+/// pulls these bytes instead of rebuilding. No replica is replaced: they
+/// already run these bytes. `409` while a job or rollout holds the deployment.
+async fn publish_image(State(state): State<AdminState>, Path(id): Path<String>) -> impl IntoResponse {
+    let image = match state.jobs.publishable(&id) {
+        Ok(image) => image,
+        Err(e) => return job_start_error(e),
+    };
+    let jobs = state.jobs.clone();
+    let deployment = id.clone();
+    tokio::spawn(async move {
+        match jobs.publish_host_image(&deployment).await {
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::info!(%deployment, "publish-image found nothing to publish once it started"),
+            Err(e) => tracing::warn!(%deployment, error = %e, "publish-image failed"),
+        }
+    });
+    tracing::info!(deployment = %id, %image, "image publication started");
+    (StatusCode::ACCEPTED, Json(serde_json::json!({"deployment": id, "image": image, "status": "publishing"}))).into_response()
+}
+
 /// `POST /deployments/:id/pull` — materialize a rootfs from an artifact store
 /// and roll the pool onto it.
 ///
@@ -9943,6 +9970,7 @@ fn router(state: AdminState) -> Router {
         // have one answer.
         .route("/deployments/:id/build", post(start_build))
         .route("/deployments/:id/pull", post(start_pull))
+        .route("/deployments/:id/publish-image", post(publish_image))
         .route("/deployments/:id/mounts/pull", post(start_mount_pull))
         .route("/deployments/:id/update", post(start_update))
         .route("/deployments/:id/update/rollouts", get(host_update_snapshot).post(start_host_rollout))

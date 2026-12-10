@@ -157,6 +157,7 @@ HTTP-01 validation needs the proxy on port 80. To bind 80/443 as a non-root user
 | `APP_LB_UPDATE_SHELL` | `/bin/sh` | Shell used to run `update.commands`. |
 | `APP_LB_BUILD_TIMEOUT_SECS` | `1800` | Time limit for one build step or update command, and the default limit for an image build. |
 | `APP_LB_BUILD_TIMEOUT_MAX_SECS` | `14400` | The longest image build a deployment (`build.timeout_secs`) or a single `POST …/build {"timeout_secs": N}` may ask for. |
+| `APP_LB_PUBLISH_HOST_IMAGES` | off | `1` publishes, in the background, every image a deployment on this host runs that exists only here, so other fleet hosts pull it instead of rebuilding it. |
 | `APP_LB_HEYVM_HOME` | unset | `HOME` for the `heyvm` and `art` child processes. |
 
 ### Disks and workspaces
@@ -574,6 +575,7 @@ A deployment- or namespace-scoped token sees a narrowed view of list and metrics
 | `GET /deployments/:id/shell` | WebSocket PTY. `?cols=&rows=&cwd=&wake=&sandbox_id=` |
 | `POST /deployments/:id/build` | Start a build (`{"ref": ...}` for a one-off ref). Returns 202 and a job. A build whose image (named for its commit) is already built from the same build inputs, and is what the pool runs, finishes at once with `reused: true` and leaves the pool alone; `{"force": true}` rebuilds anyway, e.g. for a base image that moved. |
 | `POST /deployments/:id/pull` | Start an artifact pull (`{"ref": ..., "force": true}`). |
+| `POST /deployments/:id/publish-image` | Publish the image the deployment runs to the private global store when it exists only on this host, and record it as `vm.image_artifact`. Returns 202; done when `vm.image_artifact` appears. Replaces no replica. A new deployment in the namespace that names the same image inherits the published copy. |
 | `POST /deployments/:id/mounts/pull` | Start a mount pull (`{"force": true}`). |
 | `POST /deployments/:id/update` | Run `update.commands`. |
 | `GET /deployments/:id/jobs`, `GET /jobs`, `GET /jobs/:job_id` | Job history, results and output tails. |
