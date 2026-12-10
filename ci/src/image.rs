@@ -106,9 +106,48 @@ struct PrepareStatus {
 #[serde(rename_all = "camelCase")]
 struct PreparedImageWire { name: String, input_digest: String }
 
+/// Runner-side source preparation, retried when the runner could not reach
+/// the repository at all. The runner restarts a failed preparation when asked
+/// again (only a ready one is reused), and one dropped connection to the forge
+/// is not a property of the source: without this, it failed the whole run.
 pub async fn prepare_remote(options: impl Into<crate::runners::Connection>, request: &PrepareRequest, deadline: Duration) -> Result<PreparedSource, ImageError> {
+    let connection: crate::runners::Connection = options.into();
+    let started = std::time::Instant::now();
+    let mut attempt = 1u32;
+    loop {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        match prepare_remote_once(connection.clone(), request, remaining).await {
+            Err(ImageError::Source(e)) if attempt < SOURCE_FETCH_ATTEMPTS && source_unreachable(&e) => {
+                let delay = source_retry_delay() * attempt;
+                if started.elapsed() + delay >= deadline {
+                    return Err(ImageError::Source(e));
+                }
+                tracing::warn!(attempt, "runner could not fetch the repository; retrying source preparation in {delay:?}: {e}");
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+const SOURCE_FETCH_ATTEMPTS: u32 = 3;
+
+fn source_retry_delay() -> Duration {
+    if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(10) }
+}
+
+/// The runner's git could not reach the repository (connect, DNS, TLS or a
+/// dropped transfer), as opposed to a source it reached and refused: a
+/// missing revision, a patch that does not apply, a tree mismatch.
+pub(crate) fn source_unreachable(error: &str) -> bool {
+    const SIGNS: &[&str] = &["unable to access", "Failed to connect", "Could not resolve host",
+        "Connection timed out", "Connection reset", "early EOF", "RPC failed", "the remote end hung up"];
+    error.contains("git fetch failed") && SIGNS.iter().any(|sign| error.contains(sign))
+}
+
+async fn prepare_remote_once(connection: crate::runners::Connection, request: &PrepareRequest, deadline: Duration) -> Result<PreparedSource, ImageError> {
     let poll = poll_interval();
-    let connection = options.into();
     let client = HeyoClient::new(connection.options.clone()).map_err(|source| ImageError::Daemon { what: "building a client for source preparation", source })?;
     let started = std::time::Instant::now();
     let mut status: PrepareStatus = client.request(Method::POST, "/sources/prepare", Some(request), RequestOptions { timeout: Some(Duration::from_secs(120)), query: vec![] })
@@ -1102,6 +1141,52 @@ mod tests {
         let prepared = prepare_remote(http_options(app).await, &prepare_request(), Duration::from_secs(2)).await.unwrap();
         assert_eq!(prepared.source_id, "source_1");
         assert_eq!(reads.load(Ordering::SeqCst), 3, "two transient reads were retried, not fatal");
+    }
+
+    #[tokio::test]
+    async fn preparation_is_retried_only_when_the_runner_could_not_reach_the_repository() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        const UNREACHABLE: &str = "git fetch failed: fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to github.com port 443 after 134180 ms: Couldn't connect to server";
+        // Two failed fetches, then the runner reaches the forge.
+        let posts = Arc::new(AtomicUsize::new(0));
+        let flaky = Router::new()
+            .route("/sources/prepare", post(|State(n): State<Arc<AtomicUsize>>| async move {
+                if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Json(serde_json::json!({"sourceId":"source_1", "status":"failed", "error": UNREACHABLE}))
+                } else {
+                    Json(ready_source("source_1"))
+                }
+            }))
+            .with_state(posts.clone());
+        let prepared = prepare_remote(http_options(flaky).await, &prepare_request(), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(prepared.source_id, "source_1");
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+
+        // Bounded: still unreachable after the last attempt fails the job.
+        let posts = Arc::new(AtomicUsize::new(0));
+        let down = Router::new()
+            .route("/sources/prepare", post(|State(n): State<Arc<AtomicUsize>>| async move {
+                n.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"sourceId":"source_1", "status":"failed", "error": UNREACHABLE}))
+            }))
+            .with_state(posts.clone());
+        let result = prepare_remote(http_options(down).await, &prepare_request(), Duration::from_secs(5)).await;
+        assert!(matches!(result, Err(ImageError::Source(_))));
+        assert_eq!(posts.load(Ordering::SeqCst), SOURCE_FETCH_ATTEMPTS as usize);
+
+        // A source the runner reached and refused is never retried.
+        let posts = Arc::new(AtomicUsize::new(0));
+        let refused = Router::new()
+            .route("/sources/prepare", post(|State(n): State<Arc<AtomicUsize>>| async move {
+                n.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"sourceId":"source_1", "status":"failed", "error": "patch does not apply"}))
+            }))
+            .with_state(posts.clone());
+        assert!(matches!(prepare_remote(http_options(refused).await, &prepare_request(), Duration::from_secs(5)).await, Err(ImageError::Source(_))));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(!source_unreachable("git fetch failed: fatal: remote error: upload-pack: not our ref"));
+        assert!(source_unreachable("git fetch failed: fatal: unable to access 'x': Could not resolve host: github.com"));
     }
 
     #[tokio::test]
