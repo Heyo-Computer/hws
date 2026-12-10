@@ -82,7 +82,7 @@ const KNOWN = {
     SecurityResponse: ["generated_at", "enabled", "window_secs", "alerts", "totals", "rules", "guard", "stats", "bots"],
     // `ecs` is a free-form ECS map by design, so it has no declaration to check
     // against — app-lb may add fields there without this being a contract change.
-    SecurityAlert: ["id", "ts", "last_ts", "rule", "severity", "title", "client", "deployment", "path", "technique", "count", "ecs", "bot", "response"],
+    SecurityAlert: ["id", "event_id", "seq", "ts", "last_ts", "rule", "severity", "title", "client", "deployment", "path", "technique", "count", "ecs", "bot", "response"],
     BotTag: ["agent", "operator", "class", "verification"],
     BotTrafficView: ["window_secs", "rows", "ranges", "verifying", "at_capacity"],
     BotTrafficRow: ["agent", "operator", "class", "verification", "deployment", "requests", "total", "sources", "first_ts", "last_ts", "action"],

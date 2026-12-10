@@ -27,7 +27,7 @@
 //! happened.
 
 use crate::store::partition::check_deployment;
-use crate::store::schema::{LEGACY_NAMESPACE, Table, logs_schema, metrics_schema};
+use crate::store::schema::{LEGACY_NAMESPACE, Table};
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use datafusion::arrow::array::{
     Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
@@ -51,6 +51,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+
+pub mod security;
+pub use security::{Cursor, FEED_SETTLE_MS, MAX_SECURITY_LIMIT, SecurityFilter};
 
 /// Deployment id app-lb's whole-host samples land under. Not a deployment, so it
 /// is reported separately rather than listed among them.
@@ -309,7 +312,7 @@ impl Engine {
             .build_arc()?;
         let ctx = SessionContext::new_with_config_rt(config, runtime);
 
-        for table in [Table::Logs, Table::Metrics] {
+        for table in Table::ALL {
             // The directory has to exist before it can be registered as one: on
             // a fresh install nothing has been written yet, and a path that
             // isn't there is taken for a filename prefix rather than a table
@@ -335,10 +338,7 @@ impl Engine {
                 .with_file_extension(".parquet")
                 .with_table_partition_cols(partition_cols);
 
-            let schema = match table {
-                Table::Logs => logs_schema(),
-                Table::Metrics => metrics_schema(),
-            };
+            let schema = table.schema();
 
             // The schema is supplied rather than inferred: inference opens a
             // file, and at first boot there is no file to open, so an inferring
@@ -933,7 +933,7 @@ fn string_at<'a>(batch: &'a RecordBatch, name: &str, row: usize) -> Option<&'a s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::schema::{LogRecord, MetricRecord, Record};
+    use crate::store::schema::{LogRecord, MetricRecord, Record, logs_schema};
     use crate::store::writer::Writer;
 
     /// 2026-07-28T17:34:56Z

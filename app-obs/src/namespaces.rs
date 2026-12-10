@@ -135,6 +135,21 @@ impl Directory {
         out
     }
 
+    /// The namespace `deployment` belongs to, ignoring the install gate.
+    ///
+    /// For app-lb's security findings: they are the platform's record of who
+    /// attacked the fleet, which the operator needs whether or not the tenant
+    /// installed the obs plugin. Stamping the namespace still decides which
+    /// tenant may read them.
+    pub fn attribute(&self, deployment: &str) -> String {
+        let state = self.state.read().unwrap();
+        state
+            .namespaces
+            .get(deployment)
+            .cloned()
+            .unwrap_or_else(|| UNATTRIBUTED.to_string())
+    }
+
     /// The namespace to stamp on a row for `deployment`, or `None` to drop it.
     pub fn admit(&self, deployment: &str) -> Option<String> {
         let state = self.state.read().unwrap();

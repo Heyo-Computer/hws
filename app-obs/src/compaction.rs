@@ -381,11 +381,7 @@ fn table_of(dir: &Path) -> Option<Table> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("deployment="))
     })?;
-    match deployment.parent()?.file_name()?.to_str()? {
-        "logs" => Some(Table::Logs),
-        "metrics" => Some(Table::Metrics),
-        _ => None,
-    }
+    Table::from_name(deployment.parent()?.file_name()?.to_str()?)
 }
 
 /// Put a partition directory right after a crash, from names alone.
@@ -466,7 +462,7 @@ fn stem_millis(path: &Path) -> Option<i64> {
 /// sweeper applies before deleting.
 fn partition_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for table in [Table::Logs, Table::Metrics] {
+    for table in Table::ALL {
         let table_dir = data_dir.join(table.name());
         for deployment in subdirs(&table_dir, |n| n.starts_with("deployment=")) {
             for date in subdirs(&deployment, |n| date_from_dir_name(n).is_some()) {

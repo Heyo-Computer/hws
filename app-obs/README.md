@@ -111,6 +111,7 @@ those directories:
 ```
 data/logs/deployment=<id>/date=YYYY-MM-DD/hour=HH/<ts>-<seq>.parquet
 data/metrics/deployment=<id>/date=YYYY-MM-DD/<ts>-<seq>.parquet
+data/security/deployment=<id>/date=YYYY-MM-DD/<ts>-<seq>.parquet
 ```
 
 Logs partition hourly because their volume is unbounded and bursty; metrics
@@ -171,6 +172,9 @@ The JSON behind it:
 | `GET /api/deployments/<id>?window=` | Bucketed series and summary figures |
 | `GET /api/deployments/<id>/logs?window=&from=&to=&level=&backend=&q=&limit=&before=` | Log lines, newest first |
 | `GET/POST /api/alerts`, `DELETE /api/alerts/<id>` | Webhook alert rules |
+| `GET /api/security/events?window=&from=&to=&severity=&rule=&deployment=&class=&client=&limit=&before=` | app-lb's security findings, each once at its newest snapshot |
+| `GET /api/security/events?after=<cursor>&…` | Every finding snapshot since the cursor, in ingest order |
+| `GET /api/security/summary?window=&…` | Findings counted by severity, rule and client |
 | `GET /stats` | Ingest counters, and rows still buffered in memory |
 | `GET /healthz` | Always open, never queued behind a query |
 
@@ -213,6 +217,37 @@ because reading the data must never compete with collecting it.
 `/stats` reports `buffered_rows` because a partition flushes on a timer — the
 newest rows are legitimately not queryable yet, and the dashboard says so rather
 than looking like it lost them.
+
+## Security findings
+
+app-lb ships every finding its security monitor raises (`source: "security"`
+on `/ingest`, with the finding in `fields`), and ships it again as repeats fold
+into it — the same `event_id` with a higher `seq` and `count`, at most every
+30 seconds. Those snapshots land in their own `security` table; the first
+snapshot of each finding is also written to the logs as it always was, so a
+deployment's log view still shows who probed it. Findings bypass the install
+gate: they are the operator's record of who attacked the fleet whether or not a
+namespace installed the obs plugin. The namespace stamped on each still decides
+which tenant may read it, and a finding app-lb could not attribute to a
+deployment (an admin-plane brute force, say) is the operator's alone.
+
+`/api/security/events` reads them two ways:
+
+- **List** (the default) collapses each finding to its newest snapshot in the
+  range, newest first, paged backward with `before`. A scan reads at most 20,000
+  snapshots and says `truncated` if it stopped there.
+- **Feed** (`after=`) returns every snapshot in the order app-obs received it,
+  for an agent polling "anything new since I last looked". Start with `after=0`
+  and pass back `next_after`; `more: true` means ask again now. The feed only
+  returns snapshots received at least `settle_ms` (25 s) ago, because
+  partitions flush independently and a cursor that ran ahead of a slow flush
+  would skip rows for good. Delivery is at-least-once: key on
+  `(event_id, seq)`.
+
+`rule` is exact, or a prefix when it ends in `.` (`auth.`). `severity` is a
+minimum. Security partitions flush within 10 s whatever `APP_OBS_FLUSH_SECS`
+says. The `/ns/<ns>/` twins narrow every answer to that namespace, and a
+`deployment=` outside it is a 404.
 
 ## Configuration
 

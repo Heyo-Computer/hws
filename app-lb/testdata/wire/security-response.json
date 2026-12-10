@@ -5,6 +5,8 @@
   "alerts": [
     {
       "id": 41,
+      "event_id": "5f1c0a9e33b7d204",
+      "seq": 214,
       "ts": 1722399940000,
       "last_ts": 1722399998000,
       "rule": "traffic.scanner",
@@ -68,6 +70,8 @@
     },
     {
       "id": 43,
+      "event_id": "a83e6d0217c4f9b5",
+      "seq": 312,
       "ts": 1722399700000,
       "last_ts": 1722399990000,
       "rule": "bot.ai-crawler",
@@ -127,6 +131,8 @@
     },
     {
       "id": 42,
+      "event_id": "0c9d4be7a1f25368",
+      "seq": 9,
       "ts": 1722399980000,
       "last_ts": 1722399999000,
       "rule": "auth.brute-force",

@@ -84,11 +84,16 @@ impl Sink {
     /// intended, and a sender told otherwise would retry it forever.
     pub fn send(&self, mut record: Record) -> bool {
         if let Some(directory) = &self.directory {
-            match directory.admit(record.deployment()) {
-                Some(namespace) => record.set_namespace(namespace),
-                None => {
-                    self.stats.gated.fetch_add(1, Ordering::Relaxed);
-                    return true;
+            if matches!(record, Record::Security(_)) {
+                let namespace = directory.attribute(record.deployment());
+                record.set_namespace(namespace);
+            } else {
+                match directory.admit(record.deployment()) {
+                    Some(namespace) => record.set_namespace(namespace),
+                    None => {
+                        self.stats.gated.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
                 }
             }
         }

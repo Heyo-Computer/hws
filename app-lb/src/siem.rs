@@ -72,6 +72,7 @@ use async_trait::async_trait;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::services::background::BackgroundService;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -1169,6 +1170,9 @@ impl Severity {
 #[derive(Debug, Clone, Serialize)]
 pub struct Alert {
     pub id: u64,
+    /// The finding's fleet-wide identity and how far it has been shipped.
+    #[serde(flatten)]
+    pub identity: Identity,
     /// Epoch millis of the first occurrence folded into this alert.
     pub ts: i64,
     pub last_ts: i64,
@@ -1203,6 +1207,68 @@ pub struct Alert {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot: Option<BotTag>,
 }
+
+/// What makes a finding the same finding everywhere it is reported.
+///
+/// `id` is this process's ring position: it restarts at 1 with app-lb and two
+/// hosts both have an alert 7. `event_id` is the finding's own name, the same
+/// on every snapshot app-obs receives and unique across the fleet, so a
+/// durable store can collapse snapshots and an agent can say which finding it
+/// acted on. `seq` rises with each fold, which is how a reader of the
+/// snapshots knows which is newest.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Identity {
+    pub event_id: String,
+    pub seq: u64,
+    /// The `seq` last shipped to app-obs, and when.
+    #[serde(skip)]
+    shipped_seq: u64,
+    #[serde(skip)]
+    shipped_at: i64,
+}
+
+impl Identity {
+    /// A fixed identity, for fixtures that pin the wire shape.
+    #[cfg(test)]
+    pub fn fixed(event_id: &str, seq: u64) -> Self {
+        Self {
+            event_id: event_id.to_string(),
+            seq,
+            ..Self::default()
+        }
+    }
+
+    /// A new finding's identity: a hash of what makes it distinct, with the
+    /// host and first occurrence so the same attack seen by two hosts, or
+    /// raised again after it went quiet, is two findings.
+    fn new(host: &str, a: &Alert) -> Self {
+        let mut h = Sha256::new();
+        for part in [
+            host,
+            a.rule,
+            a.client.as_deref().unwrap_or(""),
+            a.deployment.as_deref().unwrap_or(""),
+            a.bot.map(|b| b.agent).unwrap_or(""),
+        ] {
+            h.update(part.as_bytes());
+            h.update([0]);
+        }
+        h.update(a.ts.to_be_bytes());
+        h.update(a.id.to_be_bytes());
+        let digest = h.finalize();
+        Self {
+            event_id: digest[..8].iter().map(|b| format!("{b:02x}")).collect(),
+            seq: 1,
+            shipped_seq: 0,
+            shipped_at: 0,
+        }
+    }
+}
+
+/// How often a folding finding re-ships its climbing count to app-obs, at
+/// most. A scanner folding a thousand requests a minute produces two snapshots
+/// a minute, not a thousand.
+pub const SHIP_EVERY_MS: i64 = 30_000;
 
 /// Which catalog entry a request claimed to be, and whether it checked out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1708,6 +1774,8 @@ pub struct AlertRing {
     bot_minute: Mutex<(i64, u32)>,
     /// Automated-traffic state, when `APP_LB_BOTS` is on.
     bots: Option<Arc<BotState>>,
+    /// This host's name, folded into every finding's `event_id`.
+    host: String,
 }
 
 impl AlertRing {
@@ -1724,6 +1792,7 @@ impl AlertRing {
             minute: Mutex::new((0, 0)),
             bot_minute: Mutex::new((0, 0)),
             bots: None,
+            host: String::new(),
         }
     }
 
@@ -1749,6 +1818,7 @@ impl AlertRing {
             {
                 existing.count += 1;
                 existing.last_ts = now;
+                existing.identity.seq += 1;
                 self.stats.suppressed.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -1781,6 +1851,11 @@ impl AlertRing {
         }
 
         alert.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        alert.identity = Identity::new(&self.host, &alert);
+        // Counted as shipped from the start: the caller ships every alert
+        // this returns, and when shipping is off nothing reads these.
+        alert.identity.shipped_seq = 1;
+        alert.identity.shipped_at = now;
         self.by_severity[alert.severity.index()].fetch_add(1, Ordering::Relaxed);
         self.stats.raised.fetch_add(1, Ordering::Relaxed);
         while alerts.len() >= self.capacity {
@@ -1788,6 +1863,26 @@ impl AlertRing {
         }
         alerts.push_back(alert.clone());
         Some(alert)
+    }
+
+    /// Findings whose count has climbed since they were last shipped, at
+    /// most once per [`SHIP_EVERY_MS`] each, marked shipped as they are taken.
+    ///
+    /// Called on the engine's prune tick rather than on every fold, so a
+    /// finding's final count reaches app-obs even after the attack stops and
+    /// no further fold arrives to trigger it.
+    fn due_updates(&self, now: i64) -> Vec<Alert> {
+        let mut alerts = self.alerts.lock().expect("alert ring lock");
+        let mut due = Vec::new();
+        for a in alerts.iter_mut() {
+            let id = &mut a.identity;
+            if id.seq > id.shipped_seq && now - id.shipped_at >= SHIP_EVERY_MS {
+                id.shipped_seq = id.seq;
+                id.shipped_at = now;
+                due.push(a.clone());
+            }
+        }
+        due
     }
 
     /// Newest first, which is the order the dashboard renders.
@@ -1833,6 +1928,18 @@ pub struct SeverityTotals {
 /// under the LB's own id.
 fn alert_record(a: &Alert, lb_deployment: &str) -> Record {
     let mut fields = serde_json::Map::new();
+    fields.insert("event_id".into(), a.identity.event_id.clone().into());
+    fields.insert("seq".into(), a.identity.seq.into());
+    fields.insert("first_ts".into(), a.ts.into());
+    // app-obs files a record naming no deployment under the LB's own id; this
+    // says whether that id is the finding's or only a fallback.
+    fields.insert("attributed".into(), a.deployment.is_some().into());
+    if let Some(bot) = a.bot {
+        fields.insert(
+            "bot".into(),
+            serde_json::to_value(bot).unwrap_or(serde_json::Value::Null),
+        );
+    }
     fields.insert("rule".into(), a.rule.into());
     fields.insert(
         "severity".into(),
@@ -1858,7 +1965,9 @@ fn alert_record(a: &Alert, lb_deployment: &str) -> Record {
         }
     }
     Record {
-        ts: a.ts,
+        // The snapshot's time: the newest occurrence folded in. For a new
+        // finding that is also its first.
+        ts: a.last_ts,
         deployment: a
             .deployment
             .clone()
@@ -2001,6 +2110,7 @@ impl Analyzer {
             };
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: sig.rule,
@@ -2040,6 +2150,7 @@ impl Analyzer {
             {
                 out.push(Alert {
                     id: 0,
+                    identity: Identity::default(),
                     ts: o.ts,
                     last_ts: o.ts,
                     rule: "bot.spoofed",
@@ -2071,6 +2182,7 @@ impl Analyzer {
                 // folding by agent is what keeps it to one alert.
                 out.push(Alert {
                     id: 0,
+                    identity: Identity::default(),
                     ts: o.ts,
                     last_ts: o.ts,
                     rule,
@@ -2118,6 +2230,7 @@ impl Analyzer {
         if scan {
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: "traffic.scanner",
@@ -2135,6 +2248,7 @@ impl Analyzer {
         if rate {
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: "traffic.rate-spike",
@@ -2184,6 +2298,7 @@ impl Analyzer {
         if o.action == AuthAction::SigninState {
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: "auth.signin-state",
@@ -2230,6 +2345,7 @@ impl Analyzer {
         if enumerating {
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: "auth.enumeration",
@@ -2246,6 +2362,7 @@ impl Analyzer {
         } else if spray {
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule: "auth.spray",
@@ -2276,6 +2393,7 @@ impl Analyzer {
             };
             out.push(Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: o.ts,
                 last_ts: o.ts,
                 rule,
@@ -2364,6 +2482,13 @@ impl BackgroundService for Engine {
                 _ = prune.tick() => {
                     let now = obs::now_millis();
                     analyzer.windows.prune(now);
+                    if self.cfg.ship
+                        && let Some(sink) = &self.obs
+                    {
+                        for update in self.ring.due_updates(now) {
+                            sink.send(alert_record(&update, &self.lb_deployment));
+                        }
+                    }
                     if let Some(b) = &self.bots {
                         b.board.prune(now);
                     }
@@ -2439,6 +2564,7 @@ pub fn from_env(obs_sink: Option<LogSink>, lb_deployment: Arc<str>) -> Option<Si
     let bots = cfg.bots.then(|| Arc::new(BotState::new(&cfg)));
     let mut ring = AlertRing::new(&cfg, stats.clone());
     ring.bots = bots.clone();
+    ring.host = obs::host_name().unwrap_or_default();
     let ring = Arc::new(ring);
     let (tx, rx) = mpsc::channel(cfg.queue_capacity.max(1));
 
@@ -2748,6 +2874,7 @@ mod tests {
         for _ in 0..5000 {
             let a = Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: now,
                 last_ts: now,
                 rule: "traffic.scanner",
@@ -2771,6 +2898,63 @@ mod tests {
         assert_eq!(stats.snapshot().suppressed, 4999);
     }
 
+    /// A finding keeps one fleet-wide id across its snapshots, its `seq`
+    /// climbs as repeats fold in, and the climbing count re-ships at most once
+    /// per [`SHIP_EVERY_MS`] — including after the folds stop.
+    #[test]
+    fn a_folding_finding_reships_its_count_under_one_event_id() {
+        let mut ring = AlertRing::new(&cfg(), Arc::new(SiemStats::default()));
+        ring.host = "us5".into();
+        let now = 1_700_000_000_000;
+        let alert = |client: &str| Alert {
+            id: 0,
+            identity: Identity::default(),
+            ts: now,
+            last_ts: now,
+            rule: "traffic.scanner",
+            severity: Severity::Medium,
+            title: "probing".into(),
+            client: Some(client.into()),
+            deployment: Some("demo".into()),
+            path: None,
+            technique: Some("T1595"),
+            count: 1,
+            ecs: None,
+            bot: None,
+        };
+        let first = ring.raise(alert("203.0.113.9"), now).unwrap();
+        assert_eq!(first.identity.event_id.len(), 16);
+        assert_eq!(first.identity.seq, 1);
+        let other = ring.raise(alert("203.0.113.10"), now).unwrap();
+        assert_ne!(first.identity.event_id, other.identity.event_id);
+
+        let record = alert_record(&first, "_lb");
+        let f = record.fields.as_ref().unwrap();
+        assert_eq!(f["event_id"], first.identity.event_id.as_str());
+        assert_eq!(f["seq"], 1);
+        assert_eq!(f["attributed"], true);
+
+        // Nothing to re-ship until a repeat folds in.
+        assert!(ring.due_updates(now + SHIP_EVERY_MS).is_empty());
+        for i in 1..=4 {
+            assert!(ring.raise(alert("203.0.113.9"), now + i).is_none());
+        }
+        assert!(
+            ring.due_updates(now + 1_000).is_empty(),
+            "not before the interval"
+        );
+        let due = ring.due_updates(now + SHIP_EVERY_MS);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].identity.event_id, first.identity.event_id);
+        assert_eq!((due[0].identity.seq, due[0].count), (5, 5));
+        let update = alert_record(&due[0], "_lb");
+        assert_eq!(update.ts, now + 4, "a snapshot is stamped with its latest occurrence");
+        assert!(
+            ring.due_updates(now + 10 * SHIP_EVERY_MS).is_empty(),
+            "shipped once, and quiet since"
+        );
+    }
+
     /// `APP_LB_SIEM_SHIP=0` must stop records reaching app-obs and nothing else.
     /// Collapsing the ship check into the same condition as `raise` would empty
     /// `GET /security`, which is a silent way to lose the whole feature.
@@ -2786,6 +2970,7 @@ mod tests {
         let raised = ring.raise(
             Alert {
                 id: 0,
+                identity: Identity::default(),
                 ts: now,
                 last_ts: now,
                 rule: "auth.brute-force",
@@ -2816,6 +3001,7 @@ mod tests {
             ring.raise(
                 Alert {
                     id: 0,
+                    identity: Identity::default(),
                     ts: now,
                     last_ts: now,
                     rule: "web.sqli",
@@ -2896,6 +3082,7 @@ mod tests {
     fn an_alert_becomes_a_record_app_obs_can_store() {
         let a = Alert {
             id: 7,
+            identity: Identity::default(),
             ts: 1_700_000_000_000,
             last_ts: 1_700_000_000_000,
             rule: "auth.brute-force",
@@ -3267,6 +3454,7 @@ mod tests {
         fn alert(rule: &'static str, client: Option<&str>, path: Option<&str>) -> Alert {
             Alert {
                 id: 7,
+                identity: Identity::default(),
                 ts: 1_700_000_000_000,
                 last_ts: 1_700_000_000_000,
                 rule,

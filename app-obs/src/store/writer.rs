@@ -28,6 +28,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// The longest a security partition sits unflushed. See [`Writer::interval_for`].
+pub const SECURITY_FLUSH: Duration = Duration::from_secs(10);
+
 /// A partition's pending rows.
 struct Buffer {
     records: Vec<Record>,
@@ -140,7 +143,7 @@ impl Writer {
         let expired: Vec<PartitionKey> = self
             .buffers
             .iter()
-            .filter(|(_, b)| now.duration_since(b.opened) >= self.flush_interval)
+            .filter(|(k, b)| now.duration_since(b.opened) >= self.interval_for(k.table))
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -160,6 +163,19 @@ impl Writer {
         }
         self.publish();
         Ok(keys.len())
+    }
+
+    /// How long a partition of `table` may sit unflushed.
+    ///
+    /// Security findings flush within [`SECURITY_FLUSH`] whatever the general
+    /// interval: an agent polling for new findings waits out this delay, and
+    /// their volume is bounded by app-lb's alert ceiling, so the extra small
+    /// files are few and the compactor merges them.
+    fn interval_for(&self, table: Table) -> Duration {
+        match table {
+            Table::Security => self.flush_interval.min(SECURITY_FLUSH),
+            _ => self.flush_interval,
+        }
     }
 
     /// Rows sitting in memory, not yet on disk.
@@ -237,7 +253,85 @@ fn build_batch(table: Table, records: &[Record]) -> Result<RecordBatch, WriteErr
     match table {
         Table::Logs => build_logs_batch(records),
         Table::Metrics => build_metrics_batch(records),
+        Table::Security => build_security_batch(records),
     }
+}
+
+fn build_security_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
+    let n = records.len();
+    let mut ts = TimestampMillisecondBuilder::with_capacity(n);
+    let mut ingested = TimestampMillisecondBuilder::with_capacity(n);
+    let mut first = TimestampMillisecondBuilder::with_capacity(n);
+    let mut event_id = StringBuilder::new();
+    let mut seq = UInt64Builder::with_capacity(n);
+    let mut rule = StringBuilder::new();
+    let mut severity = StringBuilder::new();
+    let mut severity_rank = UInt32Builder::with_capacity(n);
+    let mut title = StringBuilder::new();
+    let mut count = UInt64Builder::with_capacity(n);
+    let mut client = StringBuilder::new();
+    let mut path = StringBuilder::new();
+    let mut technique = StringBuilder::new();
+    let mut bot_agent = StringBuilder::new();
+    let mut bot_class = StringBuilder::new();
+    let mut bot_verification = StringBuilder::new();
+    let mut host = StringBuilder::new();
+    let mut fields = StringBuilder::new();
+    let mut namespace = StringBuilder::new();
+
+    for record in records {
+        let Record::Security(r) = record else {
+            unreachable!("non-security record in a security partition");
+        };
+        ts.append_value(r.ts_millis);
+        ingested.append_value(r.ingested_ms);
+        first.append_value(r.first_ms);
+        event_id.append_value(&r.event_id);
+        seq.append_value(r.seq);
+        rule.append_value(&r.rule);
+        severity.append_value(&r.severity);
+        severity_rank.append_value(r.severity_rank);
+        title.append_value(&r.title);
+        count.append_value(r.count);
+        client.append_option(r.client.as_deref());
+        path.append_option(r.path.as_deref());
+        technique.append_option(r.technique.as_deref());
+        bot_agent.append_option(r.bot_agent.as_deref());
+        bot_class.append_option(r.bot_class.as_deref());
+        bot_verification.append_option(r.bot_verification.as_deref());
+        host.append_option(r.host.as_deref());
+        fields.append_option(r.fields.as_deref());
+        namespace.append_option(r.namespace.as_deref());
+    }
+
+    let schema = Table::Security.schema();
+    let columns: Vec<ArrayRef> = vec![
+        with_utc(ts, &schema),
+        utc_array(ingested),
+        utc_array(first),
+        std::sync::Arc::new(event_id.finish()),
+        std::sync::Arc::new(seq.finish()),
+        std::sync::Arc::new(rule.finish()),
+        std::sync::Arc::new(severity.finish()),
+        std::sync::Arc::new(severity_rank.finish()),
+        std::sync::Arc::new(title.finish()),
+        std::sync::Arc::new(count.finish()),
+        std::sync::Arc::new(client.finish()),
+        std::sync::Arc::new(path.finish()),
+        std::sync::Arc::new(technique.finish()),
+        std::sync::Arc::new(bot_agent.finish()),
+        std::sync::Arc::new(bot_class.finish()),
+        std::sync::Arc::new(bot_verification.finish()),
+        std::sync::Arc::new(host.finish()),
+        std::sync::Arc::new(fields.finish()),
+        std::sync::Arc::new(namespace.finish()),
+    ];
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+/// A UTC millisecond array, for timestamp columns other than `ts`.
+fn utc_array(mut builder: TimestampMillisecondBuilder) -> ArrayRef {
+    std::sync::Arc::new(builder.finish().with_timezone("UTC"))
 }
 
 fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {

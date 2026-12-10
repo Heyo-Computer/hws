@@ -17557,7 +17557,8 @@ mod tests {
     #[test]
     fn the_alert_tile_counts_only_the_alerts_the_caller_and_namespace_can_see() {
         let alert = |deployment: Option<&str>, severity: crate::siem::Severity| crate::siem::Alert {
-            id: 0, ts: 0, last_ts: 0, rule: "auth.bruteforce", severity, title: String::new(),
+            id: 0, identity: Default::default(), ts: 0, last_ts: 0, rule: "auth.bruteforce",
+            severity, title: String::new(),
             client: None, deployment: deployment.map(str::to_string), path: None, technique: None,
             count: 1, ecs: None, bot: None,
         };

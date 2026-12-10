@@ -83,6 +83,62 @@ pub struct MetricRecord {
     pub namespace: Option<String>,
 }
 
+/// One snapshot of an app-lb security finding.
+///
+/// app-lb folds repeats of a finding into one alert whose `count` climbs, and
+/// ships a fresh snapshot as it does — so a finding is many rows here, one per
+/// `seq`, and readers take the highest `seq` of each `event_id`. Appending
+/// snapshots rather than updating in place is what lets this live in parquet,
+/// and the snapshots double as a change feed: `ingested_ms` orders them in the
+/// order app-obs learned of them, which is what an agent polling for "what's
+/// new" needs.
+#[derive(Debug, Clone, Default)]
+pub struct SecurityRecord {
+    /// When this snapshot was taken: the finding's latest occurrence.
+    pub ts_millis: i64,
+    /// Stamped by app-obs at ingest, never by the sender. The `after` cursor
+    /// runs on this column.
+    pub ingested_ms: i64,
+    /// The finding's first occurrence.
+    pub first_ms: i64,
+    /// Stable for the life of the finding, across every snapshot of it.
+    pub event_id: String,
+    pub seq: u64,
+    /// The partition. A finding app-lb could not attribute to a deployment
+    /// lands under app-lb's own platform id and is therefore unattributed.
+    pub deployment: String,
+    pub rule: String,
+    pub severity: String,
+    /// `severity` as a number, 0 (info) to 4 (critical), so a minimum is one
+    /// comparison instead of a list.
+    pub severity_rank: u32,
+    pub title: String,
+    pub count: u64,
+    pub client: Option<String>,
+    pub path: Option<String>,
+    pub technique: Option<String>,
+    pub bot_agent: Option<String>,
+    pub bot_class: Option<String>,
+    pub bot_verification: Option<String>,
+    /// The app-lb host that raised it.
+    pub host: Option<String>,
+    /// The normalized ECS event, as a JSON object string.
+    pub fields: Option<String>,
+    /// See [`LogRecord::namespace`].
+    pub namespace: Option<String>,
+}
+
+/// Severity names app-lb uses, lowest first; the index is the rank.
+pub const SEVERITIES: &[&str] = &["info", "low", "medium", "high", "critical"];
+
+/// The rank of a severity name, or `None` for one app-lb never sends.
+pub fn severity_rank(name: &str) -> Option<u32> {
+    SEVERITIES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(name))
+        .map(|i| i as u32)
+}
+
 /// The `namespace` written for rows no tenant namespace owns: the platform's
 /// reserved partitions (`_host`, `_lb`, `_unmanaged`, `syslog`) and any
 /// deployment app-lb has not reported. Not a legal app-lb namespace (the
@@ -100,6 +156,7 @@ pub const LEGACY_NAMESPACE: &str = "default";
 pub enum Record {
     Log(LogRecord),
     Metric(MetricRecord),
+    Security(SecurityRecord),
 }
 
 impl Record {
@@ -107,6 +164,7 @@ impl Record {
         match self {
             Self::Log(r) => r.ts_millis,
             Self::Metric(r) => r.ts_millis,
+            Self::Security(r) => r.ts_millis,
         }
     }
 
@@ -114,6 +172,7 @@ impl Record {
         match self {
             Self::Log(r) => &r.deployment,
             Self::Metric(r) => &r.deployment,
+            Self::Security(r) => &r.deployment,
         }
     }
 
@@ -121,6 +180,7 @@ impl Record {
         match self {
             Self::Log(r) => r.namespace = Some(namespace),
             Self::Metric(r) => r.namespace = Some(namespace),
+            Self::Security(r) => r.namespace = Some(namespace),
         }
     }
 
@@ -128,23 +188,36 @@ impl Record {
         match self {
             Self::Log(_) => Table::Logs,
             Self::Metric(_) => Table::Metrics,
+            Self::Security(_) => Table::Security,
         }
     }
 }
 
-/// The two tables, which differ in schema and in partition granularity.
+/// The tables, which differ in schema and in partition granularity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Table {
     Logs,
     Metrics,
+    /// app-lb's security findings. Daily, like metrics: the volume is bounded
+    /// by app-lb's alert ceiling, not by anyone's traffic.
+    Security,
 }
 
 impl Table {
+    /// Every table, for whatever walks all of them: registration, compaction,
+    /// retention.
+    pub const ALL: [Table; 3] = [Table::Logs, Table::Metrics, Table::Security];
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Logs => "logs",
             Self::Metrics => "metrics",
+            Self::Security => "security",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
     }
 
     /// Logs partition by hour, metrics by day.
@@ -161,6 +234,7 @@ impl Table {
         match self {
             Self::Logs => logs_schema(),
             Self::Metrics => metrics_schema(),
+            Self::Security => security_schema(),
         }
     }
 }
@@ -215,6 +289,31 @@ pub fn metrics_schema() -> Arc<Schema> {
     ]))
 }
 
+pub fn security_schema() -> Arc<Schema> {
+    let millis = || DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+    Arc::new(Schema::new(vec![
+        ts_field(),
+        Field::new("ingested", millis(), false),
+        Field::new("first", millis(), false),
+        Field::new("event_id", DataType::Utf8, false),
+        Field::new("seq", DataType::UInt64, false),
+        Field::new("rule", DataType::Utf8, false),
+        Field::new("severity", DataType::Utf8, false),
+        Field::new("severity_rank", DataType::UInt32, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("count", DataType::UInt64, false),
+        Field::new("client", DataType::Utf8, true),
+        Field::new("path", DataType::Utf8, true),
+        Field::new("technique", DataType::Utf8, true),
+        Field::new("bot_agent", DataType::Utf8, true),
+        Field::new("bot_class", DataType::Utf8, true),
+        Field::new("bot_verification", DataType::Utf8, true),
+        Field::new("host", DataType::Utf8, true),
+        Field::new("fields", DataType::Utf8, true),
+        Field::new("namespace", DataType::Utf8, true),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +322,7 @@ mod tests {
     fn partition_keys_are_not_schema_fields() {
         // They come from the directory path; duplicating them in the file would
         // cost space and let the two disagree.
-        for schema in [logs_schema(), metrics_schema()] {
+        for schema in [logs_schema(), metrics_schema(), security_schema()] {
             for absent in ["deployment", "date", "hour"] {
                 assert!(
                     schema.field_with_name(absent).is_err(),
@@ -237,7 +336,7 @@ mod tests {
     fn timestamps_carry_utc() {
         // Without a timezone, DataFusion would interpret these in the server's
         // local zone and a dashboard would silently shift by the UTC offset.
-        for schema in [logs_schema(), metrics_schema()] {
+        for schema in [logs_schema(), metrics_schema(), security_schema()] {
             let ts = schema.field_with_name("ts").unwrap();
             assert_eq!(
                 ts.data_type(),
@@ -251,5 +350,16 @@ mod tests {
     fn logs_partition_hourly_and_metrics_daily() {
         assert!(Table::Logs.hourly());
         assert!(!Table::Metrics.hourly());
+        assert!(!Table::Security.hourly());
+    }
+
+    #[test]
+    fn severities_rank_in_order() {
+        assert_eq!(severity_rank("info"), Some(0));
+        assert_eq!(severity_rank("CRITICAL"), Some(4));
+        assert_eq!(severity_rank("bogus"), None);
+        for t in Table::ALL {
+            assert_eq!(Table::from_name(t.name()), Some(t));
+        }
     }
 }

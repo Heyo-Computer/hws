@@ -283,6 +283,69 @@ impl NsProxy {
     }
 
     /// Serve one request on the plugin's namespace surface.
+    /// `GET` one of the upstream's fleet-wide routes on the operator's behalf
+    /// and relay the answer.
+    ///
+    /// For a plugin's view-tier routes, which only fleet-wide callers reach;
+    /// `path_and_query` is built by the plugin, never taken from the caller.
+    pub async fn operator_get(&self, path_and_query: &str) -> Response {
+        let Some(up) = self.upstream() else {
+            return fail(
+                StatusCode::CONFLICT,
+                format!("the {} plugin is not configured", self.plugin_id),
+            );
+        };
+        let req = match self.request(&up, reqwest::Method::GET, path_and_query) {
+            Ok(r) => r.header(reqwest::header::ACCEPT, "application/json"),
+            Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
+        };
+        let resp = match tokio::time::timeout(REQUEST_TIMEOUT, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!("{} is unreachable: {e}", self.label),
+                );
+            }
+            Err(_) => {
+                return fail(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("{} did not answer in time", self.label),
+                );
+            }
+        };
+        if resp.status().as_u16() == 401 {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} rejected the api_token configured for the {} plugin",
+                    self.label, self.plugin_id
+                ),
+            );
+        }
+        let status =
+            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        match tokio::time::timeout(REQUEST_TIMEOUT, resp.bytes()).await {
+            Ok(Ok(body)) => {
+                let mut out = Response::new(Body::from(body));
+                *out.status_mut() = status;
+                out.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                out
+            }
+            Ok(Err(e)) => fail(
+                StatusCode::BAD_GATEWAY,
+                format!("reading {}'s response: {e}", self.label),
+            ),
+            Err(_) => fail(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("{} did not finish its response in time", self.label),
+            ),
+        }
+    }
+
     pub async fn forward(&self, req: Request) -> Response {
         let Some(NamespaceScope(ns)) = req.extensions().get::<NamespaceScope>().cloned() else {
             return fail(

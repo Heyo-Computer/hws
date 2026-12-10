@@ -7,7 +7,7 @@
 //! unshipped logs.
 
 use super::{Sink, token_matches};
-use crate::store::schema::{LogRecord, Record};
+use crate::store::schema::{LogRecord, Record, SecurityRecord, severity_rank};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
@@ -127,8 +127,32 @@ async fn ingest(
             continue;
         };
 
+        let ts_millis = parse_ts(incoming.ts.as_ref()).unwrap_or(now);
+        let host = incoming.host.clone().or_else(|| batch.host.clone());
+
+        // app-lb's findings go to their own table. The first snapshot of each
+        // is also written as a log line below, as it always was, so a
+        // deployment's log view still shows who probed it; the later
+        // snapshots — the same finding with a higher count — only update the
+        // security table, where readers collapse them.
+        if incoming.source.as_deref() == Some(SECURITY_SOURCE) {
+            let finding = security_record(&incoming, &deployment, ts_millis, now, host.clone());
+            let first_snapshot = finding.seq <= 1;
+            let sent = state.sink.send(Record::Security(finding));
+            // Counted once per incoming record: when the log line follows,
+            // its outcome is the one reported.
+            if !first_snapshot {
+                if sent {
+                    response.accepted += 1;
+                } else {
+                    response.dropped += 1;
+                }
+                continue;
+            }
+        }
+
         let record = Record::Log(LogRecord {
-            ts_millis: parse_ts(incoming.ts.as_ref()).unwrap_or(now),
+            ts_millis,
             deployment,
             backend: incoming.backend.or_else(|| batch.backend.clone()),
             source: incoming.source.unwrap_or_else(|| "stdout".into()),
@@ -138,7 +162,7 @@ async fn ingest(
             // application emitting unusual keys must not widen the schema for
             // every other deployment sharing the table.
             fields: incoming.fields.as_ref().map(|f| f.to_string()),
-            host: incoming.host.or_else(|| batch.host.clone()),
+            host,
             namespace: None,
         });
 
@@ -159,6 +183,113 @@ async fn ingest(
     // 202, not 200: the records are queued, not yet durable. A sender that
     // needs delivery confirmation would have to poll, and none do.
     (StatusCode::ACCEPTED, Json(response)).into_response()
+}
+
+/// The `source` app-lb ships its security findings under.
+pub const SECURITY_SOURCE: &str = "security";
+
+/// Read one of app-lb's findings out of a log-shaped record.
+///
+/// app-lb puts the finding in `fields`: `event_id`, `seq`, `rule`, `severity`,
+/// `count`, `first_ts`, `client`, `path`, `technique`, `bot`, and the ECS
+/// event flattened beside them. An app-lb from before findings had ids sends
+/// no `event_id` and no `seq`; each of its records was a new finding, so it
+/// gets an id of its own and `seq` 1.
+fn security_record(
+    incoming: &IncomingRecord,
+    deployment: &str,
+    ts_millis: i64,
+    now: i64,
+    host: Option<String>,
+) -> SecurityRecord {
+    // The keys that describe the finding rather than the event; what is left
+    // is the ECS event, stored as it came.
+    const OWN: &[&str] = &[
+        "event_id",
+        "seq",
+        "rule",
+        "severity",
+        "count",
+        "first_ts",
+        "client",
+        "path",
+        "technique",
+        "bot",
+        "attributed",
+    ];
+    let empty = serde_json::Map::new();
+    let fields = incoming
+        .fields
+        .as_ref()
+        .and_then(|f| f.as_object())
+        .unwrap_or(&empty);
+    let str_of = |k: &str| fields.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let bot = fields.get("bot").and_then(|b| b.as_object());
+    let bot_str = |k: &str| {
+        bot.and_then(|b| b.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+
+    let severity = str_of("severity")
+        .filter(|s| severity_rank(s).is_some())
+        .unwrap_or_else(|| "medium".to_string())
+        .to_ascii_lowercase();
+    let rule = str_of("rule").unwrap_or_else(|| "unknown".to_string());
+    let client = str_of("client");
+    let event_id = str_of("event_id").unwrap_or_else(|| {
+        legacy_event_id(&[
+            host.as_deref().unwrap_or(""),
+            &rule,
+            client.as_deref().unwrap_or(""),
+            deployment,
+            &ts_millis.to_string(),
+        ])
+    });
+    let ecs: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .filter(|(k, _)| !OWN.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    SecurityRecord {
+        ts_millis,
+        ingested_ms: now,
+        first_ms: fields
+            .get("first_ts")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(ts_millis),
+        event_id,
+        seq: fields.get("seq").and_then(|v| v.as_u64()).unwrap_or(1),
+        deployment: deployment.to_string(),
+        severity_rank: severity_rank(&severity).unwrap_or(2),
+        severity,
+        rule,
+        title: incoming.message.clone(),
+        count: fields.get("count").and_then(|v| v.as_u64()).unwrap_or(1),
+        client,
+        path: str_of("path"),
+        technique: str_of("technique"),
+        bot_agent: bot_str("agent"),
+        bot_class: bot_str("class"),
+        bot_verification: bot_str("verification"),
+        host,
+        fields: (!ecs.is_empty()).then(|| serde_json::Value::Object(ecs).to_string()),
+        namespace: None,
+    }
+}
+
+/// A stable id for a finding from an app-lb that sent none: FNV-1a over the
+/// parts, which only has to tell this sender's findings apart.
+fn legacy_event_id(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("legacy-{hash:016x}")
 }
 
 /// Accept epoch millis (number or numeric string) or RFC 3339.
@@ -363,6 +494,86 @@ mod tests {
             .into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(sink.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn findings_go_to_the_security_table_and_only_the_first_to_logs() {
+        let (sink, mut rx) = Sink::new(10);
+        let state = IngestState {
+            sink: sink.clone(),
+            token: None,
+        };
+        let finding = |seq: u64, count: u64| -> IncomingRecord {
+            serde_json::from_value(json!({
+                "ts": 1_785_260_096_000i64 + seq as i64,
+                "source": "security",
+                "level": "warn",
+                "message": "secret-file probe from 203.0.113.9",
+                "fields": {
+                    "event_id": "0123456789abcdef", "seq": seq, "rule": "web.secret-probe",
+                    "severity": "medium", "count": count, "first_ts": 1_785_260_096_000i64,
+                    "client": "203.0.113.9", "path": "/.env", "technique": "T1083",
+                    "bot": {"agent": "GPTBot", "class": "ai-crawler", "verification": "spoofed"},
+                    "source.ip": "203.0.113.9", "url.path": "/.env"
+                }
+            }))
+            .unwrap()
+        };
+        let batch = Batch {
+            deployment: Some("web".into()),
+            backend: None,
+            host: Some("us5".into()),
+            records: vec![finding(1, 1), finding(2, 7)],
+        };
+        let response = ingest(State(state), HeaderMap::new(), Json(batch))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let counts: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(counts["accepted"], 2, "one per incoming record: {counts}");
+
+        let mut got = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            got.push(r);
+        }
+        assert_eq!(got.len(), 3, "two snapshots plus one log line");
+        let Record::Security(first) = &got[0] else {
+            panic!("expected a finding first")
+        };
+        assert_eq!(first.event_id, "0123456789abcdef");
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.severity_rank, 2);
+        assert_eq!(first.bot_class.as_deref(), Some("ai-crawler"));
+        assert_eq!(first.host.as_deref(), Some("us5"));
+        let ecs: serde_json::Value = serde_json::from_str(first.fields.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            ecs,
+            json!({"source.ip": "203.0.113.9", "url.path": "/.env"})
+        );
+        assert!(matches!(&got[1], Record::Log(l) if l.source == "security"));
+        let Record::Security(second) = &got[2] else {
+            panic!("the update is a finding only")
+        };
+        assert_eq!((second.seq, second.count), (2, 7));
+    }
+
+    #[test]
+    fn a_finding_from_an_old_app_lb_still_gets_a_stable_id() {
+        let incoming: IncomingRecord = serde_json::from_value(json!({
+            "source": "security", "message": "brute force",
+            "fields": {"rule": "auth.brute-force", "severity": "high", "count": 9,
+                       "client": "198.51.100.4"}
+        }))
+        .unwrap();
+        let a = security_record(&incoming, "_lb", 5, 6, Some("us4".into()));
+        let b = security_record(&incoming, "_lb", 5, 99, Some("us4".into()));
+        assert!(a.event_id.starts_with("legacy-"));
+        assert_eq!(a.event_id, b.event_id, "same finding, same id");
+        assert_eq!((a.seq, a.count, a.severity_rank), (1, 9, 3));
+        assert_eq!(a.first_ms, 5);
     }
 
     #[test]
