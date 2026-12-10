@@ -792,7 +792,12 @@ impl Autoscaler {
         }
         let fleet = vm::index_by_id(vm::Listing::from_infos(listing.sandboxes).sandboxes);
         futures::stream::iter(&booting)
-            .for_each_concurrent(RECONCILE_CONCURRENCY, |d| self.promote_pending(d, &fleet))
+            .for_each_concurrent(RECONCILE_CONCURRENCY, |d| async {
+                self.promote_pending(d, &fleet).await;
+                // A healthy resumed VM needs its Cloud route now, not at the
+                // next full reconcile. Failed binds retain the normal retry.
+                self.reconcile_ingress(d).await;
+            })
             .await;
     }
 
@@ -4029,6 +4034,7 @@ mod tests {
         async fn serve(daemon: FakeDaemon) -> String {
             let app = Router::new()
                 .route("/healthz", get(|| async { "ok" }))
+                .route("/unhealthy", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
                 .route("/deployed-sandboxes", get(|| async {
                     Json(json!([{
                         "id": "sb-1", "name": "applb-demo-000000000001",
@@ -4106,6 +4112,30 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn fast_promoted_replica_has_cloud_binding_without_full_reconcile() {
+            for healthy in [false, true] {
+                let daemon = FakeDaemon::default();
+                let url = serve(daemon.clone()).await;
+                let mut s = cloud_spec(false);
+                s.health.path = Some(if healthy { "/healthz" } else { "/unhealthy" }.into());
+                s.vm.as_mut().unwrap().port = url.rsplit(':').next().unwrap().parse().unwrap();
+                let (a, reg) = autoscaler_against(&url, s);
+                let d = reg.get("demo").unwrap();
+                d.set_pending(vec![PendingVm::new("sb-1".into())]);
+
+                a.promote_booting().await;
+
+                assert_eq!(d.pending().is_empty(), healthy);
+                let binds = daemon.binds.lock().unwrap();
+                assert_eq!(binds.len(), usize::from(healthy));
+                if healthy {
+                    assert_eq!(binds[0]["is_public"], false);
+                    assert_eq!(binds[0]["deployment"], json!({"namespace": "default", "id": "demo"}));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn fast_promoted_replica_retries_cloud_binding_until_registered() {
             let daemon = FakeDaemon::default();
             daemon.fail_next_create.store(true, Ordering::Relaxed);
@@ -4122,7 +4152,6 @@ mod tests {
             a.promote_booting().await;
             assert!(d.pending().is_empty());
             assert_eq!(d.backends().len(), 1);
-            a.reconcile().await;
             assert!(daemon.binds.lock().unwrap().is_empty(), "first bind failed");
             a.reconcile().await;
             let binds = daemon.binds.lock().unwrap().clone();
