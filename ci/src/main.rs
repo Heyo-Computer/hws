@@ -110,7 +110,7 @@ async fn main() {
             let result: anyhow::Result<()> = async {
                 let recovery = serde_json::from_slice(&std::fs::read(&args[1])?)?;
                 let config = Config::from_env()?;
-                let store = Store::connect(&config.database_url, config.log_dir.clone(), config.db_statement_timeout).await?;
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
                 controller_rollout::recover_attribution(&store, &config, recovery).await
             }.await;
             match result {
