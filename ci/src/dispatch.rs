@@ -3315,7 +3315,10 @@ impl Dispatcher {
                 }
                 crate::host_app_lb::deploy(self, msg, plan, sid, &required("target")?, &required("token")?,
                     &required("workflow")?, &required("artifact")?, step_timeout(step, plan), masker).await
-                    .map(|note| (note, json!({}))).map_err(|e| DispatchError::StepFailed(e.to_string()))
+                    .map(|note| (note, json!({})))
+                    // `{:#}`: the whole cause chain, not just reqwest's
+                    // "error sending request", which names no cause.
+                    .map_err(|e| DispatchError::StepFailed(masker.mask(&format!("{e:#}"))))
             }
             "ci/rollout-pooler" => {
                 if plan.release_policy.is_none() {
