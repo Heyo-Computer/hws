@@ -308,6 +308,8 @@ pub struct Config {
     pub release_imports: Option<String>,
     /// Named environment promotion policies; absent means no automatic promotion.
     pub release_environments: Option<String>,
+    /// Read-only machine credential for exporting successful verification receipts.
+    pub release_receipt_token: Option<String>,
     /// Enable only after every original executor sharing the queue is retired.
     pub release_service_environments_enabled: bool,
     /// Operator-owned runner/backend/archive-database mapping; never workflow supplied.
@@ -707,6 +709,7 @@ impl Config {
             release_builds,
             release_imports,
             release_environments,
+            release_receipt_token: opt("CI_RELEASE_RECEIPT_TOKEN"),
             release_service_environments_enabled: flag("CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED", false)?,
             host_maintenance_targets: opt("CI_HOST_MAINTENANCE_TARGETS"),
             host_app_lb_targets: opt("CI_HOST_APP_LB_TARGETS"),

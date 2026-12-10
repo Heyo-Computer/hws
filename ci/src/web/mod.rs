@@ -148,6 +148,7 @@ pub fn router(
         .route("/api/native/jobs/{lease}/release-source/{index}", get(native_release_source))
         .route("/api/native/jobs/{lease}/artifacts/{index}", post(native_artifact).layer(DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/api/lifecycle", get(application_lifecycle))
+        .route("/api/release-verification-receipt", get(release_verification_receipt))
         .route("/api/lifecycle/retirements/{id}", get(retirement_status).post(retire_application))
         .route("/api/lifecycle/updates/{id}", get(application_update_status).post(activate_application_update))
         .route("/api/lifecycle/updates/{id}/prepare", post(prepare_regional_update))
@@ -196,6 +197,21 @@ async fn release_environments(State(state): State<AppState>, headers: HeaderMap)
             tracing::error!(%error, "cannot list release environments");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+async fn release_verification_receipt(State(state): State<AppState>, headers: HeaderMap,
+    Query(selection): Query<crate::release_receipt::Selection>) -> axum::response::Response {
+    use subtle::ConstantTimeEq;
+    let Some(expected) = state.config.release_receipt_token.as_deref().filter(|s| !s.is_empty()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(got) = bearer(&headers) else { return StatusCode::UNAUTHORIZED.into_response(); };
+    if !bool::from(got.as_bytes().ct_eq(expected.as_bytes())) { return StatusCode::UNAUTHORIZED.into_response(); }
+    match crate::release_receipt::export(&state.store, selection).await {
+        Ok(Some(receipt)) => Json(receipt).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -2051,6 +2067,29 @@ mod tests {
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("temporarily unavailable"));
         assert!(!body.contains(detail));
+    }
+
+    /// Binds no port — `oneshot` drives the router directly.
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_NATS_URL"]
+    async fn release_receipts_require_their_own_read_only_credential() {
+        let mut config = Arc::try_unwrap(test_config()).unwrap();
+        config.release_receipt_token = Some("receipt-reader".into());
+        let app = test_router_with_config(Arc::new(config)).await;
+        let path = "/api/release-verification-receipt?environment=stage&service=auth&repository=repo&revision=abc&artifact_sha256=def";
+        for (token, status) in [(None, StatusCode::UNAUTHORIZED), (Some("wrong"), StatusCode::UNAUTHORIZED),
+            (Some("receipt-reader"), StatusCode::NOT_FOUND)] {
+            let mut request = Request::builder().uri(path);
+            if let Some(token) = token { request = request.header("authorization", format!("Bearer {token}")); }
+            let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        let mut config = Arc::try_unwrap(test_config()).unwrap();
+        config.release_receipt_token = None;
+        let app = test_router_with_config(Arc::new(config)).await;
+        let response = app.oneshot(Request::builder().uri(path).header("authorization", "Bearer receipt-reader")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Binds no port — `oneshot` drives the router directly.

@@ -2234,6 +2234,31 @@ replaces the environment's prerequisite list; `requires: []` explicitly clears i
 This records that a release passed stage; it does not assert
 that stage still runs that release or that the environment is currently healthy.
 
+When the prerequisite uses another CI database, configure `prerequisite_sources`
+on the destination environment, keyed by the existing prerequisite name:
+
+```yaml
+prerequisite_sources:
+  stage:
+    url: https://ci.stage.example/api/release-verification-receipt
+    token_secret: STAGE_RECEIPT_TOKEN
+```
+
+Configure the source's `CI_RELEASE_RECEIPT_TOKEN` from a dedicated read-only
+service secret and expose only `/api/release-verification-receipt` through its
+app-lb `public_paths`; the endpoint checks its own bearer. Store the same token
+as the destination's `STAGE_RECEIPT_TOKEN`, not in repository build scopes.
+Unset credentials disable the endpoint. No admin or deployment permission is
+granted by this token. The GET query selects `environment`,
+`service`, `repository`, `revision`, and `artifact_sha256`; it returns 404 unless
+a completed successful promotion has matching deployment and verification
+evidence. Local bundle IDs need not match between controllers. The destination
+resolves the bearer from its promotion credential scope, requires HTTPS without
+redirects, checks every selected identity, and saves the receipt with its promotion.
+Missing credentials, unavailable sources, and mismatched receipts stop admission
+before deployment. Receipt values supplied in configuration are ignored. This
+does not copy databases or create a deployment on the source controller.
+
 Set `require_verification: true` on an environment to require post-deployment
 smoke checks. Each service supplies a `verification` map keyed by deployment
 job name. Admission refuses missing suites before starting any deployment.

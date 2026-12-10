@@ -31,6 +31,12 @@ pub struct Policy {
     /// The same bundle must have completed successfully in these environments.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Optional trusted receipt API for a prerequisite hosted by another CI.
+    #[serde(default)]
+    pub prerequisite_sources: BTreeMap<String, crate::release_receipt::Source>,
+    /// Written only by authenticated admission, never accepted from policy input.
+    #[serde(default, deserialize_with = "ignore_supplied_receipts")]
+    pub prerequisite_receipts: BTreeMap<String, crate::release_receipt::Receipt>,
     /// Promotions sharing a resource must settle before another is admitted.
     /// Scoped to this environment, and frozen with each promotion.
     #[serde(default)]
@@ -88,6 +94,13 @@ pub struct Rollout {
     pub stateful_targets: BTreeMap<String, crate::stateful_rollout::Target>,
     #[serde(default)]
     pub placements: BTreeMap<String, String>,
+}
+
+fn ignore_supplied_receipts<'de, D: serde::Deserializer<'de>>(deserializer: D)
+    -> std::result::Result<BTreeMap<String, crate::release_receipt::Receipt>, D::Error>
+{
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(BTreeMap::new())
 }
 
 fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
@@ -250,10 +263,17 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
                 None => policy.clone(),
             };
             let mut pending = resolved.requires.clone();
+            for (prerequisite, source) in &resolved.prerequisite_sources {
+                ensure!(resolved.requires.contains(prerequisite), "receipt source must name a prerequisite");
+                source.validate()?;
+            }
             let mut visited = std::collections::BTreeSet::new();
             while let Some(dependency) = pending.pop() {
                 ensure!(dependency != *name, "environment prerequisite cycle");
                 if !visited.insert(dependency.clone()) {
+                    continue;
+                }
+                if resolved.prerequisite_sources.contains_key(&dependency) {
                     continue;
                 }
                 let prerequisite = policies
@@ -528,6 +548,24 @@ pub async fn admit(
     );
     let mut plan = plan(&request.environment, &policy)?;
     verification_ready(&policy, &plan)?;
+    if !request.recover && !policy.prerequisite_sources.is_empty() {
+        let credentials = d.secrets.resolve_for(policy.secret_namespace.as_deref().unwrap_or(""),
+            &policy.workflow_id, &request.environment).await?;
+        let service = request.service.as_deref().unwrap();
+        for (environment, source) in &policy.prerequisite_sources {
+            let token = credentials.secrets.get(&source.token_secret)
+                .ok_or_else(|| anyhow::anyhow!("missing prerequisite receipt credential"))?;
+            let selection = crate::release_receipt::Selection {
+                environment: environment.clone(), service: service.into(),
+                repository: bundle["manifest"]["repository"].as_str().unwrap().into(),
+                revision: bundle["manifest"]["revision"].as_str().unwrap_or("").into(),
+                artifact_sha256: bundle["manifest"]["components"][service]["sha256"].as_str()
+                    .ok_or_else(|| anyhow::anyhow!("release artifact digest missing"))?.into(),
+            };
+            let receipt = crate::release_receipt::fetch(source, token, &selection).await?;
+            policy.prerequisite_receipts.insert(environment.clone(), receipt);
+        }
+    }
     // Prove every input exists before admitting any deployment job.
     for job in &plan.jobs {
         for step in &job.steps {
@@ -712,7 +750,14 @@ async fn persist(
                 OR (NOT $4 AND EXISTS(SELECT 1 FROM ci_release_service_promotion p JOIN ci_run r ON r.id=p.run_id WHERE p.environment=$1 AND p.bundle_id=$2 AND p.service=$3 AND p.completed_at IS NOT NULL AND r.status='success' AND NOT EXISTS(SELECT 1 FROM ci_release_service_deployment h WHERE h.run_id=p.run_id AND h.environment=p.environment AND h.service=p.service)))")
                 .bind(prerequisite).bind(&request.bundle_id).bind(&service).bind(policy.require_verification).fetch_one(&mut *tx).await?;
             ensure!(
-                passed,
+                passed || policy.prerequisite_receipts.get(prerequisite).is_some_and(|receipt| {
+                    let s = &receipt.selection;
+                    policy.prerequisite_sources.contains_key(prerequisite)
+                        && s.environment == *prerequisite && s.service == service
+                        && s.repository == repository
+                        && s.revision == bundle["manifest"]["revision"].as_str().unwrap_or("")
+                        && s.artifact_sha256 == bundle["manifest"]["components"][&service]["sha256"].as_str().unwrap_or("")
+                }),
                 "release must first succeed in prerequisite {prerequisite}"
             );
         }
@@ -1192,6 +1237,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_prerequisite_needs_no_local_deployment_policy() {
+        let mut production = policy();
+        production.requires = vec!["stage".into()];
+        production.prerequisite_sources.insert("stage".into(), crate::release_receipt::Source {
+            url: "https://stage.example/release-verification-receipt".into(),
+            token_secret: "STAGE_RECEIPT_TOKEN".into(),
+        });
+        let valid = |p: &Policy| policies(Some(&serde_yaml::to_string(&BTreeMap::from([("production", p)])).unwrap()));
+        assert!(valid(&production).is_ok());
+        for url in ["http://stage.example/receipt", "https://user:pass@stage.example/receipt", "https://stage.example/receipt?token=x"] {
+            production.prerequisite_sources.get_mut("stage").unwrap().url = url.into();
+            assert!(valid(&production).is_err());
+        }
+        production.prerequisite_sources.clear();
+        assert!(valid(&production).is_err(), "unconfigured remote prerequisites must not be skipped");
+    }
+
+    #[test]
     fn environments_resolve_repository_and_policy_per_service() {
         let rollout = |repository: &str| -> Rollout {
             serde_json::from_value(json!({"repository":repository,"workflow":policy().workflow}))
@@ -1442,6 +1505,8 @@ mod tests {
             workflow_id: "platform".into(),
             secret_namespace: None,
             requires: Vec::new(),
+            prerequisite_sources: BTreeMap::new(),
+            prerequisite_receipts: BTreeMap::new(),
             serialization_group: None,
             mode: Mode::Manual,
             network: None,
@@ -2060,6 +2125,73 @@ mod tests {
         let error = persist(&store, &gated_request, &strict, &bundle, &plan, &source, "operator", false)
             .await.unwrap_err();
         assert!(error.to_string().contains("prerequisite stage"), "legacy success must not pass a verified promotion gate");
+        // Separate CI databases use artifact identity, not their local bundle IDs.
+        let selection = crate::release_receipt::Selection {
+            environment: "stage".into(), service: "api".into(), repository: "repo".into(),
+            revision: bundle["manifest"]["revision"].as_str().unwrap().into(),
+            artifact_sha256: bundle["manifest"]["components"]["api"]["sha256"].as_str().unwrap().into(),
+        };
+        assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none());
+        let (source_run, original_policy): (String, Value) = sqlx::query_as(
+            "SELECT p.run_id,p.policy FROM ci_release_service_promotion p
+            JOIN ci_run r ON r.id=p.run_id
+            WHERE p.environment='stage' AND p.service='api' AND p.bundle_id='new'
+            AND r.status='success' ORDER BY p.completed_at DESC LIMIT 1")
+            .fetch_one(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_service_deployment(id,run_id,environment,service,source,obligations,bundle_id,revision,status,created_at,completed_at)
+            VALUES('receipt-fixture',$1,'stage','api','promotion','[]','new',$2,'success',now(),now())")
+            .bind(&source_run).bind(&selection.revision).execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_release_service_promotion SET policy=jsonb_set(policy,'{require_verification}','true') WHERE run_id=$1")
+            .bind(&source_run).execute(store.pool()).await.unwrap();
+        assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(), "deployment success without verification is insufficient");
+        sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status)
+            SELECT 'receipt-step',id,99,'verify','ci/verify-deployment','success' FROM ci_job WHERE run_id=$1 LIMIT 1")
+            .bind(&source_run).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_verification(step_id,run_id,revision,suite,results)
+            SELECT s.id,$1,$2,'{}','[]' FROM ci_step s JOIN ci_job j ON j.id=s.job_id WHERE j.run_id=$1 LIMIT 1")
+            .bind(&source_run).bind(&selection.revision).execute(store.pool()).await.unwrap();
+        let exported = crate::release_receipt::export(&store, selection.clone()).await.unwrap().unwrap();
+        assert_eq!(exported.run_id, source_run);
+        sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1")
+            .bind(&source_run).execute(store.pool()).await.unwrap();
+        assert!(crate::release_receipt::export(&store, selection.clone()).await.unwrap().is_none(), "failed runs cannot supply passing evidence");
+        sqlx::query("UPDATE ci_run SET status='success' WHERE id=$1")
+            .bind(&source_run).execute(store.pool()).await.unwrap();
+        for field in ["environment", "service", "repository", "revision", "artifact_sha256"] {
+            let mut wrong = serde_json::to_value(&selection).unwrap();
+            wrong[field] = json!("different");
+            assert!(crate::release_receipt::export(&store, serde_json::from_value(wrong).unwrap()).await.unwrap().is_none(), "{field}");
+        }
+        sqlx::query("DELETE FROM ci_release_verification WHERE run_id=$1").bind(&source_run).execute(store.pool()).await.unwrap();
+        sqlx::query("DELETE FROM ci_step WHERE id='receipt-step'").execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_release_service_promotion SET policy=$2 WHERE run_id=$1")
+            .bind(&source_run).bind(original_policy).execute(store.pool()).await.unwrap();
+        sqlx::query("DELETE FROM ci_release_service_deployment WHERE id='receipt-fixture'")
+            .execute(store.pool()).await.unwrap();
+        let mut remote = strict.clone();
+        remote.prerequisite_sources.insert("stage".into(), crate::release_receipt::Source {
+            url: "https://stage.example/release-verification-receipt".into(),
+            token_secret: "STAGE_RECEIPT_TOKEN".into(),
+        });
+        let receipt = crate::release_receipt::Receipt {
+            selection, deployment_id: "source-deployment".into(), run_id: "source-run".into(),
+        };
+        remote.prerequisite_receipts.insert("stage".into(), receipt.clone());
+        let decoded: Policy = serde_json::from_value(serde_json::to_value(&remote).unwrap()).unwrap();
+        assert!(decoded.prerequisite_receipts.is_empty(), "operator input cannot supply passing evidence");
+        let remote_request = Request { environment: "remote-production".into(), request_id: "remote".into(), ..gated_request.clone() };
+        for field in ["environment", "service", "repository", "revision", "artifact_sha256"] {
+            let mut wrong = serde_json::to_value(&receipt).unwrap();
+            wrong["selection"][field] = json!("different");
+            remote.prerequisite_receipts.insert("stage".into(), serde_json::from_value(wrong).unwrap());
+            assert!(persist(&store, &remote_request, &remote, &bundle, &plan, &source, "operator", false)
+                .await.unwrap_err().to_string().contains("prerequisite stage"), "{field} must match");
+        }
+        remote.prerequisite_receipts.insert("stage".into(), receipt.clone());
+        let promoted = persist(&store, &remote_request, &remote, &bundle, &plan, &source, "operator", false).await.unwrap();
+        let saved: Value = sqlx::query_scalar("SELECT policy->'prerequisite_receipts'->'stage' FROM ci_release_service_promotion WHERE run_id=$1")
+            .bind(promoted["run_id"].as_str()).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(saved, serde_json::to_value(receipt).unwrap());
         persist(
             &store,
             &gated_request,
