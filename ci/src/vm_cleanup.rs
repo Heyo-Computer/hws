@@ -5,23 +5,53 @@ use heyo_sdk::{HeyoError, SandboxStatus};
 use sqlx::Row;
 use std::time::Duration;
 
+/// Why a job goes back to pending instead of finishing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requeue {
+    /// The host refused the VM for memory; the runner backs off.
+    Capacity,
+    /// The VM or the checkout failed for infrastructure reasons before the
+    /// first step; bounded per job by `CI_INFRA_RETRIES`.
+    Infrastructure,
+}
+
+impl Requeue {
+    fn as_str(self) -> &'static str {
+        match self { Self::Capacity => "capacity", Self::Infrastructure => "infrastructure" }
+    }
+}
+
 /// Called only after this executor has stopped issuing commands to its owned VM.
 /// Publish the job result and cleanup obligation together, before attempting IO.
 pub async fn handoff(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
     sandbox: &str, status: JobStatus, error: Option<&str>) -> Result<()> {
     ensure!(status.is_terminal(), "cleanup requires a terminal executor outcome");
-    handoff_inner(d, job, runner, attempt, sandbox, status, error, false).await
+    handoff_inner(d, job, runner, attempt, sandbox, status, error, None).await.map(drop)
 }
 
 /// Admission was conclusively rejected before checkout or execution. Keep the
 /// job nonterminal until cleanup proves it is safe to request another VM.
 pub async fn wait_for_capacity(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
     sandbox: &str, error: &str) -> Result<()> {
-    handoff_inner(d, job, runner, attempt, sandbox, JobStatus::Running, Some(error), true).await
+    handoff_inner(d, job, runner, attempt, sandbox, JobStatus::Running, Some(error), Some(Requeue::Capacity)).await.map(drop)
 }
 
+/// The VM or checkout failed for infrastructure reasons before any step ran:
+/// nothing of the job's own has executed, so running it again on a fresh VM
+/// is safe. Requeues while the job has retries left and returns true; returns
+/// false with nothing written once `max` is spent, and the caller fails the
+/// job as before.
+pub async fn retry_infrastructure(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
+    sandbox: &str, error: &str, max: u32) -> Result<bool> {
+    handoff_inner(d, job, runner, attempt, sandbox, JobStatus::Running, Some(error),
+        Some(Requeue::Infrastructure)).await.map(|n| n.is_some_and(|n| n <= max))
+}
+
+
+#[allow(clippy::too_many_arguments)]
 async fn handoff_inner(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
-    sandbox: &str, status: JobStatus, error: Option<&str>, requeue: bool) -> Result<()> {
+    sandbox: &str, status: JobStatus, error: Option<&str>, reason: Option<Requeue>) -> Result<Option<u32>> {
+    let requeue = reason.is_some();
     let mut tx = d.store.pool().begin().await?;
     let j = sqlx::query("SELECT run_id,job_key,attempt,status,executor_boot FROM ci_job WHERE id=$1 FOR UPDATE")
         .bind(job).fetch_one(&mut *tx).await?;
@@ -37,9 +67,26 @@ async fn handoff_inner(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
     let work: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_host_work WHERE job_id=$1 AND runner_hd_id=$2 AND attempt=$3)")
         .bind(job).bind(runner).bind(attempt).fetch_one(&mut *tx).await?;
     ensure!(work, "cleanup has no executor ownership evidence");
-    sqlx::query("INSERT INTO ci_vm_cleanup(sandbox_id,job_id,runner_hd_id,attempt,destroy,requeue,next_attempt_at) VALUES($1,$2,$3,$4,true,$5,now()+CASE WHEN $5 THEN interval '60 seconds' ELSE interval '0 seconds' END)")
-        .bind(sandbox).bind(job).bind(runner).bind(attempt).bind(requeue).execute(&mut *tx).await?;
-    if requeue {
+    // The retry budget is spent in this transaction, so two executors cannot
+    // both take the last one. Past it, nothing is written: the caller hands
+    // the VM off with the failure instead.
+    let mut retry = None;
+    if reason == Some(Requeue::Infrastructure) {
+        let n: i32 = sqlx::query_scalar("UPDATE ci_job SET infra_retries=infra_retries+1 WHERE id=$1 RETURNING infra_retries")
+            .bind(job).fetch_one(&mut *tx).await?;
+        let n = n.max(0) as u32;
+        if n > d.config.heyvm.infra_retries {
+            return Ok(Some(n));
+        }
+        retry = Some(n);
+    }
+    // A capacity wait lets the host drain; an infrastructure retry only needs
+    // the dead VM gone before the job is visible again.
+    let delay_secs: f64 = match reason { Some(Requeue::Capacity) => 60.0, Some(Requeue::Infrastructure) => 10.0, None => 0.0 };
+    sqlx::query("INSERT INTO ci_vm_cleanup(sandbox_id,job_id,runner_hd_id,attempt,destroy,requeue,next_attempt_at,requeue_reason) VALUES($1,$2,$3,$4,true,$5,now()+make_interval(secs=>$6),$7)")
+        .bind(sandbox).bind(job).bind(runner).bind(attempt).bind(requeue).bind(delay_secs)
+        .bind(reason.map(Requeue::as_str)).execute(&mut *tx).await?;
+    if reason == Some(Requeue::Capacity) {
         sqlx::query("INSERT INTO ci_runner_capacity_wait(runner_hd_id,until_at) VALUES($1,now()+interval '5 minutes') ON CONFLICT(runner_hd_id) DO UPDATE SET until_at=EXCLUDED.until_at")
             .bind(runner).execute(&mut *tx).await?;
     }
@@ -60,7 +107,7 @@ async fn handoff_inner(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
         None, "ci.job.status.v1", final_status, error).await?;
     crate::debug_report::enqueue(&mut tx, job, sandbox).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(retry)
 }
 
 pub fn spawn(d: std::sync::Arc<Dispatcher>) {
@@ -119,6 +166,7 @@ async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Resu
         && p.get::<String,_>("runner_hd_id") == runner, "cleanup pool ownership changed");
     *phase = "verify job ownership";
     let requeue: bool = c.get("requeue");
+    let requeue_reason: Option<String> = c.get("requeue_reason");
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_job WHERE id=$1 AND attempt=$2 AND (status IN ('success','failure','skipped','cancelled') OR ($3 AND status='running'))) AND NOT EXISTS(SELECT 1 FROM ci_service_deployment s JOIN ci_host_maintenance h ON h.id=s.id WHERE s.job_id=$1)")
         .bind(&job).bind(attempt).bind(requeue).fetch_one(&mut *tx).await?;
     ensure!(valid, "cleanup job identity or lifecycle owner changed");
@@ -162,7 +210,10 @@ async fn finish(d: &Dispatcher, sandbox: &str, phase: &mut &'static str) -> Resu
             .bind(&job).bind(attempt).fetch_optional(&mut *tx).await?;
         if let Some(row) = row {
             Store::add_event(&mut tx, &row.get::<String,_>("run_id"), Some(&job), Some(&row.get::<String,_>("job_key")),
-                None, "ci.job.status.v1", "pending", Some("Waiting for host memory capacity; rejected VM removed")).await?;
+                None, "ci.job.status.v1", "pending", Some(match requeue_reason.as_deref() {
+                    Some("infrastructure") => "Retrying after an infrastructure failure before the first step; failed VM removed",
+                    _ => "Waiting for host memory capacity; rejected VM removed",
+                })).await?;
         }
     }
     *phase = "commit cleanup";
