@@ -3421,6 +3421,12 @@ clock synchronization completes before readiness, without a desktop dependency.
 A failed or uncertain operation retains the sandbox and durable pending state;
 it never falls back to destroying it or creating a replacement.
 
+Cloud bindings remain registered during memory suspension. Both the deployment
+URL and a direct VM URL wait for app-lb to restore and health-check the guest;
+a direct VM URL cannot substitute another replica. Private URLs authenticate
+before creating wake demand. Deploy the matching Cloud and runtime wake guards
+before enabling this app-lb behavior.
+
 External work can hold a deployment awake without an HTTP request in flight:
 `PUT /deployments/:id/demand/:key` with `{"ttl_secs":300}` creates or renews a
 lease, and `DELETE` on the same route releases it. TTL is 1–3600 seconds. These

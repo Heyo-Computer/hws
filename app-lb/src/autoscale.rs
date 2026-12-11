@@ -1249,6 +1249,8 @@ impl Autoscaler {
                         "could not bind VM port on the daemon; will retry next tick",
                     ),
                 },
+                (false, Some(_)) if want && d.spec.scaling.idle_action == IdleAction::Suspend
+                    && !d.is_stale(b.revision().as_deref()) => {},
                 (false, Some(_)) => self.unbind(d, b).await,
                 _ => {}
             }
@@ -2359,7 +2361,13 @@ impl Autoscaler {
         for b in done {
             // Normally already withdrawn by `reconcile_ingress` the tick the
             // drain began; this is for a VM drained and reaped in one tick.
-            self.unbind(d, &b).await;
+            // Memory suspension preserves the member identity. Cloud checks
+            // app-lb readiness before using either URL; it is not a live route.
+            if d.spec.scaling.idle_action != IdleAction::Suspend
+                || d.is_stale(b.revision().as_deref())
+                || !IngressSpec::wants_cloud(d.spec.ingress.as_ref()) {
+                self.unbind(d, &b).await;
+            }
             if d.spec.scaling.idle_action == IdleAction::Suspend {
                 d.mutate_state(|s| {
                     if !s.suspending.contains(&b.sandbox_id) { s.suspending.push(b.sandbox_id.clone()); }
@@ -2681,11 +2689,12 @@ impl Autoscaler {
         if d.spec.scaling.idle_action == IdleAction::Suspend {
             // Keep the durable identity through resume and readiness. A
             // controller crash must not forget an in-flight memory restore.
-            return d.state().suspended.iter().find(|id| {
+            let targets = d.demanded_sandboxes();
+            return d.state().suspended.iter().filter(|id| {
                 !d.pending().iter().any(|p| &p.sandbox_id == *id)
                     && !d.backends().iter().any(|b| &b.sandbox_id == *id)
                     && !d.state().suspending.contains(id)
-            }).cloned();
+            }).min_by_key(|id| !targets.contains(*id)).cloned();
         }
         let mut taken = None;
         let changed = d.mutate_state(|s| {

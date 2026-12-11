@@ -474,6 +474,9 @@ pub struct DeploymentState {
     /// without HTTP traffic. Values are expiry times on the LB's clock.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub demand_leases: std::collections::BTreeMap<String, u64>,
+    /// Optional replica identity for a lease created through a direct VM URL.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub demand_targets: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_demand_at: u64,
     /// Sandboxes this deployment adopted in place. Host state: an adoption
@@ -915,6 +918,10 @@ impl Deployment {
     }
 
     pub fn set_demand_lease(&self, key: &str, ttl_secs: Option<u64>) {
+        self.set_targeted_demand_lease(key, ttl_secs, None);
+    }
+
+    pub fn set_targeted_demand_lease(&self, key: &str, ttl_secs: Option<u64>, sandbox: Option<&str>) {
         let now = now_secs();
         self.mutate_state(|s| {
             let last = s.demand_leases.values().copied().max().unwrap_or(0).min(now);
@@ -926,8 +933,21 @@ impl Deployment {
             } else if s.demand_leases.remove(key).is_some() {
                 s.last_demand_at = now;
             }
+            s.demand_targets.retain(|key, _| s.demand_leases.contains_key(key));
+            s.demand_targets.remove(key);
+            if let (Some(_), Some(sandbox)) = (ttl_secs, sandbox) {
+                s.demand_targets.insert(key.into(), sandbox.into());
+            }
         });
         self.scale_signal.notify_one();
+    }
+
+    pub fn demanded_sandboxes(&self) -> std::collections::BTreeSet<String> {
+        let state = self.state();
+        let now = now_secs();
+        state.demand_targets.iter().filter(|(key, _)|
+            state.demand_leases.get(*key).is_some_and(|until| *until > now))
+            .map(|(_, id)| id.clone()).collect()
     }
 
     /// Hold the pool awake until `until` (seconds since the epoch) under
@@ -980,7 +1000,16 @@ impl Deployment {
         if let Some(target) = crate::fleet_placement::target(&self.spec, self.waiters()) {
             return target;
         }
-        desired_for(&self.spec.scaling, self.demand(), self.idle_for())
+        let desired = desired_for(&self.spec.scaling, self.demand(), self.idle_for());
+        let targets = self.demanded_sandboxes();
+        if targets.is_empty() { return desired; }
+        let backends = self.backends();
+        let pending = self.pending();
+        let missing = targets.iter().filter(|id|
+            !backends.iter().any(|b| &b.sandbox_id == *id)
+                && !pending.iter().any(|p| &p.sandbox_id == *id)).count();
+        desired.max((backends.len() + pending.len() + missing) as u32)
+            .min(self.spec.scaling.max_replicas)
     }
 
     /// Seconds since the pool last saw activity. An empty pool is treated as
@@ -1565,6 +1594,31 @@ mod tests {
         restored.set_demand_lease("job-1", None);
         restored.set_demand_lease("job-1", None);
         assert_eq!(restored.desired_replicas(), 0, "repeated release must not reset idle time");
+    }
+
+    #[test]
+    fn targeted_demand_reserves_the_requested_replica_across_reload() {
+        let d = deployment(ScalingPolicy {
+            min_replicas: 0, max_replicas: 3, warm_pool: 0,
+            scale_to_zero_after_secs: 0, idle_action: crate::config::IdleAction::Suspend,
+            ..Default::default()
+        });
+        d.set_backends(vec![backend("10.0.0.1:80")]);
+        d.set_targeted_demand_lease("direct", Some(300), Some("sb-sleeping"));
+        d.set_targeted_demand_lease("concurrent", Some(300), Some("sb-sleeping"));
+        assert_eq!(d.desired_replicas(), 2, "a healthy sibling cannot satisfy the direct URL");
+        let restored = deployment(d.spec.scaling.clone());
+        restored.apply_state(serde_json::from_value(serde_json::to_value(&*d.state()).unwrap()).unwrap());
+        restored.set_backends(vec![backend("10.0.0.1:80")]);
+        assert_eq!(restored.desired_replicas(), 2);
+        restored.set_targeted_demand_lease("direct", None, None);
+        assert_eq!(restored.desired_replicas(), 2, "another request still holds the target");
+        restored.mutate_state(|s| { s.demand_leases.insert("concurrent".into(), now_secs()); });
+        assert!(restored.demanded_sandboxes().is_empty(), "expired targets cannot keep a VM awake");
+        restored.set_targeted_demand_lease("concurrent", Some(300), Some("sb-sleeping"));
+        restored.set_backends(vec![backend("10.0.0.1:80"), Arc::new(VmBackend::new(
+            "sb-sleeping".into(), "10.0.0.2:80".parse().unwrap()))]);
+        assert_eq!(restored.desired_replicas(), 2, "ready target must not request a third VM");
     }
 
     #[test]
