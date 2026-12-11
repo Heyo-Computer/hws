@@ -184,6 +184,7 @@ dependencies = [
  "pingora-proxy",
  "postgres-openssl",
  "reqwest 0.12.28",
+ "ring",
  "rustls",
  "schemars",
  "serde",

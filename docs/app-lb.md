@@ -236,10 +236,23 @@ HTTP-01 validation needs the proxy on port 80. To bind 80/443 as a non-root user
 | `APP_LB_SIEM_MAX_ALERTS_PER_MIN` | `60` | Maximum number of new alerts per minute. |
 | `APP_LB_SIEM_SCAN_QUERY` | `true` | Also scan the query string (it is never stored). |
 | `APP_LB_SIEM_SHIP` | `true` | Ship alerts to app-obs. |
+| `APP_LB_SIEM_DISABLE` | *(unset)* | Rules to switch off, comma-separated; `bot.` switches off a family. |
+| `APP_LB_SIEM_STUFFING_FAILURES` / `_SOURCES` | `40` / `10` | Failures against one deployment, from this many sources, for `auth.distributed-stuffing`. |
+| `APP_LB_SIEM_TARGETED_SOURCES` | `5` | Sources failing as one identity for `auth.targeted-account`. |
+| `APP_LB_SIEM_TAKEOVER_FAILURES` | `5` | Failures before a success reads as `auth.success-after-failures`. |
+| `APP_LB_SIEM_SURGE_MIN_REQUESTS` / `_RATIO` / `_FACTOR` | `50` / `0.25` / `3` | When a deployment's 5xx ratio is a `traffic.error-surge`. |
+| `APP_LB_SIEM_DISTRIBUTED_SCAN_SOURCES` | `10` | Sources missing one path for `traffic.distributed-scan`. |
+| `APP_LB_SIEM_AGENT_BURST_PER_MIN` | `120` | Requests a minute from one AI agent for `bot.ai-agent-burst`. |
+| `APP_LB_SIEM_HEADLESS_THRESHOLD` | `10` | Headless-looking requests per window for `bot.headless`. |
+| `APP_LB_SIEM_MAX_HEADERS` / `_MAX_HEADER_BYTES` | `100` / `32768` | Limits for `web.oversized-headers`. |
+| `APP_LB_SIEM_ADMIN_SOURCE_DAYS` | `7` | How long an admin network stays known for `admin.new-source`. |
+| `APP_LB_SIEM_MAX_TRACKED` | `4096` | Deployments, identities and paths tracked by the aggregate rules. |
 | `APP_LB_BOTS` | `true` | Classify automated traffic (AI agents, AI-lab crawlers, bots) by User-Agent. |
 | `APP_LB_BOTS_RANGES` | `true` | Fetch operators' published crawler ranges to verify claims; `0` makes no outbound requests. |
 | `APP_LB_BOTS_REFRESH_SECS` | `86400` | How often the range lists are refetched. |
 | `APP_LB_BOTS_WINDOW_SECS` | `3600` | Window the automated-traffic table counts over. |
+| `APP_LB_BOTS_ROBOTS` | `true` | Fetch deployments' `robots.txt` for `bot.robots-violation`. |
+| `APP_LB_BOTS_WEB_BOT_AUTH` | `true` | Verify Web Bot Auth signatures, fetching agents' key directories. |
 | `APP_LB_GUARD_ENFORCE` | `true` | Set `0` for a dry run: rules match and count hits but refuse nothing. |
 
 ### LXC driver (Incus)
@@ -687,9 +700,12 @@ Security monitoring is on by default (`APP_LB_SIEM=0` turns it off). app-lb anal
 
 | Family | Rules |
 | --- | --- |
-| Authentication abuse | `auth.brute-force`, `auth.spray` (4+ deployments), `auth.enumeration` (4+ identities), `auth.scope-denied`, `auth.signin-state` |
-| Attack signatures | `web.rce`, `web.traversal`, `web.sqli`, `web.xss`, `web.secret-probe` |
-| Traffic anomalies | `traffic.scanner` (4xx across many distinct paths), `traffic.rate-spike` |
+| Authentication abuse | `auth.brute-force`, `auth.spray` (4+ deployments), `auth.enumeration` (4+ identities), `auth.scope-denied`, `auth.signin-state`, `auth.distributed-stuffing` (many sources, one deployment), `auth.targeted-account` (many sources, one identity), `auth.success-after-failures` (account takeover) |
+| Attack signatures | `web.rce`, `web.traversal`, `web.sqli`, `web.xss`, `web.secret-probe`, `web.ssrf`, `web.ssti`, `web.nosqli`, `web.cmdi`, `web.xxe` |
+| Header shape | `web.header-override`, `web.forwarded-spoof`, `web.oversized-headers`, `web.method-abuse` |
+| Traffic anomalies | `traffic.scanner` (4xx across many distinct paths), `traffic.rate-spike`, `traffic.error-surge` (5xx well above the deployment's own baseline), `traffic.distributed-scan` (many sources, one missing path) |
+| Automated clients | `bot.spoofed`, `bot.ai-crawler`, `bot.ai-agent`, `bot.ai-agent-burst`, `bot.robots-violation`, `bot.scanner`, `bot.headless`, `bot.signature-invalid` (Web Bot Auth), `agent.mcp-probe` |
+| Admin audit | `admin.token-minted`, `admin.rule-changed`, `admin.plugin-changed`, `admin.new-source` (a network not seen in 7 days, shared across the fleet) |
 
 Repeats with the same rule, source and deployment fold into one alert whose `count` climbs. Sources are keyed per /32 for IPv4 and per /64 for IPv6, on the socket peer only (`X-Forwarded-For` is never trusted). Query strings are scanned but never stored: an alert names the parameter, not the value. Credentials are never recorded. Alerts are held in memory and shipped to app-obs as `source=security`.
 

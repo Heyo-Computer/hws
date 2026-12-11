@@ -1097,6 +1097,13 @@ impl Authenticator {
         // this is the one moment the identity has been proven; every later
         // request only has a cookie saying it once was.
         let (token, token_id) = self.mint_session_token(gate, deployment_id, &identity);
+        // A success is what turns a run of failures into a takeover.
+        self.observe_auth(
+            deployment_id,
+            req,
+            crate::siem::AuthAction::SigninSuccess,
+            Some(&identity.email),
+        );
 
         let session = Session {
             subject: identity.subject.clone(),

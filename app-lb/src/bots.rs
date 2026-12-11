@@ -14,8 +14,13 @@
 //!   the claim [`Verification::Claimed`] — missing data is never evidence of
 //!   spoofing.
 //!
+//! A third check is stronger than either when a client offers it: a **Web Bot
+//! Auth** signature (`crate::bot_auth`) proves the request came from whoever
+//! controls the key directory it names. [`Lookups`] fetches and caches those
+//! directories, and each deployment's `robots.txt` for the robots-violation
+//! rule.
+//!
 //! Everything here runs on the SIEM engine's task, never on the request path.
-//! Web Bot Auth (`Signature-Agent` HTTP message signatures) is not verified yet.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -317,6 +322,7 @@ pub static AGENTS: &[Agent] = &[
         Scripted,
         ["HeadlessChrome/"]
     ),
+    agent!("PhantomJS", "headless browser", Scripted, ["PhantomJS/"]),
     agent!("curl", "curl", Scripted, ["curl/"]),
     agent!("Wget", "GNU Wget", Scripted, ["Wget/"]),
     agent!("python-requests", "Python", Scripted, ["python-requests/"]),
@@ -349,6 +355,23 @@ const GENERIC_BOT: &str = r"(?i)(?:bot|crawler|spider|scraper)(?:/|[^)]*\+?https
 /// Look an agent up by its catalog name.
 pub fn agent(name: &str) -> Option<&'static Agent> {
     AGENTS.iter().find(|a| a.name == name)
+}
+
+/// Whether an agent is a headless browser driving itself — what the
+/// `bot.headless` rule counts beside a browser that sends no
+/// `Accept-Language`.
+pub fn is_headless(agent: &Agent) -> bool {
+    agent.operator == "headless browser"
+}
+
+/// The Web Bot Auth origins an agent signs from. A verified signature from
+/// one of these turns the agent's claim into [`Verification::Verified`]; a
+/// verified signature from anywhere else proves only who signed it.
+pub fn signature_hosts(agent: &Agent) -> &'static [&'static str] {
+    match agent.name {
+        "ChatGPT-User" | "GPTBot" | "OAI-SearchBot" => &["chatgpt.com", "openai.com"],
+        _ => &[],
+    }
 }
 
 /// Maps a `User-Agent` onto the catalog in one [`RegexSet`] pass.
@@ -636,9 +659,294 @@ pub async fn refresh(book: Arc<RangeBook>, every: Duration) {
     }
 }
 
+// -- fetched on demand: robots.txt and Web Bot Auth key directories --------
+
+/// How long a fetched file is trusted, and how soon a failed fetch is retried.
+const LOOKUP_TTL_MS: i64 = 3_600_000;
+const LOOKUP_RETRY_MS: i64 = 900_000;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hosts whose `robots.txt` is cached at once. A wildcard route lets anyone
+/// mint hostnames, so this is a cap and not a guess.
+const MAX_ROBOTS_HOSTS: usize = 1024;
+const MAX_DIRECTORIES: usize = 256;
+/// Fetches waiting at once. A full queue drops the ask: the next request for
+/// the same host asks again.
+const LOOKUP_QUEUE: usize = 64;
+
+/// What the cache knows about one fetched file.
+#[derive(Debug, Clone)]
+pub enum Lookup<T> {
+    Ready(Arc<T>),
+    /// The fetch failed recently; no verdict until it is retried.
+    Failed,
+    /// Not fetched yet. Asking queued a fetch.
+    Unknown,
+}
+
+#[derive(Debug)]
+struct Cached<T> {
+    value: Option<Arc<T>>,
+    at: i64,
+}
+
+#[derive(Debug)]
+enum Job {
+    Robots(String),
+    Directory(String),
+}
+
+/// Lazily fetched `robots.txt` files, by host, and Web Bot Auth key
+/// directories, by URL.
+///
+/// Fetches go through [`crate::net_guard`] with the strict policy — `https`
+/// only, public addresses only, pinned DNS, no redirects — because both kinds
+/// of URL are chosen by someone else: a route's hostname by a tenant, a
+/// directory's origin by whoever sent the request.
+pub struct Lookups {
+    robots: std::sync::Mutex<HashMap<String, Cached<crate::robots::Robots>>>,
+    directories: std::sync::Mutex<HashMap<String, Cached<crate::bot_auth::Directory>>>,
+    pending: std::sync::Mutex<std::collections::HashSet<String>>,
+    tx: tokio::sync::mpsc::Sender<Job>,
+    rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>,
+}
+
+impl Default for Lookups {
+    fn default() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(LOOKUP_QUEUE);
+        Self {
+            robots: Default::default(),
+            directories: Default::default(),
+            pending: Default::default(),
+            tx,
+            rx: std::sync::Mutex::new(Some(rx)),
+        }
+    }
+}
+
+impl Lookups {
+    /// The `robots.txt` for `host`, asking for it when it is not cached.
+    pub fn robots(&self, host: &str, now: i64) -> Lookup<crate::robots::Robots> {
+        let host = host.to_ascii_lowercase();
+        if !valid_host(&host) {
+            return Lookup::Failed;
+        }
+        let state = cached(&self.robots, &host, now);
+        if matches!(state, Lookup::Unknown) {
+            self.ask(Job::Robots(host));
+        }
+        state
+    }
+
+    /// The key directory at `url`, asking for it when it is not cached.
+    pub fn directory(&self, url: &str, now: i64) -> Lookup<crate::bot_auth::Directory> {
+        let state = cached(&self.directories, url, now);
+        if matches!(state, Lookup::Unknown) {
+            self.ask(Job::Directory(url.to_string()));
+        }
+        state
+    }
+
+    fn ask(&self, job: Job) {
+        let key = match &job {
+            Job::Robots(h) => format!("r:{h}"),
+            Job::Directory(u) => format!("d:{u}"),
+        };
+        let mut pending = self.pending.lock().expect("lookup pending lock");
+        if pending.len() >= LOOKUP_QUEUE || !pending.insert(key.clone()) {
+            return;
+        }
+        if self.tx.try_send(job).is_err() {
+            pending.remove(&key);
+        }
+    }
+
+    /// Install a result, as the fetch loop does. Public for tests.
+    pub fn install_robots(&self, host: &str, value: Option<crate::robots::Robots>, now: i64) {
+        install(&self.robots, host, value, now, MAX_ROBOTS_HOSTS);
+        self.pending
+            .lock()
+            .expect("lookup pending lock")
+            .remove(&format!("r:{host}"));
+    }
+
+    pub fn install_directory(
+        &self,
+        url: &str,
+        value: Option<crate::bot_auth::Directory>,
+        now: i64,
+    ) {
+        install(&self.directories, url, value, now, MAX_DIRECTORIES);
+        self.pending
+            .lock()
+            .expect("lookup pending lock")
+            .remove(&format!("d:{url}"));
+    }
+
+    /// Serve fetches until the process exits. Started once by the SIEM engine;
+    /// a second call returns at once.
+    pub async fn run(self: Arc<Self>) {
+        let Some(mut rx) = self.rx.lock().expect("lookup receiver lock").take() else {
+            return;
+        };
+        while let Some(job) = rx.recv().await {
+            let now = crate::obs::now_millis();
+            match job {
+                Job::Robots(host) => {
+                    let got = fetch_robots(&host).await;
+                    if let Err(e) = &got {
+                        tracing::debug!(%host, error = %e, "robots.txt unavailable; robots rule has no verdict for this host");
+                    }
+                    self.install_robots(&host, got.ok(), now);
+                }
+                Job::Directory(url) => {
+                    let got = fetch_limited(&url, crate::bot_auth::MAX_DIRECTORY_BYTES)
+                        .await
+                        .and_then(|(status, body)| {
+                            if status != 200 {
+                                return Err(format!("HTTP {status}"));
+                            }
+                            crate::bot_auth::Directory::parse(&body)
+                        });
+                    if let Err(e) = &got {
+                        tracing::debug!(%url, error = %e, "Web Bot Auth key directory unavailable");
+                    }
+                    self.install_directory(&url, got.ok(), now);
+                }
+            }
+        }
+    }
+}
+
+fn cached<T>(map: &std::sync::Mutex<HashMap<String, Cached<T>>>, key: &str, now: i64) -> Lookup<T> {
+    let map = map.lock().expect("lookup cache lock");
+    match map.get(key) {
+        Some(Cached { value: Some(v), at }) if now - at < LOOKUP_TTL_MS => Lookup::Ready(v.clone()),
+        Some(Cached { value: None, at }) if now - at < LOOKUP_RETRY_MS => Lookup::Failed,
+        _ => Lookup::Unknown,
+    }
+}
+
+fn install<T>(
+    map: &std::sync::Mutex<HashMap<String, Cached<T>>>,
+    key: &str,
+    value: Option<T>,
+    now: i64,
+    cap: usize,
+) {
+    let mut map = map.lock().expect("lookup cache lock");
+    if !map.contains_key(key) && map.len() >= cap {
+        map.retain(|_, c| now - c.at < LOOKUP_TTL_MS);
+        if map.len() >= cap {
+            return;
+        }
+    }
+    map.insert(
+        key.to_string(),
+        Cached {
+            value: value.map(Arc::new),
+            at: now,
+        },
+    );
+}
+
+/// A hostname, optionally with a port — nothing that could add a path or
+/// userinfo to the URL it is put into.
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+async fn fetch_robots(host: &str) -> Result<crate::robots::Robots, String> {
+    let (status, body) = fetch_limited(
+        &format!("https://{host}/robots.txt"),
+        crate::robots::MAX_ROBOTS_BYTES,
+    )
+    .await?;
+    match status {
+        200 => Ok(crate::robots::Robots::parse(&String::from_utf8_lossy(
+            &body,
+        ))),
+        // RFC 9309: an unavailable file (4xx) means no restrictions.
+        400..=499 => Ok(crate::robots::Robots::default()),
+        s => Err(format!("HTTP {s}")),
+    }
+}
+
+/// GET `url` through the strict outbound guard, reading at most `max` bytes.
+async fn fetch_limited(url: &str, max: usize) -> Result<(u16, Vec<u8>), String> {
+    let policy = crate::net_guard::Policy::default();
+    let vetted = crate::net_guard::vet(url, policy).await?;
+    let http = crate::net_guard::client_for(&vetted, LOOKUP_TIMEOUT)?;
+    let mut resp = http
+        .get(vetted.url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("fetch failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read failed: {e}"))?
+    {
+        let room = max.saturating_sub(body.len());
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() >= max {
+            break;
+        }
+    }
+    Ok((status, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookups_ask_once_then_serve_and_expire_what_was_fetched() {
+        let l = Lookups::default();
+        assert!(matches!(l.robots("Demo.example", 0), Lookup::Unknown));
+        // Asked once: a second miss does not queue a second fetch.
+        assert!(matches!(l.robots("demo.example", 1), Lookup::Unknown));
+        assert_eq!(l.pending.lock().unwrap().len(), 1);
+        l.install_robots(
+            "demo.example",
+            Some(crate::robots::Robots::parse(
+                "User-agent: *\nDisallow: /x\n",
+            )),
+            10,
+        );
+        assert!(l.pending.lock().unwrap().is_empty());
+        match l.robots("demo.example", 20) {
+            Lookup::Ready(r) => assert_eq!(r.disallowed_by(&["GPTBot"], "/x/1"), Some("/x")),
+            other => panic!("expected the cached file, got {other:?}"),
+        }
+        assert!(matches!(
+            l.robots("demo.example", 10 + LOOKUP_TTL_MS),
+            Lookup::Unknown
+        ));
+        l.install_directory("https://a.example/d", None, 0);
+        assert!(matches!(
+            l.directory("https://a.example/d", 1),
+            Lookup::Failed
+        ));
+        assert!(matches!(
+            l.directory("https://a.example/d", LOOKUP_RETRY_MS),
+            Lookup::Unknown
+        ));
+    }
+
+    #[test]
+    fn a_hostname_that_would_reshape_the_url_is_never_fetched() {
+        let l = Lookups::default();
+        for bad in ["evil.example/path", "user@evil.example", "a b", ""] {
+            assert!(matches!(l.robots(bad, 0), Lookup::Failed), "{bad}");
+        }
+        assert!(l.pending.lock().unwrap().is_empty());
+    }
 
     fn classify(ua: &str) -> Option<&'static str> {
         Classifier::new().classify(ua).map(|i| AGENTS[i].name)

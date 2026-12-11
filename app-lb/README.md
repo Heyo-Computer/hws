@@ -756,10 +756,27 @@ Configuration is environment-only:
 | `APP_LB_SIEM_MAX_ALERTS_PER_MIN` | `60` | Hard ceiling on *new* alerts, for a distributed attack that cannot fold |
 | `APP_LB_SIEM_SCAN_QUERY` | `true` | `0` to match signatures against the path only, never the query string |
 | `APP_LB_SIEM_SHIP` | `true` | `0` to keep alerts local instead of sending them to app-obs |
+| `APP_LB_SIEM_DISABLE` | *(unset)* | Comma-separated rules to switch off (`web.ssti,bot.headless`); an entry ending in `.` switches off a family (`bot.`) |
+| `APP_LB_SIEM_MAX_TRACKED` | `4096` | Deployments, sign-in identities and probed paths each tracked at once by the aggregate rules |
+| `APP_LB_SIEM_STUFFING_FAILURES` | `40` | `auth.distributed-stuffing`: failures against one deployment per window… |
+| `APP_LB_SIEM_STUFFING_SOURCES` | `10` | …from at least this many distinct sources |
+| `APP_LB_SIEM_TARGETED_SOURCES` | `5` | `auth.targeted-account`: distinct sources failing as one identity per window |
+| `APP_LB_SIEM_TAKEOVER_FAILURES` | `5` | `auth.success-after-failures`: failures in the window before a successful sign-in reads as a takeover |
+| `APP_LB_SIEM_SURGE_MIN_REQUESTS` | `50` | `traffic.error-surge`: requests a deployment needs in the window before its 5xx ratio is judged |
+| `APP_LB_SIEM_SURGE_RATIO` | `0.25` | …the 5xx ratio it must reach… |
+| `APP_LB_SIEM_SURGE_FACTOR` | `3` | …and how many times its own hour-long baseline that must be |
+| `APP_LB_SIEM_DISTRIBUTED_SCAN_SOURCES` | `10` | `traffic.distributed-scan`: distinct sources drawing a 404 on one path |
+| `APP_LB_SIEM_AGENT_BURST_PER_MIN` | `120` | `bot.ai-agent-burst`: requests a minute from one AI agent to one deployment |
+| `APP_LB_SIEM_HEADLESS_THRESHOLD` | `10` | `bot.headless`: headless-looking requests from one source per window |
+| `APP_LB_SIEM_MAX_HEADERS` | `100` | `web.oversized-headers`: header count… |
+| `APP_LB_SIEM_MAX_HEADER_BYTES` | `32768` | …or total header bytes |
+| `APP_LB_SIEM_ADMIN_SOURCE_DAYS` | `7` | `admin.new-source`: days a network stays known after its last admin request |
 | `APP_LB_BOTS` | `true` | `0` to stop classifying [automated traffic](#automated-traffic) |
 | `APP_LB_BOTS_RANGES` | `true` | `0` to never fetch operators' published crawler ranges; claims then read `claimed` or `unverifiable` |
 | `APP_LB_BOTS_REFRESH_SECS` | `86400` | How often the range lists are refetched (a failed fetch retries after 15 minutes) |
 | `APP_LB_BOTS_WINDOW_SECS` | `3600` | Window the automated-traffic table counts over |
+| `APP_LB_BOTS_ROBOTS` | `true` | `0` to never fetch deployments' `robots.txt`; `bot.robots-violation` then never fires |
+| `APP_LB_BOTS_WEB_BOT_AUTH` | `true` | `0` to never verify Web Bot Auth signatures or fetch agents' key directories |
 | `APP_LB_GUARD_ENFORCE` | `true` | `0` for a dry run: [rules](#response-actions) match and count, nothing is refused |
 | `APP_LB_OBS_QUEUE_CAPACITY` | `8192` | Records buffered before new ones are dropped |
 | `APP_LB_OBS_BATCH` | `500` | Records per POST |
@@ -5420,6 +5437,9 @@ data-plane app-token gate and the Google sign-in flow.
 | `auth.enumeration` | the same, against four or more distinct sign-in identities | high |
 | `auth.scope-denied` | repeated 403s — a *valid* credential reaching past its scope | medium |
 | `auth.signin-state` | a sign-in state/nonce mismatch; CSRF-shaped, so unwindowed | medium |
+| `auth.distributed-stuffing` | `APP_LB_SIEM_STUFFING_FAILURES` failures against one deployment from `APP_LB_SIEM_STUFFING_SOURCES`+ sources, each possibly under the per-source threshold | high |
+| `auth.targeted-account` | `APP_LB_SIEM_TARGETED_SOURCES`+ sources failing sign-in as one identity (masked in the alert: `j***@example.com`) | high |
+| `auth.success-after-failures` | a sign-in succeeds after `APP_LB_SIEM_TAKEOVER_FAILURES` failures from that address or against that identity — the account-takeover signal | high |
 
 **Attack signatures**, matched in one pass over the request path and — see
 below — the query string.
@@ -5431,6 +5451,21 @@ below — the query string.
 | `web.sqli` | `union select`, `' or 1=1`, `sleep(` | high |
 | `web.xss` | `<script`, `javascript:`, `onerror=` | medium |
 | `web.secret-probe` | `/.env`, `/.git/`, `/wp-login.php`, `/phpmyadmin` | medium |
+| `web.ssrf` | a URL aimed at the metadata service, a private range, an obfuscated loopback, or `file://`/`gopher://` (plain `localhost` is left out: it is the native-app OAuth redirect) | high |
+| `web.ssti` | `{{7*7}}`, `${7*7}`, `<%=`, Jinja object walks | high |
+| `web.nosqli` | `[$ne]`, `{"$where":` — the parameter *name* is scanned too | high |
+| `web.cmdi` | `;`, `|`, `&&`, `$(` followed by `id`, `whoami`, `curl`, `nslookup`… | high |
+| `web.xxe` | `<!ENTITY`, an external `<!DOCTYPE` | high |
+
+**Header shape**, from counts and flags only — no header value is kept.
+Skipped on a fleet hop, whose headers the first member already inspected.
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| `web.header-override` | `X-Original-URL` or `X-Rewrite-URL`, which reroute some frameworks past edge path rules | medium |
+| `web.forwarded-spoof` | a forwarding header (`X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`…) claims the client is loopback | low |
+| `web.oversized-headers` | more than `APP_LB_SIEM_MAX_HEADERS` headers or `APP_LB_SIEM_MAX_HEADER_BYTES` bytes | low |
+| `web.method-abuse` | `TRACE`, `TRACK` or `DEBUG` | low |
 
 **Traffic anomalies**, per source address.
 
@@ -5438,6 +5473,13 @@ below — the query string.
 | --- | --- | --- |
 | `traffic.scanner` | `APP_LB_SIEM_SCAN_THRESHOLD` 4xx responses *across many distinct paths* | medium |
 | `traffic.rate-spike` | `APP_LB_SIEM_RATE_THRESHOLD` requests in a window | medium |
+
+**Per deployment**, for what no single source trips.
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| `traffic.error-surge` | the deployment's 5xx ratio over the window reaches `APP_LB_SIEM_SURGE_RATIO` *and* `APP_LB_SIEM_SURGE_FACTOR` times its own baseline (a moving average of per-minute ratios over about an hour; judged after ten minutes of history) | high |
+| `traffic.distributed-scan` | `APP_LB_SIEM_DISTRIBUTED_SCAN_SOURCES` sources draw a 404 on the same path (not `/favicon.ico`, `/robots.txt`, `/.well-known/…` and the like) | medium |
 
 The distinctness requirement on `traffic.scanner` is what separates enumeration
 from one broken client retrying a single dead URL.
@@ -5450,6 +5492,35 @@ backs it up — see [Automated traffic](#automated-traffic).
 | `bot.spoofed` | a UA names an operator that publishes its ranges, from an address outside them | medium |
 | `bot.ai-crawler` | an AI lab's training or AI-search crawler requests a deployment | info |
 | `bot.ai-agent` | an assistant fetches a deployment's pages for a user (ChatGPT-User, Claude-User) | info |
+| `bot.ai-agent-burst` | one AI agent or crawler sends `APP_LB_SIEM_AGENT_BURST_PER_MIN` requests a minute to one deployment | low |
+| `bot.robots-violation` | a crawler (AI, search or SEO — not a user-triggered agent) fetches a path the deployment's `robots.txt` disallows for it | low |
+| `bot.scanner` | a vulnerability scanner announces itself (Nuclei, sqlmap, Nikto, zgrab…) | low |
+| `bot.headless` | `APP_LB_SIEM_HEADLESS_THRESHOLD` requests from one source that are a headless browser by name, or a browser UA with no `Accept-Language` | low |
+| `bot.signature-invalid` | a Web Bot Auth signature is malformed, expired, from an unknown key, or does not verify | medium |
+| `agent.mcp-probe` | an anonymous request for `/.well-known/mcp*`, `/mcp`, `/sse` or `/llms.txt` — an AI client discovering the deployment | info |
+
+**Admin audit**, from successful admin API requests. Low by design: a record
+that makes a change nobody remembers stand out, not an alarm.
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| `admin.token-minted` | `POST /tokens` | low |
+| `admin.rule-changed` | a guard rule is created, changed or deleted | low |
+| `admin.plugin-changed` | a plugin is installed, configured, enabled, disabled or removed | low |
+| `admin.new-source` | the admin API is used from a /24 (IPv4) or /48 (IPv6) not seen in `APP_LB_SIEM_ADMIN_SOURCE_DAYS` days. The set is shared across the fleet (`siem-sources` in the fleet store, `<state>-siem.d/admin-sources.json` on one host); its first hour only learns | medium |
+
+`APP_LB_SIEM_DISABLE` switches off any of these by name, or a family by prefix
+(`bot.`). State is still kept for a disabled rule; only its alerts are dropped.
+
+**Web Bot Auth.** When a request carries `Signature`, `Signature-Input` and
+`Signature-Agent` headers tagged `web-bot-auth` (RFC 9421, Ed25519), app-lb
+fetches the agent's key directory
+(`<origin>/.well-known/http-message-signatures-directory`) once an hour and
+verifies the signature over `@authority`, `@method`, `@path` and
+`signature-agent`. A good signature from one of the agent's own origins makes its
+claim `verified` whatever its address; a bad one raises `bot.signature-invalid`.
+Directory and `robots.txt` fetches go through the same outbound guard as alert
+webhooks: `https` only, public addresses only, no redirects.
 
 ### Automated traffic
 
@@ -5496,10 +5567,11 @@ the enforced one.
 
 The raw `User-Agent` is read and discarded: alerts and app-obs records carry the
 catalog name (`user_agent.name`) and `heyo.bot.class`, `heyo.bot.operator` and
-`heyo.bot.verification`, never `user_agent.original`. AI sightings draw on their
-own `APP_LB_SIEM_MAX_ALERTS_PER_MIN` budget, so a busy crawl day cannot crowd an
-attack out of the ring. Web Bot Auth (`Signature-Agent` HTTP message signatures)
-is not verified yet.
+`heyo.bot.verification`, never `user_agent.original`. Informational sightings
+(`bot.ai-*` at info, `agent.mcp-probe`) draw on their own
+`APP_LB_SIEM_MAX_ALERTS_PER_MIN` budget, so a busy crawl day cannot crowd an
+attack out of the ring. A request whose Web Bot Auth signature verified also
+carries `heyo.bot.signature_agent`, the origin that signed it.
 
 ### Reading it
 

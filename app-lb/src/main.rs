@@ -18,6 +18,7 @@ mod artifact;
 mod auth;
 mod auth_providers;
 mod autoscale;
+mod bot_auth;
 mod bots;
 mod cli;
 mod config;
@@ -64,6 +65,7 @@ mod request_control;
 mod registry;
 mod allocation;
 mod retirement;
+mod robots;
 mod rollout;
 mod runtime;
 mod schedule;
@@ -1045,6 +1047,13 @@ fn main() {
             .and_then(|o| o.events.as_ref().or(o.access.as_ref()))
             .map(|s| s.deployment())
             .unwrap_or_else(|| Arc::from(obs::LB_DEPLOYMENT)),
+        Some(match &fleet_stores {
+            Some(fs) => fs.siem_sources.clone() as Arc<dyn fleet_store::Document>,
+            None => Arc::new(fleet_store::FileDocument::new(
+                fleet_sync::siem_sources_path(std::path::Path::new(&cfg.state_path)),
+                fleet_store::FileOptions::PLAIN,
+            )),
+        }),
     );
 
     let auth_key = Authenticator::load_key(&auth_key_path)
