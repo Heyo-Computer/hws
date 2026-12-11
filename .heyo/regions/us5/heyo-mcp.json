@@ -26,7 +26,7 @@
   },
   "artifact": {
     "store": "https://hub.heyo.work",
-    "ref": "heyo/heyo-mcp:b4064cb",
+    "ref": "heyo/heyo-mcp:7563372",
     "auth": { "secret": "artifacts", "key": "api-key" }
   },
   "auth": {
