@@ -572,7 +572,7 @@ fn finish(head: &RequestHead, state: &mut RequestState, metrics: &Metrics, acces
     let host = head.host();
     let access = Access { deployment: deployment.as_deref(), backend, method, path: head.uri.path(), host: host.as_deref(), status: completion.status, duration, bytes: completion.bytes, client: access_client(head, state).map(|ip| ip.to_string()), error: completion.error };
     if let Some(sink) = security {
-        sink.observe_access(&access, head.uri.query(), &head.headers, state.arrived_as_hop());
+        sink.observe_access(&access, head.uri.query(), &head.headers, state.arrived_as_hop(), state.group_denial());
     }
     if let Some(sink) = access_log { sink.send_access(access); }
 }

@@ -66,6 +66,7 @@ mod registry;
 mod allocation;
 mod retirement;
 mod robots;
+mod security_groups;
 mod rollout;
 mod runtime;
 mod schedule;
@@ -802,6 +803,8 @@ fn main() {
             plugin_store.dir().join("state"),
         ),
     };
+    let obs_plugin = plugins::obs::ObsPlugin::new(secrets.clone());
+    alerting_plugin.attach_obs(obs_plugin.clone());
     let github_runners_plugin = plugins::github_runners::GithubRunnersPlugin::new(
         registry.clone(), secrets.clone(),
     );
@@ -809,7 +812,7 @@ fn main() {
         vec![
             plugins::pgfc::PgFcPlugin::new(secrets.clone()),
             plugins::vapi::VapiPlugin::new(secrets.clone()),
-            plugins::obs::ObsPlugin::new(secrets.clone()),
+            obs_plugin.clone(),
             plugins::ci::CiPlugin::new(secrets.clone()),
             github_runners_plugin.clone(),
             plugins::remote::RemotePlugin::new(secrets.clone()),
@@ -844,6 +847,7 @@ fn main() {
         ],
         plugin_store,
     ).with_host(fleet_stores.as_ref().map(|fs| fs.host.clone())));
+    alerting_plugin.attach_host(&plugin_host);
     // What a default-enabled plugin installs into on the boot that enables
     // it: declared namespaces and any a deployment names.
     let known_namespaces: plugins::KnownNamespaces = {
@@ -902,6 +906,21 @@ fn main() {
     // corrupt file, for the same reason the token store is: coming up with an
     // empty rule set would silently readmit whatever an operator blocked during
     // an incident, and would look exactly like a healthy server while doing it.
+    let security_groups = Arc::new(match &fleet_stores {
+        Some(fs) => security_groups::SecurityGroups::with_document(
+            fleet_sync::security_groups_path(std::path::Path::new(&cfg.state_path)),
+            fs.security_groups.clone(),
+        ),
+        None => security_groups::SecurityGroups::new(fleet_sync::security_groups_path(
+            std::path::Path::new(&cfg.state_path),
+        )),
+    });
+    match security_groups.load() {
+        Ok((0, 0)) => {}
+        Ok((n, 0)) => tracing::info!(count = n, "loaded security groups"),
+        Ok((n, skipped)) => tracing::warn!(count = n, skipped, "loaded security groups, skipping invalid ones"),
+        Err(e) => panic!("cannot read {}: {e}", security_groups.path().display()),
+    }
     let guard = Arc::new(match &fleet_stores {
         Some(fs) => guard::Guard::with_document(
             &cfg.guard_path,
@@ -945,6 +964,12 @@ fn main() {
         });
         let s = registry.clone();
         fleet.on_reload("deployments", move || s.apply_fleet_changes());
+        let s = security_groups.clone();
+        fleet.on_reload("security-groups", move || {
+            if let Err(e) = s.load() {
+                tracing::error!(error = %e, "could not apply the fleet's security groups; keeping the ones in memory");
+            }
+        });
         let s = guard.clone();
         fleet.on_reload("guard", move || {
             if let Err(e) = s.load(deployment::now_secs()) {
@@ -1186,6 +1211,7 @@ fn main() {
     // (which serves the dashboard from it).
     let metrics = Arc::new(Metrics::new());
     alerting_plugin.attach(metrics.clone());
+    alerting_plugin.attach_security_groups(security_groups.clone());
 
     // Note: nothing above may spawn threads or build a runtime — `run_forever`
     // may fork for daemonization and anything created before it would be lost.
@@ -1585,7 +1611,7 @@ fn main() {
             &cfg.public_ips,
             cfg.deploy_host_base().map(str::to_string),
             plugin_host.clone(),
-        ).with_views(Arc::new(fleet::ViewStore::open(
+        ).with_security_groups(security_groups.clone()).with_views(Arc::new(fleet::ViewStore::open(
             std::path::Path::new(&cfg.state_path).with_extension("views.json"), secrets.clone(),
             ["APP_LB_FLEET_FILE", "APP_LB_CONTROL_PLANE_FILE"].map(|key| std::env::var_os(key).map(Into::into)),
         ).unwrap_or_else(|error| panic!("invalid view configuration: {error}"))))
@@ -1647,7 +1673,7 @@ fn main() {
         control: Arc::new(request_control::RequestControl::new(
             registry.clone(), metrics.clone(), challenges, auth, guard.clone(),
             event_feed, auth_providers.clone(), secrets.clone(),
-        ).with_stripped_cookies(cfg.strip_cookies.clone()).with_fleet_hop(fleet_hop)),
+        ).with_stripped_cookies(cfg.strip_cookies.clone()).with_fleet_hop(fleet_hop).with_security_groups(security_groups.clone())),
         metrics,
         access_log: obs.as_ref().and_then(|o| o.access.clone()),
         security: siem.as_ref().map(|s| s.sink.clone()),

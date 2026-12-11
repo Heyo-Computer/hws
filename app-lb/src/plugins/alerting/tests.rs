@@ -20,7 +20,7 @@ struct Fixture {
     registry: Arc<Registry>,
     secrets: Arc<SecretStore>,
     plugin: Arc<AlertingPlugin>,
-    host: PluginHost,
+    host: Arc<PluginHost>,
     state_dir: std::path::PathBuf,
 }
 
@@ -34,7 +34,11 @@ async fn fixture() -> Fixture {
         base: Duration::from_millis(10),
         cap: Duration::from_millis(40),
     });
-    let host = PluginHost::new(vec![plugin.clone()], PluginStore::new(dir.path().join("plugins")));
+    let host = Arc::new(PluginHost::new(
+        vec![plugin.clone()],
+        PluginStore::new(dir.path().join("plugins")),
+    ));
+    plugin.attach_host(&host);
     // Long ticks: the tests drive evaluation themselves.
     host.set(
         PLUGIN_ID,
@@ -142,9 +146,20 @@ fn req(method: &str, uri: &str, body: Value, principal: Option<&str>) -> Request
 }
 
 async fn call(f: &Fixture, ns: &str, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    call_as(f, ns, method, uri, body, "user:alice").await
+}
+
+async fn call_as(
+    f: &Fixture,
+    ns: &str,
+    method: &str,
+    uri: &str,
+    body: Value,
+    who: &str,
+) -> (StatusCode, Value) {
     let resp = f
         .host
-        .dispatch_namespace(PLUGIN_ID, ns, req(method, uri, body, Some("user:alice")))
+        .dispatch_namespace(PLUGIN_ID, ns, req(method, uri, body, Some(who)))
         .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
@@ -534,14 +549,38 @@ async fn wire_fixtures_are_recorded() {
     crate::admin::wire_golden::golden("alerting-silence", &silence);
 
     let (_, mut alerts) = call(&f, "team-a", "GET", "/api/alerts", Value::Null).await;
-    for a in alerts["active"].as_array_mut().unwrap() {
+    let pin = |a: &mut Value| {
         if a.get("acked_at").is_some() {
             a["acked_at"] = json!(t0 + 18);
         }
+        for e in a
+            .get_mut("timeline")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if e["kind"] == "acked" {
+                e["ts"] = json!(t0 + 18);
+            }
+        }
+    };
+    for a in alerts["active"].as_array_mut().unwrap() {
+        pin(a);
     }
     assert_eq!(alerts["active"].as_array().unwrap().len(), 2, "{alerts}");
     assert_eq!(alerts["resolved"].as_array().unwrap().len(), 1, "{alerts}");
     crate::admin::wire_golden::golden("alerting-alerts", &alerts);
+
+    let (_, mut incidents) = call(&f, "team-a", "GET", "/api/incidents?after=0", Value::Null).await;
+    for a in incidents["incidents"].as_array_mut().unwrap() {
+        pin(a);
+    }
+    assert_eq!(
+        incidents["incidents"].as_array().unwrap().len(),
+        2,
+        "the pending one is no incident: {incidents}"
+    );
+    crate::admin::wire_golden::golden("alerting-incidents", &incidents);
 
     let (_, checks) = call(&f, "team-a", "GET", "/api/checks", Value::Null).await;
     crate::admin::wire_golden::golden("alerting-checks", &checks);
@@ -612,4 +651,553 @@ async fn a_paused_rollout_fires_rollout_stalled_and_resolves_when_it_moves_on() 
     f.plugin.tick_at(now + 30).await;
     wait_for(|| rx.seen.lock().unwrap().len() == 2).await;
     assert_eq!(rx.seen.lock().unwrap()[1].0["x-heyo-event"], "alert.resolved");
+}
+
+/// app-obs, as a queue of feed pages.
+#[derive(Default)]
+struct FakeObs {
+    pages: Mutex<std::collections::VecDeque<Result<Value, String>>>,
+    queries: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ObsSource for FakeObs {
+    async fn get_json(&self, q: &str) -> Result<Value, String> {
+        self.queries.lock().unwrap().push(q.to_string());
+        let after = q.split("after=").nth(1).unwrap_or("0").to_string();
+        self.pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(json!({"events": [], "next_after": after, "more": false})))
+    }
+}
+
+fn finding(id: &str, ts_secs: u64, title: &str) -> Value {
+    json!({"event_id": id, "seq": 1, "count": 1, "ts": ts_secs * 1000, "rule": "web.sqli",
+           "severity": "high", "title": title, "client": "203.0.113.9", "deployment": "web"})
+}
+
+fn hook_secret(f: &Fixture) {
+    f.secrets.put(SecretSpec {
+        id: "hook".into(),
+        namespace: "team-a".into(),
+        description: None,
+        data: [("key".to_string(), "k".to_string())].into(),
+        updated_at: 0,
+    });
+}
+
+#[tokio::test]
+async fn a_security_incident_reaches_the_agent_and_then_people_and_proposals_need_a_person() {
+    let f = fixture().await;
+    hook_secret(&f);
+    let obs = Arc::new(FakeObs::default());
+    f.plugin.attach_obs(obs.clone());
+    let (bot, bot_url) = receiver(vec![]).await;
+    let (people, people_url) = receiver(vec![]).await;
+    f.host
+        .install(
+            PLUGIN_ID,
+            "team-a",
+            json!({
+                "receivers": [
+                    {"id": "bot", "url": bot_url, "format": "agent", "secret": {"secret": "hook", "key": "key"}},
+                    {"id": "people", "url": people_url, "format": "slack"}
+                ],
+                "rules": [{"id": "injection", "deployment": "*", "severity": "warning",
+                    "condition": {"type": "security_events", "min_severity": "high", "rule_prefix": "web.",
+                                  "count": 2, "window_secs": 300, "quiet_secs": 600},
+                    "escalation": {"agent_receivers": ["bot"], "ack_within_secs": 300, "human_receivers": ["people"]}}],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let t0 = 1_760_000_000;
+    // One finding is below the count: nothing.
+    obs.pages.lock().unwrap().push_back(Ok(
+        json!({"events": [finding("e1", t0 - 10, "SQL injection from 203.0.113.9")],
+        "next_after": "1:e1:1", "more": false}),
+    ));
+    f.plugin.tick_at(t0).await;
+    assert!(
+        f.plugin
+            .store
+            .namespaces
+            .lock()
+            .unwrap()
+            .get("team-a")
+            .is_none_or(|s| s.alerts.is_empty())
+    );
+    let q = obs.queries.lock().unwrap()[0].clone();
+    assert_eq!(
+        q,
+        format!(
+            "/ns/team-a/api/security/events?severity=high&limit=500&rule=web.&after={}",
+            (t0 - 300) * 1000
+        )
+    );
+    // A second, and a repeat of the first that folded two more in.
+    obs.pages.lock().unwrap().push_back(Ok(json!({"events": [
+        finding("e2", t0 + 5, "SQL injection from 198.51.100.7"),
+        {"event_id": "e1", "seq": 2, "count": 3, "ts": (t0 + 6) * 1000, "rule": "web.sqli", "severity": "high",
+         "title": "SQL injection from 203.0.113.9", "client": "203.0.113.9", "deployment": "web"}],
+        "next_after": "2:e1:2", "more": false})));
+    f.plugin.tick_at(t0 + 15).await;
+    assert!(
+        obs.queries.lock().unwrap()[1].ends_with("&after=1:e1:1"),
+        "the cursor moves on"
+    );
+    wait_for(|| bot.seen.lock().unwrap().len() == 1).await;
+    let (headers, payload) = bot.seen.lock().unwrap()[0].clone();
+    assert_eq!(headers["x-heyo-event"], "alert.firing");
+    assert!(
+        headers.contains_key("x-heyo-signature"),
+        "agent payloads are signed"
+    );
+    assert_eq!(payload["kind"], "incident");
+    assert_eq!(payload["incident"]["phase"], "open");
+    assert_eq!(payload["incident"]["evidence"].as_array().unwrap().len(), 2);
+    assert!(
+        payload["alert"]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("injection: 4 web. findings"),
+        "{payload}"
+    );
+    let fp = payload["alert"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        payload["actions"]["resolve"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/api/alerts/{fp}/resolve"))
+    );
+    assert_eq!(
+        payload["allowed_actions"]["guard_rule_max_ttl_secs"],
+        86_400
+    );
+    let cursor = payload["cursor"].as_str().unwrap().to_string();
+    assert!(
+        people.seen.lock().unwrap().is_empty(),
+        "people hear only on escalation"
+    );
+
+    // The agent acts, notes it, and proposes a silence it may not approve.
+    let agent = "token:bot";
+    let (st, a) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/notes"),
+        json!({"text": "blocked 203.0.113.9 for 1h", "kind": "action"}),
+        agent,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(
+        a["timeline"].as_array().unwrap().last().unwrap()["actor"]["kind"],
+        "agent"
+    );
+    let (st, p) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals"),
+        json!({"kind": "silence", "rationale": "known pentest window",
+               "body": {"matchers": {"rule": "injection"}, "until": now_secs() + 7 * 86_400}}),
+        agent,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{p}");
+    let pid = p["proposal"].as_str().unwrap().to_string();
+    let (st, _) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals/{pid}/approve"),
+        Value::Null,
+        agent,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, bad) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals"),
+        json!({"kind": "guard_rule", "rationale": "x", "body": {"match": {}}}),
+        agent,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "an empty match is refused at proposal time: {bad}"
+    );
+
+    // It escalates: people hear, with who and why.
+    let (st, a) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/escalate"),
+        json!({"reason": "still arriving from new addresses"}),
+        agent,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["phase"], "escalated");
+    wait_for(|| people.seen.lock().unwrap().len() == 1).await;
+    let text = people.seen.lock().unwrap()[0].1["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains(":sos:") && text.contains("Escalated by token:bot: still arriving"),
+        "{text}"
+    );
+    assert!(text.contains("1 proposed action waiting"), "{text}");
+    let (st, _) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/escalate"),
+        json!({"reason": "again"}),
+        agent,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // A person approves, which applies the silence.
+    let (st, a) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals/{pid}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["proposals"][0]["status"], "approved");
+    assert!(
+        a["proposals"][0]["outcome"]
+            .as_str()
+            .unwrap()
+            .starts_with("silence sil_")
+    );
+    let (_, sil) = call(&f, "team-a", "GET", "/api/silences", Value::Null).await;
+    assert_eq!(sil["silences"][0]["matchers"]["rule"], "injection");
+    let (st, _) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals/{pid}/reject"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "decided once");
+
+    // A person's ack takes it.
+    let (_, a) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/ack"),
+        json!({"comment": "mine"}),
+    )
+    .await;
+    assert_eq!(
+        (a["phase"].as_str(), a["owner"]["id"].as_str()),
+        (Some("acknowledged"), Some("user:alice"))
+    );
+
+    // The feed: everything after the agent's cursor, once, at its latest.
+    let (_, feed) = call(
+        &f,
+        "team-a",
+        "GET",
+        &format!("/api/incidents?after={cursor}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(feed["incidents"].as_array().unwrap().len(), 1, "{feed}");
+    assert_eq!(feed["incidents"][0]["phase"], "acknowledged");
+    let next = feed["next_after"].as_str().unwrap().to_string();
+    let (_, feed) = call(
+        &f,
+        "team-a",
+        "GET",
+        &format!("/api/incidents?after={next}"),
+        Value::Null,
+    )
+    .await;
+    assert!(feed["incidents"].as_array().unwrap().is_empty());
+    let (st, _) = call(
+        &f,
+        "team-a",
+        "GET",
+        "/api/incidents?status=bogus",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Resolved by hand, and the same findings do not fire it again.
+    let (st, a) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/resolve"),
+        json!({"comment": "patched the query"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["phase"], "resolved");
+    f.plugin.tick_at(t0 + 30).await;
+    assert!(
+        f.plugin.store.namespaces.lock().unwrap()["team-a"]
+            .alerts
+            .is_empty()
+    );
+    let (_, feed) = call(
+        &f,
+        "team-a",
+        "GET",
+        &format!("/api/incidents?after={next}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(feed["incidents"][0]["phase"], "resolved");
+
+    // The feed going away leaves the rule unknown: no incident either way.
+    obs.pages
+        .lock()
+        .unwrap()
+        .push_back(Err("connection refused".into()));
+    f.plugin.tick_at(t0 + 45).await;
+    assert!(
+        f.plugin.store.namespaces.lock().unwrap()["team-a"]
+            .alerts
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_condition_that_resolves_itself_cannot_be_resolved_by_hand() {
+    let f = fixture().await;
+    let web = f
+        .registry
+        .upsert(static_deployment("web", "team-a", "127.0.0.1:9"));
+    web.backends()[0].set_healthy(false);
+    f.host
+        .install(
+            PLUGIN_ID,
+            "team-a",
+            json!({"rules": [{"id": "down", "deployment": "web",
+            "condition": {"type": "no_healthy_replicas"}}]}),
+            None,
+        )
+        .await
+        .unwrap();
+    f.plugin.tick_at(1_760_000_000).await;
+    let fp = engine::fingerprint("team-a", "down", "web");
+    let (st, e) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/resolve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    let (st, a) = call(
+        &f,
+        "team-a",
+        "GET",
+        &format!("/api/alerts/{fp}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!((st, a["status"].as_str()), (StatusCode::OK, Some("firing")));
+    // Another namespace sees nothing of it.
+    let (st, _) = call(
+        &f,
+        "team-b",
+        "GET",
+        &format!("/api/alerts/{fp}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "not installed there");
+}
+
+#[tokio::test]
+async fn rules_receivers_and_checks_are_edited_at_runtime_and_saved_as_the_install() {
+    let f = fixture().await;
+    hook_secret(&f);
+    f.host
+        .install(PLUGIN_ID, "team-a", json!({}), None)
+        .await
+        .unwrap();
+    let rule = json!({"deployment": "*", "condition": {"type": "metric", "measure": "error_rate", "op": "gt",
+        "threshold": 5.0, "window_secs": 300}, "severity": "critical", "receivers": ["ops"]});
+    let (st, e) = call(&f, "team-a", "PUT", "/api/rules/errors", rule.clone()).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "no receiver named ops yet: {e}"
+    );
+    assert!(e.to_string().contains("no receiver named"), "{e}");
+    let (st, e) = call(
+        &f,
+        "team-a",
+        "PUT",
+        "/api/receivers/ops",
+        json!({"url": "https://hooks.example.com/x", "format": "agent"}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "an agent receiver is signed: {e}"
+    );
+    let (st, r) = call(&f, "team-a", "PUT", "/api/receivers/ops",
+        json!({"url": "https://hooks.example.com/x", "format": "agent", "secret": {"secret": "hook", "key": "key"}})).await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    let (st, r) = call(&f, "team-a", "PUT", "/api/rules/errors", rule).await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    assert_eq!(r["condition"]["measure"], "error_rate");
+    let (st, _) = call(
+        &f,
+        "team-a",
+        "PUT",
+        "/api/rules/errors",
+        json!({"id": "other", "deployment": "*",
+        "condition": {"type": "no_healthy_replicas"}}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "the body's id must be the path's"
+    );
+    let (st, _) = call(
+        &f,
+        "team-a",
+        "PUT",
+        "/api/checks/home",
+        json!({"deployment": "web", "path": "/healthz"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Saved where an install is saved, and so survives a restart.
+    let saved = f.host.store().get(PLUGIN_ID).unwrap().installs["team-a"]
+        .config
+        .clone();
+    assert_eq!(saved["rules"][0]["id"], "errors");
+    assert_eq!(saved["checks"][0]["id"], "home");
+    let (_, list) = call(&f, "team-a", "GET", "/api/rules", Value::Null).await;
+    assert_eq!(list["rules"].as_array().unwrap().len(), 1);
+    let (_, list) = call(&f, "team-a", "GET", "/api/receivers", Value::Null).await;
+    assert_eq!(
+        list["receivers"][0]["endpoint"], "https://hooks.example.com",
+        "no path"
+    );
+
+    // A receiver a rule uses cannot go; the rule can.
+    let (st, _) = call(&f, "team-a", "DELETE", "/api/receivers/ops", Value::Null).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = call(&f, "team-a", "DELETE", "/api/rules/errors", Value::Null).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&f, "team-a", "DELETE", "/api/rules/errors", Value::Null).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call(&f, "team-a", "DELETE", "/api/receivers/ops", Value::Null).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_approved_security_group_proposal_adds_the_address_and_needs_a_namespace_admin() {
+    use crate::security_groups::{GroupSpec, Mode, SecurityGroups};
+    let f = fixture().await;
+    let groups = Arc::new(SecurityGroups::new(f.state_dir.join("sg.json")));
+    groups
+        .put(
+            "team-a",
+            "office",
+            GroupSpec {
+                description: None,
+                cidrs: vec!["192.0.2.0/24".into()],
+                deployments: vec!["web".into()],
+                mode: Mode::Enforce,
+            },
+            None,
+            1,
+        )
+        .unwrap();
+    f.plugin.attach_security_groups(groups.clone());
+    let obs = Arc::new(FakeObs::default());
+    f.plugin.attach_obs(obs.clone());
+    f.host
+        .install(PLUGIN_ID, "team-a", json!({"rules": [{"id": "denied", "deployment": "*",
+            "condition": {"type": "security_events", "min_severity": "low", "rule_prefix": "access."}}]}), None)
+        .await
+        .unwrap();
+    let t0 = 1_760_000_000;
+    obs.pages.lock().unwrap().push_back(Ok(json!({"events": [{"event_id": "d1", "count": 1, "ts": t0 * 1000,
+        "rule": "access.ip-not-allowed", "severity": "low", "title": "203.0.113.9 was refused by security group \"office\" on web",
+        "client": "203.0.113.9", "deployment": "web"}], "next_after": "1:d1:1", "more": false})));
+    f.plugin.tick_at(t0).await;
+    let fp = engine::fingerprint("team-a", "denied", "*");
+    let (st, p) = call_as(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals"),
+        json!({"kind": "security_group", "rationale": "the new office egress",
+               "body": {"name": "office", "add": ["203.0.113.9"]}}),
+        "token:bot",
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{p}");
+    let pid = p["proposal"].as_str().unwrap().to_string();
+    // A person who does not administer the namespace cannot apply it.
+    let mut r = req(
+        "POST",
+        &format!("/api/alerts/{fp}/proposals/{pid}/approve"),
+        Value::Null,
+        Some("user:viewer"),
+    );
+    r.extensions_mut()
+        .get_mut::<NamespaceActor>()
+        .unwrap()
+        .admin = false;
+    let resp = f.host.dispatch_namespace(PLUGIN_ID, "team-a", r).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(groups.get("team-a", "office").unwrap().cidrs.len(), 1);
+    let (st, a) = call(
+        &f,
+        "team-a",
+        "POST",
+        &format!("/api/alerts/{fp}/proposals/{pid}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(
+        groups.get("team-a", "office").unwrap().cidrs,
+        vec!["192.0.2.0/24", "203.0.113.9"]
+    );
+    assert_eq!(
+        groups
+            .get("team-a", "office")
+            .unwrap()
+            .updated_by
+            .as_deref(),
+        Some("user:alice")
+    );
 }

@@ -216,6 +216,8 @@ pub struct RequestControl {
     /// In fleet mode: admitting hops from peers, and forwarding requests for
     /// deployments placed on another host (`fleet_hop`).
     hop: Option<Arc<crate::fleet_hop::FleetHop>>,
+    /// Per-namespace IP allow lists, checked once a request is routed.
+    security_groups: Option<Arc<crate::security_groups::SecurityGroups>>,
 }
 
 /// Where a request is forwarded when its deployment runs on another host.
@@ -313,9 +315,17 @@ pub struct RequestState {
     /// vouched client, or a tunnel ingress's dialer's word. Told to a
     /// tunnel's remote app-lb, which has no socket peer of its own.
     client: Option<std::net::IpAddr>,
+    /// A security group refused this request, or would have in monitor mode:
+    /// told to the security monitor with the access.
+    group_denial: Option<crate::siem::GroupDenial>,
 }
 
 impl RequestState {
+    /// The security group that refused (or, monitoring, would have refused)
+    /// this request.
+    pub fn group_denial(&self) -> Option<&crate::siem::GroupDenial> {
+        self.group_denial.as_ref()
+    }
     pub fn deployment(&self) -> Option<&Arc<Deployment>> {
         self.deployment.as_ref()
     }
@@ -610,7 +620,13 @@ impl RequestState {
 impl RequestControl {
     #[allow(clippy::too_many_arguments)]
     pub fn new(registry: Arc<Registry>, metrics: Arc<Metrics>, challenges: Arc<ChallengeTable>, auth: Arc<Authenticator>, guard: Arc<Guard>, feed: Arc<Feed>, auth_providers: Arc<crate::auth_providers::AuthProviderStore>, secrets: Arc<crate::secrets::SecretStore>) -> Self {
-        Self { registry, metrics, challenges, auth, guard, feed, auth_providers, secrets, strip_cookies: Arc::from([]), hop: None }
+        Self { registry, metrics, challenges, auth, guard, feed, auth_providers, secrets, strip_cookies: Arc::from([]), hop: None, security_groups: None }
+    }
+
+    /// Enforce these security groups on every routed request.
+    pub fn with_security_groups(mut self, groups: Arc<crate::security_groups::SecurityGroups>) -> Self {
+        self.security_groups = Some(groups);
+        self
     }
 
     /// Fleet mode: admit peers' hops, and forward when the hop allows it.
@@ -748,6 +764,25 @@ impl RequestControl {
             } else { Err(403) };
             state.set_deployment(deployment);
             return RequestDecision::Respond(match result { Ok(body) => ResponseData::plain(200, body), Err(status) => ResponseData::plain(status, "candidate probe refused or unhealthy\n") });
+        }
+        if let Some(groups) = &self.security_groups {
+            let namespace = &deployment.spec.namespace;
+            match groups.check(namespace, &deployment.spec.id, state.client, crate::deployment::now_secs()) {
+                crate::security_groups::Verdict::Pass => {}
+                crate::security_groups::Verdict::Deny { group } => {
+                    tracing::info!(deployment = %deployment.spec.id, %namespace, %group, client = ?state.client, %path, "refused by a security group");
+                    state.group_denial = Some(crate::siem::GroupDenial { namespace: namespace.clone(), group, enforced: true });
+                    state.set_deployment(deployment);
+                    return RequestDecision::Respond(ResponseData::plain(403, "this deployment does not admit requests from your address\n"));
+                }
+                // The home host judges a forwarded request again; reporting it
+                // here too would count it twice.
+                crate::security_groups::Verdict::Monitor { group } if state.hop_out.is_none() => {
+                    tracing::debug!(deployment = %deployment.spec.id, %namespace, %group, client = ?state.client, "a monitoring security group would have refused this request");
+                    state.group_denial = Some(crate::siem::GroupDenial { namespace: namespace.clone(), group, enforced: false });
+                }
+                crate::security_groups::Verdict::Monitor { .. } => {}
+            }
         }
         match state.admit(&deployment, &head.headers, &self.secrets) {
             Ok(token) => state.gateway_token = token,
@@ -1364,6 +1399,51 @@ mod tests {
         registry.upsert(active);
         assert!(matches!(control.decide(&head, &mut RequestState::default()).await,
             RequestDecision::Proxy));
+    }
+
+    #[tokio::test]
+    async fn a_security_group_refuses_unlisted_clients_before_anything_else_runs() {
+        use crate::security_groups::{GroupSpec, Mode, SecurityGroups};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::new(dir.path().join("state.json")));
+        let secrets = Arc::new(crate::secrets::SecretStore::new(dir.path().join("secrets"), None));
+        let groups = Arc::new(SecurityGroups::new(dir.path().join("sg.json")));
+        let control = RequestControl::new(
+            registry.clone(), Arc::new(Metrics::new()), Arc::new(ChallengeTable::new()),
+            Arc::new(Authenticator::new(vec![7; 32], secrets.clone(), None, None)),
+            Arc::new(Guard::new(dir.path().join("guard"), true)), Arc::new(Feed::new()),
+            Arc::new(crate::auth_providers::AuthProviderStore::new(dir.path().join("providers"))),
+            secrets,
+        ).with_security_groups(groups.clone());
+        for (id, host) in [("api", "api.example"), ("web", "web.example")] {
+            registry.upsert(serde_json::from_value(serde_json::json!({
+                "id": id, "namespace": "sam", "routes": [{"host": host}], "upstreams": ["127.0.0.1:8000"],
+            })).unwrap());
+        }
+        let spec = |mode| GroupSpec { description: None, cidrs: vec!["203.0.113.0/24".into()], deployments: vec!["api".into()], mode };
+        groups.put("sam", "office", spec(Mode::Enforce), None, 1).unwrap();
+        let head = |host: &str, peer: &str| RequestHead {
+            method: http::Method::GET,
+            uri: format!("http://{host}/").parse().unwrap(),
+            headers: http::HeaderMap::new(),
+            peer: Some(SocketAddr::new(peer.parse().unwrap(), 4000)),
+            tls_terminated: false,
+        };
+        let mut state = RequestState::default();
+        assert!(matches!(control.decide(&head("api.example", "198.51.100.1"), &mut state).await,
+            RequestDecision::Respond(r) if r.status == 403));
+        assert_eq!(state.group_denial(), Some(&crate::siem::GroupDenial { namespace: "sam".into(), group: "office".into(), enforced: true }));
+        assert_eq!(state.deployment().unwrap().spec.id, "api", "the refusal is counted against the deployment");
+        let mut state = RequestState::default();
+        assert!(matches!(control.decide(&head("api.example", "203.0.113.5"), &mut state).await, RequestDecision::Proxy));
+        assert!(state.group_denial().is_none());
+        // `web` is not covered.
+        assert!(matches!(control.decide(&head("web.example", "198.51.100.1"), &mut RequestState::default()).await, RequestDecision::Proxy));
+        // Monitor mode lets it through and says so.
+        groups.put("sam", "office", spec(Mode::Monitor), None, 2).unwrap();
+        let mut state = RequestState::default();
+        assert!(matches!(control.decide(&head("api.example", "198.51.100.1"), &mut state).await, RequestDecision::Proxy));
+        assert!(state.group_denial().is_some_and(|d| !d.enforced));
     }
 
     #[tokio::test]

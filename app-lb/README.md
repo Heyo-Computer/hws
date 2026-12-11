@@ -3883,7 +3883,9 @@ heyctl alerts list -n team-a
 
 The operator's configuration takes `allow_insecure` and `allow_private`
 (see `APP_LB_ALERTING_ALLOW_INSECURE` / `APP_LB_ALERTING_ALLOW_PRIVATE`, which
-they outrank) and `tick_secs`, how often rules are evaluated (default 15).
+they outrank), `tick_secs`, how often rules are evaluated (default 15), and
+`console_url` (`https://admin.example.com`), which makes the links in Slack
+escalations and agent payloads absolute.
 
 A namespace's configuration ([`examples/plugins/alerting.json`](examples/plugins/alerting.json)):
 
@@ -3908,14 +3910,15 @@ A namespace's configuration ([`examples/plugins/alerting.json`](examples/plugins
 
 - **Receivers** (at most 20): an `https` URL, an optional signing `secret` —
   a reference into the *namespace's own* secret store, resolved at every send
-  — `format` `generic` (default) or `slack`, and optional extra `headers`
-  (not `Authorization`, `Cookie` or `X-Heyo-*`: credentials belong in the
-  signing secret).
+  — `format` `generic` (default), `slack` or `agent` (see [Incidents and
+  agents](#incidents-and-agents); an `agent` receiver must be signed), and
+  optional extra `headers` (not `Authorization`, `Cookie` or `X-Heyo-*`:
+  credentials belong in the signing secret).
 - **Rules** (at most 100): a `deployment` id or `"*"` for every deployment in
   the namespace, a `condition`, `for_secs` the condition must hold before the
   alert fires (default 0), `severity` (`info`, `warning` — the default — or
-  `critical`), the `receivers` to notify, and `repeat_secs` (default 3600; 0
-  never repeats).
+  `critical`), the `receivers` to notify, `repeat_secs` (default 3600; 0
+  never repeats), and an optional `escalation` policy (below).
 - **Checks** (at most 50): every `interval_secs` (≥ 10, default 30; checks
   run on the evaluation tick), a `GET path` against each *available* replica
   of `deployment`, with a `timeout_secs` (default 5). A replica passes on
@@ -3934,6 +3937,12 @@ Conditions, by `type`:
 | `upstream_unhealthy` | A static deployment has an upstream failing its health check |
 | `rollout_stalled` | A rolling rollout of the deployment stopped making progress |
 | `check_failing` `{check}` | The named check is failing (it probes its own deployment) |
+| `metric` `{measure, op, threshold, window_secs?, min_requests?}` | A request metric over the window (60–3600s, default 300) is `gt` or `lt` the threshold. `measure`: `error_rate` (5xx and unanswered requests, as a percentage), `p50_ms`, `p99_ms`, `requests_per_min`. Below `min_requests` (default 20) in the window, error rate and latency are not judged. Read from the requests the plugin's home host proxied |
+| `security_events` `{min_severity?, rule_prefix?, class?, count?, window_secs?, quiet_secs?}` | The security monitor raised at least `count` (default 1) findings at or above `min_severity` (`info`…`critical`, default `high`) in the window (default 300s), optionally only those whose name starts with `rule_prefix` (`auth.`, `web.sqli`, `access.`) or, for `bot.*` findings, of bot `class`. Read from app-obs' durable security feed through the `obs` plugin's upstream, so it sees every host's findings. It clears after `quiet_secs` (default 900) with no new match, or when resolved by hand. One incident per rule, not per deployment; a named `deployment` filters the feed |
+
+A `security_events` rule needs the `obs` plugin enabled and pointing at an
+app-obs that holds the security table. While app-obs cannot be read the rule is
+*unknown*: it neither fires nor resolves.
 
 Only deployments whose spec is in the installing namespace are evaluated or
 probed. A named deployment that does not exist yet is simply not evaluated
@@ -4009,10 +4018,87 @@ page at `ui` (in the plugin console):
 | `GET api/deliveries` | view | The delivery log, newest first |
 | `POST api/receivers/:id/test` | admin | Queue an `alert.test` webhook |
 
-Alerts, acknowledgements and silences persist in
+Rules, receivers and checks can also be changed one at a time, without
+reinstalling: `PUT`/`DELETE api/rules/:id`, `api/receivers/:id` and
+`api/checks/:id` take the same objects as the install configuration (the `id`
+comes from the path) and save the result *as* the install configuration,
+validated exactly as an install is.
+
+| Route | Tier | |
+| --- | --- | --- |
+| `GET api/alerts/:fingerprint` | view | One alert, active or recently resolved, with its timeline |
+| `GET api/incidents?after=<rev>&status=&limit=` | view | Incidents that changed after `after`, oldest change first, each once at its latest state: `{incidents, next_after, rev, more}` |
+| `POST api/alerts/:fingerprint/notes` | admin | `{text, kind?: note \| action}` |
+| `POST api/alerts/:fingerprint/escalate` | admin | `{reason}` — notify people now |
+| `POST api/alerts/:fingerprint/resolve` | admin | `{comment?}` — `security_events` only; other conditions resolve themselves |
+| `POST api/alerts/:fingerprint/proposals` | admin | `{kind: guard_rule \| silence \| security_group, body, rationale}` |
+| `POST api/alerts/:fingerprint/proposals/:id/approve` · `…/reject` | admin | `{comment?}` — approved by a person only |
+| `GET api/rules` · `GET api/receivers` | view | The rules; receivers by origin only |
+| `PUT`/`DELETE api/rules/:id` · `api/receivers/:id` · `api/checks/:id` | admin | Edit the install configuration |
+
+#### Incidents and agents
+
+A firing alert is an *incident*: it has a `phase` (`open`, `acknowledged`,
+`escalated`, `resolved`), an `owner`, a `timeline` of what happened and who
+did it (`fired`, `notified`, `acked`, `note`, `action`, `proposal`,
+`approved`, `rejected`, `escalated`, `resolved`; at most 100 entries, the
+first always kept), any `proposals`, and for `security_events` the findings
+behind it as `evidence`. Each change takes the namespace's next `rev`, so
+`GET api/incidents?after=<rev>` is a change feed: poll it with the last
+`next_after` and nothing is missed or repeated. An actor is a `human` (a
+console session or the operator), an `agent` (a token), or the plugin
+(`system`).
+
+A rule's `escalation` sends agents in first and people when it matters:
+
+```json
+{"id": "injection", "deployment": "*", "severity": "critical",
+ "condition": {"type": "security_events", "rule_prefix": "web.", "count": 3},
+ "escalation": {"agent_receivers": ["responder"], "ack_within_secs": 300,
+                "human_receivers": ["slack"], "notify_humans_at": "critical"}}
+```
+
+A firing incident goes to `agent_receivers`. When nobody acknowledges it
+within `ack_within_secs` (60–86400, default 300), or an agent calls
+`escalate`, it becomes `escalated` and `human_receivers` hear it
+(`X-Heyo-Event: alert.escalated`); at or above `notify_humans_at` people hear
+it at once. An agent's acknowledgement stops the clock; a person's takes the
+incident. Without `escalation`, `receivers` hear everything, as before.
+
+An `agent` receiver gets the whole incident, signed like any webhook:
+
+```json
+{
+  "version": 1, "kind": "incident", "namespace": "team-a", "status": "firing",
+  "alert": {"fingerprint": "…", "rule": "injection", "summary": "…"},
+  "incident": {"phase": "open", "timeline": [], "evidence": [], "proposals": [], "rev": 12},
+  "cursor": "12",
+  "links": {"incident": "…/api/alerts/<fp>", "incidents": "…/api/incidents?after=12",
+            "console": "…/plugin-console/alerting"},
+  "actions": {"ack": "…", "note": "…", "escalate": "…", "propose": "…", "silence": "…", "resolve": "…"},
+  "allowed_actions": {"guard_rule_max_ttl_secs": 86400, "silence_max_secs": 86400,
+                      "allow_rules": false, "change_receivers": false, "beyond_bounds": "propose"}
+}
+```
+
+An agent acts within those bounds (a short block, a short silence) and writes
+what it did as a note with `kind: action`; anything beyond them it
+*proposes*, and a person approves or rejects it in the inbox. Approving a
+`silence` creates it, and approving a `security_group` change (`{name, add:
+[addresses]}` or `{name, group: {…}}`) applies it — for an approver who
+administers the whole namespace. A `guard_rule` proposal is recorded as
+approved; guard rules are fleet-wide, so the operator applies it. A Slack
+escalation says who escalated, why, the last note, how many proposals wait,
+and links to the inbox.
+
+The plugin's page opens with that inbox: escalated incidents first, each with
+its timeline, evidence and proposals, and buttons to take it, note it,
+escalate, resolve, approve and reject.
+
+Alerts, incidents, acknowledgements and silences persist in
 `app-lb-plugins.d/state/alerting.json` (the `alerting-state` document in a
-fleet). If it cannot be read, alerts still fire but acks and silences are
-refused, and the file is left for an operator to fix.
+fleet). If it cannot be read, alerts still fire but acks, notes, proposals and
+silences are refused, and the file is left for an operator to fix.
 
 ### Namespace hosts
 
@@ -5539,12 +5625,63 @@ that makes a change nobody remembers stand out, not an alarm.
 | Rule | Fires when | Severity |
 | --- | --- | --- |
 | `admin.token-minted` | `POST /tokens` | low |
-| `admin.rule-changed` | a guard rule is created, changed or deleted | low |
+| `admin.rule-changed` | a guard rule or a security group is created, changed or deleted | low |
 | `admin.plugin-changed` | a plugin is installed, configured, enabled, disabled or removed | low |
 | `admin.new-source` | the admin API is used from a /24 (IPv4) or /48 (IPv6) not seen in `APP_LB_SIEM_ADMIN_SOURCE_DAYS` days. The set is shared across the fleet (`siem-sources` in the fleet store, `<state>-siem.d/admin-sources.json` on one host); its first hour only learns | medium |
 
+**Security groups.** See [Security groups](#security-groups).
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| `access.ip-not-allowed` | a security group refused a request — or, in `monitor` mode, would have. One alert per client and deployment, folded | low |
+
 `APP_LB_SIEM_DISABLE` switches off any of these by name, or a family by prefix
 (`bot.`). State is still kept for a disabled rule; only its alerts are dropped.
+
+### Security groups
+
+A security group is an allow list of addresses for some of a namespace's
+deployments. Where the guard refuses what a rule names and lets everyone else
+in, a group lets in only what it lists, and every other client gets a `403`
+before the sign-in gate, the backend or the autoscaler sees the request:
+
+```sh
+curl -X PUT https://admin.example.com/namespaces/team-a/security-groups/office \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"cidrs": ["203.0.113.0/24", "2001:db8::/32"], "deployments": ["api", "admin-ui"],
+       "mode": "monitor", "description": "office and VPN egress"}'
+```
+
+- `cidrs` (1–256): addresses and CIDR blocks. A v4 block also matches the
+  `::ffff:a.b.c.d` spelling a dual-stack listener reports.
+- `deployments` (1–100): deployment ids of *this* namespace, or `*` for all
+  of them. A group never covers another namespace's deployment, whatever id it
+  names.
+- `mode`: `enforce` (the default) or `monitor`. A monitoring group refuses
+  nothing; every request it would have refused raises
+  `access.ip-not-allowed`, so the list can be checked against real traffic
+  before it bites. A monitoring group never admits a client past an enforcing
+  one.
+
+A deployment covered by several enforcing groups admits the union of their
+addresses. A deployment no group covers is unchanged. The client is the one
+the guard judges: the socket peer, or the client a fleet hop vouches for —
+never `X-Forwarded-For`.
+
+| Route | Who | |
+| --- | --- | --- |
+| `GET /namespaces/:ns/security-groups` | reaches the namespace | Each group, with how many requests this host refused (`denied`, `last_denied`) |
+| `GET /namespaces/:ns/security-groups/:name` | reaches the namespace | One group |
+| `PUT /namespaces/:ns/security-groups/:name` | administers all of the namespace | Create (`201`) or replace (`200`) |
+| `DELETE /namespaces/:ns/security-groups/:name` | administers all of the namespace | |
+| `GET /security-groups` | the operator | Every namespace's groups |
+
+At most 32 groups per namespace. Groups are fleet state (`security-groups` in
+the fleet store, `<state>-siem.d/security-groups.json` on one host), so every
+host enforces the same lists. Deleting a namespace deletes its groups. An
+agent that sees `access.ip-not-allowed` for an address that belongs to the
+tenant can *propose* adding it (`security_group` proposals in the alerting
+plugin), and a namespace administrator approves it.
 
 **Web Bot Auth.** When a request carries `Signature`, `Signature-Input` and
 `Signature-Agent` headers tagged `web-bot-auth` (RFC 9421, Ed25519), app-lb

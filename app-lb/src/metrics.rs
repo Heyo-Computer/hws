@@ -148,7 +148,7 @@ impl HistogramSnapshot {
 /// is gone, only its bucket survives — which is the accepted trade for O(1)
 /// recording. A sample landing in the overflow bucket reports the last finite
 /// bound as a floor rather than an unbounded number.
-fn percentile(bounds: &[u64], counts: &[u64], total: u64, q: f64) -> f64 {
+pub(crate) fn percentile(bounds: &[u64], counts: &[u64], total: u64, q: f64) -> f64 {
     if total == 0 {
         return 0.0;
     }

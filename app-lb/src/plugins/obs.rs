@@ -546,3 +546,25 @@ mod tests {
         plugin.apply(None).await.unwrap();
     }
 }
+
+#[async_trait::async_trait]
+impl super::alerting::ObsSource for ObsPlugin {
+    async fn get_json(&self, path_and_query: &str) -> Result<serde_json::Value, String> {
+        let resp = self.proxy.operator_get(path_and_query).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 8 << 20)
+            .await
+            .map_err(|e| format!("app-obs answer unreadable: {e}"))?;
+        if !status.is_success() {
+            let why = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| {
+                    String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned()
+                });
+            return Err(format!("app-obs answered {status}: {why}"));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| format!("app-obs answered something other than JSON: {e}"))
+    }
+}

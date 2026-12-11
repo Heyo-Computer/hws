@@ -1,5 +1,6 @@
 {
   "checks": 1,
+  "escalated": 0,
   "firing": 1,
   "last_tick": 1760000015,
   "namespace": "team-a",
@@ -12,10 +13,12 @@
       "signed": true
     }
   ],
+  "rev": "6",
   "rules": [
     {
       "condition": "no_healthy_replicas",
       "deployment": "*",
+      "escalation": null,
       "id": "down",
       "receivers": [
         "ops"
@@ -25,6 +28,7 @@
     {
       "condition": "check_failing",
       "deployment": "web",
+      "escalation": null,
       "id": "home",
       "receivers": [],
       "severity": "warning"

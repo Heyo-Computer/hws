@@ -52,6 +52,21 @@
   .sev-warning { color: var(--warning, #b7791f); }
   .sev-info { color: var(--text-2); }
   .tag { font-size: 11px; padding: 0 5px; border: 1px solid var(--border); margin-left: 4px; }
+  .incident { border: 1px solid var(--border); margin-bottom: 8px; }
+  .incident > summary { list-style: none; cursor: pointer; padding: 9px 12px; display: flex; gap: 10px;
+    align-items: baseline; flex-wrap: wrap; font-size: 13px; }
+  .incident > summary::-webkit-details-marker { display: none; }
+  .incident.escalated { border-color: var(--critical); }
+  .incident .body { padding: 4px 12px 12px; border-top: 1px solid var(--border); font-size: 13px; }
+  .phase { font-size: 11px; padding: 0 6px; text-transform: uppercase; letter-spacing: .03em; border: 1px solid var(--border); }
+  .phase-escalated { color: var(--critical); border-color: var(--critical); }
+  .phase-acknowledged { color: var(--good); }
+  .timeline { list-style: none; margin: 8px 0; padding: 0; }
+  .timeline li { padding: 3px 0; border-bottom: 1px dashed var(--border); }
+  .timeline .who { color: var(--text-2); font-size: 12px; }
+  .proposal { border-left: 3px solid var(--accent); padding: 6px 10px; margin: 8px 0; background: var(--bg-dark); }
+  .proposal pre { margin: 6px 0; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; }
+  h3 { font-size: 12.5px; margin: 12px 0 4px; color: var(--text-2); }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -64,6 +79,13 @@
   <div class="flash" id="flash"></div>
   <p class="note" id="tier"></p>
   <p class="note" id="summary"></p>
+
+  <div class="card">
+    <h2>Inbox</h2>
+    <p class="note">Firing incidents, escalated first. Agents acknowledge, note, propose and escalate
+      through the API; a person approves proposals and takes over here.</p>
+    <div id="inbox"><div class="empty">Loading…</div></div>
+  </div>
 
   <div class="card">
     <h2>Active alerts</h2>
@@ -208,6 +230,110 @@ async function loadAlerts() {
       "</td><td>" + esc(x.summary) + "</td><td>" + esc(when(x.started_at)) + "</td><td>" + esc(when(x.resolved_at)) + "</td></tr>"));
 }
 
+const PHASE_ORDER = { escalated: 0, open: 1, acknowledged: 2 };
+const opened = new Set();
+
+function actorText(a) {
+  if (!a) return "—";
+  return a.id + (a.kind === "agent" ? " (agent)" : a.kind === "system" ? "" : "");
+}
+
+function renderIncident(x) {
+  const phase = x.phase || "open";
+  const pending = (x.proposals || []).filter(p => p.status === "pending");
+  const fp = esc(x.fingerprint);
+  let h = '<details class="incident ' + esc(phase) + '" data-fp="' + fp + '"' + (opened.has(x.fingerprint) ? " open" : "") + ">" +
+    "<summary>" + '<span class="phase phase-' + esc(phase) + '">' + esc(phase) + "</span>" + sev(x.severity) +
+    "<strong class='mono'>" + esc(x.rule) + "</strong><span>" + esc(x.summary) + "</span>" +
+    (x.owner ? '<span class="tag">owner ' + esc(actorText(x.owner)) + "</span>" : "") +
+    (pending.length ? '<span class="tag">' + esc(pending.length) + " proposal" + (pending.length === 1 ? "" : "s") + "</span>" : "") +
+    (x.silenced ? '<span class="tag">silenced</span>' : "") +
+    '<span class="note">since ' + esc(when(x.started_at)) + "</span></summary><div class='body'>";
+  if (x.escalation_reason) h += "<p><strong>Escalated:</strong> " + esc(x.escalation_reason) + " (" + esc(when(x.escalated_at)) + ")</p>";
+  if (pending.length || (x.proposals || []).length) {
+    h += "<h3>Proposals</h3>";
+    for (const p of x.proposals || []) {
+      h += '<div class="proposal"><strong>' + esc(p.kind.replace("_", " ")) + "</strong> from " + esc(actorText(p.proposed_by)) +
+        " — " + esc(p.rationale) + " <span class='tag'>" + esc(p.status) + "</span>" +
+        "<pre class='mono'>" + esc(JSON.stringify(p.body, null, 2)) + "</pre>" +
+        (p.outcome ? "<div class='note'>" + esc(p.outcome) + "</div>" : "") +
+        (admin && p.status === "pending" ? '<div class="row"><button class="act small" type="button" data-decide="approve" data-p="' + esc(p.id) +
+          '">approve &amp; apply</button><button class="act small danger" type="button" data-decide="reject" data-p="' + esc(p.id) + '">reject</button></div>' : "") +
+        "</div>";
+    }
+  }
+  if ((x.evidence || []).length) {
+    h += "<h3>Evidence</h3>" + table(["When", "Finding", "Client", "Deployment", "Count"], x.evidence.slice().reverse().map(e =>
+      "<tr><td>" + esc(new Date(e.ts).toLocaleString()) + "</td><td><span class='mono'>" + esc(e.rule) + "</span> " + esc(e.title) +
+      "</td><td class='mono'>" + esc(e.client || "—") + "</td><td class='mono'>" + esc(e.deployment || "—") + "</td><td>" + esc(e.count) + "</td></tr>"));
+  }
+  h += "<h3>Timeline</h3><ul class='timeline'>" + (x.timeline || []).map(e =>
+    "<li><span class='who'>" + esc(when(e.ts)) + " · " + esc(e.kind) + " · " + esc(actorText(e.actor)) + "</span><br>" + esc(e.text || "") + "</li>").join("") + "</ul>";
+  if (admin) {
+    h += '<div class="row">' +
+      '<input type="text" data-note placeholder="note" size="40" autocomplete="off">' +
+      '<button class="act small" type="button" data-act="note">add note</button>' +
+      (phase !== "acknowledged" || (x.owner && x.owner.kind !== "human") ? '<button class="act small" type="button" data-act="ack">take it</button>' : "") +
+      (phase !== "escalated" ? '<button class="act small" type="button" data-act="escalate">escalate</button>' : "") +
+      (x.condition === "security_events" ? '<button class="act small" type="button" data-act="resolve">resolve</button>' : "") +
+      "</div>";
+  }
+  return h + "</div></details>";
+}
+
+async function loadInbox() {
+  const r = await api("GET", "api/alerts");
+  const box = document.getElementById("inbox");
+  if (!r.ok) { box.innerHTML = '<div class="empty">' + esc(failure(r, "Loading incidents")) + "</div>"; return; }
+  // Do not redraw under someone typing a note.
+  if (box.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+  const list = (r.data.active || []).filter(x => x.status === "firing")
+    .sort((a, b) => (PHASE_ORDER[a.phase] ?? 3) - (PHASE_ORDER[b.phase] ?? 3) || (b.started_at || 0) - (a.started_at || 0));
+  box.innerHTML = !list.length ? '<div class="empty">No open incidents.</div>' : list.map(renderIncident).join("");
+  box.querySelectorAll("details.incident").forEach(d => d.addEventListener("toggle", () =>
+    d.open ? opened.add(d.dataset.fp) : opened.delete(d.dataset.fp)));
+  box.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", async () => {
+    const d = b.closest("details");
+    const fp = encodeURIComponent(d.dataset.fp);
+    const act = b.dataset.act;
+    let r;
+    if (act === "note") {
+      const text = d.querySelector("[data-note]").value.trim();
+      if (!text) return;
+      r = await api("POST", "api/alerts/" + fp + "/notes", { text });
+    } else if (act === "ack") {
+      const comment = prompt("Take this incident — optional comment:", "");
+      if (comment === null) return;
+      r = await api("POST", "api/alerts/" + fp + "/ack", comment ? { comment } : {});
+    } else if (act === "escalate") {
+      const reason = prompt("Escalate to people — why?", "");
+      if (!reason) return;
+      r = await api("POST", "api/alerts/" + fp + "/escalate", { reason });
+    } else {
+      const comment = prompt("Resolve — what was done?", "");
+      if (comment === null) return;
+      r = await api("POST", "api/alerts/" + fp + "/resolve", comment ? { comment } : {});
+    }
+    if (!r.ok) return flash("bad", failure(r, { note: "Adding the note", ack: "Taking the incident",
+      escalate: "Escalating", resolve: "Resolving" }[act]));
+    flash("ok", { note: "Noted.", ack: "It is yours.", escalate: "Escalated.", resolve: "Resolved." }[act]);
+    refresh();
+  }));
+  box.querySelectorAll("[data-decide]").forEach(b => b.addEventListener("click", async () => {
+    const fp = encodeURIComponent(b.closest("details").dataset.fp);
+    const approve = b.dataset.decide === "approve";
+    if (approve && !confirm("Apply this proposal now?")) return;
+    const comment = approve ? "" : (prompt("Reject — why? (optional)", "") ?? null);
+    if (comment === null) return;
+    const r = await api("POST", "api/alerts/" + fp + "/proposals/" + encodeURIComponent(b.dataset.p) + "/" + b.dataset.decide,
+      comment ? { comment } : {});
+    if (!r.ok) return flash("bad", failure(r, approve ? "Approving" : "Rejecting"));
+    const p = (r.data.proposals || []).find(x => x.id === b.dataset.p);
+    flash("ok", (approve ? "Approved: " : "Rejected: ") + ((p && p.outcome) || ""));
+    refresh();
+  }));
+}
+
 async function loadSilences() {
   const r = await api("GET", "api/silences");
   const box = document.getElementById("silences");
@@ -251,7 +377,7 @@ async function loadStatus() {
   const box = document.getElementById("receivers");
   if (!r.ok) { box.innerHTML = '<div class="empty">' + esc(failure(r, "Loading status")) + "</div>"; return; }
   const d = r.data;
-  document.getElementById("summary").innerHTML = esc(d.firing) + " firing, " + esc(d.pending) + " pending, " +
+  document.getElementById("summary").innerHTML = esc(d.firing) + " firing (" + esc(d.escalated || 0) + " escalated), " + esc(d.pending) + " pending, " +
     esc((d.rules || []).length) + " rules, " + esc(d.checks) + " checks. Last evaluated " + esc(when(d.last_tick)) + "." +
     (d.state_error ? ' <span class="down">State unreadable: ' + esc(d.state_error) + "</span>" : "");
   const rc = d.receivers || [];
@@ -298,14 +424,14 @@ document.getElementById("s-create").addEventListener("click", async ev => {
   loadSilences(); loadAlerts();
 });
 
-function refresh() { loadStatus(); loadAlerts(); loadSilences(); loadChecks(); loadDeliveries(); }
+function refresh() { loadStatus(); loadInbox(); loadAlerts(); loadSilences(); loadChecks(); loadDeliveries(); }
 
 (async () => {
   const who = await api("GET", "/whoami");
   admin = tierOf(who.ok ? who.data : null) === "admin";
   document.getElementById("silence-form").hidden = !admin;
   document.getElementById("tier").textContent = admin ? ""
-    : "Read-only: a namespace admin acknowledges, silences and sends tests.";
+    : "Read-only: a namespace admin takes incidents, approves proposals, silences and sends tests.";
   refresh();
   setInterval(refresh, 15000);
 })();
