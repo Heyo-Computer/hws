@@ -1254,8 +1254,24 @@ async fn authorize(
                     "admin API request admitted for a federated caller",
                 );
             }
+            let audit = state.security.as_ref().map(|_| {
+                (req.method().as_str().to_string(), caller.clone())
+            });
             req.extensions_mut().insert(caller);
-            next.run(req).await
+            let response = next.run(req).await;
+            if let (Some(siem), Some((method, caller))) = (&state.security, audit)
+                && response.status().is_success()
+            {
+                siem.observe_admin(crate::siem::AdminObs {
+                    ts: crate::obs::now_millis(),
+                    client: peer,
+                    event: crate::siem::AdminEvent::of(&method, matched.as_deref().unwrap_or("")),
+                    actor: Box::from(audit_actor(&caller)),
+                    method: Box::from(method.as_str()),
+                    path: Box::from(crate::obs::truncate(path.clone(), 256)),
+                });
+            }
+            response
         }
         Verdict::Unauthorized => {
             tracing::warn!(
@@ -1286,6 +1302,21 @@ async fn authorize(
             forbidden(detail)
         }
     }
+}
+
+/// Who an admin request was, for the audit rules: never a credential, and
+/// clipped, since a token's name is free text.
+fn audit_actor(caller: &Caller) -> String {
+    let who = match caller {
+        Caller::Ungated => "an ungated caller".to_string(),
+        Caller::Operator => "the operator".to_string(),
+        Caller::Token(t) => format!("token {:?} ({})", t.name, t.id),
+        Caller::Federated(g) => match &g.subject.email {
+            Some(e) => format!("{e} (federated)"),
+            None => format!("user {} (federated)", g.subject.user_id),
+        },
+    };
+    crate::obs::truncate(who, 128)
 }
 
 /// Queue one rejected credential for analysis, if the SIEM is running.

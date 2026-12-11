@@ -136,6 +136,9 @@ base64.workspace = true
 # be the one the artifact store computed, which is the one `sha256sum` reports.
 # Already in the tree via pingora and heyo-sdk.
 sha2.workspace = true
+# Ed25519 verification for Web Bot Auth signatures (`bot_auth.rs`). Already in
+# the tree through async-nats and iroh.
+ring = "0.17"
 # Reading a sparse (`application/vnd.art.sparse.v1`) blob body as a byte
 # stream in `src/artifact.rs`. Already in the tree via pingora and reqwest.
 tokio-util = { version = "0.7", features = ["io"] }

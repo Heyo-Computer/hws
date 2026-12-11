@@ -1166,6 +1166,9 @@ pub struct FleetStores {
     /// Outstanding HTTP-01 challenge responses, so any member answers the CA
     /// (`acme::SharedChallenges`). Fenced by the issuing host's ACME lease.
     pub acme_challenges: Arc<FleetCollection>,
+    /// The networks the admin API has been used from, for the SIEM's
+    /// `admin.new-source` rule (`siem::SourceBook`).
+    pub siem_sources: Arc<FleetDocument>,
 }
 
 impl FleetStores {
@@ -1294,10 +1297,21 @@ impl FleetStores {
                     fence: None,
                 },
             ),
+            siem_sources: fleet.document(
+                "siem-sources",
+                FileDocument::new(siem_sources_path(&layout.state_path), FileOptions::PLAIN),
+                plain,
+            ),
             host: host.to_string(),
             fleet: fleet.clone(),
         }
     }
+}
+
+/// Where the SIEM keeps the admin networks it has seen, beside the state
+/// file: the fleet store's cache in fleet mode, the only copy otherwise.
+pub fn siem_sources_path(state_path: &Path) -> std::path::PathBuf {
+    crate::fleet_store::sibling_dir(&state_path.to_string_lossy(), "siem").join("admin-sources.json")
 }
 
 // ---- the store-facing types ----------------------------------------------------

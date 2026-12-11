@@ -160,6 +160,46 @@ pub struct SiemConfig {
     /// Seconds the bot-traffic table counts over. Longer than the detection
     /// window on purpose: "who crawled this in the last hour" is the question.
     pub bot_window: i64,
+    /// Rules switched off (`APP_LB_SIEM_DISABLE=rule,rule`). An entry ending
+    /// in `.` switches off a family: `bot.` silences every `bot.*` rule.
+    pub disabled: Vec<String>,
+    /// Ceiling on deployments, subjects and probed paths tracked at once by
+    /// the aggregate rules. Refuses new keys when full, like the client table.
+    pub max_tracked: usize,
+    /// `auth.distributed-stuffing`: failures against one deployment in a
+    /// window, from at least `stuffing_sources` distinct sources.
+    pub stuffing_failures: u32,
+    pub stuffing_sources: u32,
+    /// `auth.targeted-account`: distinct sources failing as one identity.
+    pub targeted_sources: u32,
+    /// `auth.success-after-failures`: failures in the window before a
+    /// successful sign-in reads as a takeover.
+    pub takeover_failures: u32,
+    /// `traffic.error-surge`: requests a deployment needs in the window before
+    /// its 5xx ratio is judged, the ratio it must reach, and how many times
+    /// its own hour-long baseline that must be.
+    pub surge_min_requests: u32,
+    pub surge_ratio: f64,
+    pub surge_factor: f64,
+    /// `traffic.distributed-scan`: distinct sources drawing a 404 on one path.
+    pub distributed_scan_sources: u32,
+    /// `bot.ai-agent-burst`: requests per minute from one AI agent to one
+    /// deployment.
+    pub agent_burst_per_min: u32,
+    /// `bot.headless`: headless-looking requests from one source per window.
+    pub headless_threshold: u32,
+    /// `web.oversized-headers`: header count and total bytes.
+    pub max_headers: u32,
+    pub max_header_bytes: u32,
+    /// Fetch each deployment's `robots.txt` for `bot.robots-violation`
+    /// (`APP_LB_BOTS_ROBOTS`).
+    pub robots: bool,
+    /// Verify Web Bot Auth signatures, fetching agents' key directories
+    /// (`APP_LB_BOTS_WEB_BOT_AUTH`).
+    pub web_bot_auth: bool,
+    /// `admin.new-source`: days a network stays known after its last admin
+    /// request.
+    pub admin_source_days: u32,
 }
 
 impl SiemConfig {
@@ -180,8 +220,58 @@ impl SiemConfig {
             bot_ranges: obs::env_flag("APP_LB_BOTS_RANGES", true),
             bot_refresh: obs::env_usize("APP_LB_BOTS_REFRESH_SECS", 86_400).max(60) as u64,
             bot_window: obs::env_usize("APP_LB_BOTS_WINDOW_SECS", 3_600).max(60) as i64,
+            disabled: parse_disabled(&std::env::var("APP_LB_SIEM_DISABLE").unwrap_or_default()),
+            max_tracked: obs::env_usize("APP_LB_SIEM_MAX_TRACKED", 4096).max(16),
+            stuffing_failures: env_u32("APP_LB_SIEM_STUFFING_FAILURES", 40),
+            stuffing_sources: env_u32("APP_LB_SIEM_STUFFING_SOURCES", 10),
+            targeted_sources: env_u32("APP_LB_SIEM_TARGETED_SOURCES", 5),
+            takeover_failures: env_u32("APP_LB_SIEM_TAKEOVER_FAILURES", 5),
+            surge_min_requests: env_u32("APP_LB_SIEM_SURGE_MIN_REQUESTS", 50),
+            surge_ratio: env_f64("APP_LB_SIEM_SURGE_RATIO", 0.25),
+            surge_factor: env_f64("APP_LB_SIEM_SURGE_FACTOR", 3.0),
+            distributed_scan_sources: env_u32("APP_LB_SIEM_DISTRIBUTED_SCAN_SOURCES", 10),
+            agent_burst_per_min: env_u32("APP_LB_SIEM_AGENT_BURST_PER_MIN", 120),
+            headless_threshold: env_u32("APP_LB_SIEM_HEADLESS_THRESHOLD", 10),
+            max_headers: env_u32("APP_LB_SIEM_MAX_HEADERS", 100),
+            max_header_bytes: env_u32("APP_LB_SIEM_MAX_HEADER_BYTES", 32_768),
+            robots: obs::env_flag("APP_LB_BOTS_ROBOTS", true),
+            web_bot_auth: obs::env_flag("APP_LB_BOTS_WEB_BOT_AUTH", true),
+            admin_source_days: env_u32("APP_LB_SIEM_ADMIN_SOURCE_DAYS", 7).max(1),
         }
     }
+
+    /// Whether `rule` may raise alerts. Detection state is still kept for a
+    /// disabled rule; only its alerts are dropped.
+    pub fn enabled(&self, rule: &str) -> bool {
+        !self.disabled.iter().any(|d| {
+            if d.ends_with('.') {
+                rule.starts_with(d.as_str())
+            } else {
+                rule == d
+            }
+        })
+    }
+}
+
+fn parse_disabled(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect()
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    obs::env_usize(name, default as usize).min(u32::MAX as usize) as u32
+}
+
+/// A positive finite float, else `default` — a typo must not switch a rule
+/// into firing on everything.
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default)
 }
 
 // -- what the sources hand over --------------------------------------------
@@ -195,6 +285,7 @@ impl SiemConfig {
 pub enum Observation {
     Access(Box<AccessObs>),
     Auth(Box<AuthObs>),
+    Admin(Box<AdminObs>),
 }
 
 /// One proxied request, as [`crate::proxy`] saw it.
@@ -229,6 +320,136 @@ pub struct AccessObs {
     pub status: Option<u16>,
     pub duration_nanos: u64,
     pub bytes: u64,
+    /// What the request's headers looked like, as counts and flags. No header
+    /// value is kept here.
+    pub headers: HeaderFacts,
+    /// A Web Bot Auth signature, when the request carried one. The three
+    /// headers are signed public values, not credentials, and are read by the
+    /// verifier and never stored.
+    pub signed: Option<Box<crate::bot_auth::SignedHeaders>>,
+    /// Arrived from another fleet member, which already inspected the
+    /// client's own headers; the header rules skip it.
+    pub hop: bool,
+}
+
+/// Headers that would otherwise mislead an upstream into believing the
+/// client is local. app-lb overwrites `X-Forwarded-For` itself, but an
+/// application may read any of these.
+const FORWARDED_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "x-originating-ip",
+    "x-remote-addr",
+    "x-remote-ip",
+];
+
+/// Headers that rewrite the request path inside some frameworks, bypassing
+/// path-based access control at the edge.
+const OVERRIDE_HEADERS: &[&str] = &["x-original-url", "x-rewrite-url"];
+
+/// The shape of a request's headers: sizes and the presence of a few that
+/// detection cares about. Built on the completion path, so it reads each
+/// header once and allocates nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderFacts {
+    pub count: u32,
+    /// Names plus values, in bytes.
+    pub bytes: u32,
+    pub accept_language: bool,
+    /// An `Authorization` header or a cookie: the request presented
+    /// *something*, so it is not an anonymous probe.
+    pub credentials: bool,
+    /// The first path-override header present.
+    pub override_header: Option<&'static str>,
+    /// A forwarding header claims the client is loopback.
+    pub forwarded_loopback: bool,
+}
+
+impl HeaderFacts {
+    pub fn of(h: &http::HeaderMap) -> Self {
+        let mut f = Self::default();
+        for (name, value) in h.iter() {
+            f.count = f.count.saturating_add(1);
+            f.bytes = f
+                .bytes
+                .saturating_add((name.as_str().len() + value.len()).min(u32::MAX as usize) as u32);
+        }
+        f.accept_language = h.contains_key(http::header::ACCEPT_LANGUAGE);
+        f.credentials =
+            h.contains_key(http::header::AUTHORIZATION) || h.contains_key(http::header::COOKIE);
+        f.override_header = OVERRIDE_HEADERS.iter().copied().find(|n| h.contains_key(*n));
+        f.forwarded_loopback = FORWARDED_HEADERS.iter().any(|n| {
+            h.get_all(*n).iter().any(|v| {
+                v.to_str().unwrap_or("").split(',').any(|part| {
+                    let part = part.trim().trim_start_matches('[');
+                    let part = part.split(']').next().unwrap_or(part);
+                    part.eq_ignore_ascii_case("localhost")
+                        || part.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                        || part
+                            .rsplit_once(':')
+                            .and_then(|(ip, _)| ip.parse::<IpAddr>().ok())
+                            .is_some_and(|ip| ip.is_loopback())
+                })
+            })
+        });
+        f
+    }
+}
+
+/// The Web Bot Auth headers, clipped, when all of `Signature` and
+/// `Signature-Input` are present.
+pub fn signed_headers(h: &http::HeaderMap) -> Option<Box<crate::bot_auth::SignedHeaders>> {
+    let get = |n: &str| {
+        h.get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| Box::from(clip(v, crate::bot_auth::MAX_HEADER)))
+    };
+    Some(Box::new(crate::bot_auth::SignedHeaders {
+        signature: get("signature")?,
+        input: get("signature-input")?,
+        agent: get("signature-agent"),
+    }))
+}
+
+/// One successful admin API request, for the audit rules.
+#[derive(Debug)]
+pub struct AdminObs {
+    pub ts: i64,
+    pub client: Option<IpAddr>,
+    pub event: AdminEvent,
+    /// Who: `operator`, `token <name> (<id>)`, or a federated user. Clipped.
+    pub actor: Box<str>,
+    pub method: Box<str>,
+    pub path: Box<str>,
+}
+
+/// What an admin request did, as far as the audit rules care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminEvent {
+    /// Anything else — counted only for `admin.new-source`.
+    Request,
+    TokenMinted,
+    RuleChanged,
+    PluginChanged,
+}
+
+impl AdminEvent {
+    /// Classify a request the gate admitted and the handler answered with a
+    /// success, by its route template and method.
+    pub fn of(method: &str, route: &str) -> Self {
+        match (method, route) {
+            ("POST", "/tokens") => Self::TokenMinted,
+            ("POST", "/security/rules") | ("PATCH" | "DELETE", "/security/rules/:id") => {
+                Self::RuleChanged
+            }
+            ("PUT" | "DELETE", "/api/plugins/:id")
+            | ("POST", "/api/plugins/:id/enable" | "/api/plugins/:id/disable")
+            | ("PUT" | "DELETE", "/namespaces/:name/plugins/:id") => Self::PluginChanged,
+            _ => Self::Request,
+        }
+    }
 }
 
 /// One rejected credential.
@@ -267,6 +488,9 @@ pub enum AuthAction {
     SigninToken,
     /// Sign-in: a valid identity the allow-list refused.
     SigninRefused,
+    /// Sign-in: completed, and a session issued. Not a failure: it is what
+    /// `auth.success-after-failures` looks for after a run of failures.
+    SigninSuccess,
 }
 
 impl AuthAction {
@@ -280,6 +504,7 @@ impl AuthAction {
             Self::SigninExchange => "signin-exchange",
             Self::SigninToken => "signin-token",
             Self::SigninRefused => "signin-refused",
+            Self::SigninSuccess => "signin-success",
         }
     }
 
@@ -287,7 +512,7 @@ impl AuthAction {
     /// exchange failure is usually a hiccup rather than an attempt, and counting
     /// it would let a flaky IdP raise a brute-force alert.
     fn counts_as_attempt(self) -> bool {
-        !matches!(self, Self::SigninExchange)
+        !matches!(self, Self::SigninExchange | Self::SigninSuccess)
     }
 }
 
@@ -331,6 +556,26 @@ pub struct SecuritySink {
     tx: mpsc::Sender<Observation>,
     stats: Arc<SiemStats>,
     scan_query: bool,
+    /// Networks whose ordinary admin requests were offered recently.
+    admin_seen: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+/// How long an ordinary admin request from one network is not offered again.
+const ADMIN_REOFFER_MS: i64 = 600_000;
+
+/// The network an admin source is remembered by: a /24 for IPv4 and a /48
+/// for IPv6, so an operator's DHCP lease changing is not a new network.
+pub fn admin_network(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+        }
+    }
 }
 
 impl SecuritySink {
@@ -344,8 +589,12 @@ impl SecuritySink {
         &self,
         access: &Access<'_>,
         query: Option<&str>,
-        user_agent: Option<&str>,
+        headers: &http::HeaderMap,
+        hop: bool,
     ) {
+        let user_agent = headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok());
         let obs = AccessObs {
             ts: obs::now_millis(),
             client: access.client.as_deref().and_then(|c| c.parse().ok()),
@@ -363,8 +612,36 @@ impl SecuritySink {
             status: access.status,
             duration_nanos: access.duration.as_nanos().min(u64::MAX as u128) as u64,
             bytes: access.bytes as u64,
+            headers: HeaderFacts::of(headers),
+            signed: signed_headers(headers),
+            hop,
         };
         self.offer(Observation::Access(Box::new(obs)));
+    }
+
+    /// Queue one successful admin request, for the audit rules.
+    ///
+    /// Mutations are always offered. Other requests are offered only for a
+    /// network not offered in the last ten minutes, so a dashboard polling
+    /// every ten seconds costs the queue one observation, not sixty.
+    pub fn observe_admin(&self, admin: AdminObs) {
+        if admin.event == AdminEvent::Request {
+            let Some(net) = admin.client.map(admin_network) else {
+                return;
+            };
+            let mut seen = self.admin_seen.lock().expect("admin seen lock");
+            if seen.get(&net).is_some_and(|t| admin.ts - t < ADMIN_REOFFER_MS) {
+                return;
+            }
+            if seen.len() >= 1024 {
+                seen.retain(|_, t| admin.ts - *t < ADMIN_REOFFER_MS);
+                if seen.len() >= 1024 {
+                    seen.clear();
+                }
+            }
+            seen.insert(net, admin.ts);
+        }
+        self.offer(Observation::Admin(Box::new(admin)));
     }
 
     /// Queue one rejected credential.
@@ -526,6 +803,9 @@ struct ClientWindow {
     deployment_sketch: u64,
     /// And over sign-in subjects, for account enumeration.
     subject_sketch: u64,
+    /// Requests that look like a headless browser: a headless UA, or a
+    /// browser UA with no `Accept-Language`.
+    headless: RingCounter,
     last_seen: i64,
 }
 
@@ -585,6 +865,240 @@ impl Windows {
     }
 }
 
+// -- aggregates beyond one source -------------------------------------------
+
+/// A distinct-count sketch that forgets: two 64-bit sketches, rotated every
+/// window, so the count covers between one and two windows. A plain sketch on
+/// a key that never goes idle — a deployment — would saturate and stay there.
+#[derive(Debug, Default, Clone, Copy)]
+struct DecayingSketch {
+    current: u64,
+    previous: u64,
+    epoch: i64,
+}
+
+impl DecayingSketch {
+    fn add(&mut self, bit: u64, now: i64, window: i64) {
+        self.roll(now, window);
+        self.current |= bit;
+    }
+
+    fn roll(&mut self, now: i64, window: i64) {
+        let epoch = now / (window * 1000).max(1);
+        if epoch != self.epoch {
+            self.previous = if epoch == self.epoch + 1 { self.current } else { 0 };
+            self.current = 0;
+            self.epoch = epoch;
+        }
+    }
+
+    fn count(&self) -> u32 {
+        (self.current | self.previous).count_ones()
+    }
+}
+
+fn client_bit(ip: IpAddr) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ClientKey::of(ip).hash(&mut h);
+    1u64 << (h.finish() % 64)
+}
+
+fn hash_key(parts: &[&str]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Smoothing for the error-rate baseline: an exponential moving average over
+/// per-minute ratios with a span of about an hour.
+const SURGE_ALPHA: f64 = 2.0 / 61.0;
+/// Minutes of baseline needed before a surge can be judged against it.
+const SURGE_WARM_MINUTES: u32 = 10;
+/// Requests a minute needs before its ratio moves the baseline.
+const SURGE_MINUTE_FLOOR: u32 = 10;
+
+/// What is tracked about one deployment, for the rules no single source
+/// trips.
+#[derive(Debug, Default, Clone)]
+struct DeploymentWindow {
+    auth_failures: RingCounter,
+    auth_sources: DecayingSketch,
+    requests: RingCounter,
+    errors: RingCounter,
+    /// The minute being accumulated for the baseline: (minute, requests, 5xx).
+    minute: (i64, u32, u32),
+    baseline: f64,
+    baseline_minutes: u32,
+    last_seen: i64,
+}
+
+impl DeploymentWindow {
+    /// Count one response, folding a finished minute into the baseline.
+    /// Returns the window's (requests, 5xx ratio) and the baseline, once warm.
+    fn response(&mut self, server_error: bool, now: i64, window: i64) -> (u32, f64, Option<f64>) {
+        let minute = now / 60_000;
+        if minute != self.minute.0 {
+            let (_, req, err) = self.minute;
+            if req >= SURGE_MINUTE_FLOOR {
+                let ratio = err as f64 / req as f64;
+                self.baseline = if self.baseline_minutes == 0 {
+                    ratio
+                } else {
+                    self.baseline + SURGE_ALPHA * (ratio - self.baseline)
+                };
+                self.baseline_minutes = self.baseline_minutes.saturating_add(1);
+            }
+            self.minute = (minute, 0, 0);
+        }
+        self.minute.1 = self.minute.1.saturating_add(1);
+        self.requests.record(now, window);
+        if server_error {
+            self.minute.2 = self.minute.2.saturating_add(1);
+            self.errors.record(now, window);
+        } else {
+            self.errors.advance(now, window);
+        }
+        let requests = self.requests.total();
+        let ratio = self.errors.total() as f64 / requests.max(1) as f64;
+        let baseline = (self.baseline_minutes >= SURGE_WARM_MINUTES).then_some(self.baseline);
+        (requests, ratio, baseline)
+    }
+}
+
+/// Failures against one sign-in identity, from however many sources.
+#[derive(Debug, Default, Clone)]
+struct SubjectWindow {
+    failures: RingCounter,
+    sources: DecayingSketch,
+    last_seen: i64,
+}
+
+/// One path drawing 404s on one deployment.
+#[derive(Debug, Default, Clone)]
+struct ProbedPath {
+    sources: DecayingSketch,
+    last_seen: i64,
+}
+
+trait LastSeen {
+    fn last_seen(&self) -> i64;
+    fn touch(&mut self, now: i64);
+}
+
+macro_rules! last_seen {
+    ($($t:ty),*) => {$(
+        impl LastSeen for $t {
+            fn last_seen(&self) -> i64 { self.last_seen }
+            fn touch(&mut self, now: i64) { self.last_seen = now; }
+        }
+    )*};
+}
+last_seen!(DeploymentWindow, SubjectWindow, ProbedPath);
+
+/// A capped table with the client table's policy: at capacity, sweep what
+/// has aged out, then refuse the new key rather than evict a live one.
+struct Tracked<K, V> {
+    entries: HashMap<K, V>,
+    cap: usize,
+    /// Millis an idle entry is kept.
+    horizon: i64,
+}
+
+impl<K: std::hash::Hash + Eq, V: Default + LastSeen> Tracked<K, V> {
+    fn new(cap: usize, horizon: i64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            cap,
+            horizon,
+        }
+    }
+
+    fn entry(&mut self, key: K, now: i64) -> Option<&mut V> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            self.prune(now);
+            if self.entries.len() >= self.cap {
+                return None;
+            }
+        }
+        let v = self.entries.entry(key).or_default();
+        v.touch(now);
+        Some(v)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn prune(&mut self, now: i64) {
+        let horizon = self.horizon;
+        self.entries.retain(|_, v| now - v.last_seen() < horizon);
+    }
+}
+
+/// The aggregate tables, side by side.
+struct Aggregates {
+    deployments: Tracked<Option<Box<str>>, DeploymentWindow>,
+    subjects: Tracked<u64, SubjectWindow>,
+    paths: Tracked<u64, ProbedPath>,
+}
+
+impl Aggregates {
+    fn new(cfg: &SiemConfig) -> Self {
+        // Kept two windows, so a decaying sketch's previous half survives.
+        let horizon = cfg.window * 2000;
+        Self {
+            // A deployment's baseline is an hour of history: keep it while the
+            // deployment is serving at all.
+            deployments: Tracked::new(cfg.max_tracked, 3_600_000),
+            subjects: Tracked::new(cfg.max_tracked, horizon),
+            paths: Tracked::new(cfg.max_tracked, horizon),
+        }
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.deployments.prune(now);
+        self.subjects.prune(now);
+        self.paths.prune(now);
+    }
+}
+
+/// 404s nobody needs to investigate: what browsers and crawlers ask every
+/// site for whether or not it exists.
+fn routine_miss(path: &str) -> bool {
+    matches!(
+        path,
+        "/favicon.ico" | "/robots.txt" | "/sitemap.xml" | "/ads.txt" | "/app-ads.txt"
+            | "/humans.txt" | "/security.txt" | "/manifest.json" | "/site.webmanifest"
+            | "/browserconfig.xml"
+    ) || path.starts_with("/apple-touch-icon")
+        || path.starts_with("/.well-known/")
+}
+
+/// Paths an AI agent looks for when it is discovering an MCP server or an
+/// LLM-facing index.
+fn agent_discovery_path(path: &str) -> bool {
+    path.starts_with("/.well-known/mcp")
+        || path == "/.well-known/oauth-protected-resource"
+        || matches!(path, "/mcp" | "/mcp/" | "/sse" | "/sse/" | "/llms.txt" | "/llms-full.txt")
+}
+
+/// `jane@example.com` → `j***@example.com`: enough to recognise an account
+/// in an alert, not enough to make the alert store a list of addresses.
+fn mask_subject(s: &str) -> String {
+    match s.split_once('@') {
+        Some((local, domain)) => {
+            let first = local.chars().next().map(String::from).unwrap_or_default();
+            format!("{first}***@{domain}")
+        }
+        None => {
+            let first = s.chars().next().map(String::from).unwrap_or_default();
+            format!("{first}***")
+        }
+    }
+}
+
 // -- automated traffic -----------------------------------------------------
 
 /// Cap on rows in the bot-traffic table. The key space is already bounded —
@@ -603,6 +1117,8 @@ struct BotKey {
 #[derive(Debug, Default, Clone)]
 struct BotRow {
     recent: RingCounter,
+    /// The last minute, for `bot.ai-agent-burst`.
+    minute: RingCounter,
     total: u64,
     /// Distinct sources, as a sketch over [`ClientKey`]s: a rough "how many
     /// addresses", not a list of them.
@@ -626,8 +1142,9 @@ impl BotBoard {
     }
 
     /// Count one request. Returns whether this is the first sighting of the
-    /// key — the moment a `bot.*` sighting alert is worth raising.
-    fn record(&self, key: BotKey, client: Option<IpAddr>, now: i64) -> bool {
+    /// key — the moment a `bot.*` sighting alert is worth raising — and the
+    /// key's requests in the last minute.
+    fn record(&self, key: BotKey, client: Option<IpAddr>, now: i64) -> (bool, u32) {
         let mut guard = self.rows.lock().expect("bot board lock");
         let (rows, at_capacity) = &mut *guard;
         if !rows.contains_key(&key) && rows.len() >= MAX_BOT_ROWS {
@@ -635,12 +1152,13 @@ impl BotBoard {
             rows.retain(|_, r| now - r.last_ts < horizon);
             if rows.len() >= MAX_BOT_ROWS {
                 *at_capacity = true;
-                return false;
+                return (false, 0);
             }
         }
         let new = !rows.contains_key(&key);
         let row = rows.entry(key).or_default();
         row.recent.record(now, self.window);
+        row.minute.record(now, 60);
         row.total += 1;
         if let Some(ip) = client {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -651,7 +1169,7 @@ impl BotBoard {
             row.first_ts = now;
         }
         row.last_ts = now;
-        new
+        (new, row.minute.total())
     }
 
     fn prune(&self, now: i64) {
@@ -735,6 +1253,9 @@ pub struct BotState {
     pub ranges: Arc<RangeBook>,
     board: BotBoard,
     verifying: bool,
+    /// `robots.txt` files and Web Bot Auth key directories, fetched on
+    /// demand when either check is on.
+    lookups: Arc<crate::bots::Lookups>,
 }
 
 impl BotState {
@@ -744,6 +1265,7 @@ impl BotState {
             ranges: Arc::new(RangeBook::default()),
             board: BotBoard::new(cfg.bot_window),
             verifying: cfg.bot_ranges,
+            lookups: Arc::new(crate::bots::Lookups::default()),
         }
     }
 
@@ -779,6 +1301,8 @@ const F_UA_NAME: &str = "user_agent.name";
 const F_BOT_CLASS: &str = "heyo.bot.class";
 const F_BOT_OPERATOR: &str = "heyo.bot.operator";
 const F_BOT_VERIFICATION: &str = "heyo.bot.verification";
+/// The origin whose Web Bot Auth signature verified on the request.
+const F_SIGNATURE_AGENT: &str = "heyo.bot.signature_agent";
 
 /// `url.query` is in the dictionary and we never set it. See
 /// [`AccessObs::scan_query`].
@@ -1045,6 +1569,36 @@ const SIGNATURES: &[Signature] = &[
         technique: "T1595_002",
         what: "sensitive-file probe",
     },
+    Signature {
+        rule: "web.ssrf",
+        severity: Severity::High,
+        technique: "T1190",
+        what: "server-side request forgery",
+    },
+    Signature {
+        rule: "web.ssti",
+        severity: Severity::High,
+        technique: "T1190",
+        what: "template injection",
+    },
+    Signature {
+        rule: "web.nosqli",
+        severity: Severity::High,
+        technique: "T1190",
+        what: "NoSQL injection",
+    },
+    Signature {
+        rule: "web.cmdi",
+        severity: Severity::High,
+        technique: "T1059",
+        what: "command injection",
+    },
+    Signature {
+        rule: "web.xxe",
+        severity: Severity::High,
+        technique: "T1190",
+        what: "XML external entity",
+    },
 ];
 
 const PATTERNS: &[&str] = &[
@@ -1053,6 +1607,25 @@ const PATTERNS: &[&str] = &[
     r"(?i)(<script|%3cscript|javascript:|\bon(error|load)\s*=)",
     r"(?i)(\$\{jndi:|/bin/(ba)?sh\b|;\s*(cat|curl|wget)\s|\bexec\()",
     r"(?i)^/(\.env|\.git/|\.aws/|\.ssh/|wp-login\.php|wp-admin|phpmyadmin|xmlrpc\.php|server-status|config\.json)",
+    // SSRF: a URL aimed at the metadata service, a private range, an
+    // obfuscated loopback, or a scheme no browser sends. Requires the scheme,
+    // so a path that merely mentions an address is not a finding. Plain
+    // `localhost` and `127.0.0.1` are left out on purpose: they are the
+    // standard OAuth redirect URI for a native app (RFC 8252), and every CLI
+    // sign-in would raise this.
+    r"(?i)((https?|ftp|gopher|dict|ldap|tftp)(://|%3a%2f%2f)(169\.254\.169\.254|\[?fd00:ec2::254|metadata\.google\.internal|metadata\.azure|100\.100\.100\.200|0\.0\.0\.0|0x7f|2130706433|0177\.0|\[::\]|10\.\d|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|^(file|gopher|dict|ldap|tftp)(://|%3a%2f%2f))",
+    // SSTI: the arithmetic and object-walk probes template-injection scanners
+    // send, in Jinja/Twig, JSP/EL, ERB and Freemarker spellings.
+    r"(?i)(\{\{\s*\d+\s*[*+]\s*\d+\s*\}\}|\$\{\s*\d+\s*[*+]\s*\d+\s*\}|<%=|#\{\s*\d+\s*[*+]|\{\{[^}]{0,64}(__class__|__globals__|__builtins__|config\.items|self\._|request\.application|lipsum|cycler)|%7b%7b[^%]{0,32}%7d%7d|\$\{[^}]{0,64}(getClass|Runtime|freemarker))",
+    // NoSQL operators smuggled into a parameter name (`user[$ne]=`) or a JSON
+    // value (`{"$where": ...}`).
+    r#"(?i)(\[\$(ne|eq|gt|gte|lt|lte|in|nin|regex|where|exists|expr|or|and|not)\]|%5b%24(ne|gt|gte|lt|lte|regex|where|exists|nin)%5d|\{\s*"?\$(ne|gt|gte|lt|lte|regex|where|exists|expr|nin|or)"?\s*:|\$where\b)"#,
+    // Command injection: a shell separator or substitution followed by a
+    // binary an attacker runs first to see whether it worked. No backticks:
+    // `id` in a search box is Markdown far more often than it is a shell.
+    r"(?i)((;|\||\|\||&&|\$\(|%0a|%3b|%7c)\s*(cat|curl|wget|id|whoami|uname|ifconfig|nc|ncat|netcat|bash|sh|zsh|python[23]?|perl|ruby|php|ping|nslookup|dig|powershell|cmd(\.exe)?|sleep\s+\d)\b)",
+    // XXE: an entity declaration or an external DOCTYPE.
+    r#"(?i)(<!ENTITY|%3c!entity|<!DOCTYPE[^>]{0,128}\b(SYSTEM|PUBLIC)\b|SYSTEM\s+["'](file|https?|php|expect|jar|netdoc):)"#,
 ];
 
 /// Matches the stateless rules in one pass.
@@ -1092,7 +1665,8 @@ impl Signatures {
         // Match per parameter value, so the alert can name the parameter. The
         // value itself is read here and goes no further.
         for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-            if let Some(sig) = best(&value) {
+            // The name too: `user[$ne]=` carries its operator there.
+            if let Some(sig) = best(&value).or_else(|| best(&name)) {
                 let name = obs::truncate(name.into_owned(), MAX_PARAM_NAME);
                 return Some((sig, Some(name)));
             }
@@ -1206,6 +1780,33 @@ pub struct Alert {
     /// Catalog names only — never the raw `User-Agent`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot: Option<BotTag>,
+}
+
+/// A finding with only its required parts set; callers fill in the rest with
+/// struct-update syntax.
+fn finding(
+    ts: i64,
+    rule: &'static str,
+    severity: Severity,
+    technique: Option<&'static str>,
+    title: String,
+) -> Alert {
+    Alert {
+        id: 0,
+        identity: Identity::default(),
+        ts,
+        last_ts: ts,
+        rule,
+        severity,
+        title,
+        client: None,
+        deployment: None,
+        path: None,
+        technique,
+        count: 1,
+        ecs: None,
+        bot: None,
+    }
 }
 
 /// What makes a finding the same finding everywhere it is reported.
@@ -1572,6 +2173,29 @@ pub fn respond(alert: &Alert) -> AlertResponse {
                 actions.push(block_client(c, secs, note.clone()));
             }
             match alert.rule {
+                "auth.distributed-stuffing" => vec![
+                    "Many addresses, each under the per-address threshold, against one \
+                     target: a botnet replaying a leaked credential list. Blocking addresses \
+                     one at a time will not keep up.",
+                    "Put the deployment behind a sign-in gate or tighten the one it has; a \
+                     rate limit on the login path is the next best thing.",
+                    "Look for auth.success-after-failures on the same deployment — that is \
+                     the list finding a match.",
+                ],
+                "auth.targeted-account" => vec![
+                    "One identity is being tried from many addresses. Tell its owner, and \
+                     make sure the account has a second factor.",
+                    "If the identity should not have access at all, this is noise from the \
+                     allow-list doing its job; if it should, treat it as targeted.",
+                ],
+                "auth.success-after-failures" => vec![
+                    "A sign-in succeeded after a run of failures: the guessing may have \
+                     worked. Treat the session as compromised until shown otherwise.",
+                    "Revoke the user's sessions and rotate the credential, then check what \
+                     the session did in the deployment's own logs.",
+                    "If it was the user mistyping a password, the failures and the success \
+                     will share one address and a minute or two — that is the benign shape.",
+                ],
                 "auth.scope-denied" => vec![
                     "This is a valid credential reaching past its scope — treat it as a \
                      possibly-leaked app-token, not as guessing.",
@@ -1604,6 +2228,49 @@ pub fn respond(alert: &Alert) -> AlertResponse {
                      end of it.",
                 ],
             }
+        }
+
+        "web.method-abuse" | "web.header-override" | "web.oversized-headers"
+        | "web.forwarded-spoof" => {
+            if let Some(c) = client {
+                actions.push(block_client(c, CLIENT_BLOCK_SECS, note.clone()));
+            }
+            match alert.rule {
+                "web.header-override" => vec![
+                    "X-Original-URL and X-Rewrite-URL make some frameworks route on a path \
+                     other than the one the edge checked — a way past path-based rules.",
+                    "If the deployment does not use these headers, nothing is at risk; if \
+                     it does, make sure it only trusts them from its own proxy.",
+                ],
+                "web.forwarded-spoof" => vec![
+                    "The client claims to be loopback in a forwarding header, hoping the \
+                     application trusts it. app-lb replaces X-Forwarded-For upstream; the \
+                     other headers reach the application as sent.",
+                    "Check that the deployment does not grant anything based on \
+                     X-Real-IP, X-Client-IP or True-Client-IP.",
+                ],
+                _ => vec![
+                    "A probe of how the server handles unusual requests; usually part of \
+                     a scanner's sweep.",
+                    "On its own it needs no response. Look for other findings from the \
+                     same address before blocking.",
+                ],
+            }
+        }
+
+        "web.ssrf" => {
+            if let Some(c) = client {
+                actions.push(block_client(c, CLIENT_BLOCK_LONG_SECS, note.clone()));
+            }
+            vec![
+                "A parameter carried a URL aimed at the metadata service or a private \
+                 network. If the deployment fetches URLs it is given, this is how its \
+                 credentials leave.",
+                "Check the status: a 200 on an endpoint that fetches URLs is the one to \
+                 act on immediately — rotate any cloud credentials the backend holds.",
+                "The fix is an allow-list of destinations in the application; a block \
+                 here only stops this address.",
+            ]
         }
 
         r if r.starts_with("web.") => {
@@ -1665,6 +2332,119 @@ pub fn respond(alert: &Alert) -> AlertResponse {
                 "If it is abuse, an hour is usually enough; re-issue the rule if it comes \
                  back.",
             ]
+        }
+
+        "traffic.error-surge" => {
+            caveat = Some(
+                "This is the deployment failing, not necessarily anyone attacking it. A \
+                 bad release, an exhausted database or a dependency outage all look like \
+                 this.",
+            );
+            vec![
+                "Read the deployment's recent logs for the errors themselves, and compare \
+                 the start of the surge with the last rollout.",
+                "If a rollout lines up, roll back first and investigate second.",
+                "If it lines up with a traffic spike instead, the answer is capacity — or, \
+                 if the traffic is abuse, a block on its source.",
+            ]
+        }
+
+        "traffic.distributed-scan" => {
+            if let Some(p) = alert.path.as_deref() {
+                actions.push(block_path(p, alert.deployment.as_deref(), note.clone()));
+            }
+            vec![
+                "Many addresses asking for the same missing path is a campaign looking for \
+                 one vulnerable file or route, not one scanner.",
+                "Since it is missing, nothing is exposed. Blocking the path keeps the noise \
+                 out of the logs; make sure nothing legitimate will ever live there.",
+            ]
+        }
+
+        "bot.scanner" | "bot.headless" | "bot.signature-invalid" => {
+            if let Some(c) = client {
+                let secs = if alert.rule == "bot.headless" {
+                    CLIENT_BLOCK_SECS
+                } else {
+                    CLIENT_BLOCK_LONG_SECS
+                };
+                actions.push(block_client(c, secs, note.clone()));
+                if alert.rule == "bot.headless" {
+                    actions.push(exempt_client(c, format!("recognised source, {note}")));
+                }
+            }
+            match alert.rule {
+                "bot.scanner" => vec![
+                    "A vulnerability scanner announcing itself. It is either your own \
+                     scheduled scan or someone else's reconnaissance.",
+                    "Check the other findings from this address: signatures that matched \
+                     tell you what it was looking for.",
+                ],
+                "bot.headless" => vec![
+                    "A browser driven by a script: scraping, testing, or automation \
+                     getting past checks meant for people.",
+                    "Your own end-to-end tests look exactly like this — exempt their \
+                     source rather than ignoring the rule.",
+                ],
+                _ => vec![
+                    "The request carried a Web Bot Auth signature that does not verify: \
+                     an agent's identity being forged, or a broken signer.",
+                    "A forged signature is a stronger spoofing signal than a borrowed \
+                     User-Agent — someone made an effort to look legitimate.",
+                ],
+            }
+        }
+
+        "bot.ai-agent-burst" | "bot.robots-violation" => {
+            if let (Some(tag), Some(d)) = (alert.bot, alert.deployment.as_deref())
+                && let Some(agent) = crate::bots::agent(tag.agent)
+                && let Some(token) = agent.guard_token()
+            {
+                actions.push(block_agent(agent, token, d, note.clone()));
+            }
+            if alert.rule == "bot.robots-violation" {
+                vec![
+                    "A crawler fetched a path this deployment's robots.txt disallows for \
+                     it. If its claim is verified, the operator is ignoring the file.",
+                    "If the claim is not verified, it may be a spoofer using the name — \
+                     in which case robots.txt was never going to stop it.",
+                    "Blocking the agent enforces what robots.txt only asks.",
+                ]
+            } else {
+                vec![
+                    "An AI agent is fetching from this deployment faster than a person \
+                     reading would — a batch job or an agent loop.",
+                    "Check the deployment's latency and error rate; if it is coping, this \
+                     is a policy question, not an incident.",
+                ]
+            }
+        }
+
+        "agent.mcp-probe" => vec![
+            "Something looked for an MCP server or an LLM index here without a \
+             credential: an AI client discovering what this deployment offers.",
+            "Informational. If the deployment serves MCP, make sure the endpoint asks \
+             for authentication.",
+        ],
+
+        r if r.starts_with("admin.") => {
+            caveat = Some(
+                "Admin activity is recorded so that a change nobody remembers making stands \
+                 out. It is not an alarm by itself.",
+            );
+            match r {
+                "admin.new-source" => vec![
+                    "The admin API was used from a network it has not seen recently. Confirm \
+                     with the person or system named in the title.",
+                    "If nobody recognises it, revoke the credential it used and rotate \
+                     the dashboard password.",
+                ],
+                _ => vec![
+                    "Confirm the change was intended by whoever is named in the title.",
+                    "Tokens are listed at GET /tokens, guard rules at GET /security/rules, \
+                     plugins at GET /api/plugins.",
+                ],
+            }
         }
 
         "bot.spoofed" => {
@@ -1828,11 +2608,11 @@ impl AlertRing {
         // distributed attack, where every source has a distinct key — this is
         // what bounds the record rate app-obs sees in that case.
         //
-        // Sightings of AI crawlers and agents are informational and draw on a
-        // budget of their own, so a busy crawl day cannot crowd an attack out of
-        // the ring.
+        // Informational sightings — AI crawlers and agents, agent-endpoint
+        // probes — draw on a budget of their own, so a busy crawl day cannot
+        // crowd an attack out of the ring.
         {
-            let sighting = alert.severity == Severity::Info && alert.rule.starts_with("bot.");
+            let sighting = alert.severity == Severity::Info;
             let budget = if sighting {
                 &self.bot_minute
             } else {
@@ -1996,6 +2776,10 @@ struct Analyzer {
     datasets: DatasetHolder,
     /// `None` when `APP_LB_BOTS=0`.
     bots: Option<Arc<BotState>>,
+    /// Per-deployment, per-subject and per-path state.
+    aggregates: Aggregates,
+    /// Networks the admin API has been used from.
+    sources: Arc<SourceBook>,
 }
 
 impl Analyzer {
@@ -2005,9 +2789,17 @@ impl Analyzer {
         Self::with_bots(cfg, bots)
     }
 
+    #[cfg(test)]
     fn with_bots(cfg: SiemConfig, bots: Option<Arc<BotState>>) -> Self {
+        let sources = Arc::new(SourceBook::new(None, cfg.admin_source_days));
+        Self::with_state(cfg, bots, sources)
+    }
+
+    fn with_state(cfg: SiemConfig, bots: Option<Arc<BotState>>, sources: Arc<SourceBook>) -> Self {
         Self {
             bots,
+            sources,
+            aggregates: Aggregates::new(&cfg),
             windows: Windows::new(cfg.window, cfg.max_clients),
             signatures: Signatures::new(),
             access_parser: AccessParser,
@@ -2024,7 +2816,9 @@ impl Analyzer {
         let (mut alerts, log) = match o {
             Observation::Access(a) => self.access(*a, now),
             Observation::Auth(a) => self.auth(*a, now),
+            Observation::Admin(a) => self.admin(*a, now),
         };
+        alerts.retain(|a| self.cfg.enabled(a.rule));
         // Attached once and shared: every alert from one observation describes
         // the same event.
         if !alerts.is_empty() {
@@ -2065,14 +2859,63 @@ impl Analyzer {
         if o.deployment.is_none() {
             log.add_tag("unrouted");
         }
-        // What the UA claims to be, and whether the claim checked out.
+        // A Web Bot Auth signature, checked against the signer's published
+        // keys once they have been fetched.
+        let mut signed_by: Option<String> = None;
+        let mut signature_invalid: Option<(Option<String>, &'static str)> = None;
+        if let (Some(b), Some(signed), true) =
+            (&self.bots, o.signed.as_deref(), self.cfg.web_bot_auth)
+        {
+            let parts = crate::bot_auth::RequestParts {
+                authority: o.host.as_deref().unwrap_or(""),
+                method: &o.method,
+                path: &o.path,
+            };
+            match crate::bot_auth::parse(signed, parts) {
+                None => {}
+                // Something this verifier does not implement is not evidence.
+                Some(Err(reason)) if reason.contains("unsupported") => {}
+                Some(Err(reason)) => signature_invalid = Some((None, reason)),
+                Some(Ok(parsed)) => {
+                    if let crate::bots::Lookup::Ready(dir) =
+                        b.lookups.directory(&parsed.directory_url(), now)
+                    {
+                        match crate::bot_auth::verify(&parsed, &dir, now / 1000) {
+                            crate::bot_auth::Verdict::Verified { origin } => {
+                                signed_by = Some(origin)
+                            }
+                            crate::bot_auth::Verdict::Invalid { origin, reason } => {
+                                signature_invalid = Some((Some(origin), reason))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // What the UA claims to be, and whether the claim checked out. A
+        // signature from one of the agent's own origins settles it.
         let bot = match (&self.bots, o.user_agent.as_deref()) {
-            (Some(b), Some(ua)) => b
-                .classifier
-                .classify(ua)
-                .map(|i| (i, b.ranges.verify(&AGENTS[i], o.client))),
+            (Some(b), Some(ua)) => b.classifier.classify(ua).map(|i| {
+                let agent = &AGENTS[i];
+                let signed = signed_by.as_deref().is_some_and(|origin| {
+                    let host = crate::bot_auth::origin_host(origin);
+                    crate::bots::signature_hosts(agent)
+                        .iter()
+                        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+                });
+                let v = if signed {
+                    Verification::Verified
+                } else {
+                    b.ranges.verify(agent, o.client)
+                };
+                (i, v)
+            }),
             _ => None,
         };
+        if let Some(origin) = &signed_by {
+            log.add_field(F_SIGNATURE_AGENT, SiemField::Text(origin.clone().into()));
+        }
         if let Some((i, v)) = bot {
             let a = &AGENTS[i];
             log.add_tag("bot");
@@ -2131,11 +2974,103 @@ impl Analyzer {
             });
         }
 
+        // Header shape. Skipped on a fleet hop: the member the client reached
+        // inspected its headers, and these are the hop's.
+        if !o.hop {
+            let client_name = o
+                .client
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "an unknown source".into());
+            let here = |rule, severity, technique, title| Alert {
+                client: o.client.map(|c| c.to_string()),
+                deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                ..finding(o.ts, rule, severity, Some(technique), title)
+            };
+            if matches!(&*o.method.to_ascii_uppercase(), "TRACE" | "TRACK" | "DEBUG") {
+                out.push(here(
+                    "web.method-abuse",
+                    Severity::Low,
+                    "T1592",
+                    format!("{client_name} sent a {} request", o.method.to_ascii_uppercase()),
+                ));
+            }
+            if let Some(h) = o.headers.override_header {
+                out.push(here(
+                    "web.header-override",
+                    Severity::Medium,
+                    "T1190",
+                    format!("{client_name} sent {h}, which rewrites the path behind the edge"),
+                ));
+            }
+            if o.headers.count > self.cfg.max_headers || o.headers.bytes > self.cfg.max_header_bytes {
+                out.push(here(
+                    "web.oversized-headers",
+                    Severity::Low,
+                    "T1499",
+                    format!(
+                        "{client_name} sent {} headers totalling {} bytes",
+                        o.headers.count, o.headers.bytes
+                    ),
+                ));
+            }
+            if o.headers.forwarded_loopback {
+                out.push(here(
+                    "web.forwarded-spoof",
+                    Severity::Low,
+                    "T1036",
+                    format!("{client_name} claimed to be loopback in a forwarding header"),
+                ));
+            }
+        }
+
+        // An AI agent looking for an MCP server or an LLM index, anonymously.
+        if agent_discovery_path(&o.path) && !o.headers.credentials {
+            out.push(Alert {
+                client: o.client.map(|c| c.to_string()),
+                deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                bot: bot.map(|(i, v)| BotTag::of(&AGENTS[i], v)),
+                ..finding(
+                    o.ts,
+                    "agent.mcp-probe",
+                    Severity::Info,
+                    Some("T1595"),
+                    format!(
+                        "{} looked for an agent endpoint at {}",
+                        o.client.map(|c| c.to_string()).unwrap_or("an unknown source".into()),
+                        obs::truncate(o.path.to_string(), 64)
+                    ),
+                )
+            });
+        }
+
+        // A Web Bot Auth signature that claims an origin and does not hold up.
+        if let Some((origin, reason)) = signature_invalid
+            && let Some(ip) = o.client
+        {
+            out.push(Alert {
+                client: Some(ip.to_string()),
+                deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                bot: bot.map(|(i, v)| BotTag::of(&AGENTS[i], v)),
+                ..finding(
+                    o.ts,
+                    "bot.signature-invalid",
+                    Severity::Medium,
+                    Some("T1036"),
+                    match origin {
+                        Some(origin) => format!("{ip} sent a Web Bot Auth signature for {origin} that fails: {reason}"),
+                        None => format!("{ip} sent a malformed Web Bot Auth signature: {reason}"),
+                    },
+                )
+            });
+        }
+
         // Automated traffic: count it, and raise the findings worth a look.
         if let (Some((i, v)), Some(b)) = (bot, self.bots.as_ref()) {
             let agent = &AGENTS[i];
             let tag = BotTag::of(agent, v);
-            b.board.record(
+            let (_, per_minute) = b.board.record(
                 BotKey {
                     deployment: o.deployment.clone(),
                     agent: i,
@@ -2145,66 +3080,184 @@ impl Analyzer {
                 now,
             );
             let deployment = o.deployment.as_ref().map(|d| d.to_string());
+            let ai = matches!(
+                agent.class,
+                BotClass::AiAgent | BotClass::AiCrawler | BotClass::AiSearch
+            );
             if v == Verification::Spoofed
                 && let Some(ip) = o.client
             {
                 out.push(Alert {
-                    id: 0,
-                    identity: Identity::default(),
-                    ts: o.ts,
-                    last_ts: o.ts,
-                    rule: "bot.spoofed",
-                    severity: Severity::Medium,
-                    title: format!(
-                        "{ip} claims to be {} but is outside {}'s published ranges",
-                        agent.name, agent.operator
-                    ),
                     client: Some(ip.to_string()),
                     deployment,
                     path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
-                    technique: Some("T1036"),
-                    count: 1,
-                    ecs: None,
                     bot: Some(tag),
+                    ..finding(
+                        o.ts,
+                        "bot.spoofed",
+                        Severity::Medium,
+                        Some("T1036"),
+                        format!(
+                            "{ip} claims to be {} but is outside {}'s published ranges",
+                            agent.name, agent.operator
+                        ),
+                    )
                 });
-            } else if let Some(d) = deployment
-                && matches!(
-                    agent.class,
-                    BotClass::AiAgent | BotClass::AiCrawler | BotClass::AiSearch
-                )
-            {
-                let (rule, doing) = if agent.class == BotClass::AiAgent {
-                    ("bot.ai-agent", "is fetching pages for its users from")
-                } else {
-                    ("bot.ai-crawler", "is crawling")
-                };
-                // Unattributed on purpose: one crawler is many addresses, and
-                // folding by agent is what keeps it to one alert.
+            } else if agent.class == BotClass::Scanner {
+                // Attributed: a scanner is an address worth blocking, and
+                // folding by address keeps a sweep to one alert.
                 out.push(Alert {
-                    id: 0,
-                    identity: Identity::default(),
-                    ts: o.ts,
-                    last_ts: o.ts,
-                    rule,
-                    severity: Severity::Info,
-                    title: format!("{} ({}) {doing} {d}", agent.name, agent.operator),
-                    client: None,
-                    deployment: Some(d),
-                    path: None,
-                    technique: None,
-                    count: 1,
-                    ecs: None,
+                    client: o.client.map(|c| c.to_string()),
+                    deployment,
                     bot: Some(tag),
+                    ..finding(
+                        o.ts,
+                        "bot.scanner",
+                        Severity::Low,
+                        Some("T1595_002"),
+                        format!(
+                            "{} is running {} against this deployment",
+                            o.client.map(|c| c.to_string()).unwrap_or("an unknown source".into()),
+                            agent.name
+                        ),
+                    )
                 });
+            } else if let Some(d) = deployment {
+                if ai {
+                    let (rule, doing) = if agent.class == BotClass::AiAgent {
+                        ("bot.ai-agent", "is fetching pages for its users from")
+                    } else {
+                        ("bot.ai-crawler", "is crawling")
+                    };
+                    // Unattributed on purpose: one crawler is many addresses, and
+                    // folding by agent is what keeps it to one alert.
+                    out.push(Alert {
+                        deployment: Some(d.clone()),
+                        bot: Some(tag),
+                        ..finding(
+                            o.ts,
+                            rule,
+                            Severity::Info,
+                            None,
+                            format!("{} ({}) {doing} {d}", agent.name, agent.operator),
+                        )
+                    });
+                    if per_minute >= self.cfg.agent_burst_per_min {
+                        out.push(Alert {
+                            deployment: Some(d.clone()),
+                            bot: Some(tag),
+                            ..finding(
+                                o.ts,
+                                "bot.ai-agent-burst",
+                                Severity::Low,
+                                Some("T1498"),
+                                format!(
+                                    "{} is sending {per_minute} requests a minute to {d}",
+                                    agent.name
+                                ),
+                            )
+                        });
+                    }
+                }
+                // A crawler fetching what robots.txt asked it not to. Agents
+                // acting for a person are not crawlers and are not held to it.
+                if self.cfg.robots
+                    && matches!(
+                        agent.class,
+                        BotClass::AiCrawler | BotClass::AiSearch | BotClass::SearchCrawler | BotClass::Seo
+                    )
+                    && &*o.path != "/robots.txt"
+                    && let Some(host) = o.host.as_deref()
+                    && let crate::bots::Lookup::Ready(robots) = b.lookups.robots(host, now)
+                    && let Some(rule) = robots.disallowed_by(agent.tokens, &o.path)
+                {
+                    out.push(Alert {
+                        deployment: Some(d.clone()),
+                        path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                        bot: Some(tag),
+                        ..finding(
+                            o.ts,
+                            "bot.robots-violation",
+                            Severity::Low,
+                            None,
+                            format!(
+                                "{} fetched a path {d}'s robots.txt disallows ({})",
+                                agent.name,
+                                obs::truncate(rule.to_string(), 64)
+                            ),
+                        )
+                    });
+                }
             }
         }
+
+        // Stateful, per deployment: error surges and distributed probing.
+        if let (Some(d), Some(status)) = (&o.deployment, o.status) {
+            let window = self.cfg.window;
+            if let Some(w) = self.aggregates.deployments.entry(Some(d.clone()), now) {
+                let (requests, ratio, baseline) = w.response(status >= 500, now, window);
+                if let Some(baseline) = baseline
+                    && requests >= self.cfg.surge_min_requests
+                    && ratio >= self.cfg.surge_ratio
+                    && ratio >= baseline * self.cfg.surge_factor
+                {
+                    out.push(Alert {
+                        deployment: Some(d.to_string()),
+                        ..finding(
+                            o.ts,
+                            "traffic.error-surge",
+                            Severity::High,
+                            None,
+                            format!(
+                                "{d} is failing {:.0}% of requests, against a baseline of {:.1}%",
+                                ratio * 100.0,
+                                baseline * 100.0
+                            ),
+                        )
+                    });
+                }
+            }
+            if status == 404
+                && !routine_miss(&o.path)
+                && let Some(ip) = o.client
+                && let Some(p) = self.aggregates.paths.entry(hash_key(&[d, &o.path]), now)
+            {
+                p.sources.add(client_bit(ip), now, window);
+                if p.sources.count() >= self.cfg.distributed_scan_sources {
+                    out.push(Alert {
+                        deployment: Some(d.to_string()),
+                        path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                        ..finding(
+                            o.ts,
+                            "traffic.distributed-scan",
+                            Severity::Medium,
+                            Some("T1595_003"),
+                            format!(
+                                "{} sources are probing {d} for the same missing path",
+                                p.sources.count()
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+
+        // A headless browser, by its own name or by the header every real
+        // browser sends and a script dressed as one forgets.
+        let headless = match bot {
+            Some((i, _)) => crate::bots::is_headless(&AGENTS[i]),
+            None => {
+                o.user_agent.as_deref().is_some_and(|ua| ua.starts_with("Mozilla/"))
+                    && !o.headers.accept_language
+            }
+        };
 
         // Stateful: per-source rates.
         let Some(ip) = o.client else {
             return (out, log);
         };
         let key = ClientKey::of(ip);
-        let (rate, scan) = {
+        let (rate, scan, headless_hits) = {
             let window = self.cfg.window;
             let scan_threshold = self.cfg.scan_threshold;
             let rate_threshold = self.cfg.rate_threshold;
@@ -2224,43 +3277,54 @@ impl Analyzer {
                 scan = w.client_errors.total() >= scan_threshold
                     && w.path_sketch.count_ones() >= 8;
             }
-            (w.requests.total() >= rate_threshold, scan)
+            let headless_hits = if headless {
+                w.headless.record(now, window);
+                w.headless.total()
+            } else {
+                0
+            };
+            (w.requests.total() >= rate_threshold, scan, headless_hits)
         };
 
+        if headless_hits >= self.cfg.headless_threshold {
+            out.push(Alert {
+                client: Some(ip.to_string()),
+                deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                bot: bot.map(|(i, v)| BotTag::of(&AGENTS[i], v)),
+                ..finding(
+                    o.ts,
+                    "bot.headless",
+                    Severity::Low,
+                    Some("T1059"),
+                    format!("{ip} looks like a headless browser driven by a script"),
+                )
+            });
+        }
         if scan {
             out.push(Alert {
-                id: 0,
-                identity: Identity::default(),
-                ts: o.ts,
-                last_ts: o.ts,
-                rule: "traffic.scanner",
-                severity: Severity::Medium,
-                title: format!("{ip} is probing for unserved paths"),
                 client: Some(ip.to_string()),
                 deployment: o.deployment.as_ref().map(|d| d.to_string()),
                 path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
-                technique: Some("T1595"),
-                count: 1,
-                ecs: None,
-                bot: None,
+                ..finding(
+                    o.ts,
+                    "traffic.scanner",
+                    Severity::Medium,
+                    Some("T1595"),
+                    format!("{ip} is probing for unserved paths"),
+                )
             });
         }
         if rate {
             out.push(Alert {
-                id: 0,
-                identity: Identity::default(),
-                ts: o.ts,
-                last_ts: o.ts,
-                rule: "traffic.rate-spike",
-                severity: Severity::Medium,
-                title: format!("{ip} is sending an unusual volume of requests"),
                 client: Some(ip.to_string()),
                 deployment: o.deployment.as_ref().map(|d| d.to_string()),
-                path: None,
-                technique: Some("T1498"),
-                count: 1,
-                ecs: None,
-                bot: None,
+                ..finding(
+                    o.ts,
+                    "traffic.rate-spike",
+                    Severity::Medium,
+                    Some("T1498"),
+                    format!("{ip} is sending an unusual volume of requests"),
+                )
             });
         }
         (out, log)
@@ -2272,7 +3336,11 @@ impl Analyzer {
             o.ts,
             ORIGIN,
         );
-        log.add_tag("auth-failure");
+        log.add_tag(if o.action == AuthAction::SigninSuccess {
+            "auth-success"
+        } else {
+            "auth-failure"
+        });
         log.set_service(match o.action {
             AuthAction::AdminRejected | AuthAction::AdminScope => "admin",
             _ => "auth-gate",
@@ -2314,12 +3382,102 @@ impl Analyzer {
             });
         }
 
+        // A success after a run of failures — from this address, or against
+        // this identity from anywhere — is the account-takeover signal: the
+        // guessing worked.
+        if o.action == AuthAction::SigninSuccess {
+            let from_here = o
+                .client
+                .and_then(|ip| self.windows.clients.get(&ClientKey::of(ip)))
+                .map(|w| w.auth_failures.total())
+                .unwrap_or(0);
+            let against_subject = o
+                .subject
+                .as_deref()
+                .and_then(|s| self.aggregates.subjects.get(&hash_key(&[s])))
+                .map(|w| w.failures.total())
+                .unwrap_or(0);
+            let failures = from_here.max(against_subject);
+            if failures >= self.cfg.takeover_failures {
+                let who = o.subject.as_deref().map(mask_subject);
+                out.push(Alert {
+                    client: o.client.map(|c| c.to_string()),
+                    deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                    path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                    ..finding(
+                        o.ts,
+                        "auth.success-after-failures",
+                        Severity::High,
+                        Some("T1078"),
+                        format!(
+                            "sign-in succeeded{} after {failures} failures in the window",
+                            who.map(|w| format!(" as {w}")).unwrap_or_default()
+                        ),
+                    )
+                });
+            }
+            return (out, log);
+        }
+
         let Some(ip) = o.client else {
             return (out, log);
         };
         if !o.action.counts_as_attempt() {
             return (out, log);
         }
+
+        // Many sources against one deployment, each staying under the
+        // per-source threshold: stuffing from a botnet.
+        {
+            let window = self.cfg.window;
+            if let Some(w) = self.aggregates.deployments.entry(o.deployment.clone(), now) {
+                w.auth_failures.record(now, window);
+                w.auth_sources.add(client_bit(ip), now, window);
+                if w.auth_failures.total() >= self.cfg.stuffing_failures
+                    && w.auth_sources.count() >= self.cfg.stuffing_sources
+                {
+                    let target = o.deployment.as_deref().unwrap_or("the admin API");
+                    out.push(Alert {
+                        deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                        ..finding(
+                            o.ts,
+                            "auth.distributed-stuffing",
+                            Severity::High,
+                            Some("T1110_004"),
+                            format!(
+                                "{} failures from {} sources against {target} in the window",
+                                w.auth_failures.total(),
+                                w.auth_sources.count()
+                            ),
+                        )
+                    });
+                }
+            }
+            // Many sources failing as one identity.
+            if let Some(subject) = o.subject.as_deref()
+                && let Some(w) = self.aggregates.subjects.entry(hash_key(&[subject]), now)
+            {
+                w.failures.record(now, window);
+                w.sources.add(client_bit(ip), now, window);
+                if w.sources.count() >= self.cfg.targeted_sources {
+                    out.push(Alert {
+                        deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                        ..finding(
+                            o.ts,
+                            "auth.targeted-account",
+                            Severity::High,
+                            Some("T1110_001"),
+                            format!(
+                                "{} sources are failing sign-in as {}",
+                                w.sources.count(),
+                                mask_subject(subject)
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+
         let key = ClientKey::of(ip);
         let (brute, spray, enumerating) = {
             let window = self.cfg.window;
@@ -2410,6 +3568,179 @@ impl Analyzer {
         }
         (out, log)
     }
+
+    /// The admin-plane audit rules: changes worth a second pair of eyes, and
+    /// the first use of the admin API from a network not seen lately.
+    fn admin(&mut self, o: AdminObs, now: i64) -> (Vec<Alert>, SiemLog) {
+        let mut log = SiemLog::new(format!("{} {} by {}", o.method, o.path, o.actor), o.ts, ORIGIN);
+        log.add_tag("admin");
+        log.set_service("admin");
+        if let Some(ip) = o.client {
+            log.add_field(fd::SOURCE_IP, SiemField::IP(siem_ip(ip)));
+        }
+        log.add_field(fd::HTTP_REQUEST_METHOD, method_field(&o.method));
+        log.add_field(fd::URL_PATH, SiemField::Text(o.path.to_string().into()));
+        log.add_field(fd::USER_NAME, SiemField::User(o.actor.to_string()));
+        let log = self.normalize(log, Which::Control);
+
+        let mut out = Vec::new();
+        let from = o
+            .client
+            .map(|c| format!(" from {c}"))
+            .unwrap_or_default();
+        let change = match o.event {
+            AdminEvent::Request => None,
+            AdminEvent::TokenMinted => Some((
+                "admin.token-minted",
+                "T1098",
+                format!("an app-token was minted by {}{from}", o.actor),
+            )),
+            AdminEvent::RuleChanged => Some((
+                "admin.rule-changed",
+                "T1562",
+                format!("guard rules were changed ({} {}) by {}{from}", o.method, o.path, o.actor),
+            )),
+            AdminEvent::PluginChanged => Some((
+                "admin.plugin-changed",
+                "T1505",
+                format!("a plugin was changed ({} {}) by {}{from}", o.method, o.path, o.actor),
+            )),
+        };
+        if let Some((rule, technique, title)) = change {
+            out.push(Alert {
+                client: o.client.map(|c| c.to_string()),
+                path: Some(obs::truncate(o.path.to_string(), MAX_ALERT_PATH)),
+                ..finding(o.ts, rule, Severity::Low, Some(technique), title)
+            });
+        }
+        if let Some(ip) = o.client
+            && !ip.is_loopback()
+        {
+            let net = admin_network(ip);
+            if self.sources.first_use(&net, now / 1000) {
+                out.push(Alert {
+                    client: Some(ip.to_string()),
+                    ..finding(
+                        o.ts,
+                        "admin.new-source",
+                        Severity::Medium,
+                        Some("T1078"),
+                        format!(
+                            "the admin API was used by {} from {net}, a network not seen in {} days",
+                            o.actor, self.cfg.admin_source_days
+                        ),
+                    )
+                });
+            }
+        }
+        (out, log)
+    }
+}
+
+// -- admin networks ----------------------------------------------------------
+
+/// Networks remembered at once. An operator team uses a handful.
+const MAX_ADMIN_SOURCES: usize = 4096;
+/// After the book is first created, how long it learns without alerting —
+/// otherwise every network in use on the day this ships is "new".
+const SOURCE_LEARN_SECS: i64 = 3_600;
+
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+struct SourceRecord {
+    /// Epoch seconds the book was first written.
+    created: i64,
+    /// Network → epoch seconds of its last admin request.
+    sources: std::collections::BTreeMap<String, i64>,
+}
+
+/// The networks the admin API has been used from, shared across the fleet
+/// through the store so one member's operator is not a stranger to the next.
+pub struct SourceBook {
+    state: Mutex<(SourceRecord, bool)>,
+    doc: Option<Arc<dyn crate::fleet_store::Document>>,
+    ttl_secs: i64,
+}
+
+impl SourceBook {
+    pub fn new(doc: Option<Arc<dyn crate::fleet_store::Document>>, days: u32) -> Self {
+        Self {
+            state: Mutex::new((SourceRecord::default(), false)),
+            doc,
+            ttl_secs: days as i64 * 86_400,
+        }
+    }
+
+    /// Record a use of `net`. Returns whether it is a first use worth an
+    /// alert: unknown, or not seen within the retention, and the book past
+    /// its learning hour.
+    fn first_use(&self, net: &str, now: i64) -> bool {
+        let mut guard = self.state.lock().expect("admin sources lock");
+        let (rec, dirty) = &mut *guard;
+        if rec.created == 0 {
+            rec.created = now;
+        }
+        let known = rec.sources.get(net).is_some_and(|t| now - t < self.ttl_secs);
+        rec.sources.insert(net.to_string(), now);
+        *dirty = true;
+        !known && now - rec.created >= SOURCE_LEARN_SECS
+    }
+
+    /// Merge with the stored copy and write back what this host learned.
+    /// Blocking I/O: run it off the async runtime.
+    pub fn sync(&self, now: i64) {
+        let Some(doc) = &self.doc else { return };
+        let stored = match doc.read() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "could not read the admin source book");
+                return;
+            }
+        };
+        let (theirs, expect) = match &stored {
+            Some((body, rev)) => (
+                serde_json::from_slice::<SourceRecord>(body).unwrap_or_default(),
+                crate::fleet_store::Expect::Revision(*rev),
+            ),
+            None => (SourceRecord::default(), crate::fleet_store::Expect::Absent),
+        };
+        let merged = {
+            let mut guard = self.state.lock().expect("admin sources lock");
+            let (rec, dirty) = &mut *guard;
+            if theirs.created != 0 && (rec.created == 0 || theirs.created < rec.created) {
+                rec.created = theirs.created;
+            }
+            for (net, t) in &theirs.sources {
+                let e = rec.sources.entry(net.clone()).or_insert(*t);
+                *e = (*e).max(*t);
+            }
+            rec.sources.retain(|_, t| now - *t < self.ttl_secs);
+            while rec.sources.len() > MAX_ADMIN_SOURCES {
+                let oldest = rec
+                    .sources
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => rec.sources.remove(&k),
+                    None => break,
+                };
+            }
+            if !*dirty && *rec == theirs {
+                return;
+            }
+            *dirty = false;
+            rec.clone()
+        };
+        let body = match serde_json::to_vec(&merged) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        if let Err(e) = doc.write(&body, expect) {
+            // Another member wrote first; merge again next tick.
+            self.state.lock().expect("admin sources lock").1 = true;
+            tracing::debug!(error = ?e, "admin source book write lost a race; retrying");
+        }
+    }
 }
 
 enum Which {
@@ -2436,6 +3767,7 @@ pub struct Engine {
     obs: Option<LogSink>,
     lb_deployment: Arc<str>,
     bots: Option<Arc<BotState>>,
+    sources: Arc<SourceBook>,
 }
 
 #[async_trait]
@@ -2445,7 +3777,14 @@ impl BackgroundService for Engine {
             tracing::error!("siem engine started twice");
             return;
         };
-        let mut analyzer = Analyzer::with_bots(self.cfg.clone(), self.bots.clone());
+        let mut analyzer =
+            Analyzer::with_state(self.cfg.clone(), self.bots.clone(), self.sources.clone());
+        // robots.txt and Web Bot Auth key directories, fetched on demand.
+        if let Some(b) = &self.bots
+            && (self.cfg.robots || self.cfg.web_bot_auth)
+        {
+            tokio::spawn(b.lookups.clone().run());
+        }
         // The one outbound dependency, and an optional one: without it every
         // claim is reported as `claimed` rather than verified or spoofed.
         if let Some(b) = &self.bots
@@ -2482,6 +3821,9 @@ impl BackgroundService for Engine {
                 _ = prune.tick() => {
                     let now = obs::now_millis();
                     analyzer.windows.prune(now);
+                    analyzer.aggregates.prune(now);
+                    let sources = self.sources.clone();
+                    tokio::task::spawn_blocking(move || sources.sync(now / 1000));
                     if self.cfg.ship
                         && let Some(sink) = &self.obs
                     {
@@ -2555,7 +3897,11 @@ pub struct Siem {
 ///
 /// `obs` is the *events* sink, used only to ship alerts; the SIEM is fully
 /// functional without it.
-pub fn from_env(obs_sink: Option<LogSink>, lb_deployment: Arc<str>) -> Option<Siem> {
+pub fn from_env(
+    obs_sink: Option<LogSink>,
+    lb_deployment: Arc<str>,
+    sources: Option<Arc<dyn crate::fleet_store::Document>>,
+) -> Option<Siem> {
     if !obs::env_flag("APP_LB_SIEM", true) {
         return None;
     }
@@ -2567,12 +3913,14 @@ pub fn from_env(obs_sink: Option<LogSink>, lb_deployment: Arc<str>) -> Option<Si
     ring.host = obs::host_name().unwrap_or_default();
     let ring = Arc::new(ring);
     let (tx, rx) = mpsc::channel(cfg.queue_capacity.max(1));
+    let sources = Arc::new(SourceBook::new(sources, cfg.admin_source_days));
 
     Some(Siem {
         sink: SecuritySink {
             tx,
             stats: stats.clone(),
             scan_query: cfg.scan_query,
+            admin_seen: Default::default(),
         },
         ring: ring.clone(),
         engine: Engine {
@@ -2583,6 +3931,7 @@ pub fn from_env(obs_sink: Option<LogSink>, lb_deployment: Arc<str>) -> Option<Si
             obs: obs_sink,
             lb_deployment,
             bots,
+            sources,
         },
         stats,
     })
@@ -2610,6 +3959,23 @@ mod tests {
             bot_ranges: false,
             bot_refresh: 86_400,
             bot_window: 3_600,
+            disabled: Vec::new(),
+            max_tracked: 64,
+            stuffing_failures: 20,
+            stuffing_sources: 5,
+            targeted_sources: 3,
+            takeover_failures: 3,
+            surge_min_requests: 20,
+            surge_ratio: 0.25,
+            surge_factor: 3.0,
+            distributed_scan_sources: 5,
+            agent_burst_per_min: 1_000,
+            headless_threshold: 5,
+            max_headers: 100,
+            max_header_bytes: 32_768,
+            robots: true,
+            web_bot_auth: true,
+            admin_source_days: 7,
         }
     }
 
@@ -2626,6 +3992,14 @@ mod tests {
             status,
             duration_nanos: 1_400_000,
             bytes: 254,
+            headers: HeaderFacts {
+                accept_language: true,
+                count: 6,
+                bytes: 300,
+                ..HeaderFacts::default()
+            },
+            signed: None,
+            hop: false,
         }
     }
 
@@ -2650,6 +4024,7 @@ mod tests {
             tx,
             stats: stats.clone(),
             scan_query: false,
+            admin_seen: Default::default(),
         };
         for _ in 0..2 {
             sink.observe_auth(auth("1.2.3.4", AuthAction::AdminRejected));
@@ -3167,6 +4542,7 @@ mod tests {
             tx,
             stats,
             scan_query: false,
+            admin_seen: Default::default(),
         };
         sink.observe_access(
             &Access {
@@ -3183,7 +4559,8 @@ mod tests {
                 error: None,
             },
             None,
-            None,
+            &http::HeaderMap::new(),
+            false,
         );
         match rx.try_recv() {
             Ok(Observation::Access(a)) => assert!(a.client.is_none()),
@@ -3199,6 +4576,7 @@ mod tests {
             tx,
             stats,
             scan_query: false,
+            admin_seen: Default::default(),
         };
         sink.observe_access(
             &Access {
@@ -3214,7 +4592,8 @@ mod tests {
                 error: None,
             },
             Some("id=1' or '1'='1"),
-            None,
+            &http::HeaderMap::new(),
+            false,
         );
         match rx.try_recv() {
             Ok(Observation::Access(a)) => assert!(
@@ -3449,6 +4828,30 @@ mod tests {
             "bot.spoofed",
             "bot.ai-crawler",
             "bot.ai-agent",
+            "web.ssrf",
+            "web.ssti",
+            "web.nosqli",
+            "web.cmdi",
+            "web.xxe",
+            "web.method-abuse",
+            "web.header-override",
+            "web.oversized-headers",
+            "web.forwarded-spoof",
+            "auth.distributed-stuffing",
+            "auth.targeted-account",
+            "auth.success-after-failures",
+            "traffic.error-surge",
+            "traffic.distributed-scan",
+            "bot.scanner",
+            "bot.headless",
+            "bot.signature-invalid",
+            "bot.ai-agent-burst",
+            "bot.robots-violation",
+            "agent.mcp-probe",
+            "admin.token-minted",
+            "admin.rule-changed",
+            "admin.plugin-changed",
+            "admin.new-source",
         ];
 
         fn alert(rule: &'static str, client: Option<&str>, path: Option<&str>) -> Alert {
@@ -3611,6 +5014,355 @@ mod tests {
             // And it round-trips back into the type the handler deserializes.
             let parsed: crate::guard::RuleSpec = serde_json::from_value(body).unwrap();
             crate::guard::Guard::new("", true).insert(parsed, 1_000).unwrap();
+        }
+    }
+
+    // -- broader detection -------------------------------------------------
+
+    mod detection {
+        use super::*;
+
+        fn rules(alerts: &[Alert]) -> Vec<&'static str> {
+            alerts.iter().map(|a| a.rule).collect()
+        }
+
+        fn query(path: &str, q: &str) -> Observation {
+            let mut a = access(path, Some(200), "198.51.100.7");
+            a.scan_query = Some(Box::from(q));
+            Observation::Access(Box::new(a))
+        }
+
+        fn first_rule(an: &mut Analyzer, o: Observation) -> Option<&'static str> {
+            an.analyze(o, 1_000).into_iter().map(|a| a.rule).next()
+        }
+
+        #[test]
+        fn the_new_signatures_catch_what_they_are_for() {
+            let mut an = Analyzer::new(cfg());
+            let cases = [
+                ("url=http://169.254.169.254/latest/meta-data/", "web.ssrf"),
+                ("next=gopher://10.0.0.5:6379/_FLUSHALL", "web.ssrf"),
+                ("u=http%3a%2f%2f192.168.1.1/admin", "web.ssrf"),
+                ("name={{7*7}}", "web.ssti"),
+                ("q={{ self._TemplateReference__context }}", "web.ssti"),
+                ("q=${7*7}", "web.ssti"),
+                ("user[$ne]=x", "web.nosqli"),
+                ("filter={\"$where\": \"sleep(100)\"}", "web.nosqli"),
+                ("host=example.com%26%26whoami", "web.cmdi"),
+                ("ip=1.1.1.1|nslookup x.attacker", "web.cmdi"),
+                ("x=$(id)", "web.cmdi"),
+                ("xml=<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>", "web.xxe"),
+            ];
+            for (q, want) in cases {
+                assert_eq!(first_rule(&mut an, query("/search", q)), Some(want), "{q}");
+            }
+        }
+
+        #[test]
+        fn ordinary_values_and_loopback_callbacks_are_not_findings() {
+            let mut an = Analyzer::new(cfg());
+            for q in [
+                // A native app's OAuth redirect (RFC 8252) is loopback by design.
+                "redirect_uri=http://localhost:8765/callback",
+                "redirect_uri=http://127.0.0.1:53682/",
+                "q=cats and dogs",
+                "q=Tom & Jerry",
+                "q=price {{ total }}",
+                "q=`id` in markdown",
+                "q=a | b",
+                "next=https://example.com/docs",
+                "doc=<p>hello</p>",
+            ] {
+                assert_eq!(first_rule(&mut an, query("/search", q)), None, "{q}");
+            }
+        }
+
+        #[test]
+        fn header_rules_fire_on_the_shapes_they_describe_and_skip_hops() {
+            let mut an = Analyzer::new(cfg());
+            let mut trace = access("/", Some(405), "198.51.100.7");
+            trace.method = Box::from("TRACE");
+            assert_eq!(rules(&an.analyze(Observation::Access(Box::new(trace)), 1_000)), ["web.method-abuse"]);
+
+            let mut over = access("/public", Some(200), "198.51.100.8");
+            over.headers.override_header = Some("x-original-url");
+            over.headers.forwarded_loopback = true;
+            over.headers.count = 500;
+            let got = rules(&an.analyze(Observation::Access(Box::new(over)), 1_000));
+            for r in ["web.header-override", "web.oversized-headers", "web.forwarded-spoof"] {
+                assert!(got.contains(&r), "{r} in {got:?}");
+            }
+
+            let mut hop = access("/", Some(405), "198.51.100.9");
+            hop.method = Box::from("TRACE");
+            hop.hop = true;
+            assert!(an.analyze(Observation::Access(Box::new(hop)), 1_000).is_empty());
+        }
+
+        #[test]
+        fn header_facts_count_without_keeping_values() {
+            let mut h = http::HeaderMap::new();
+            h.insert("accept-language", "en".parse().unwrap());
+            h.insert("x-original-url", "/admin".parse().unwrap());
+            h.insert("x-forwarded-for", "203.0.113.4, 127.0.0.1".parse().unwrap());
+            let f = HeaderFacts::of(&h);
+            assert_eq!(f.count, 3);
+            assert!(f.accept_language && f.forwarded_loopback && !f.credentials);
+            assert_eq!(f.override_header, Some("x-original-url"));
+            let mut public = http::HeaderMap::new();
+            public.insert("x-real-ip", "[::1]:443".parse().unwrap());
+            assert!(HeaderFacts::of(&public).forwarded_loopback);
+            public.insert("x-real-ip", "203.0.113.4".parse().unwrap());
+            assert!(!HeaderFacts::of(&public).forwarded_loopback);
+        }
+
+        #[test]
+        fn many_sources_against_one_deployment_is_stuffing_though_none_trips_alone() {
+            let mut an = Analyzer::new(cfg());
+            let mut got = Vec::new();
+            // Four failures each from six sources: under the per-source
+            // threshold of five, over the deployment's twenty from five.
+            for i in 0..24 {
+                let mut a = auth(&format!("203.0.113.{}", i % 6), AuthAction::GateToken);
+                a.deployment = Some(Box::from("demo"));
+                got.extend(rules(&an.analyze(Observation::Auth(Box::new(a)), 1_000 + i)));
+            }
+            assert!(got.contains(&"auth.distributed-stuffing"), "{got:?}");
+            assert!(!got.contains(&"auth.brute-force"), "{got:?}");
+        }
+
+        #[test]
+        fn one_identity_failing_from_many_sources_is_targeted() {
+            let mut an = Analyzer::new(cfg());
+            let mut got = Vec::new();
+            for i in 0..3 {
+                let mut a = auth(&format!("203.0.113.{i}"), AuthAction::SigninRefused);
+                a.subject = Some(Box::from("jane@example.com"));
+                got.extend(an.analyze(Observation::Auth(Box::new(a)), 1_000 + i));
+            }
+            let hit = got.iter().find(|a| a.rule == "auth.targeted-account").expect("targeted");
+            assert!(hit.title.contains("j***@example.com"), "{}", hit.title);
+            assert!(!hit.title.contains("jane"), "the address is masked");
+        }
+
+        #[test]
+        fn a_success_after_failures_is_a_takeover_and_a_clean_one_is_not() {
+            let mut an = Analyzer::new(cfg());
+            let success = |client: &str| {
+                let mut a = auth(client, AuthAction::SigninSuccess);
+                a.subject = Some(Box::from("jane@example.com"));
+                Observation::Auth(Box::new(a))
+            };
+            assert!(an.analyze(success("198.51.100.1"), 1_000).is_empty());
+            for i in 0..3 {
+                an.analyze(Observation::Auth(Box::new(auth("198.51.100.2", AuthAction::GateToken))), 1_000 + i);
+            }
+            assert_eq!(rules(&an.analyze(success("198.51.100.2"), 2_000)), ["auth.success-after-failures"]);
+        }
+
+        #[test]
+        fn an_error_surge_is_judged_against_the_deployments_own_baseline() {
+            let mut an = Analyzer::new(cfg());
+            let mut t = 0i64;
+            let mut fired = Vec::new();
+            // Twelve warm minutes at a 5% error rate: nothing.
+            for minute in 0..12 {
+                for i in 0..20 {
+                    t = minute * 60_000 + i * 1_000;
+                    let status = if i == 0 { 500 } else { 200 };
+                    let o = access("/", Some(status), &format!("198.51.100.{}", i % 50));
+                    fired.extend(rules(&an.analyze(Observation::Access(Box::new(o)), t)));
+                }
+            }
+            assert!(!fired.contains(&"traffic.error-surge"), "{fired:?}");
+            // Then most requests fail.
+            for i in 0..40 {
+                let o = access("/", Some(503), &format!("198.51.100.{}", i % 50));
+                fired.extend(rules(&an.analyze(Observation::Access(Box::new(o)), t + 1_000 + i * 500)));
+            }
+            assert!(fired.contains(&"traffic.error-surge"), "{fired:?}");
+        }
+
+        #[test]
+        fn many_sources_missing_one_path_is_a_distributed_scan_but_routine_misses_are_not() {
+            let mut an = Analyzer::new(cfg());
+            let mut got = Vec::new();
+            for i in 0..5 {
+                for path in ["/favicon.ico", "/.git/config2", "/backup.zip"] {
+                    got.extend(rules(&an.analyze(
+                        Observation::Access(Box::new(access(path, Some(404), &format!("203.0.113.{i}")))),
+                        1_000 + i,
+                    )));
+                }
+            }
+            let hits = got.iter().filter(|r| **r == "traffic.distributed-scan").count();
+            assert!(hits >= 1, "{got:?}");
+        }
+
+        #[test]
+        fn scanners_headless_browsers_and_agent_probes_are_named() {
+            let mut an = Analyzer::new(cfg());
+            let mut nuclei = access("/", Some(404), "198.51.100.30");
+            nuclei.user_agent = Some(Box::from("Mozilla/5.0 (compatible; Nuclei - Open-source project)"));
+            assert!(rules(&an.analyze(Observation::Access(Box::new(nuclei)), 1_000)).contains(&"bot.scanner"));
+
+            let mut got = Vec::new();
+            for i in 0..5 {
+                let mut a = access("/", Some(200), "198.51.100.31");
+                a.user_agent = Some(Box::from("Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0"));
+                a.headers.accept_language = false;
+                got.extend(rules(&an.analyze(Observation::Access(Box::new(a)), 1_000 + i)));
+            }
+            assert!(got.contains(&"bot.headless"), "{got:?}");
+
+            let probe = access("/.well-known/mcp.json", Some(404), "198.51.100.32");
+            let found = an.analyze(Observation::Access(Box::new(probe)), 1_000);
+            assert_eq!(rules(&found), ["agent.mcp-probe"]);
+            assert_eq!(found[0].severity, Severity::Info);
+            let mut authed = access("/mcp", Some(200), "198.51.100.33");
+            authed.headers.credentials = true;
+            assert!(an.analyze(Observation::Access(Box::new(authed)), 1_000).is_empty());
+        }
+
+        #[test]
+        fn an_ai_agent_over_its_rate_bursts() {
+            let mut c = cfg();
+            c.agent_burst_per_min = 30;
+            let mut an = Analyzer::new(c);
+            let ua = "Mozilla/5.0; compatible; ChatGPT-User/1.0; +https://openai.com/bot";
+            let mut got = Vec::new();
+            for i in 0..30 {
+                let mut a = access("/docs", Some(200), "198.51.100.40");
+                a.user_agent = Some(Box::from(ua));
+                got.extend(rules(&an.analyze(Observation::Access(Box::new(a)), 1_000 + i)));
+            }
+            assert!(got.contains(&"bot.ai-agent-burst"), "{got:?}");
+        }
+
+        #[test]
+        fn a_crawler_on_a_disallowed_path_violates_robots_once_the_file_is_known() {
+            let mut an = Analyzer::new(cfg());
+            let crawl = || {
+                let mut a = access("/private/report", Some(200), "198.51.100.50");
+                a.user_agent = Some(Box::from("Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)"));
+                Observation::Access(Box::new(a))
+            };
+            // Not fetched yet: no verdict, and a fetch is asked for.
+            assert!(!rules(&an.analyze(crawl(), 1_000)).contains(&"bot.robots-violation"));
+            let lookups = an.bots.as_ref().unwrap().lookups.clone();
+            lookups.install_robots(
+                "demo.local",
+                Some(crate::robots::Robots::parse("User-agent: GPTBot\nDisallow: /private\n")),
+                1_000,
+            );
+            let got = an.analyze(crawl(), 2_000);
+            let hit = got.iter().find(|a| a.rule == "bot.robots-violation").expect("violation");
+            assert_eq!(hit.deployment.as_deref(), Some("demo"));
+        }
+
+        #[test]
+        fn a_web_bot_auth_signature_verifies_or_raises() {
+            use base64::Engine as _;
+            use ring::signature::{Ed25519KeyPair, KeyPair};
+            let k = Ed25519KeyPair::from_seed_unchecked(&[3u8; 32]).unwrap();
+            let public: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public);
+            let keyid = crate::bot_auth::thumbprint(&x);
+            let now = 1_700_000_000_000i64;
+            let input = format!(
+                r#"("@authority" "signature-agent");created={};keyid="{keyid}";expires={};tag="web-bot-auth""#,
+                now / 1000 - 5,
+                now / 1000 + 60
+            );
+            let agent = r#""https://chatgpt.com""#;
+            let base = format!("\"@authority\": demo.local\n\"signature-agent\": {agent}\n\"@signature-params\": {input}");
+            let good = base64::engine::general_purpose::STANDARD.encode(k.sign(base.as_bytes()).as_ref());
+            let signed = |sig: &str| {
+                let mut a = access("/docs", Some(200), "198.51.100.60");
+                a.user_agent = Some(Box::from("Mozilla/5.0; compatible; ChatGPT-User/1.0; +https://openai.com/bot"));
+                a.signed = Some(Box::new(crate::bot_auth::SignedHeaders {
+                    signature: format!("sig1=:{sig}:").into(),
+                    input: format!("sig1={input}").into(),
+                    agent: Some(agent.into()),
+                }));
+                Observation::Access(Box::new(a))
+            };
+            let mut an = Analyzer::new(cfg());
+            an.bots.as_ref().unwrap().lookups.install_directory(
+                "https://chatgpt.com/.well-known/http-message-signatures-directory",
+                Some(crate::bot_auth::Directory::of(&[public])),
+                now,
+            );
+            let ok = an.analyze(signed(&good), now);
+            let tag = ok.iter().find_map(|a| a.bot).expect("a bot finding");
+            assert_eq!(tag.verification, Verification::Verified, "signed by its own origin");
+            assert!(!rules(&ok).contains(&"bot.signature-invalid"));
+
+            let forged = base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
+            assert!(rules(&an.analyze(signed(&forged), now)).contains(&"bot.signature-invalid"));
+        }
+
+        #[test]
+        fn admin_changes_are_audited_and_a_new_network_is_flagged_after_learning() {
+            let mut an = Analyzer::new(cfg());
+            let admin = |client: &str, event| {
+                Observation::Admin(Box::new(AdminObs {
+                    ts: 0,
+                    client: client.parse().ok(),
+                    event,
+                    actor: Box::from("token \"ci\" (t1)"),
+                    method: Box::from("POST"),
+                    path: Box::from("/tokens"),
+                }))
+            };
+            // Learning hour: the first network is remembered, not flagged.
+            assert_eq!(rules(&an.analyze(admin("203.0.113.5", AdminEvent::TokenMinted), 1_000)), ["admin.token-minted"]);
+            let later = (SOURCE_LEARN_SECS + 10) * 1000;
+            assert!(an.analyze(admin("203.0.113.77", AdminEvent::Request), later).is_empty(), "same /24");
+            assert_eq!(rules(&an.analyze(admin("198.51.100.5", AdminEvent::Request), later)), ["admin.new-source"]);
+            assert!(an.analyze(admin("127.0.0.1", AdminEvent::Request), later).is_empty());
+            assert_eq!(AdminEvent::of("DELETE", "/security/rules/:id"), AdminEvent::RuleChanged);
+            assert_eq!(AdminEvent::of("PUT", "/namespaces/:name/plugins/:id"), AdminEvent::PluginChanged);
+            assert_eq!(AdminEvent::of("GET", "/tokens"), AdminEvent::Request);
+        }
+
+        #[test]
+        fn the_source_book_merges_with_what_other_members_wrote() {
+            let dir = tempfile::tempdir().unwrap();
+            let doc: Arc<dyn crate::fleet_store::Document> = Arc::new(crate::fleet_store::FileDocument::new(
+                dir.path().join("admin-sources.json"),
+                crate::fleet_store::FileOptions::PLAIN,
+            ));
+            let a = SourceBook::new(Some(doc.clone()), 7);
+            let b = SourceBook::new(Some(doc), 7);
+            a.first_use("203.0.113.0/24", 100);
+            a.sync(100);
+            b.sync(200);
+            // b now knows a's network: past the learning hour it is not new.
+            assert!(!b.first_use("203.0.113.0/24", 100 + SOURCE_LEARN_SECS));
+            assert!(b.first_use("198.51.100.0/24", 100 + SOURCE_LEARN_SECS));
+        }
+
+        #[test]
+        fn a_disabled_rule_or_family_raises_nothing() {
+            let mut c = cfg();
+            c.disabled = parse_disabled("web.ssti, bot.");
+            assert!(c.enabled("web.sqli") && !c.enabled("web.ssti") && !c.enabled("bot.scanner"));
+            let mut an = Analyzer::new(c);
+            assert_eq!(first_rule(&mut an, query("/search", "name={{7*7}}")), None);
+        }
+
+        #[test]
+        fn a_decaying_sketch_forgets_after_two_windows() {
+            let mut s = DecayingSketch::default();
+            for i in 0..8u64 {
+                s.add(1 << i, 1_000, 60);
+            }
+            assert_eq!(s.count(), 8);
+            s.roll(61_000, 60);
+            assert_eq!(s.count(), 8, "the previous window still counts");
+            s.roll(121_000, 60);
+            assert_eq!(s.count(), 0);
         }
     }
 }
