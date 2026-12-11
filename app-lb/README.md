@@ -294,11 +294,14 @@ reports sources whose runtime reclamation receipt has been confirmed. Request
 replay does not extend a running cleanup deadline. A completed rollout can also
 use this endpoint to remove explicitly selected retained sources.
 
-On hosts with a confined `fusermount3`, HeyVM cold-boot snapshot cleanup needs
-this narrow addition to `/etc/apparmor.d/local/fusermount3`:
+On hosts with a confined `fusermount3`, HeyVM cold-boot and memory-suspend
+snapshot cleanup need these narrow additions to
+`/etc/apparmor.d/local/fusermount3`. The deployable policy fragment is
+[`deploy/apparmor/fusermount3.local`](deploy/apparmor/fusermount3.local):
 
 ```text
 umount /var/lib/heyvm/run/sb-*/boot-rootfs-*/view/,
+umount /var/lib/heyvm/run/sb-*/local-suspend/generations/*/view/,
 ```
 
 Preserve existing local rules, validate the complete profile with
@@ -307,6 +310,31 @@ with `apparmor_parser -r -T /etc/apparmor.d/fusermount3`. This grants no new mou
 permission and leaves unrelated paths confined. Do not disable AppArmor or use
 lazy unmount to bypass failed retirement. Hosts without this profile need no
 override; custom HeyVM state roots require their own reviewed path rule.
+
+The memory-suspend rule is required after a restored VM sleeps again: HeyVM
+retires the previous generation's mounted view. Without it, the first wake can
+succeed while the next suspension fails with `fusermount3: Permission denied`
+and leaves capture pending. Cleanup of that sandbox can fail for the same
+reason. A successful deployment health check or a single wake does not test
+this permission.
+
+Apply the fragment through the managed host configuration path, merging missing
+rules rather than replacing the local override. This is a host-policy change;
+updating the app-lb or HeyVM binary alone does not install it. No service restart
+is needed beyond reloading the one AppArmor profile. Do not add general mount,
+unmount, or capability permissions to resolve this denial.
+
+Before production promotion, test a disposable Firecracker deployment through
+its native app-lb HTTPS route on each staging host, with the `fusermount3`
+profile enforcing the same rules as production. Use `idle_action: suspend`,
+allow it to sleep, then wake it with an HTTP request at least three times.
+Verify the VM identity and in-memory state survive, every subsequent suspension
+completes, and deletion removes its runtime state and snapshot mounts. Check
+the kernel log for matching AppArmor denials. Repeat the same acceptance on the
+production host after applying the reviewed policy. A staging host without this
+profile does not validate confinement compatibility. Cloud per-VM URLs are not
+a substitute for the native app-lb route on hosts that disable Cloud endpoint
+registration.
 
 Preparation uses the remaining persisted `scaling.boot_timeout_secs` rollout
 budget (30–1800 seconds), not a separate two-minute limit. Restart does not reset
