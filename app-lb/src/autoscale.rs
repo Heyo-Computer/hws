@@ -947,7 +947,17 @@ impl Autoscaler {
                     resume_in_secs = wait,
                     "scale-up suppressed by the boot-failure backoff",
                 ),
-                None => self.scale_up(d, desired as usize - live).await,
+                None => {
+                    let resumed = self.scale_up(d, desired as usize - live).await;
+                    if !resumed.is_empty() && self.is_live(d) && !crate::rollout::reserved(d) {
+                        // Resume already returned fresh Running observations. Check
+                        // guest readiness now instead of waiting for another fleet
+                        // poll; retain the rest of this tick's fleet for siblings.
+                        let mut fleet = fleet.clone();
+                        fleet.extend(resumed.into_iter().map(|info| (info.id.clone(), info)));
+                        self.promote_pending(d, &fleet).await;
+                    }
+                }
             }
         } else if ready > desired as usize {
             self.scale_down(d, ready - desired as usize).await;
@@ -1239,6 +1249,8 @@ impl Autoscaler {
                         "could not bind VM port on the daemon; will retry next tick",
                     ),
                 },
+                (false, Some(_)) if want && d.spec.scaling.idle_action == IdleAction::Suspend
+                    && !d.is_stale(b.revision().as_deref()) => {},
                 (false, Some(_)) => self.unbind(d, b).await,
                 _ => {}
             }
@@ -2069,18 +2081,18 @@ impl Autoscaler {
         }
     }
 
-    async fn scale_up(&self, d: &Arc<Deployment>, count: usize) {
+    async fn scale_up(&self, d: &Arc<Deployment>, count: usize) -> Vec<SandboxInfo> {
         let _change = if d.spec.vm_spec().correlated_creates {
-            let Some(guard) = self.registry.try_change_guard() else { return; };
+            let Some(guard) = self.registry.try_change_guard() else { return Vec::new(); };
             Some(guard)
         } else { None };
-        if !self.is_live(d) || d.state().create_attempts.iter().any(|a|a.sandbox_id.is_none()) {return;}
+        if !self.is_live(d) || d.state().create_attempts.iter().any(|a|a.sandbox_id.is_none()) {return Vec::new();}
         // A VM is created only once its image is on heyvm: a missing one is
         // pulled or thawed first, instead of booting heyvm's default image.
         if let Some(images) = self.images.get()
             && !(images.ensure_image(d).await && images.ensure_mounts(d).await)
         {
-            return;
+            return Vec::new();
         }
         tracing::info!(deployment = %d.spec.id, count, "scaling up");
         // Keep the slot until the resulting pending pool has been published,
@@ -2089,6 +2101,7 @@ impl Autoscaler {
         let _permit = self.creates.acquire().await;
         let mut pending = (*d.pending()).clone();
         let mut created = Vec::new();
+        let mut resumed = Vec::new();
         // Revisions are recorded for fresh creates only: a resumed replica
         // keeps whatever was recorded when it was first created.
         let revision = d.current_revision();
@@ -2127,7 +2140,8 @@ impl Autoscaler {
                     self.vms().resume_stateful(&sandbox_id, d.spec.vm_spec().driver).await
                 } else { self.vms().resume(&sandbox_id).await };
                 match result {
-                    Ok(_) => {
+                    Ok(info) => {
+                        resumed.push(info);
                         tracing::info!(
                             deployment = %d.spec.id,
                             sandbox = %sandbox_id,
@@ -2274,6 +2288,7 @@ impl Autoscaler {
             tracing::error!(deployment = %d.spec.id, error = %e, "failed to persist replica revisions");
         }
         self.kill_unclaimed(d, &created).await;
+        resumed
     }
 
     /// Retire surplus VMs, most-idle first, by marking them draining.
@@ -2346,7 +2361,13 @@ impl Autoscaler {
         for b in done {
             // Normally already withdrawn by `reconcile_ingress` the tick the
             // drain began; this is for a VM drained and reaped in one tick.
-            self.unbind(d, &b).await;
+            // Memory suspension preserves the member identity. Cloud checks
+            // app-lb readiness before using either URL; it is not a live route.
+            if d.spec.scaling.idle_action != IdleAction::Suspend
+                || d.is_stale(b.revision().as_deref())
+                || !IngressSpec::wants_cloud(d.spec.ingress.as_ref()) {
+                self.unbind(d, &b).await;
+            }
             if d.spec.scaling.idle_action == IdleAction::Suspend {
                 d.mutate_state(|s| {
                     if !s.suspending.contains(&b.sandbox_id) { s.suspending.push(b.sandbox_id.clone()); }
@@ -2668,11 +2689,12 @@ impl Autoscaler {
         if d.spec.scaling.idle_action == IdleAction::Suspend {
             // Keep the durable identity through resume and readiness. A
             // controller crash must not forget an in-flight memory restore.
-            return d.state().suspended.iter().find(|id| {
+            let targets = d.demanded_sandboxes();
+            return d.state().suspended.iter().filter(|id| {
                 !d.pending().iter().any(|p| &p.sandbox_id == *id)
                     && !d.backends().iter().any(|b| &b.sandbox_id == *id)
                     && !d.state().suspending.contains(id)
-            }).cloned();
+            }).min_by_key(|id| !targets.contains(*id)).cloned();
         }
         let mut taken = None;
         let changed = d.mutate_state(|s| {
@@ -5342,6 +5364,27 @@ mod tests {
             scaler.promote_pending(&d, &fleet).await;
             assert_eq!(d.backends()[0].sandbox_id, "sb-1");
             assert!(d.state().suspended.is_empty());
+
+            // A wake must use the fresh resume result, not the stopped fleet
+            // snapshot from the beginning of this reconcile. Healthy guests
+            // can serve in this pass; an unhealthy guest must remain pending.
+            for healthy in [false, true] {
+                d.backends()[0].set_draining(true);
+                scaler.reap_drained(&d).await;
+                assert!(guest.suspended.load(Ordering::SeqCst));
+                guest.healthy.store(healthy, Ordering::SeqCst);
+                d.set_demand_lease("wake-test", Some(60));
+                let stopped = vm::index_by_id(vec![serde_json::from_value(info(&guest)).unwrap()]);
+                scaler.reconcile_one(&d, &stopped, &HashMap::new()).await;
+                assert_eq!(d.backends().len(), usize::from(healthy), "only a healthy resume serves immediately");
+                assert_eq!(d.pending().len(), usize::from(!healthy));
+                if !healthy {
+                    guest.healthy.store(true, Ordering::SeqCst);
+                    let running = vm::index_by_id(vec![serde_json::from_value(info(&guest)).unwrap()]);
+                    scaler.promote_pending(&d, &running).await;
+                }
+                assert_eq!(d.backends()[0].sandbox_id, "sb-1");
+            }
             assert!(guest.destructive.lock().unwrap().is_empty(), "no stop, delete, rootfs discard or cold create");
             server.abort();
         }

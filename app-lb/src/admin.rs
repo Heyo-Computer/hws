@@ -5679,6 +5679,8 @@ async fn update(
 #[serde(deny_unknown_fields)]
 struct DemandLeaseRequest {
     ttl_secs: u64,
+    #[serde(default)]
+    sandbox_id: Option<String>,
 }
 
 async fn put_demand_lease(
@@ -5689,7 +5691,7 @@ async fn put_demand_lease(
     if !(1..=3600).contains(&request.ttl_secs) {
         return err(StatusCode::BAD_REQUEST, "ttl_secs must be between 1 and 3600").into_response();
     }
-    change_demand_lease(&state, &id, &key, Some(request.ttl_secs)).await
+    change_demand_lease(&state, &id, &key, Some(request.ttl_secs), request.sandbox_id.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -5755,10 +5757,10 @@ async fn delete_demand_lease(
     State(state): State<AdminState>,
     Path((id, key)): Path<(String, String)>,
 ) -> Response {
-    change_demand_lease(&state, &id, &key, None).await
+    change_demand_lease(&state, &id, &key, None, None).await
 }
 
-async fn change_demand_lease(state: &AdminState, id: &str, key: &str, ttl: Option<u64>) -> Response {
+async fn change_demand_lease(state: &AdminState, id: &str, key: &str, ttl: Option<u64>, sandbox: Option<&str>) -> Response {
     if !crate::secrets::is_valid_id(key) {
         return err(StatusCode::BAD_REQUEST, "invalid demand lease key").into_response();
     }
@@ -5769,7 +5771,18 @@ async fn change_demand_lease(state: &AdminState, id: &str, key: &str, ttl: Optio
     if !d.spec.is_managed() || d.spec.placement.as_ref().is_some_and(|p| p.mode == crate::config::PlacementMode::Spread) {
         return err(StatusCode::CONFLICT, "demand leases require a host-local VM deployment").into_response();
     }
-    d.set_demand_lease(key, ttl);
+    if let Some(sandbox) = sandbox {
+        if d.spec.scaling.idle_action != crate::config::IdleAction::Suspend || d.spec.scaling.max_replicas == 0 {
+            return err(StatusCode::CONFLICT, "targeted wake requires an enabled memory-suspend deployment").into_response();
+        }
+        let known = d.backends().iter().any(|b| b.sandbox_id == sandbox && !b.is_draining())
+            || d.pending().iter().any(|p| p.sandbox_id == sandbox)
+            || d.state().suspended.iter().chain(d.state().suspending.iter()).any(|id| id == sandbox);
+        if !known {
+            return err(StatusCode::NOT_FOUND, "sandbox is not a resumable member of this deployment").into_response();
+        }
+    }
+    d.set_targeted_demand_lease(key, ttl, sandbox);
     match state.registry.persist_one(id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
