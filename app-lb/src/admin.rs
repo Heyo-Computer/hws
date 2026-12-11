@@ -173,6 +173,9 @@ fn html_escape(s: &str) -> String {
 #[derive(Clone)]
 struct AdminState {
     views: Option<Arc<crate::fleet::ViewStore>>,
+    /// Per-namespace IP allow lists. Absent in tests that do not need them,
+    /// where the routes answer 501.
+    security_groups: Option<Arc<crate::security_groups::SecurityGroups>>,
     /// Background commands in sandboxes. Absent in tests that do not need them,
     /// where the routes answer 501.
     operations: Option<Arc<crate::operations::Operations>>,
@@ -419,6 +422,7 @@ impl AdminApi {
             addr,
             state: AdminState {
                 views: None,
+                security_groups: None,
                 operations: None,
                 transfers: None,
                 tunnels: None,
@@ -488,6 +492,11 @@ impl AdminApi {
 
     pub fn with_operations(mut self, operations: Arc<crate::operations::Operations>) -> Self {
         self.state.operations = Some(operations);
+        self
+    }
+
+    pub fn with_security_groups(mut self, groups: Arc<crate::security_groups::SecurityGroups>) -> Self {
+        self.state.security_groups = Some(groups);
         self
     }
 
@@ -1069,6 +1078,16 @@ fn decide_access(
                     ));
                 }
             }
+            None if namespace_security_group_target(matched, req.path).is_some() => {
+                // Walled by the namespace in the path; writes also need the
+                // whole namespace, which the handlers check.
+                let ns = namespace_security_group_target(matched, req.path).unwrap_or_default();
+                if !caller.reaches_namespace(ns) {
+                    return Verdict::Forbidden(format!(
+                        "this token cannot reach the \"{ns}\" namespace's security groups"
+                    ));
+                }
+            }
             None if namespace_tunnel_target(matched, req.path).is_some() => {
                 let ns = namespace_tunnel_target(matched, req.path).unwrap_or_default();
                 if !caller.reaches_namespace(ns) {
@@ -1205,7 +1224,7 @@ async fn authorize(
             matched
                 .as_deref()
                 .and_then(|m| {
-                    namespace_plugin_target(m, &path).or_else(|| namespace_artifact_target(m, &path)).or_else(|| namespace_tunnel_target(m, &path))
+                    namespace_plugin_target(m, &path).or_else(|| namespace_artifact_target(m, &path)).or_else(|| namespace_tunnel_target(m, &path)).or_else(|| namespace_security_group_target(m, &path))
                 })
                 .map(str::to_owned)
         });
@@ -3040,6 +3059,14 @@ fn namespace_tunnel_target<'a>(matched: &str, path: &'a str) -> Option<&'a str> 
     path.split('/').nth(2).filter(|s| !s.is_empty())
 }
 
+/// The namespace a `/namespaces/:name/security-groups…` route acts on.
+fn namespace_security_group_target<'a>(matched: &str, path: &'a str) -> Option<&'a str> {
+    if !matched.starts_with("/namespaces/:name/security-groups") {
+        return None;
+    }
+    path.split('/').nth(2).filter(|s| !s.is_empty())
+}
+
 /// The namespace a `/namespaces/:name/artifacts…` route acts on.
 fn namespace_artifact_target<'a>(matched: &str, path: &'a str) -> Option<&'a str> {
     if matched != "/namespaces/:name/artifacts" && !matched.starts_with("/namespaces/:name/artifacts/") {
@@ -3114,6 +3141,126 @@ fn bad_namespace(ns: &str) -> Option<Response> {
     (!crate::config::is_valid_namespace(ns)).then(|| {
         err(StatusCode::BAD_REQUEST, format!("{ns:?} is not a valid namespace name")).into_response()
     })
+}
+
+// ---- security groups ------------------------------------------------------
+//
+// Per-namespace IP allow lists (`security_groups.rs`). A namespace's
+// administrators write them; anyone who reaches the namespace reads them.
+
+#[allow(clippy::result_large_err)]
+fn security_groups_of(state: &AdminState) -> Result<Arc<crate::security_groups::SecurityGroups>, Response> {
+    state.security_groups.clone().ok_or_else(|| {
+        err(StatusCode::NOT_IMPLEMENTED, "this app-lb does not keep security groups").into_response()
+    })
+}
+
+/// `GET /namespaces/:name/security-groups`
+async fn list_security_groups(State(state): State<AdminState>, Path(ns): Path<String>) -> Response {
+    if let Some(r) = bad_namespace(&ns) {
+        return r;
+    }
+    let groups = match security_groups_of(&state) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    Json(serde_json::json!({"namespace": ns, "groups": groups.list(&ns)})).into_response()
+}
+
+/// `GET /security-groups` — every namespace's, for the operator.
+async fn all_security_groups(State(state): State<AdminState>) -> Response {
+    match security_groups_of(&state) {
+        Ok(g) => Json(serde_json::json!({"groups": g.all()})).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// `GET /namespaces/:name/security-groups/:group`
+async fn get_security_group(
+    State(state): State<AdminState>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Response {
+    if let Some(r) = bad_namespace(&ns) {
+        return r;
+    }
+    let groups = match security_groups_of(&state) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    match groups.get(&ns, &name) {
+        Some(g) => Json(g).into_response(),
+        None => err(StatusCode::NOT_FOUND, format!("no security group {name:?} in namespace \"{ns}\"")).into_response(),
+    }
+}
+
+/// `PUT /namespaces/:name/security-groups/:group` — create or replace.
+/// `{cidrs, deployments, mode?: enforce|monitor, description?}`.
+async fn put_security_group(
+    State(state): State<AdminState>,
+    Path((ns, name)): Path<(String, String)>,
+    caller: Option<axum::Extension<Caller>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(r) = bad_namespace(&ns) {
+        return r;
+    }
+    let caller = caller.as_deref();
+    if caller.is_some_and(|c| !c.administers_namespace(&ns)) {
+        return err(
+            StatusCode::FORBIDDEN,
+            format!("changing security groups needs admin over all of namespace \"{ns}\""),
+        )
+        .into_response();
+    }
+    let groups = match security_groups_of(&state) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let spec: crate::security_groups::GroupSpec = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("invalid security group: {e}")).into_response(),
+    };
+    let by = caller.and_then(|c| c.principal().or_else(|| c.email()));
+    match groups.put(&ns, &name, spec, by, now_secs()) {
+        Ok((view, created)) => {
+            tracing::info!(namespace = %ns, group = %name, mode = ?view.mode, cidrs = view.cidrs.len(), created, "security group saved");
+            let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+            (status, Json(view)).into_response()
+        }
+        Err(crate::security_groups::GroupError::Invalid(m)) => err(StatusCode::BAD_REQUEST, m).into_response(),
+        Err(e @ crate::security_groups::GroupError::Full(_)) => err(StatusCode::CONFLICT, e.to_string()).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `DELETE /namespaces/:name/security-groups/:group`
+async fn delete_security_group(
+    State(state): State<AdminState>,
+    Path((ns, name)): Path<(String, String)>,
+    caller: Option<axum::Extension<Caller>>,
+) -> Response {
+    if let Some(r) = bad_namespace(&ns) {
+        return r;
+    }
+    if caller.as_deref().is_some_and(|c| !c.administers_namespace(&ns)) {
+        return err(
+            StatusCode::FORBIDDEN,
+            format!("changing security groups needs admin over all of namespace \"{ns}\""),
+        )
+        .into_response();
+    }
+    let groups = match security_groups_of(&state) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    match groups.remove(&ns, &name) {
+        Ok(true) => {
+            tracing::info!(namespace = %ns, group = %name, "security group deleted");
+            Json(serde_json::json!({"deleted": name})).into_response()
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, format!("no security group {name:?} in namespace \"{ns}\"")).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 // ---- namespace tunnels ----------------------------------------------------
@@ -4108,7 +4255,16 @@ async fn delete_namespace(
         .into_response();
     }
     match state.namespaces.remove(&name) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            // A name can be registered again by someone else; its allow lists
+            // must not wait for them.
+            if let Some(groups) = &state.security_groups
+                && let Err(e) = groups.remove_namespace(&name)
+            {
+                tracing::warn!(namespace = %name, error = %e, "could not remove a deleted namespace's security groups");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => err(StatusCode::NOT_FOUND, format!("no declared namespace {name:?}"))
             .into_response(),
         Err(e) => {
@@ -9896,6 +10052,9 @@ fn router(state: AdminState) -> Router {
         // namespace. Every `GET` is view tier; the methods that change
         // something are on the CRUD side below.
         .route("/namespaces/:name/tunnels", get(namespace_tunnels))
+        .route("/namespaces/:name/security-groups", get(list_security_groups))
+        .route("/namespaces/:name/security-groups/:group", get(get_security_group))
+        .route("/security-groups", get(all_security_groups))
         .route("/namespaces/:name/plugins", get(namespace_plugins))
         .route("/namespaces/:name/plugins/:id", get(namespace_plugin))
         .route("/namespaces/:name/plugins/:id/*rest", get(namespace_plugin_surface))
@@ -10033,6 +10192,10 @@ fn router(state: AdminState) -> Router {
         .route("/namespaces", post(create_namespace))
         .route("/namespaces/:name", delete(delete_namespace))
         .route("/namespaces/:name/owner", put(set_namespace_owner))
+        .route(
+            "/namespaces/:name/security-groups/:group",
+            put(put_security_group).delete(delete_security_group),
+        )
         .route(
             "/namespaces/:name/tunnels/:tunnel",
             put(register_tunnel).delete(release_namespace_tunnel),
@@ -12874,6 +13037,56 @@ mod tests {
                 // The operator may share a host across namespaces on purpose.
                 let (status, body) = send(&f, "POST", "/deployments", &operator(), static_spec("shared", "team-b", "shop.example.com")).await;
                 assert!(status.is_success(), "{status} {body}");
+            }
+
+            #[tokio::test]
+            async fn security_groups_are_walled_by_namespace_and_written_by_its_admins() {
+                use serde_json::{Value, json};
+                let mut f = gated().await;
+                f.state.security_groups = Some(Arc::new(crate::security_groups::SecurityGroups::new(
+                    f.root.join("security-groups.json"),
+                )));
+                let sam = format!("Bearer {}", token(&f, "sam"));
+                let bob = format!("Bearer {}", token(&f, "bob"));
+                let viewer = format!("Bearer {}", f.state.tokens.mint(NewToken { tunnel: false, fleet: false,
+                    name: "viewer".into(), admin: AdminScope::View, namespace: Some("sam".into()),
+                    deployments: vec![], expires_in_secs: None }, now_secs()).unwrap().1);
+                let group = json!({"cidrs": ["203.0.113.0/24"], "deployments": ["api"], "mode": "monitor"}).to_string();
+
+                let (status, body) = send(&f, "PUT", "/namespaces/sam/security-groups/office", &sam, group.clone()).await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["mode"], "monitor");
+                assert!(body["updated_by"].as_str().unwrap().starts_with("token:"));
+                let (status, _) = send(&f, "PUT", "/namespaces/sam/security-groups/office", &sam, group.clone()).await;
+                assert_eq!(status, StatusCode::OK, "a replace is not a create");
+                let (status, body) = send(&f, "PUT", "/namespaces/sam/security-groups/office", &sam,
+                    json!({"cidrs": ["nope"], "deployments": ["api"]}).to_string()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+                // Another namespace neither reads nor writes it.
+                for (method, path) in [("GET", "/namespaces/sam/security-groups"), ("GET", "/namespaces/sam/security-groups/office"),
+                    ("PUT", "/namespaces/sam/security-groups/office"), ("DELETE", "/namespaces/sam/security-groups/office")] {
+                    let (status, _) = send(&f, method, path, &bob, group.clone()).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                }
+                // A viewer reads, and does not write.
+                let (status, body) = send(&f, "GET", "/namespaces/sam/security-groups", &viewer, String::new()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["groups"][0]["name"], "office");
+                let (status, _) = send(&f, "DELETE", "/namespaces/sam/security-groups/office", &viewer, String::new()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                // The fleet-wide list is the operator's.
+                let (status, _) = send(&f, "GET", "/security-groups", &sam, String::new()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                let (status, body) = send(&f, "GET", "/security-groups", &operator(), String::new()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["groups"].as_array().unwrap().len(), 1);
+
+                let (status, _) = send(&f, "DELETE", "/namespaces/sam/security-groups/office", &sam, String::new()).await;
+                assert_eq!(status, StatusCode::OK);
+                let (status, _) = send(&f, "GET", "/namespaces/sam/security-groups/office", &sam, String::new()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
             }
 
             async fn with_tunnels() -> Fixture {

@@ -330,6 +330,17 @@ pub struct AccessObs {
     /// Arrived from another fleet member, which already inspected the
     /// client's own headers; the header rules skip it.
     pub hop: bool,
+    /// A security group refused the request, or would have.
+    pub group_denial: Option<Box<GroupDenial>>,
+}
+
+/// A security group's verdict on one request (`security_groups.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDenial {
+    pub namespace: String,
+    pub group: String,
+    /// Refused; `false` for a group in monitor mode, which only reports.
+    pub enforced: bool,
 }
 
 /// Headers that would otherwise mislead an upstream into believing the
@@ -441,9 +452,9 @@ impl AdminEvent {
     pub fn of(method: &str, route: &str) -> Self {
         match (method, route) {
             ("POST", "/tokens") => Self::TokenMinted,
-            ("POST", "/security/rules") | ("PATCH" | "DELETE", "/security/rules/:id") => {
-                Self::RuleChanged
-            }
+            ("POST", "/security/rules")
+            | ("PATCH" | "DELETE", "/security/rules/:id")
+            | ("PUT" | "DELETE", "/namespaces/:name/security-groups/:group") => Self::RuleChanged,
             ("PUT" | "DELETE", "/api/plugins/:id")
             | ("POST", "/api/plugins/:id/enable" | "/api/plugins/:id/disable")
             | ("PUT" | "DELETE", "/namespaces/:name/plugins/:id") => Self::PluginChanged,
@@ -591,6 +602,7 @@ impl SecuritySink {
         query: Option<&str>,
         headers: &http::HeaderMap,
         hop: bool,
+        group_denial: Option<&GroupDenial>,
     ) {
         let user_agent = headers
             .get(http::header::USER_AGENT)
@@ -615,6 +627,7 @@ impl SecuritySink {
             headers: HeaderFacts::of(headers),
             signed: signed_headers(headers),
             hop,
+            group_denial: group_denial.map(|d| Box::new(d.clone())),
         };
         self.offer(Observation::Access(Box::new(obs)));
     }
@@ -2395,6 +2408,21 @@ pub fn respond(alert: &Alert) -> AlertResponse {
             }
         }
 
+        "access.ip-not-allowed" => {
+            if let Some(c) = client {
+                actions.push(block_client(c, CLIENT_BLOCK_SECS, note.clone()));
+            }
+            vec![
+                "A deployment covered by a security group was asked for by an address \
+                 none of its groups lists. In enforce mode it got a 403; in monitor mode \
+                 it was let through and only reported.",
+                "If the address is yours — a new office, a VPN exit, a CI runner — add it \
+                 to the group (PUT /namespaces/:ns/security-groups/:name).",
+                "If it is not, the group is doing its job. Blocking it fleet-wide keeps it \
+                 off every other deployment too.",
+            ]
+        }
+
         "bot.ai-agent-burst" | "bot.robots-violation" => {
             if let (Some(tag), Some(d)) = (alert.bot, alert.deployment.as_deref())
                 && let Some(agent) = crate::bots::agent(tag.agent)
@@ -2944,6 +2972,30 @@ impl Analyzer {
         let log = self.normalize(log, Which::Access);
 
         let mut out = Vec::new();
+
+        // A security group turned the client away (or would have).
+        if let Some(d) = &o.group_denial {
+            let who = o.client.map(|c| c.to_string()).unwrap_or("an unknown source".into());
+            let on = o.deployment.as_deref().unwrap_or("a deployment");
+            out.push(Alert {
+                client: o.client.map(|c| c.to_string()),
+                deployment: o.deployment.as_ref().map(|d| d.to_string()),
+                ..finding(
+                    o.ts,
+                    "access.ip-not-allowed",
+                    Severity::Low,
+                    Some("T1133"),
+                    if d.enforced {
+                        format!("{who} was refused by security group {:?} on {on}", d.group)
+                    } else {
+                        format!(
+                            "{who} would be refused by security group {:?} on {on} (monitor mode)",
+                            d.group
+                        )
+                    },
+                )
+            });
+        }
 
         // Stateless: signatures over the path, then the query values.
         if let Some((sig, param)) = self.signatures.scan(&o.path, o.scan_query.as_deref()) {
@@ -4000,7 +4052,34 @@ mod tests {
             },
             signed: None,
             hop: false,
+            group_denial: None,
         }
+    }
+
+    #[test]
+    fn a_security_group_denial_is_reported() {
+        let mut a = Analyzer::new(cfg());
+        let mut o = access("/", Some(403), "198.51.100.7");
+        o.group_denial = Some(Box::new(GroupDenial {
+            namespace: "sam".into(),
+            group: "office".into(),
+            enforced: true,
+        }));
+        let alerts = a.analyze(Observation::Access(Box::new(o)), 1_700_000_000_000);
+        let hit = alerts.iter().find(|x| x.rule == "access.ip-not-allowed").expect("raised");
+        assert_eq!(hit.client.as_deref(), Some("198.51.100.7"));
+        assert!(hit.title.contains("\"office\""), "{}", hit.title);
+        let mut o = access("/", Some(200), "198.51.100.7");
+        o.group_denial = Some(Box::new(GroupDenial {
+            namespace: "sam".into(),
+            group: "trial".into(),
+            enforced: false,
+        }));
+        let alerts = a.analyze(Observation::Access(Box::new(o)), 1_700_000_000_000);
+        let hit = alerts.iter().find(|x| x.rule == "access.ip-not-allowed").expect("raised");
+        assert!(hit.title.contains("monitor mode"), "{}", hit.title);
+        let r = respond(hit);
+        assert!(r.actions.iter().any(|x| x.kind == "block-client"));
     }
 
     fn auth(client: &str, action: AuthAction) -> AuthObs {
@@ -4561,6 +4640,7 @@ mod tests {
             None,
             &http::HeaderMap::new(),
             false,
+            None,
         );
         match rx.try_recv() {
             Ok(Observation::Access(a)) => assert!(a.client.is_none()),
@@ -4594,6 +4674,7 @@ mod tests {
             Some("id=1' or '1'='1"),
             &http::HeaderMap::new(),
             false,
+            None,
         );
         match rx.try_recv() {
             Ok(Observation::Access(a)) => assert!(
@@ -4852,6 +4933,7 @@ mod tests {
             "admin.rule-changed",
             "admin.plugin-changed",
             "admin.new-source",
+            "access.ip-not-allowed",
         ];
 
         fn alert(rule: &'static str, client: Option<&str>, path: Option<&str>) -> Alert {

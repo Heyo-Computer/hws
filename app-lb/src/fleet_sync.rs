@@ -1169,6 +1169,8 @@ pub struct FleetStores {
     /// The networks the admin API has been used from, for the SIEM's
     /// `admin.new-source` rule (`siem::SourceBook`).
     pub siem_sources: Arc<FleetDocument>,
+    /// Per-namespace IP allow lists (`security_groups::SecurityGroups`).
+    pub security_groups: Arc<FleetDocument>,
 }
 
 impl FleetStores {
@@ -1302,6 +1304,11 @@ impl FleetStores {
                 FileDocument::new(siem_sources_path(&layout.state_path), FileOptions::PLAIN),
                 plain,
             ),
+            security_groups: fleet.document(
+                "security-groups",
+                FileDocument::new(security_groups_path(&layout.state_path), FileOptions::PLAIN),
+                plain,
+            ),
             host: host.to_string(),
             fleet: fleet.clone(),
         }
@@ -1312,6 +1319,12 @@ impl FleetStores {
 /// file: the fleet store's cache in fleet mode, the only copy otherwise.
 pub fn siem_sources_path(state_path: &Path) -> std::path::PathBuf {
     crate::fleet_store::sibling_dir(&state_path.to_string_lossy(), "siem").join("admin-sources.json")
+}
+
+/// Where the security groups live, beside the state file: the fleet store's
+/// cache in fleet mode, the only copy otherwise.
+pub fn security_groups_path(state_path: &Path) -> std::path::PathBuf {
+    crate::fleet_store::sibling_dir(&state_path.to_string_lossy(), "siem").join("security-groups.json")
 }
 
 // ---- the store-facing types ----------------------------------------------------

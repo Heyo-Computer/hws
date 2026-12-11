@@ -66,6 +66,7 @@ mod registry;
 mod allocation;
 mod retirement;
 mod robots;
+mod security_groups;
 mod rollout;
 mod runtime;
 mod schedule;
@@ -902,6 +903,21 @@ fn main() {
     // corrupt file, for the same reason the token store is: coming up with an
     // empty rule set would silently readmit whatever an operator blocked during
     // an incident, and would look exactly like a healthy server while doing it.
+    let security_groups = Arc::new(match &fleet_stores {
+        Some(fs) => security_groups::SecurityGroups::with_document(
+            fleet_sync::security_groups_path(std::path::Path::new(&cfg.state_path)),
+            fs.security_groups.clone(),
+        ),
+        None => security_groups::SecurityGroups::new(fleet_sync::security_groups_path(
+            std::path::Path::new(&cfg.state_path),
+        )),
+    });
+    match security_groups.load() {
+        Ok((0, 0)) => {}
+        Ok((n, 0)) => tracing::info!(count = n, "loaded security groups"),
+        Ok((n, skipped)) => tracing::warn!(count = n, skipped, "loaded security groups, skipping invalid ones"),
+        Err(e) => panic!("cannot read {}: {e}", security_groups.path().display()),
+    }
     let guard = Arc::new(match &fleet_stores {
         Some(fs) => guard::Guard::with_document(
             &cfg.guard_path,
@@ -945,6 +961,12 @@ fn main() {
         });
         let s = registry.clone();
         fleet.on_reload("deployments", move || s.apply_fleet_changes());
+        let s = security_groups.clone();
+        fleet.on_reload("security-groups", move || {
+            if let Err(e) = s.load() {
+                tracing::error!(error = %e, "could not apply the fleet's security groups; keeping the ones in memory");
+            }
+        });
         let s = guard.clone();
         fleet.on_reload("guard", move || {
             if let Err(e) = s.load(deployment::now_secs()) {
@@ -1585,7 +1607,7 @@ fn main() {
             &cfg.public_ips,
             cfg.deploy_host_base().map(str::to_string),
             plugin_host.clone(),
-        ).with_views(Arc::new(fleet::ViewStore::open(
+        ).with_security_groups(security_groups.clone()).with_views(Arc::new(fleet::ViewStore::open(
             std::path::Path::new(&cfg.state_path).with_extension("views.json"), secrets.clone(),
             ["APP_LB_FLEET_FILE", "APP_LB_CONTROL_PLANE_FILE"].map(|key| std::env::var_os(key).map(Into::into)),
         ).unwrap_or_else(|error| panic!("invalid view configuration: {error}"))))
@@ -1647,7 +1669,7 @@ fn main() {
         control: Arc::new(request_control::RequestControl::new(
             registry.clone(), metrics.clone(), challenges, auth, guard.clone(),
             event_feed, auth_providers.clone(), secrets.clone(),
-        ).with_stripped_cookies(cfg.strip_cookies.clone()).with_fleet_hop(fleet_hop)),
+        ).with_stripped_cookies(cfg.strip_cookies.clone()).with_fleet_hop(fleet_hop).with_security_groups(security_groups.clone())),
         metrics,
         access_log: obs.as_ref().and_then(|o| o.access.clone()),
         security: siem.as_ref().map(|s| s.sink.clone()),
