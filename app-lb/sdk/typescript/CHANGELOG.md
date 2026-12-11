@@ -3,7 +3,7 @@
 Versioned with the [`hws`](https://crates.io/crates/hws) crate; the two
 releases share a wire contract and are checked against the same app-lb fixtures.
 
-## Unreleased
+## 0.5.0 — 2026-12-11
 
 ### Added
 
@@ -14,6 +14,28 @@ releases share a wire contract and are checked against the same app-lb fixtures.
 - `alerting(namespace)`: an `AlertingClient` for the `alerting` plugin —
   `status`, `alerts`, `ack`, `silences`, `silence`, `unsilence`, `checks`,
   `deliveries`, `testReceiver` — and its response types.
+
+- Sandbox lifecycle: `stop`, `start`, `restart({ fresh, waitSecs })`
+  (`LifecycleOutcome`); `idle_action: "suspend"` keeps RAM as well as disks.
+
+- Background operations and guest files: `startOperation`, `operation`
+  (paged output), `cancelOperation`, `readFile` (`FileRead`), `writeFile`
+  (`FileWritten`); `createTransfer`/`transfer` for one-time upload and
+  download URLs (`Transfer`).
+
+- Rollouts: `rollout` (`RolloutPolicy`, `PreStop`) on the spec and
+  `RolloutView` on status.
+
+- Fleet and capacity: `capacity()` (`Capacity`), `usage()` (`UsageReport`:
+  requests and egress per deployment), `placement` on the spec, and the
+  fleet's merged status fields.
+
+- Boot and build diagnostics: `last_boot_error`, `image_wait` and
+  `pending_vms` on status; `startBuildWith(id, { ref, timeoutSecs })`;
+  `build.timeout_secs` and `build_key` on the spec.
+
+- Routes and sites: `upstream_host` on a route; `site.spa_routes`, markdown
+  alternates and discovery links.
 
 ## 0.4.0 — 2026-10-12
 
