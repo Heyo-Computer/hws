@@ -1,0 +1,4 @@
+# Merge into /etc/apparmor.d/local/fusermount3; preserve existing local rules.
+# Retire HeyVM's cold-boot rootfs and memory-suspend generation views.
+umount /var/lib/heyvm/run/sb-*/boot-rootfs-*/view/,
+umount /var/lib/heyvm/run/sb-*/local-suspend/generations/*/view/,
