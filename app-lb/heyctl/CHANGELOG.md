@@ -4,7 +4,7 @@ All notable changes to the `hws` crate (the Heyo Web Services SDK and the
 `heyctl` CLI). The crate follows [semantic versioning](https://semver.org/);
 while it is `0.x`, a minor bump may break the API.
 
-## Unreleased
+## 0.5.0 — 2026-12-11
 
 ### Added
 
@@ -20,6 +20,46 @@ while it is `0.x`, a minor bump may break the API.
   (`NewSilence`), `unsilence`, `checks`, `deliveries`, `test_receiver` — with
   blocking twins, and `heyctl alerts {list,ack,silence,unsilence,silences,
   checks,deliveries,test-receiver} -n <ns>` on the CLI.
+
+- **Sandbox lifecycle.** `Client::stop`, `start` and `restart(id, fresh,
+  wait)` (each returns a `LifecycleOutcome`), `rolling_restart`, and
+  `heyctl stop/start`. `idle_action` takes `suspend` (RAM and disks) as
+  well as `destroy` and `retain`.
+
+- **Background operations, files and transfers.** `start_operation`,
+  `operation` (paged output, `OutputPage`) and `cancel_operation`;
+  `read_file` (`FileRead`); `create_transfer`/`transfer` for one-time upload
+  and download URLs (`Transfer`).
+
+- **Rollouts.** `DeploymentSpec::rollout` (`RolloutPolicy`, with `PreStop`);
+  status carries `rollout` (`RolloutView`).
+
+- **Fleet and capacity.** `Client::capacity()` (`Capacity`), `Client::usage()`
+  (`UsageReport`, `UsageSeries`: requests and egress per deployment);
+  `placement` (`Placement`) on the spec, and the fleet's merged status
+  fields (`host`, `hosts`, `FleetStoreStatus`).
+
+- **Boot and build diagnostics.** Pool status gains `last_boot_error`
+  (`BootError`), `image_wait` and `pending_vms`; `start_build_with(id, ref,
+  timeout_secs)` sets a limit for one build; `build.timeout_secs` and
+  `build_key` on the spec.
+
+- **Routes and sites.** `upstream_host` on a route; `site.spa_routes`,
+  markdown alternates and discovery links on static sites.
+
+- **Recovery.** `Client::recovery_checkpoints`, `recovery_destinations`,
+  `recoveries`, `recovery_status` and `start_recovery`, and `heyctl
+  recovery`, for operators recovering an externally fenced VM.
+
+- **CLI.** `heyctl upgrade` installs the latest heyctl from the public
+  release channel, with no server login needed. `heyctl token mint --tunnel
+  [NAME]...` mints a token for tunnels (`for_tunnels()` on the request).
+
+### Changed
+
+- New public fields on existing response and spec structs. Code that builds
+  those structs with struct literals must add the new fields (or use
+  `..Default::default()`); deserialization is unaffected.
 
 ## 0.4.0 — 2026-10-12
 

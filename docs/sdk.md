@@ -7,7 +7,7 @@ Two SDKs drive app-lb from code — deployments, scaling, exec and shells, build
 | TypeScript / JavaScript | [`@heyocomputer/hws`](https://www.npmjs.com/package/@heyocomputer/hws) on npm | `npm install @heyocomputer/hws` |
 | Rust | [`hws`](https://crates.io/crates/hws) on crates.io ([docs.rs](https://docs.rs/hws)) | `cargo add hws --no-default-features` |
 
-The Rust crate is also the `heyctl` CLI (`cargo install hws` installs the binary); `--no-default-features` leaves out the CLI and gives you only the library. Both are versioned together (currently 0.4.0) and tested against the response fixtures app-lb's own tests write, so a field app-lb sends that an SDK does not model fails a test rather than going missing. Their changelogs: [TypeScript](../app-lb/sdk/typescript/CHANGELOG.md), [Rust](../app-lb/heyctl/CHANGELOG.md).
+The Rust crate is also the `heyctl` CLI (`cargo install hws` installs the binary); `--no-default-features` leaves out the CLI and gives you only the library. Both are versioned together (currently 0.5.0) and tested against the response fixtures app-lb's own tests write, so a field app-lb sends that an SDK does not model fails a test rather than going missing. Their changelogs: [TypeScript](../app-lb/sdk/typescript/CHANGELOG.md), [Rust](../app-lb/heyctl/CHANGELOG.md).
 
 For the routes underneath, see the [HTTP API](http-api.md) and the [API reference](api/overview.md).
 
