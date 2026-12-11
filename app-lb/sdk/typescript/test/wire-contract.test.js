@@ -127,12 +127,17 @@ const KNOWN = {
     CreatedPostgresDatabase: ["name", "database", "user", "password", "host", "port", "sslmode", "url", "secret", "secret_error", "status", "note"],
     DeletedPostgresDatabase: ["deleted", "database", "secret_kept", "note"],
     ArtifactStoreInfo: ["namespace", "available", "writable", "prefix"],
-    AlertingStatus: ["namespace", "receivers", "rules", "checks", "firing", "pending", "silences", "last_tick", "state_error"],
+    AlertingStatus: ["namespace", "receivers", "rules", "checks", "firing", "pending", "escalated", "rev", "silences", "last_tick", "state_error"],
     AlertingReceiver: ["id", "format", "endpoint", "signed"],
-    AlertingRuleSummary: ["id", "deployment", "condition", "severity", "receivers"],
+    AlertingRuleSummary: ["id", "deployment", "condition", "severity", "receivers", "escalation"],
     AlertingAlerts: ["namespace", "active", "resolved"],
     // `labels` is a string map; its keys are data.
-    AlertingAlert: ["fingerprint", "rule", "deployment", "severity", "condition", "status", "summary", "pending_since", "started_at", "resolved_at", "notified", "last_notified_at", "acked_by", "acked_at", "ack_comment", "labels", "silenced"],
+    AlertingAlert: ["fingerprint", "rule", "deployment", "severity", "condition", "status", "summary", "pending_since", "started_at", "resolved_at", "notified", "last_notified_at", "acked_by", "acked_at", "ack_comment", "labels", "silenced", "phase", "owner", "escalated_at", "escalation_reason", "timeline", "proposals", "evidence", "rev"],
+    AlertingActor: ["kind", "id"],
+    AlertingEntry: ["ts", "kind", "actor", "text"],
+    AlertingProposal: ["id", "kind", "body", "rationale", "status", "proposed_by", "proposed_at", "decided_by", "decided_at", "outcome"],
+    AlertingEvidence: ["event_id", "rule", "severity", "title", "ts", "count", "client", "deployment"],
+    AlertingIncidents: ["namespace", "incidents", "next_after", "rev", "more"],
     AlertingSilence: ["id", "matchers", "until", "comment", "created_by", "created_at"],
     AlertingSilenceMatchers: ["rule", "deployment", "severity"],
     AlertingChecks: ["namespace", "checks"],
@@ -200,6 +205,7 @@ const FIXTURES = {
   "artifact-store-info": "ArtifactStoreInfo",
   "alerting-status": "AlertingStatus",
   "alerting-alerts": "AlertingAlerts",
+  "alerting-incidents": "AlertingIncidents",
   "alerting-silence": "AlertingSilence",
   "alerting-checks": "AlertingChecks",
   "alerting-deliveries": "AlertingDeliveries",
@@ -245,6 +251,7 @@ const NESTED = {
   global: "DeploymentMetrics", requests: "StatusCounts", latency_ms: "Histogram",
   cold_start_s: "Histogram", autoscale: "AutoscaleCounts",
   matchers: "AlertingSilenceMatchers", result: "AlertingCheckResult",
+  actor: "AlertingActor", owner: "AlertingActor", proposed_by: "AlertingActor", decided_by: "AlertingActor",
 };
 
 /** Which declaration governs the *elements* of an array, by its key. */
@@ -260,6 +267,8 @@ const ELEMENTS = {
   series: "UsageSeries",
   active: "AlertingAlert", resolved: "AlertingAlert", checks: "AlertingCheck",
   deliveries: "AlertingDelivery", receivers: "AlertingReceiver",
+  incidents: "AlertingAlert", timeline: "AlertingEntry", proposals: "AlertingProposal",
+  evidence: "AlertingEvidence",
   // `mounts` is a MountSpec on a VmSpec and a MountOutcome on a JobRecord — the
   // spec's declaration of a mount, and what one pull of it did. Disambiguated
   // below by the declaration we are inside, the same way `vms` and `auth` are.

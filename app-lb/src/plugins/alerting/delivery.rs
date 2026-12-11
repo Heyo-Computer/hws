@@ -77,17 +77,55 @@ impl From<&Alert> for AlertPayload {
     }
 }
 
-/// `firing`, `resolved` or `test`.
+/// `firing`, `escalated`, `resolved` or `test`.
 pub fn event_header(status: &str) -> &'static str {
     match status {
         "firing" => "alert.firing",
+        "escalated" => "alert.escalated",
         "resolved" => "alert.resolved",
         _ => "alert.test",
     }
 }
 
+/// The longest guard rule an agent may add on its own, and the longest
+/// silence: anything longer is a proposal for a person.
+pub const AGENT_MAX_TTL_SECS: u64 = 86_400;
+
+/// What a payload can say beyond the alert itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Context<'a> {
+    /// The whole incident: timeline, evidence and proposals.
+    pub incident: Option<&'a Alert>,
+    /// The namespace's incidents revision after this change.
+    pub cursor: u64,
+    /// `FleetConfig::console_url`, for links.
+    pub console_url: Option<&'a str>,
+    /// Whether the incident may be resolved by hand.
+    pub resolvable: bool,
+}
+
+impl Context<'_> {
+    fn link(&self, path: &str) -> String {
+        match self.console_url {
+            Some(base) => format!("{}{path}", base.trim_end_matches('/')),
+            None => path.to_string(),
+        }
+    }
+}
+
 /// The request body for `format`.
-pub fn body(format: Format, ns: &str, status: &str, alert: &AlertPayload, delivery_id: &str) -> Vec<u8> {
+pub fn body(
+    format: Format,
+    ns: &str,
+    status: &str,
+    alert: &AlertPayload,
+    delivery_id: &str,
+    ctx: &Context<'_>,
+) -> Vec<u8> {
+    let console = ctx.link(&format!(
+        "/namespaces/{ns}/plugin-console/{}",
+        super::PLUGIN_ID
+    ));
     let v = match format {
         Format::Generic => json!({
             "version": 1,
@@ -99,17 +137,91 @@ pub fn body(format: Format, ns: &str, status: &str, alert: &AlertPayload, delive
         Format::Slack => {
             let icon = match status {
                 "firing" => ":rotating_light:",
+                "escalated" => ":sos:",
                 "resolved" => ":white_check_mark:",
                 _ => ":wave:",
             };
+            let mut text = format!(
+                "{icon} [{}] {} {} in {ns}: {}",
+                status.to_uppercase(),
+                alert.severity,
+                alert.rule,
+                alert.summary
+            );
+            if status == "escalated"
+                && let Some(i) = ctx.incident
+            {
+                let by = i
+                    .timeline
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == super::engine::EntryKind::Escalated)
+                    .map(|e| e.actor.id.clone())
+                    .unwrap_or_else(|| "alerting".into());
+                text.push_str(&format!(
+                    "\nEscalated by {by}: {}",
+                    i.escalation_reason.as_deref().unwrap_or("no reason given")
+                ));
+                let pending = i.pending_proposals();
+                if pending > 0 {
+                    text.push_str(&format!(
+                        "\n{pending} proposed action{} waiting for approval",
+                        if pending == 1 { "" } else { "s" }
+                    ));
+                }
+                if let Some(last) = i.timeline.iter().rev().find(|e| {
+                    matches!(
+                        e.kind,
+                        super::engine::EntryKind::Note | super::engine::EntryKind::Action
+                    )
+                }) {
+                    text.push_str(&format!("\nLast note ({}): {}", last.actor.id, last.text));
+                }
+                text.push_str(&format!("\nOpen the inbox: {console}"));
+            }
+            json!({ "text": text })
+        }
+        Format::Agent => {
+            let api = format!("/namespaces/{ns}/plugins/{}/api", super::PLUGIN_ID);
+            let fp = &alert.fingerprint;
+            let mut actions = serde_json::Map::new();
+            for (name, path) in [
+                ("ack", format!("{api}/alerts/{fp}/ack")),
+                ("note", format!("{api}/alerts/{fp}/notes")),
+                ("escalate", format!("{api}/alerts/{fp}/escalate")),
+                ("propose", format!("{api}/alerts/{fp}/proposals")),
+                ("silence", format!("{api}/silences")),
+            ] {
+                actions.insert(name.into(), json!(ctx.link(&path)));
+            }
+            if ctx.resolvable {
+                actions.insert(
+                    "resolve".into(),
+                    json!(ctx.link(&format!("{api}/alerts/{fp}/resolve"))),
+                );
+            }
             json!({
-                "text": format!(
-                    "{icon} [{}] {} {} in {ns}: {}",
-                    status.to_uppercase(),
-                    alert.severity,
-                    alert.rule,
-                    alert.summary
-                ),
+                "version": 1,
+                "kind": "incident",
+                "namespace": ns,
+                "status": status,
+                "delivery_id": delivery_id,
+                "alert": alert,
+                "incident": ctx.incident,
+                "cursor": ctx.cursor.to_string(),
+                "links": {
+                    "incident": ctx.link(&format!("{api}/alerts/{fp}")),
+                    "incidents": ctx.link(&format!("{api}/incidents?after={}", ctx.cursor)),
+                    "console": console,
+                },
+                "actions": actions,
+                "allowed_actions": {
+                    "guard_rule_max_ttl_secs": AGENT_MAX_TTL_SECS,
+                    "silence_max_secs": AGENT_MAX_TTL_SECS,
+                    "allow_rules": false,
+                    "change_receivers": false,
+                    "beyond_bounds": "propose",
+                },
             })
         }
     };
@@ -435,14 +547,30 @@ mod tests {
             resolved_at: None,
             labels: Default::default(),
         };
-        let v: Value = serde_json::from_slice(&body(Format::Generic, "team-a", "firing", &alert, "dlv_1")).unwrap();
+        let v: Value = serde_json::from_slice(&body(
+            Format::Generic,
+            "team-a",
+            "firing",
+            &alert,
+            "dlv_1",
+            &Context::default(),
+        ))
+        .unwrap();
         assert_eq!(v["version"], 1);
         assert_eq!(v["namespace"], "team-a");
         assert_eq!(v["status"], "firing");
         assert_eq!(v["delivery_id"], "dlv_1");
         assert_eq!(v["alert"]["fingerprint"], "fp");
         assert_eq!(v["alert"]["resolved_at"], Value::Null);
-        let s: Value = serde_json::from_slice(&body(Format::Slack, "team-a", "resolved", &alert, "dlv_1")).unwrap();
+        let s: Value = serde_json::from_slice(&body(
+            Format::Slack,
+            "team-a",
+            "resolved",
+            &alert,
+            "dlv_1",
+            &Context::default(),
+        ))
+        .unwrap();
         let text = s["text"].as_str().unwrap();
         assert!(text.contains("RESOLVED") && text.contains("down") && text.contains("team-a"), "{text}");
         assert_eq!(s.as_object().unwrap().len(), 1);

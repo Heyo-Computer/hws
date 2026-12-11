@@ -1,0 +1,120 @@
+{
+  "incidents": [
+    {
+      "condition": "no_healthy_replicas",
+      "deployment": "api",
+      "fingerprint": "8749e89d9cac8e9377e28df359772aca",
+      "labels": {
+        "condition": "no_healthy_replicas",
+        "deployment": "api",
+        "namespace": "team-a",
+        "rule": "down",
+        "severity": "critical"
+      },
+      "last_notified_at": 1760000015,
+      "notified": true,
+      "pending_since": 1760000000,
+      "phase": "resolved",
+      "resolved_at": 1760000015,
+      "rev": 5,
+      "rule": "down",
+      "severity": "critical",
+      "silenced": false,
+      "started_at": 1760000000,
+      "status": "resolved",
+      "summary": "api: no healthy replicas (0 of 1 available)",
+      "timeline": [
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "fired",
+          "text": "api: no healthy replicas (0 of 1 available)",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "notified",
+          "text": "ops",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "resolved",
+          "text": "the condition cleared",
+          "ts": 1760000015
+        }
+      ]
+    },
+    {
+      "ack_comment": "on it",
+      "acked_at": 1760000018,
+      "acked_by": "user:alice",
+      "condition": "no_healthy_replicas",
+      "deployment": "web",
+      "fingerprint": "e3db30bc6149edb819bf012e75b9e110",
+      "labels": {
+        "condition": "no_healthy_replicas",
+        "deployment": "web",
+        "namespace": "team-a",
+        "rule": "down",
+        "severity": "critical"
+      },
+      "last_notified_at": 1760000000,
+      "notified": true,
+      "owner": {
+        "id": "user:alice",
+        "kind": "human"
+      },
+      "pending_since": 1760000000,
+      "phase": "acknowledged",
+      "rev": 6,
+      "rule": "down",
+      "severity": "critical",
+      "silenced": true,
+      "started_at": 1760000000,
+      "status": "firing",
+      "summary": "web: no healthy replicas (0 of 1 available)",
+      "timeline": [
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "fired",
+          "text": "web: no healthy replicas (0 of 1 available)",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "notified",
+          "text": "ops",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "user:alice",
+            "kind": "human"
+          },
+          "kind": "acked",
+          "text": "on it",
+          "ts": 1760000018
+        }
+      ]
+    }
+  ],
+  "more": false,
+  "namespace": "team-a",
+  "next_after": "6",
+  "rev": "6"
+}

@@ -13,6 +13,8 @@
       },
       "notified": false,
       "pending_since": 1760000000,
+      "phase": "open",
+      "rev": 0,
       "rule": "home",
       "severity": "warning",
       "silenced": false,
@@ -35,13 +37,48 @@
       },
       "last_notified_at": 1760000000,
       "notified": true,
+      "owner": {
+        "id": "user:alice",
+        "kind": "human"
+      },
       "pending_since": 1760000000,
+      "phase": "acknowledged",
+      "rev": 6,
       "rule": "down",
       "severity": "critical",
       "silenced": true,
       "started_at": 1760000000,
       "status": "firing",
-      "summary": "web: no healthy replicas (0 of 1 available)"
+      "summary": "web: no healthy replicas (0 of 1 available)",
+      "timeline": [
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "fired",
+          "text": "web: no healthy replicas (0 of 1 available)",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "notified",
+          "text": "ops",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "user:alice",
+            "kind": "human"
+          },
+          "kind": "acked",
+          "text": "on it",
+          "ts": 1760000018
+        }
+      ]
     }
   ],
   "namespace": "team-a",
@@ -60,13 +97,44 @@
       "last_notified_at": 1760000015,
       "notified": true,
       "pending_since": 1760000000,
+      "phase": "resolved",
       "resolved_at": 1760000015,
+      "rev": 5,
       "rule": "down",
       "severity": "critical",
       "silenced": false,
       "started_at": 1760000000,
       "status": "resolved",
-      "summary": "api: no healthy replicas (0 of 1 available)"
+      "summary": "api: no healthy replicas (0 of 1 available)",
+      "timeline": [
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "fired",
+          "text": "api: no healthy replicas (0 of 1 available)",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "notified",
+          "text": "ops",
+          "ts": 1760000000
+        },
+        {
+          "actor": {
+            "id": "alerting",
+            "kind": "system"
+          },
+          "kind": "resolved",
+          "text": "the condition cleared",
+          "ts": 1760000015
+        }
+      ]
     }
   ]
 }

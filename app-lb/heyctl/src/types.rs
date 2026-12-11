@@ -2957,6 +2957,11 @@ pub struct AlertingStatus {
     pub checks: usize,
     pub firing: usize,
     pub pending: usize,
+    /// Incidents handed to people and not yet acknowledged by one.
+    pub escalated: usize,
+    /// The namespace's newest incident revision: `incidents?after=` resumes
+    /// from here.
+    pub rev: String,
     pub silences: usize,
     /// When rules were last evaluated (unix seconds).
     pub last_tick: Option<u64>,
@@ -2972,7 +2977,7 @@ pub struct AlertingStatus {
 #[serde(default)]
 pub struct AlertingReceiver {
     pub id: String,
-    /// `generic` or `slack`.
+    /// `generic`, `slack` or `agent`.
     pub format: String,
     /// Scheme, host and port only.
     pub endpoint: String,
@@ -2993,6 +2998,8 @@ pub struct AlertingRuleSummary {
     pub condition: String,
     pub severity: String,
     pub receivers: Vec<String>,
+    /// Agents first, then people; `None` when the rule has no policy.
+    pub escalation: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -3035,6 +3042,100 @@ pub struct AlertingAlert {
     pub labels: BTreeMap<String, String>,
     /// Whether a silence matches it now.
     pub silenced: bool,
+    /// The incident's phase: `open`, `acknowledged`, `escalated` or
+    /// `resolved`.
+    pub phase: String,
+    /// Who is handling it.
+    pub owner: Option<AlertingActor>,
+    pub escalated_at: Option<u64>,
+    pub escalation_reason: Option<String>,
+    /// What happened, oldest first.
+    pub timeline: Vec<AlertingEntry>,
+    pub proposals: Vec<AlertingProposal>,
+    /// The security findings behind a `security_events` incident.
+    pub evidence: Vec<AlertingEvidence>,
+    /// The namespace revision of the incident's last change.
+    pub rev: u64,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Who did something to an incident.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AlertingActor {
+    /// `system`, `agent` or `human`.
+    pub kind: String,
+    /// `user:<id>`, `token:<id>`, `operator` or `alerting`.
+    pub id: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// One entry of an incident's timeline.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AlertingEntry {
+    pub ts: u64,
+    /// `fired`, `notified`, `acked`, `note`, `action`, `proposal`,
+    /// `approved`, `rejected`, `escalated` or `resolved`.
+    pub kind: String,
+    pub actor: AlertingActor,
+    pub text: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// An action an agent proposed for a person to approve.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AlertingProposal {
+    pub id: String,
+    /// `guard_rule`, `silence` or `security_group`.
+    pub kind: String,
+    pub body: serde_json::Value,
+    pub rationale: String,
+    /// `pending`, `approved` or `rejected`.
+    pub status: String,
+    pub proposed_by: AlertingActor,
+    pub proposed_at: u64,
+    pub decided_by: Option<AlertingActor>,
+    pub decided_at: Option<u64>,
+    pub outcome: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// A security finding behind an incident, as app-obs reported it.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AlertingEvidence {
+    pub event_id: String,
+    pub rule: String,
+    pub severity: String,
+    pub title: String,
+    /// Epoch milliseconds.
+    pub ts: i64,
+    pub count: u64,
+    pub client: Option<String>,
+    pub deployment: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `GET …/alerting/api/incidents?after=<rev>`: incidents that changed after
+/// the cursor, oldest change first, each at its latest state.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AlertingIncidents {
+    pub namespace: String,
+    pub incidents: Vec<AlertingAlert>,
+    /// Pass back as `after`.
+    pub next_after: String,
+    /// The namespace's newest revision.
+    pub rev: String,
+    /// More changes are waiting; ask again.
+    pub more: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }

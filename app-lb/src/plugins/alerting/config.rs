@@ -39,6 +39,10 @@ pub struct FleetConfig {
     /// How often rules are evaluated, in seconds.
     #[serde(default = "default_tick_secs")]
     pub tick_secs: u64,
+    /// Where people open the admin console (`https://admin.example.com`), so
+    /// a Slack message or an agent payload can link to the incident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 fn default_tick_secs() -> u64 {
@@ -60,6 +64,12 @@ pub fn parse_fleet(config: &Value) -> Result<FleetConfig, String> {
     let cfg: FleetConfig = serde_json::from_value(config).map_err(|e| e.to_string())?;
     if !(1..=3600).contains(&cfg.tick_secs) {
         return Err("tick_secs must be between 1 and 3600".into());
+    }
+    if let Some(u) = &cfg.console_url {
+        match url::Url::parse(u) {
+            Ok(p) if matches!(p.scheme(), "https" | "http") && p.host().is_some() => {}
+            _ => return Err(format!("console_url {u:?} is not an http(s) URL")),
+        }
     }
     Ok(cfg)
 }
@@ -85,6 +95,10 @@ pub enum Format {
     Generic,
     /// `{"text": …}`, for a Slack incoming webhook.
     Slack,
+    /// For an agent: the whole incident — timeline, evidence, proposals —
+    /// with the incidents cursor and the bounds the agent acts within.
+    /// Must be signed: an agent acts on what it receives.
+    Agent,
 }
 
 /// Somewhere notifications go.
@@ -126,7 +140,7 @@ impl Severity {
 }
 
 /// What a rule watches. Tagged by `type`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
     /// The deployment has replicas to serve with and none is available.
@@ -146,6 +160,132 @@ pub enum Condition {
     RolloutStalled,
     /// The named check is failing.
     CheckFailing { check: String },
+    /// The security monitor raised at least `count` matching findings within
+    /// the window. Read from app-obs' durable security feed, so it sees what
+    /// every host in a fleet raised. Clears once `quiet_secs` pass with no new
+    /// match, or when resolved by hand.
+    SecurityEvents {
+        #[serde(default = "default_security_severity")]
+        min_severity: SecuritySeverity,
+        /// A finding name or prefix: `auth.`, `web.sqli`, `access.`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_prefix: Option<String>,
+        /// A bot class (`ai-crawler`, `scanner`) for `bot.*` findings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+        #[serde(default = "default_one")]
+        count: u64,
+        #[serde(default = "default_security_window")]
+        window_secs: u64,
+        #[serde(default = "default_quiet_secs")]
+        quiet_secs: u64,
+    },
+    /// A request metric, over the window, compared with a threshold. Read
+    /// from what this host proxied.
+    Metric {
+        measure: Measure,
+        op: Op,
+        threshold: f64,
+        #[serde(default = "default_metric_window")]
+        window_secs: u64,
+        /// Below this many requests in the window, error_rate and latency
+        /// are not judged at all: one failed request is not a 100% outage.
+        #[serde(default = "default_min_requests")]
+        min_requests: u64,
+    },
+}
+
+/// The SIEM's severities, which run finer than an alert's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecuritySeverity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl SecuritySeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    /// Failed requests (5xx and proxy errors) as a percentage of all.
+    ErrorRate,
+    P50Ms,
+    P99Ms,
+    RequestsPerMin,
+}
+
+impl Measure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Measure::ErrorRate => "error_rate",
+            Measure::P50Ms => "p50_ms",
+            Measure::P99Ms => "p99_ms",
+            Measure::RequestsPerMin => "requests_per_min",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Op {
+    Gt,
+    Lt,
+}
+
+fn default_security_severity() -> SecuritySeverity {
+    SecuritySeverity::High
+}
+fn default_one() -> u64 {
+    1
+}
+fn default_security_window() -> u64 {
+    300
+}
+fn default_quiet_secs() -> u64 {
+    900
+}
+fn default_metric_window() -> u64 {
+    300
+}
+fn default_min_requests() -> u64 {
+    20
+}
+
+/// Who hears about an incident, and when a person must.
+///
+/// A firing alert goes to `agent_receivers`. If no one acknowledges it
+/// within `ack_within_secs`, or an agent escalates it, it goes to
+/// `human_receivers` too. An alert at or above `notify_humans_at` goes to
+/// both at once.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Escalation {
+    #[serde(default)]
+    pub agent_receivers: Vec<String>,
+    #[serde(default = "default_ack_within")]
+    pub ack_within_secs: u64,
+    #[serde(default)]
+    pub human_receivers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_humans_at: Option<Severity>,
+}
+
+fn default_ack_within() -> u64 {
+    300
 }
 
 impl Condition {
@@ -159,7 +299,15 @@ impl Condition {
             Condition::UpstreamUnhealthy => "upstream_unhealthy",
             Condition::RolloutStalled => "rollout_stalled",
             Condition::CheckFailing { .. } => "check_failing",
+            Condition::SecurityEvents { .. } => "security_events",
+            Condition::Metric { .. } => "metric",
         }
+    }
+
+    /// Driven by events rather than state: nothing can be asked "does it
+    /// still hold", so a person or an agent may resolve it.
+    pub fn event_driven(&self) -> bool {
+        matches!(self, Condition::SecurityEvents { .. })
     }
 }
 
@@ -181,6 +329,9 @@ pub struct Rule {
     /// Re-notify this often while firing and unacknowledged. 0: never.
     #[serde(default = "default_repeat_secs")]
     pub repeat_secs: u64,
+    /// Agents first, then people. Without it, `receivers` hear everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<Escalation>,
 }
 
 fn default_repeat_secs() -> u64 {
@@ -304,6 +455,13 @@ pub fn parse_install(config: &Value, policy: net_guard::Policy) -> Result<Alerti
 
     for r in &cfg.receivers {
         net_guard::check_syntax(&r.url, policy).map_err(|e| format!("receiver {:?}: {e}", r.id))?;
+        if r.format == Format::Agent && r.secret.is_none() {
+            return Err(format!(
+                "receiver {:?}: an agent receiver must have a secret: an agent acts on what it is \
+                 sent, so it must be able to check who sent it",
+                r.id
+            ));
+        }
         if let Some(s) = &r.secret {
             s.validate().map_err(|e| format!("receiver {:?}: secret: {e}", r.id))?;
         }
@@ -383,6 +541,28 @@ pub fn parse_install(config: &Value, policy: net_guard::Policy) -> Result<Alerti
                 return Err(format!("rule {:?}: no receiver named {rcv:?}", r.id));
             }
         }
+        if let Some(e) = &r.escalation {
+            if e.agent_receivers.is_empty() && e.human_receivers.is_empty() {
+                return Err(format!(
+                    "rule {:?}: escalation names no agent_receivers and no human_receivers",
+                    r.id
+                ));
+            }
+            for rcv in e.agent_receivers.iter().chain(&e.human_receivers) {
+                if !receivers.contains(rcv.as_str()) {
+                    return Err(format!(
+                        "rule {:?}: escalation: no receiver named {rcv:?}",
+                        r.id
+                    ));
+                }
+            }
+            if !(60..=86_400).contains(&e.ack_within_secs) {
+                return Err(format!(
+                    "rule {:?}: escalation: ack_within_secs must be between 60 and 86400",
+                    r.id
+                ));
+            }
+        }
         match &r.condition {
             Condition::HealthyReplicasBelow { n } if *n == 0 => {
                 return Err(format!("rule {:?}: n must be at least 1", r.id));
@@ -391,6 +571,58 @@ pub fn parse_install(config: &Value, policy: net_guard::Policy) -> Result<Alerti
             | Condition::BootTimeouts { n, window_secs }
             | Condition::ColdStartTimeouts { n, window_secs } => {
                 check_window(&r.id, *n, *window_secs)?
+            }
+            Condition::SecurityEvents {
+                rule_prefix,
+                class,
+                count,
+                window_secs,
+                quiet_secs,
+                ..
+            } => {
+                check_window(&r.id, *count, *window_secs)?;
+                if !(60..=7 * 86_400).contains(quiet_secs) {
+                    return Err(format!(
+                        "rule {:?}: quiet_secs must be between 60 and 604800",
+                        r.id
+                    ));
+                }
+                for (what, v) in [("rule_prefix", rule_prefix), ("class", class)] {
+                    if let Some(v) = v
+                        && (v.is_empty()
+                            || v.len() > 64
+                            || !v.bytes().all(|b| {
+                                b.is_ascii_lowercase()
+                                    || b.is_ascii_digit()
+                                    || matches!(b, b'.' | b'-' | b'_')
+                            }))
+                    {
+                        return Err(format!(
+                            "rule {:?}: {what} {v:?} must be 1–64 of a–z, 0–9, '.', '-' or '_'",
+                            r.id
+                        ));
+                    }
+                }
+            }
+            Condition::Metric {
+                measure,
+                threshold,
+                window_secs,
+                ..
+            } => {
+                check_window(&r.id, 1, *window_secs)?;
+                if !threshold.is_finite() || *threshold < 0.0 {
+                    return Err(format!(
+                        "rule {:?}: threshold must be a non-negative number",
+                        r.id
+                    ));
+                }
+                if *measure == Measure::ErrorRate && *threshold > 100.0 {
+                    return Err(format!(
+                        "rule {:?}: error_rate is a percentage; threshold must be at most 100",
+                        r.id
+                    ));
+                }
             }
             Condition::CheckFailing { check } => {
                 let Some(c) = cfg.checks.iter().find(|c| &c.id == check) else {
@@ -462,21 +694,117 @@ mod tests {
             ("no check named", Box::new(|v| v["rules"][3]["condition"]["check"] = json!("nope"))),
             ("used twice", Box::new(|v| v["rules"][1]["id"] = json!("down"))),
             ("id", Box::new(|v| v["receivers"][0]["id"] = json!("Ops!"))),
-            ("https", Box::new(|v| v["receivers"][0]["url"] = json!("http://hooks.example.com/"))),
-            ("private", Box::new(|v| v["receivers"][0]["url"] = json!("https://10.0.0.1/"))),
-            ("metadata", Box::new(|v| v["receivers"][0]["url"] = json!("https://169.254.169.254/"))),
-            ("credential", Box::new(|v| v["receivers"][1]["headers"] = json!({"Authorization": "x"}))),
-            ("set by the plugin", Box::new(|v| v["receivers"][1]["headers"] = json!({"X-Heyo-Event": "x"}))),
-            ("path", Box::new(|v| v["checks"][0]["path"] = json!("healthz"))),
-            ("interval_secs", Box::new(|v| v["checks"][0]["interval_secs"] = json!(5))),
-            ("min_passing", Box::new(|v| v["checks"][0]["min_passing"] = json!(0))),
-            ("not a deployment id", Box::new(|v| v["checks"][0]["deployment"] = json!("*"))),
-            ("window_secs", Box::new(|v| v["rules"][2]["condition"]["window_secs"] = json!(10))),
-            ("n must be", Box::new(|v| v["rules"][1]["condition"]["n"] = json!(0))),
-            ("repeat_secs", Box::new(|v| v["rules"][0]["repeat_secs"] = json!(5))),
-            ("probes deployment", Box::new(|v| v["rules"][3]["deployment"] = json!("api"))),
-            ("unknown variant", Box::new(|v| v["rules"][0]["condition"] = json!({"type": "cpu_high"}))),
-            ("neither", Box::new(|v| v["rules"][0]["deployment"] = json!("a/b"))),
+            (
+                "https",
+                Box::new(|v| v["receivers"][0]["url"] = json!("http://hooks.example.com/")),
+            ),
+            (
+                "private",
+                Box::new(|v| v["receivers"][0]["url"] = json!("https://10.0.0.1/")),
+            ),
+            (
+                "metadata",
+                Box::new(|v| v["receivers"][0]["url"] = json!("https://169.254.169.254/")),
+            ),
+            (
+                "credential",
+                Box::new(|v| v["receivers"][1]["headers"] = json!({"Authorization": "x"})),
+            ),
+            (
+                "set by the plugin",
+                Box::new(|v| v["receivers"][1]["headers"] = json!({"X-Heyo-Event": "x"})),
+            ),
+            (
+                "path",
+                Box::new(|v| v["checks"][0]["path"] = json!("healthz")),
+            ),
+            (
+                "interval_secs",
+                Box::new(|v| v["checks"][0]["interval_secs"] = json!(5)),
+            ),
+            (
+                "min_passing",
+                Box::new(|v| v["checks"][0]["min_passing"] = json!(0)),
+            ),
+            (
+                "not a deployment id",
+                Box::new(|v| v["checks"][0]["deployment"] = json!("*")),
+            ),
+            (
+                "window_secs",
+                Box::new(|v| v["rules"][2]["condition"]["window_secs"] = json!(10)),
+            ),
+            (
+                "n must be",
+                Box::new(|v| v["rules"][1]["condition"]["n"] = json!(0)),
+            ),
+            (
+                "repeat_secs",
+                Box::new(|v| v["rules"][0]["repeat_secs"] = json!(5)),
+            ),
+            (
+                "probes deployment",
+                Box::new(|v| v["rules"][3]["deployment"] = json!("api")),
+            ),
+            (
+                "unknown variant",
+                Box::new(|v| v["rules"][0]["condition"] = json!({"type": "cpu_high"})),
+            ),
+            (
+                "neither",
+                Box::new(|v| v["rules"][0]["deployment"] = json!("a/b")),
+            ),
+            (
+                "must have a secret",
+                Box::new(|v| v["receivers"][1]["format"] = json!("agent")),
+            ),
+            (
+                "escalation: no receiver named",
+                Box::new(|v| v["rules"][0]["escalation"] = json!({"agent_receivers": ["nope"]})),
+            ),
+            (
+                "names no agent_receivers",
+                Box::new(|v| v["rules"][0]["escalation"] = json!({})),
+            ),
+            (
+                "ack_within_secs",
+                Box::new(|v| {
+                    v["rules"][0]["escalation"] =
+                        json!({"agent_receivers": ["ops"], "ack_within_secs": 5})
+                }),
+            ),
+            (
+                "quiet_secs",
+                Box::new(|v| {
+                    v["rules"][0]["condition"] = json!({"type": "security_events", "quiet_secs": 1})
+                }),
+            ),
+            (
+                "rule_prefix",
+                Box::new(|v| {
+                    v["rules"][0]["condition"] =
+                        json!({"type": "security_events", "rule_prefix": "Web&x"})
+                }),
+            ),
+            (
+                "percentage",
+                Box::new(
+                    |v| v["rules"][0]["condition"] = json!({"type": "metric", "measure": "error_rate", "op": "gt", "threshold": 150}),
+                ),
+            ),
+            (
+                "window_secs",
+                Box::new(
+                    |v| v["rules"][0]["condition"] = json!({"type": "metric", "measure": "p99_ms", "op": "gt", "threshold": 1, "window_secs": 30}),
+                ),
+            ),
+            (
+                "unknown variant",
+                Box::new(|v| {
+                    v["rules"][0]["condition"] =
+                        json!({"type": "metric", "measure": "cpu", "op": "gt", "threshold": 1})
+                }),
+            ),
         ];
         for (want, mutate) in cases {
             let mut v = good();
@@ -488,6 +816,48 @@ mod tests {
         many["checks"] = json!((0..51).map(|i| json!({"id": format!("c{i}"), "deployment": "web", "path": "/"})).collect::<Vec<_>>());
         many["rules"] = json!([]);
         assert!(parse_install(&many, POLICY).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn security_metric_and_escalation_parse_with_defaults() {
+        let mut v = good();
+        v["receivers"][0]["format"] = json!("agent");
+        v["rules"] = json!([
+            {"id": "sec", "deployment": "*", "condition": {"type": "security_events"},
+             "escalation": {"agent_receivers": ["ops"], "human_receivers": ["slack"], "notify_humans_at": "critical"}},
+            {"id": "slow", "deployment": "web", "condition": {"type": "metric", "measure": "p99_ms", "op": "gt", "threshold": 800}},
+        ]);
+        let cfg = parse_install(&v, POLICY).unwrap();
+        match &cfg.rules[0].condition {
+            Condition::SecurityEvents {
+                min_severity,
+                count,
+                window_secs,
+                quiet_secs,
+                ..
+            } => {
+                assert_eq!(
+                    (*min_severity, *count, *window_secs, *quiet_secs),
+                    (SecuritySeverity::High, 1, 300, 900)
+                );
+            }
+            c => panic!("{c:?}"),
+        }
+        assert!(cfg.rules[0].condition.event_driven());
+        assert_eq!(
+            cfg.rules[0].escalation.as_ref().unwrap().ack_within_secs,
+            300
+        );
+        match &cfg.rules[1].condition {
+            Condition::Metric {
+                window_secs,
+                min_requests,
+                ..
+            } => assert_eq!((*window_secs, *min_requests), (300, 20)),
+            c => panic!("{c:?}"),
+        }
+        assert!(parse_fleet(&json!({"console_url": "https://admin.example.com"})).is_ok());
+        assert!(parse_fleet(&json!({"console_url": "admin.example.com"})).is_err());
     }
 
     #[test]

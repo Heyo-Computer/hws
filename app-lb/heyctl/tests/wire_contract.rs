@@ -1008,8 +1008,8 @@ fn transfers_parse_with_nothing_left_over() {
 #[test]
 fn alerting_plugin_answers_are_understood() {
     use hws::types::{
-        AlertingAlerts, AlertingChecks, AlertingDeliveries, AlertingSilence, AlertingStatus,
-        AlertingTestDelivery,
+        AlertingAlerts, AlertingChecks, AlertingDeliveries, AlertingIncidents, AlertingSilence,
+        AlertingStatus, AlertingTestDelivery,
     };
     fn none_extra(what: &str, extra: &hws::types::Extra) {
         assert!(extra.is_empty(), "unknown {what} fields: {:?}", extra.keys().collect::<Vec<_>>());
@@ -1020,6 +1020,10 @@ fn alerting_plugin_answers_are_understood() {
     none_extra("alerts", &alerts.extra);
     for a in alerts.active.iter().chain(&alerts.resolved) {
         none_extra("alert", &a.extra);
+        for e in &a.timeline {
+            none_extra("timeline entry", &e.extra);
+            none_extra("actor", &e.actor.extra);
+        }
     }
     let firing = alerts.active.iter().find(|a| a.status == "firing").expect("a firing alert");
     assert_eq!(firing.acked_by.as_deref(), Some("user:alice"));
@@ -1027,6 +1031,25 @@ fn alerting_plugin_answers_are_understood() {
     assert_eq!(firing.labels.get("severity").map(String::as_str), Some("critical"));
     assert_eq!(alerts.resolved[0].status, "resolved");
     assert!(alerts.resolved[0].resolved_at.is_some());
+    assert_eq!(firing.phase, "acknowledged");
+    assert_eq!(
+        firing.owner.as_ref().map(|o| o.kind.as_str()),
+        Some("human")
+    );
+    assert_eq!(firing.timeline[0].kind, "fired");
+
+    let incidents: AlertingIncidents =
+        serde_json::from_str(&fixture("alerting-incidents")).expect("fixture parses");
+    none_extra("incidents", &incidents.extra);
+    for a in &incidents.incidents {
+        none_extra("incident", &a.extra);
+    }
+    let revs: Vec<u64> = incidents.incidents.iter().map(|a| a.rev).collect();
+    assert!(
+        revs.windows(2).all(|w| w[0] < w[1]),
+        "oldest change first: {revs:?}"
+    );
+    assert_eq!(incidents.next_after, revs.last().unwrap().to_string());
 
     let s: AlertingSilence =
         serde_json::from_str(&fixture("alerting-silence")).expect("fixture parses");

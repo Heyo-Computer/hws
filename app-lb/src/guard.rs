@@ -393,8 +393,12 @@ impl std::error::Error for GuardError {}
 
 impl RuleSpec {
     /// Normalize and validate. The only way a [`Rule`] is made.
-    fn build(self, now: u64) -> Result<Rule, GuardError> {
-        fn cap(v: Option<String>, max: usize, field: &'static str) -> Result<Option<String>, GuardError> {
+    pub(crate) fn build(self, now: u64) -> Result<Rule, GuardError> {
+        fn cap(
+            v: Option<String>,
+            max: usize,
+            field: &'static str,
+        ) -> Result<Option<String>, GuardError> {
             match v {
                 Some(s) if s.trim().is_empty() => Ok(None),
                 Some(s) if s.len() > max => Err(GuardError::TooLong(field)),

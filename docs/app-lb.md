@@ -705,7 +705,8 @@ Security monitoring is on by default (`APP_LB_SIEM=0` turns it off). app-lb anal
 | Header shape | `web.header-override`, `web.forwarded-spoof`, `web.oversized-headers`, `web.method-abuse` |
 | Traffic anomalies | `traffic.scanner` (4xx across many distinct paths), `traffic.rate-spike`, `traffic.error-surge` (5xx well above the deployment's own baseline), `traffic.distributed-scan` (many sources, one missing path) |
 | Automated clients | `bot.spoofed`, `bot.ai-crawler`, `bot.ai-agent`, `bot.ai-agent-burst`, `bot.robots-violation`, `bot.scanner`, `bot.headless`, `bot.signature-invalid` (Web Bot Auth), `agent.mcp-probe` |
-| Admin audit | `admin.token-minted`, `admin.rule-changed`, `admin.plugin-changed`, `admin.new-source` (a network not seen in 7 days, shared across the fleet) |
+| Admin audit | `admin.token-minted`, `admin.rule-changed` (guard rules and security groups), `admin.plugin-changed`, `admin.new-source` (a network not seen in 7 days, shared across the fleet) |
+| Security groups | `access.ip-not-allowed` (a group refused a client, or would have in monitor mode) |
 
 Repeats with the same rule, source and deployment fold into one alert whose `count` climbs. Sources are keyed per /32 for IPv4 and per /64 for IPv6, on the socket peer only (`X-Forwarded-For` is never trusted). Query strings are scanned but never stored: an alert names the parameter, not the value. Credentials are never recorded. Alerts are held in memory and shipped to app-obs as `source=security`.
 
@@ -732,6 +733,17 @@ curl -XPATCH localhost:9090/security/rules/5f295e1a86f2 -H 'content-type: applic
 | `user_agent_contains` | Case-insensitive `User-Agent` substring. |
 
 All present fields must match. `allow` beats `block`. An empty match is refused. Posting the same conditions again replaces the rule. There are no regular expressions. Rules never apply to the admin API, and ACME challenges are answered before the guard runs. Use `APP_LB_GUARD_ENFORCE=0` to try a broad rule in dry-run mode first.
+
+**Security groups** are per-namespace allow lists. A group lists addresses and CIDR blocks and covers some of its namespace's deployments (or `*`); a covered deployment admits only the union of its groups' addresses and answers everyone else `403`. `mode: monitor` refuses nothing and raises `access.ip-not-allowed` for each request it would have refused. A namespace's administrators write them; anyone who reaches the namespace reads them.
+
+```sh
+curl -XPUT localhost:9090/namespaces/team-a/security-groups/office -H 'content-type: application/json' \
+  -d '{"cidrs":["203.0.113.0/24"],"deployments":["api"],"mode":"enforce"}'
+curl localhost:9090/namespaces/team-a/security-groups
+curl -XDELETE localhost:9090/namespaces/team-a/security-groups/office
+```
+
+Groups are fleet state, so every host enforces the same lists. At most 32 per namespace, 256 addresses and 100 deployments per group.
 
 ## Secrets
 

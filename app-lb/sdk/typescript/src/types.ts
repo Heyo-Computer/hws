@@ -1914,7 +1914,7 @@ export interface DeletedPostgresDatabase {
 /** A receiver in {@link AlertingStatus}. Never carries the webhook's path. */
 export interface AlertingReceiver {
   id: string;
-  /** `generic` or `slack`. */
+  /** `generic`, `slack` or `agent`. */
   format: string;
   /** Scheme, host and port only. */
   endpoint: string;
@@ -1932,6 +1932,17 @@ export interface AlertingRuleSummary {
   condition: string;
   severity: string;
   receivers: string[];
+  /** Agents first, then people; `null` when the rule has no policy. */
+  escalation?: AlertingEscalation | null;
+  [extra: string]: unknown;
+}
+
+/** Who hears about an incident, and when a person must. */
+export interface AlertingEscalation {
+  agent_receivers?: string[];
+  ack_within_secs?: number;
+  human_receivers?: string[];
+  notify_humans_at?: "info" | "warning" | "critical";
   [extra: string]: unknown;
 }
 
@@ -1944,6 +1955,10 @@ export interface AlertingStatus {
   checks: number;
   firing: number;
   pending: number;
+  /** Incidents handed to people and not yet acknowledged by one. */
+  escalated: number;
+  /** The newest incident revision: `incidents?after=` resumes from here. */
+  rev: string;
   silences: number;
   /** When rules were last evaluated (unix seconds). */
   last_tick: number | null;
@@ -1975,6 +1990,82 @@ export interface AlertingAlert {
   labels: Record<string, string>;
   /** Whether a silence matches it now. */
   silenced: boolean;
+  /** `open`, `acknowledged`, `escalated` or `resolved`. */
+  phase: string;
+  /** Who is handling it. */
+  owner?: AlertingActor;
+  escalated_at?: number;
+  escalation_reason?: string;
+  /** What happened, oldest first. */
+  timeline?: AlertingEntry[];
+  proposals?: AlertingProposal[];
+  /** The security findings behind a `security_events` incident. */
+  evidence?: AlertingEvidence[];
+  /** The namespace revision of the incident's last change. */
+  rev: number;
+  [extra: string]: unknown;
+}
+
+/** Who did something to an incident. */
+export interface AlertingActor {
+  /** `system`, `agent` or `human`. */
+  kind: string;
+  /** `user:<id>`, `token:<id>`, `operator` or `alerting`. */
+  id: string;
+  [extra: string]: unknown;
+}
+
+/** One entry of an incident's timeline. */
+export interface AlertingEntry {
+  ts: number;
+  /** `fired`, `notified`, `acked`, `note`, `action`, `proposal`, `approved`, `rejected`, `escalated` or `resolved`. */
+  kind: string;
+  actor: AlertingActor;
+  text?: string;
+  [extra: string]: unknown;
+}
+
+/** An action an agent proposed for a person to approve. */
+export interface AlertingProposal {
+  id: string;
+  /** `guard_rule`, `silence` or `security_group`. */
+  kind: string;
+  body: unknown;
+  rationale: string;
+  /** `pending`, `approved` or `rejected`. */
+  status: string;
+  proposed_by: AlertingActor;
+  proposed_at: number;
+  decided_by?: AlertingActor;
+  decided_at?: number;
+  outcome?: string;
+  [extra: string]: unknown;
+}
+
+/** A security finding behind an incident, as app-obs reported it. */
+export interface AlertingEvidence {
+  event_id: string;
+  rule: string;
+  severity: string;
+  title: string;
+  /** Epoch milliseconds. */
+  ts: number;
+  count: number;
+  client?: string;
+  deployment?: string;
+  [extra: string]: unknown;
+}
+
+/** `…/plugins/alerting/api/incidents?after=<rev>`: changes after the cursor, oldest first. */
+export interface AlertingIncidents {
+  namespace: string;
+  incidents: AlertingAlert[];
+  /** Pass back as `after`. */
+  next_after: string;
+  /** The namespace's newest revision. */
+  rev: string;
+  /** More changes are waiting; ask again. */
+  more: boolean;
   [extra: string]: unknown;
 }
 

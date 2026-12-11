@@ -803,6 +803,8 @@ fn main() {
             plugin_store.dir().join("state"),
         ),
     };
+    let obs_plugin = plugins::obs::ObsPlugin::new(secrets.clone());
+    alerting_plugin.attach_obs(obs_plugin.clone());
     let github_runners_plugin = plugins::github_runners::GithubRunnersPlugin::new(
         registry.clone(), secrets.clone(),
     );
@@ -810,7 +812,7 @@ fn main() {
         vec![
             plugins::pgfc::PgFcPlugin::new(secrets.clone()),
             plugins::vapi::VapiPlugin::new(secrets.clone()),
-            plugins::obs::ObsPlugin::new(secrets.clone()),
+            obs_plugin.clone(),
             plugins::ci::CiPlugin::new(secrets.clone()),
             github_runners_plugin.clone(),
             plugins::remote::RemotePlugin::new(secrets.clone()),
@@ -845,6 +847,7 @@ fn main() {
         ],
         plugin_store,
     ).with_host(fleet_stores.as_ref().map(|fs| fs.host.clone())));
+    alerting_plugin.attach_host(&plugin_host);
     // What a default-enabled plugin installs into on the boot that enables
     // it: declared namespaces and any a deployment names.
     let known_namespaces: plugins::KnownNamespaces = {
@@ -1208,6 +1211,7 @@ fn main() {
     // (which serves the dashboard from it).
     let metrics = Arc::new(Metrics::new());
     alerting_plugin.attach(metrics.clone());
+    alerting_plugin.attach_security_groups(security_groups.clone());
 
     // Note: nothing above may spawn threads or build a runtime — `run_forever`
     // may fork for daemonization and anything created before it would be lost.
