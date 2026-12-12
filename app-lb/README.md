@@ -4816,6 +4816,34 @@ promotion, that the deployment it is working on is still the registry's — and 
 replacement did not inherit, rather than leaving it running until its TTL. A pool-preserving
 edit (one that doesn't change the `vm` block) carries its VMs over and keeps them.
 
+## Deployment source allowlists
+
+Set `source_allowlist` on a deployment to accept HTTP requests only from your
+proxy's public egress addresses, in addition to any configured JWT or sign-in gate:
+
+```json
+{"source_allowlist": ["203.0.113.10", "198.51.100.0/24", "2001:db8:1234::/48"]}
+```
+
+Omitting the field (or setting it to `null`) leaves source addresses unrestricted.
+An empty list denies every client. Up to 64 IPv4/IPv6 addresses or CIDRs are accepted;
+invalid entries reject the deployment update. A denied or unknown source receives
+HTTP 403 before authentication, backend selection, fleet forwarding, or VM wake.
+An allowed address must still pass the deployment's authentication gate. Operator
+guard allow rules cannot override this restriction.
+
+The address is the socket peer, or the original client vouched for by an authenticated
+fleet hop or the trusted tunnel ingress. Client-supplied `X-Forwarded-For` and
+`Forwarded` headers do not grant access. If your proxy connects directly, allow its
+public egress IPs, not your end users' addresses. Another reverse proxy in front
+of app-lb changes the observed peer address; arbitrary forwarded headers are not trusted.
+
+This controls native app-lb HTTP routes, including WebSocket admission; it is not
+a VM firewall or AWS private networking. `ingress.cloud` cannot be combined with
+this field because that legacy path bypasses app-lb. Do not expose the guest through
+other direct routes if the allowlist is intended to be its only entry point.
+ACME certificate challenges remain available independently of deployment admission.
+
 ## Managed mode: federated auth and namespaces
 
 Everything above assumes the operator of app-lb is the operator of what runs

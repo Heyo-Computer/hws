@@ -1291,6 +1291,7 @@ mod tests {
     fn registry_with(routes: Vec<RouteRule>) -> Arc<Registry> {
         let registry = Arc::new(Registry::new("/dev/null"));
         registry.upsert(DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,

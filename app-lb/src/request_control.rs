@@ -686,7 +686,7 @@ impl RequestControl {
                 hop_origin = Some(origin);
                 state.hop_in = true;
                 let mut copy = head.clone();
-                if let Some(ip) = client { copy.peer = Some(SocketAddr::new(ip, 0)); }
+                copy.peer = client.map(|ip| SocketAddr::new(ip, 0));
                 hopped = copy;
                 &hopped
             }
@@ -735,6 +735,15 @@ impl RequestControl {
         };
         let nominates = crate::gateway::HEADERS.iter().chain([crate::regional::GENERATION, crate::regional::ENVIRONMENT, crate::regional::PROBE, crate::regional::ACTIVE_PROBE].iter()).any(|n| head.headers.contains_key(*n));
         if nominates { if let Some(staged) = self.registry.staged(&deployment.spec.id) { deployment = staged; } }
+        if let Some(prefixes) = &deployment.spec.source_allowlist {
+            let allowed = state.client.is_some_and(|ip| prefixes.iter().any(|prefix| {
+                crate::guard::IpPrefix::parse(prefix).is_some_and(|prefix| prefix.contains(ip))
+            }));
+            if !allowed {
+                state.set_deployment(deployment);
+                return RequestDecision::Respond(ResponseData::plain(403, "source address refused\n"));
+            }
+        }
         if head.headers.contains_key(crate::regional::PROBE) || head.headers.contains_key(crate::regional::ACTIVE_PROBE) {
             let result = if deployment.spec.maintenance { Err(503) } else if let (Some(router), Some(discovery)) = (&deployment.regional, &deployment.spec.discovery) {
                 let regional = discovery.regional.as_ref().unwrap();
@@ -920,6 +929,7 @@ fn check_flat_admission_refresh(
     current: &Deployment,
 ) -> Result<(), RequestError> {
     if current.spec.gateway != previous.spec.gateway
+        || current.spec.source_allowlist != previous.spec.source_allowlist
         || current.regional.is_some()
         || previous.regional.is_some()
     {
@@ -1142,6 +1152,27 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn source_allowlist_checks_authenticated_hop_clients_not_peer_addresses() {
+            let f = fixture(true);
+            let mut spec = f.control.registry.get("local").unwrap().spec.clone();
+            spec.source_allowlist = Some(vec!["198.51.100.7".into()]);
+            f.control.registry.upsert(spec);
+            for (headers, allowed) in [
+                (vec![(HOP, "us5"), (TOKEN, "s3cret"), ("x-forwarded-for", "198.51.100.7")], true),
+                (vec![(HOP, "us5"), (TOKEN, "s3cret"), ("x-forwarded-for", "203.0.113.9")], false),
+                (vec![(HOP, "us5"), (TOKEN, "s3cret")], false),
+                (vec![(HOP, "us5"), (TOKEN, "wrong"), ("x-forwarded-for", "198.51.100.7")], false),
+            ] {
+                let result = f.control.decide(&head("local.example", &headers), &mut RequestState::default()).await;
+                if allowed {
+                    assert!(matches!(result, RequestDecision::Proxy));
+                } else {
+                    assert!(matches!(result, RequestDecision::Respond(r) if r.status == 403));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn a_hop_is_never_forwarded_again() {
             let f = fixture(true);
             let hop = [(HOP, "us5"), (TOKEN, "s3cret")];
@@ -1361,9 +1392,46 @@ mod tests {
         assert!(matches!(control.decide(&head, &mut RequestState::default()).await,
             RequestDecision::Respond(r) if r.status == 500 && r.body.contains("not declared")));
         active.auth = None;
-        registry.upsert(active);
+        registry.upsert(active.clone());
         assert!(matches!(control.decide(&head, &mut RequestState::default()).await,
             RequestDecision::Proxy));
+
+        active.source_allowlist = Some(vec!["203.0.113.0/25".into(), "2001:db8:1::/48".into()]);
+        active.validate().unwrap();
+        registry.upsert(active.clone());
+        head.headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        for (peer, allowed) in [
+            (None, false),
+            (Some("203.0.113.127:443"), true),
+            (Some("203.0.113.128:443"), false),
+            (Some("[::ffff:203.0.113.7]:443"), true),
+            (Some("[2001:db8:1::7]:443"), true),
+            (Some("[2001:db8:2::7]:443"), false),
+        ] {
+            head.peer = peer.map(|p| p.parse().unwrap());
+            let mut state = RequestState::default();
+            let result = control.decide(&head, &mut state).await;
+            if allowed {
+                assert!(matches!(result, RequestDecision::Proxy), "{peer:?}");
+            } else {
+                assert!(matches!(result, RequestDecision::Respond(r) if r.status == 403), "{peer:?}");
+                assert!(state.backend().is_none());
+            }
+        }
+        head.peer = Some("203.0.113.7:443".parse().unwrap());
+        active.auth = Some(serde_json::from_value(serde_json::json!({"provider_ref":"missing"})).unwrap());
+        registry.upsert(active.clone());
+        assert!(matches!(control.decide(&head, &mut RequestState::default()).await,
+            RequestDecision::Respond(r) if r.status == 500)); // IP admission does not bypass auth.
+        active.source_allowlist = Some(vec![]);
+        registry.upsert(active.clone());
+        assert!(matches!(control.decide(&head, &mut RequestState::default()).await,
+            RequestDecision::Respond(r) if r.status == 403));
+        active.source_allowlist = Some(vec!["203.0.113.1/33".into()]);
+        assert!(active.validate().is_err());
+        active.source_allowlist = Some(vec!["203.0.113.1".into()]);
+        active.ingress = Some(serde_json::from_value(serde_json::json!({"cloud":true})).unwrap());
+        assert!(matches!(active.validate(), Err(crate::config::SpecError::InvalidSourceAllowlist(_))));
     }
 
     #[tokio::test]

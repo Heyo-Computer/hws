@@ -1562,6 +1562,7 @@ mod tests {
 
     fn spec(id: &str, routes: Vec<RouteRule>) -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,
@@ -1609,6 +1610,7 @@ mod tests {
 
     fn static_spec(id: &str, routes: Vec<RouteRule>, upstreams: &[&str]) -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,

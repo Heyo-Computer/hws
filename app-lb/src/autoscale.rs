@@ -3620,6 +3620,7 @@ mod tests {
 
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,
@@ -3675,6 +3676,7 @@ mod tests {
     /// A static (proxy_pass) deployment with fixed upstreams.
     fn static_spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,

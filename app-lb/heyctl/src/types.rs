@@ -218,6 +218,8 @@ pub struct DeploymentSpec {
     pub artifact: Option<ArtifactSpec>,
     pub update: Option<UpdateSpec>,
     pub auth: Option<AuthGate>,
+    /// Allowed client IPs/CIDRs; omitted is unrestricted, empty denies all.
+    pub source_allowlist: Option<Vec<String>>,
     pub site: Option<SiteSpec>,
     /// Which host of an app-lb fleet runs it. Absent on a single server, and
     /// on a fleet deployment that runs wherever it is loaded.

@@ -728,6 +728,7 @@ mod tests {
 
     fn deployment(scaling: ScalingPolicy) -> Arc<Deployment> {
         Arc::new(Deployment::new(DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,

@@ -3989,6 +3989,10 @@ pub struct DeploymentSpec {
     /// is chosen — so the application behind it needs to know nothing about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthGate>,
+    /// Source IPs/CIDRs permitted through app-lb, independently of authentication.
+    /// Omitted means unrestricted; an empty list denies all clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_allowlist: Option<Vec<String>>,
     /// Opt-in hooks into the namespace's event feed. Absent means this
     /// deployment publishes nothing and exposes nothing — the feed only ever
     /// carries what a spec explicitly asked it to. See [`FeedSpec`].
@@ -4567,6 +4571,7 @@ pub enum SpecError {
     /// A `placement` that names no usable host, or a mode not yet available.
     InvalidPlacement(String),
     InvalidSuspend(String),
+    InvalidSourceAllowlist(String),
     /// A `rollout` block that cannot be honoured, with why.
     InvalidRollout(String),
     /// Workflow ids are interpolated into NATS subjects and VM names unescaped.
@@ -4888,6 +4893,7 @@ impl std::fmt::Display for SpecError {
             ),
             Self::InvalidPlacement(why) => write!(f, "{why}"),
             Self::InvalidSuspend(why) => write!(f, "idle_action suspend: {why}"),
+            Self::InvalidSourceAllowlist(why) => write!(f, "source_allowlist: {why}"),
             Self::InvalidRollout(why) => write!(f, "rollout: {why}"),
             Self::IngressWithoutVm => write!(
                 f,
@@ -5936,6 +5942,14 @@ impl DeploymentSpec {
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.id.trim().is_empty() {
             return Err(SpecError::EmptyId);
+        }
+        if let Some(prefixes) = &self.source_allowlist {
+            if prefixes.len() > 64 || prefixes.iter().any(|p| crate::guard::IpPrefix::parse(p).is_none()) {
+                return Err(SpecError::InvalidSourceAllowlist("expected at most 64 IPv4/IPv6 addresses or CIDRs".into()));
+            }
+            if IngressSpec::wants_cloud(self.ingress.as_ref()) {
+                return Err(SpecError::InvalidSourceAllowlist("ingress.cloud bypasses app-lb; use native app-lb routes".into()));
+            }
         }
         self.rollout.validate(self.single_writer(), &self.scaling)?;
         if self.scaling.idle_action == IdleAction::Suspend {
@@ -7067,6 +7081,7 @@ mod tests {
 
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,
@@ -7159,6 +7174,7 @@ mod tests {
     /// A static (proxy_pass) deployment: `upstreams` set, no `vm`.
     fn static_spec(upstreams: &[&str]) -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            source_allowlist: None,
             placement: None,
             ingress: None,
             account_id: None,

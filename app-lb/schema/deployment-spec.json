@@ -155,6 +155,16 @@
         }
       ]
     },
+    "source_allowlist": {
+      "description": "Source IPs/CIDRs permitted through app-lb, independently of authentication.\nOmitted means unrestricted; an empty list denies all clients.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "tunnel": {
       "description": "A *tunnel*: the backend is another app-lb, which the internet cannot\nreach, named by its iroh node id. This app-lb dials it and bridges\nmatched requests to it. See [`TunnelSpec`]. The fourth kind of\ndeployment, exclusive with `vm`, `upstreams` and `site`.",
       "anyOf": [
