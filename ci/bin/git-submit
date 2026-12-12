@@ -2,14 +2,14 @@
 # git-submit: send a pinned, fetchable revision plus the exact patch to build.
 set -euo pipefail
 
-GIT_SUBMIT_VERSION="0.6.3"
+GIT_SUBMIT_VERSION="0.6.4"
 me="$(basename "$0")"
 cmd="git ${me#git-}"
 die() { printf '%s: %s\n' "$cmd" "$*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Usage: $cmd [pr<number>] [--dirty] [--ref <rev>] [--since <rev>] [--only <workflow>] [--workflow <id>] [--dry-run] [--submit-empty]
+Usage: $cmd [pr<number>] [--dirty] [--ref <rev>] [--since <rev>] [--only <workflow>] [--workflow <id>] [--dry-run] [--submit-empty] [--no-wait]
 
 Submits an exact Git revision and patch to the CI orchestrator. The runner
 checks out the fetchable base revision from repository.url, then applies the
@@ -29,6 +29,8 @@ Options:
   --only <workflow> run only this workflow (repeatable)
   --workflow <id> name the workflow object this run belongs to
   --dry-run        inspect the submission without sending it
+  --no-wait        return after acceptance instead of following pipeline progress
+  --follow <id>    watch an existing run without submitting (repeatable)
   --upgrade        reinstall from the release channel
   --version        print the client version
   -h, --help       show this
@@ -42,13 +44,15 @@ Configuration (environment wins over git config):
 EOF
 }
 
-rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""
+rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""; wait=1; follow=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --follow) [ $# -ge 2 ] || die "--follow needs a run id"; case "$2" in ""|*[!a-zA-Z0-9_-]*) die "invalid run id";; esac; follow+=("$2"); shift 2 ;;
     --dirty) dirty=1; shift ;;
     --submit-empty) submit_empty=1; shift ;;
     --archive) die "--archive was removed: CI no longer accepts full-repository bundles or archives. Publish a base commit, then use $cmd (or $cmd --dirty)." ;;
     --dry-run) dry_run=1; shift ;;
+    --no-wait) wait=0; shift ;;
     --ref) [ $# -ge 2 ] || die "--ref needs a revision"; rev="$2"; ref_selected=1; shift 2 ;;
     --workflow) [ $# -ge 2 ] || die "--workflow needs an id"; workflow="$2"; shift 2 ;;
     --since) [ $# -ge 2 ] || die "--since needs a revision"; since="$2"; shift 2 ;;
@@ -65,6 +69,10 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1 (try --help)" ;;
   esac
 done
+
+if [ "${#follow[@]}" -gt 0 ]; then
+  [ -z "$pr_number$workflow$since" ] && [ "$ref_selected$dirty$dry_run$submit_empty$wait" = 00001 ] && [ "${#only[@]}" -eq 0 ] || die "--follow cannot be combined with submission options"
+fi
 
 if [ -n "$pr_number" ]; then
   [ "$ref_selected" -eq 0 ] || die "pr$pr_number cannot be combined with --ref"
@@ -91,14 +99,18 @@ if [ -z "$token" ]; then command -v openssl >/dev/null 2>&1 || die "openssl is r
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/git-submit.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+if [ "${#follow[@]}" -eq 0 ]; then
 repo_url="$(git config --get remote.origin.url || true)"
 [ -n "$repo_url" ] || die "repository has no remote.origin.url; publish a base commit to an origin the runner can fetch"
 if [ -n "$pr_number" ]; then
   pr_repo="$work/pr.git"; git init -q --bare "$pr_repo"
-  git --git-dir="$pr_repo" fetch --quiet --no-tags "$repo_url" "+refs/pull/$pr_number/head:refs/heads/pr" || die "cannot fetch GitHub pull request #$pr_number from origin"
-  target_commit="$(git --git-dir="$pr_repo" rev-parse refs/heads/pr)"
+  # Share the checkout's objects before fetching, including linked worktrees.
+  # Git still resolves the current remote PR head, but transfers only missing objects.
   git_objects="$(git rev-parse --path-format=absolute --git-path objects)"
-  printf '%s\n' "$pr_repo/objects" > "$work/pr-alternate"
+  printf '%s\n' "$git_objects" > "$pr_repo/objects/info/alternates"
+  printf 'Fetching PR #%s (reusing local Git objects)...\n' "$pr_number" >&2
+  git --git-dir="$pr_repo" fetch --quiet --progress --no-tags "$repo_url" "+refs/pull/$pr_number/head:refs/heads/pr" || die "cannot fetch GitHub pull request #$pr_number from origin"
+  target_commit="$(git --git-dir="$pr_repo" rev-parse refs/heads/pr)"
   export GIT_ALTERNATE_OBJECT_DIRECTORIES="$pr_repo/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
   rev="$target_commit"
 else
@@ -129,13 +141,14 @@ fi
 # Inspect the remote itself, not possibly stale origin/* tracking refs. Fetch
 # advertised heads into a temporary repository whose alternates can also see
 # local-only target objects. This changes neither FETCH_HEAD nor refs locally.
+printf 'Checking published branches (reusing local Git objects)...\n' >&2
 remote_heads="$work/remote-heads"
 git ls-remote --heads origin > "$remote_heads" 2>/dev/null || die "cannot inspect origin; publish a base commit and ensure your repository credentials can read it"
 [ -s "$remote_heads" ] || die "origin advertises no branches. Publish a base commit before submitting; full-repository upload fallback is disabled"
 pack="$work/base.git"; git init -q --bare "$pack"
 git_objects="$(git rev-parse --path-format=absolute --git-path objects)"
 printf '%s\n' "$git_objects" > "$pack/objects/info/alternates"
-git --git-dir="$pack" fetch -q --no-tags "$repo_url" '+refs/heads/*:refs/remotes/submit/*' \
+git --git-dir="$pack" fetch --quiet --progress --no-tags "$repo_url" '+refs/heads/*:refs/remotes/submit/*' \
   || die "origin branches could not be fetched; fix repository access before submitting"
 
 if [ "$submit_empty" -eq 0 ]; then
@@ -170,6 +183,7 @@ fi
 git --git-dir="$pack" cat-file -e "$base_revision^{commit}" 2>/dev/null || die "selected base $base_revision could not be verified after fetching origin"
 
 patch="$work/source.patch"
+printf 'Preparing submission for %s...\n' "$after" >&2
 if [ "$base_revision" = "$target_commit" ] && [ "$dirty" -eq 0 ]; then : > "$patch"; else git --git-dir="$pack" diff --binary --full-index "$base_revision" "$target_commit" -- > "$patch"; fi
 
 # Enumerate from the target tree (including the private dirty tree), never from
@@ -280,6 +294,7 @@ if [ -n "$token" ]; then printf 'header = "authorization: Bearer %s"\n' "$token"
   printf 'header = "x-heyo-signature-256: %s"\n' "$signature" > "$auth_config"
 fi
 response="$work/response.json"
+printf 'Sending submission to CI (%s patch bytes)...\n' "$size" >&2
 code="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' --max-time "${CI_SUBMIT_TIMEOUT:-300}" -X POST "$submit_url" -H 'content-type: application/json' -H "x-heyo-git-ci-version: $GIT_SUBMIT_VERSION" --config "$auth_config" --data-binary "@$payload")" || die "could not reach $submit_url"
 if [ "$code" -ge 400 ]; then cat "$response" >&2; printf '\n' >&2; die "submit rejected (HTTP $code)"; fi
 if python3 -m json.tool "$response" >/dev/null 2>&1; then
@@ -293,7 +308,110 @@ if not r.get('runs') and not r.get('submission'):
     sys.exit('git submit: no CI run started. Check the environment and repository workflow selection.')
 for run in r.get('runs',[]): print('  run %s  %sruns/%s'%(run,r.get('url',''),run))
 if r.get('submission'):
-    print('  submission (validation, merge, deployment): %sruns/%s'%(r.get('url',''),r['submission']))
+    print('  submission (release workflow): %sruns/%s'%(r.get('url',''),r['submission']))
 PY
 else die "invalid CI response from $submit_url; outcome unknown. Inspect the controller before retrying."; fi
 printf 'submitted %s on %s (%s patch bytes)\n' "${after:0:12}" "$branch" "$size"
+else
+  response="$work/response.json"
+  python3 - "${follow[@]}" > "$response" <<'PY'
+import json, sys
+print(json.dumps({'runs': sys.argv[1:]}))
+PY
+  for run_id in "${follow[@]}"; do printf '  run %s  %s/runs/%s\n' "$run_id" "$base" "$run_id"; done
+fi
+
+if [ "$wait" -eq 1 ]; then
+  # Keep credentials off argv and out of output. The private work directory is
+  # removed by the EXIT trap, including when the caller stops watching.
+  printf '%s\n%s\n' "$token" "$secret" > "$work/read-auth"
+  python3 - "$response" "$base" "$work/read-auth" <<'PY'
+import datetime, hashlib, hmac, json, sys, time
+import urllib.error, urllib.parse, urllib.request
+
+response = json.load(open(sys.argv[1]))
+base = sys.argv[2].rstrip('/')
+token, secret = open(sys.argv[3]).read().splitlines()
+pending = dict.fromkeys(response.get('runs', []) + ([response['submission']] if response.get('submission') else []))
+last, failures, outcomes = {}, {}, {}
+started = time.monotonic()
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
+
+def emit(message):
+    # Never echo the credentials, even if a server error contains one.
+    for credential in (token, secret):
+        if credential:
+            message = message.replace(credential, '[redacted]')
+    print(time.strftime('%H:%M:%S') + ' ' + message, flush=True)
+
+def duration(row, start_key):
+    if not row.get(start_key):
+        return ''
+    start = datetime.datetime.fromisoformat(row[start_key].replace('Z', '+00:00'))
+    end = (datetime.datetime.fromisoformat(row['finished_at'].replace('Z', '+00:00'))
+           if row.get('finished_at') else datetime.datetime.now(datetime.timezone.utc))
+    return f' ({max(0, int((end - start).total_seconds()))}s)'
+
+def show(key, label, row, start_key, heartbeat=False):
+    state = (row['status'], row.get('error'), row.get('attempt'))
+    previous, at = last.get(key, (None, 0))
+    if state != previous or (heartbeat and time.monotonic() - at >= 30):
+        message = f'{label}: {row["status"]}{duration(row, start_key)}'
+        if row.get('error'):
+            message += ' — ' + str(row['error'])
+        emit(message)
+        last[key] = (state, time.monotonic())
+
+emit('Following pipeline. Ctrl-C stops watching; accepted runs continue on CI.')
+try:
+    while pending:
+        for run_id in list(pending):
+            path = '/api/runs/' + urllib.parse.quote(run_id, safe='')
+            headers = {'Accept': 'application/json'}
+            if token:
+                headers['Authorization'] = 'Bearer ' + token
+            else:
+                headers['x-heyo-signature-256'] = 'sha256=' + hmac.new(secret.encode(), path.encode(), hashlib.sha256).hexdigest()
+            try:
+                with opener.open(urllib.request.Request(base + path, headers=headers), timeout=20) as reply:
+                    data = json.load(reply)
+                run = data['run']
+                if run['id'] != run_id or not isinstance(run.get('finished'), bool):
+                    raise ValueError('invalid run identity or completion state')
+                failures[run_id] = 0
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                failures[run_id] = failures.get(run_id, 0) + 1
+                emit(f'{run_id}: progress unavailable ({type(error).__name__}); retry {failures[run_id]}/3')
+                if failures[run_id] >= 3:
+                    raise RuntimeError('Could not read pipeline progress. Outcome unknown; inspect the run links above. Do not resubmit.')
+                continue
+            label = (run.get('workflow') or {}).get('name') or run_id
+            show(run_id, label, run, 'created_at', heartbeat=True)
+            for job in data.get('jobs', []):
+                job_key = (run_id, job['key'])
+                job_label = label + ' / ' + (job.get('display') or job['key'])
+                show(job_key, job_label, job, 'started_at' if job.get('started_at') else 'queued_at')
+                for step in job.get('steps', []):
+                    if step['status'] != 'pending':
+                        show((job_key, job.get('attempt'), step['idx']), job_label + ' / ' + step['name'], step, 'started_at', heartbeat=step['status'] == 'running')
+            if run['finished']:
+                outcomes[run_id] = run['status']
+                del pending[run_id]
+        if pending:
+            time.sleep(5)
+    succeeded = all(status == 'success' for status in outcomes.values())
+    emit(f'Pipeline {"succeeded" if succeeded else "did not succeed"}; watched for {int(time.monotonic() - started)}s. See run links above.')
+    sys.exit(0 if succeeded else 1)
+except KeyboardInterrupt:
+    emit('Stopped watching. Accepted runs continue on CI; use the run links above. Do not resubmit.')
+    sys.exit(130)
+except (RuntimeError, ValueError, KeyError, TypeError) as error:
+    emit(f'Progress stopped: {error}. Accepted runs were not cancelled.')
+    sys.exit(2)
+PY
+fi
