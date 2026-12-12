@@ -57,7 +57,7 @@ pub struct VmBackend {
     /// `ingress.cloud`: the subdomain the daemon minted, which is what the
     /// cloud routes the deployment's URL to. `None` until bound, and again
     /// once unbound on drain. See [`crate::config::IngressSpec`].
-    bind: Mutex<Option<String>>,
+    bind: Mutex<Option<(String, Option<bool>)>>,
     /// The template revision this VM was booted from (see
     /// [`Deployment::current_revision`]). `None` means "not recorded": a
     /// static upstream, or a VM placed by the blue/green engine. Such a VM is
@@ -94,7 +94,8 @@ impl VmBackend {
         if let Some((cpu, mem)) = self.usage() {
             moved.set_usage(cpu, mem);
         }
-        moved.set_bind(self.bind());
+        *moved.bind.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.bind.lock().unwrap_or_else(|e| e.into_inner()).clone();
         moved.set_revision(self.revision());
         moved
             .draining_since
@@ -172,12 +173,17 @@ impl VmBackend {
 
     /// The daemon-side bind of this VM's port, if it has one.
     pub fn bind(&self) -> Option<String> {
-        self.bind.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.bind.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(name, _)| name.clone())
+    }
+
+    /// Last verified visibility; unknown after adoption until reconciled.
+    pub fn bind_is_public(&self) -> Option<bool> {
+        self.bind.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, public)| *public)
     }
 
     /// Record (or forget) the daemon-side bind.
-    pub fn set_bind(&self, subdomain: Option<String>) {
-        *self.bind.lock().unwrap_or_else(|e| e.into_inner()) = subdomain;
+    pub fn set_bind(&self, subdomain: Option<String>, public: Option<bool>) {
+        *self.bind.lock().unwrap_or_else(|e| e.into_inner()) = subdomain.map(|name| (name, public));
     }
 
     /// Seconds this VM has been in the pool.

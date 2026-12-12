@@ -2770,6 +2770,12 @@ VM. `"public": false` puts the cloud's own sign-in in front of it (the
 namespace's owning account). Editing `ingress` is not a template change and
 never recycles the pool; dropping it withdraws every bind and the URL.
 
+Changes to `ingress.public` reconcile existing member binds, including binds
+recovered after a restart. A visibility change withdraws incompatible aliases
+before creating replacements, so the member subdomains can change and requests
+may briefly fail during reconciliation. Other namespaces' binds are untouched.
+Unchanged visibility reuses the verified bind without another daemon request.
+
 A deployment scaled to zero, or whose replicas are still booting, has no
 member behind the URL and the cloud answers 503 (a retrying page, for a
 browser) until a ready replica's bind reaches the cloud. VM health alone
