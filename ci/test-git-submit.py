@@ -202,6 +202,26 @@ class GitSubmitTest(unittest.TestCase):
         self.assertIn('submitted ', result.stdout)
         self.assertEqual(SubmitHandler.reads, [])
 
+    def test_follow_existing_runs_without_fetching_or_submitting(self):
+        self.git('remote', 'remove', 'origin')
+        (self.repo / 'file.txt').write_text('uncommitted work\n')
+        SubmitHandler.progress = {'release': ['failure']}
+        result = self.run_client('--follow', 'validation', '--follow', 'release',
+                                 env={'CI_ENDPOINT': self.base, 'CI_TOKEN': TOKEN}, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('validation: success', result.stdout)
+        self.assertIn('release: failure', result.stdout)
+        self.assertEqual(SubmitHandler.requests, [])
+        self.assertEqual([path for path, _ in SubmitHandler.reads],
+                         ['/api/runs/validation', '/api/runs/release'])
+        self.assertEqual((self.repo / 'file.txt').read_text(), 'uncommitted work\n')
+        for option in ['pr59', '--dirty', '--no-wait', '--dry-run', '--submit-empty']:
+            with self.subTest(option=option):
+                result = self.run_client('--follow', 'release', option, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot be combined', result.stderr)
+        self.assertEqual(SubmitHandler.requests, [])
+
     def test_progress_streams_before_completion_and_interrupt_does_not_cancel(self):
         SubmitHandler.progress = {'test-run': ['running']}
         env = os.environ.copy()

@@ -30,6 +30,7 @@ Options:
   --workflow <id> name the workflow object this run belongs to
   --dry-run        inspect the submission without sending it
   --no-wait        return after acceptance instead of following pipeline progress
+  --follow <id>    watch an existing run without submitting (repeatable)
   --upgrade        reinstall from the release channel
   --version        print the client version
   -h, --help       show this
@@ -43,9 +44,10 @@ Configuration (environment wins over git config):
 EOF
 }
 
-rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""; wait=1
+rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""; wait=1; follow=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --follow) [ $# -ge 2 ] || die "--follow needs a run id"; case "$2" in ""|*[!a-zA-Z0-9_-]*) die "invalid run id";; esac; follow+=("$2"); shift 2 ;;
     --dirty) dirty=1; shift ;;
     --submit-empty) submit_empty=1; shift ;;
     --archive) die "--archive was removed: CI no longer accepts full-repository bundles or archives. Publish a base commit, then use $cmd (or $cmd --dirty)." ;;
@@ -67,6 +69,10 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1 (try --help)" ;;
   esac
 done
+
+if [ "${#follow[@]}" -gt 0 ]; then
+  [ -z "$pr_number$workflow$since" ] && [ "$ref_selected$dirty$dry_run$submit_empty$wait" = 00001 ] && [ "${#only[@]}" -eq 0 ] || die "--follow cannot be combined with submission options"
+fi
 
 if [ -n "$pr_number" ]; then
   [ "$ref_selected" -eq 0 ] || die "pr$pr_number cannot be combined with --ref"
@@ -93,6 +99,7 @@ if [ -z "$token" ]; then command -v openssl >/dev/null 2>&1 || die "openssl is r
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/git-submit.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+if [ "${#follow[@]}" -eq 0 ]; then
 repo_url="$(git config --get remote.origin.url || true)"
 [ -n "$repo_url" ] || die "repository has no remote.origin.url; publish a base commit to an origin the runner can fetch"
 if [ -n "$pr_number" ]; then
@@ -301,10 +308,18 @@ if not r.get('runs') and not r.get('submission'):
     sys.exit('git submit: no CI run started. Check the environment and repository workflow selection.')
 for run in r.get('runs',[]): print('  run %s  %sruns/%s'%(run,r.get('url',''),run))
 if r.get('submission'):
-    print('  submission (validation, merge, deployment): %sruns/%s'%(r.get('url',''),r['submission']))
+    print('  submission (release workflow): %sruns/%s'%(r.get('url',''),r['submission']))
 PY
 else die "invalid CI response from $submit_url; outcome unknown. Inspect the controller before retrying."; fi
 printf 'submitted %s on %s (%s patch bytes)\n' "${after:0:12}" "$branch" "$size"
+else
+  response="$work/response.json"
+  python3 - "${follow[@]}" > "$response" <<'PY'
+import json, sys
+print(json.dumps({'runs': sys.argv[1:]}))
+PY
+  for run_id in "${follow[@]}"; do printf '  run %s  %s/runs/%s\n' "$run_id" "$base" "$run_id"; done
+fi
 
 if [ "$wait" -eq 1 ]; then
   # Keep credentials off argv and out of output. The private work directory is
@@ -383,7 +398,7 @@ try:
                 show(job_key, job_label, job, 'started_at' if job.get('started_at') else 'queued_at')
                 for step in job.get('steps', []):
                     if step['status'] != 'pending':
-                        show((job_key, job.get('attempt'), step['idx']), job_label + ' / ' + step['name'], step, 'started_at')
+                        show((job_key, job.get('attempt'), step['idx']), job_label + ' / ' + step['name'], step, 'started_at', heartbeat=step['status'] == 'running')
             if run['finished']:
                 outcomes[run_id] = run['status']
                 del pending[run_id]

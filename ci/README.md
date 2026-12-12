@@ -464,8 +464,15 @@ git submit --only apps  # run one workflow file, skip the rest
 The client follows accepted runs by default, printing workflow, job, and step
 transitions with elapsed times. It waits for the submission's release run as well
 as validation, so passing a build does not imply a successful merge or deployment.
-Unchanged runs print a heartbeat every 30 seconds. `--no-wait` returns immediately
+The configured release policy determines what runs: candidate-publication policies
+merge and retain artifacts without deploying to production. Pipeline success does
+not establish completion of a separate environment promotion.
+Unchanged runs and active steps print a heartbeat every 30 seconds. `--no-wait` returns immediately
 after acceptance. Ctrl-C stops watching without cancelling accepted runs.
+Reattach with `git submit --follow <run-id>` without fetching or submitting again.
+Repeat `--follow` for each validation and release run from the original response;
+the client watches only the specified runs. Submission options cannot be combined
+with `--follow`.
 Exit status is 0 for pipeline success, 1 for failure or cancellation, and 2 when
 progress cannot be read after three attempts. In that last case, inspect the run
 links rather than resubmitting: the pipeline may still be running.
