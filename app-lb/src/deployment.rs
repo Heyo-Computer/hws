@@ -69,6 +69,18 @@ pub struct VmBackend {
     /// opened an hour ago has not been "active" since, and must not be cut
     /// the moment its replica is drained.
     draining_since: AtomicU64,
+    /// When this backend was last marked unhealthy (LB clock), `0` while it is
+    /// healthy. How long a replica has been failing is what decides that it is
+    /// dead rather than briefly unreachable (see
+    /// [`crate::config::HealthCheck::replace_after_secs`]).
+    unhealthy_since: AtomicU64,
+    /// Retired because it stayed unhealthy: drained, no longer counted as
+    /// capacity, and killed (never suspended) when reaped, so a fresh replica
+    /// takes its slot.
+    replacing: AtomicBool,
+    /// Whether "unhealthy but not replaced" has been logged for this backend,
+    /// so a deployment that cannot be replaced automatically warns once.
+    replace_refusal_logged: AtomicBool,
 }
 
 impl VmBackend {
@@ -99,6 +111,14 @@ impl VmBackend {
         moved
             .draining_since
             .store(self.draining_since.load(Ordering::Relaxed), Ordering::Relaxed);
+        moved
+            .unhealthy_since
+            .store(self.unhealthy_since.load(Ordering::Relaxed), Ordering::Relaxed);
+        moved.replacing.store(self.is_replacing(), Ordering::Relaxed);
+        moved.replace_refusal_logged.store(
+            self.replace_refusal_logged.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         moved
     }
 
@@ -136,6 +156,9 @@ impl VmBackend {
             bind: Mutex::new(None),
             revision: Mutex::new(None),
             draining_since: AtomicU64::new(0),
+            unhealthy_since: AtomicU64::new(0),
+            replacing: AtomicBool::new(false),
+            replace_refusal_logged: AtomicBool::new(false),
         }
     }
 
@@ -234,7 +257,51 @@ impl VmBackend {
 
     pub fn set_healthy(&self, healthy: bool) {
         let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        self.healthy.store(healthy, Ordering::Relaxed);
+        let was = self.healthy.swap(healthy, Ordering::Relaxed);
+        if !healthy && was {
+            self.unhealthy_since.store(now_secs().max(1), Ordering::Relaxed);
+        } else if healthy {
+            self.unhealthy_since.store(0, Ordering::Relaxed);
+            self.replace_refusal_logged.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Seconds since this backend was marked unhealthy; `0` while healthy.
+    pub fn unhealthy_for(&self) -> u64 {
+        match self.unhealthy_since.load(Ordering::Relaxed) {
+            0 => 0,
+            since => now_secs().saturating_sub(since),
+        }
+    }
+
+    /// A backend that went unhealthy `secs` ago, for tests of replacement.
+    #[cfg(test)]
+    pub fn unhealthy_secs_ago(&self, secs: u64) {
+        self.set_healthy(false);
+        self.unhealthy_since
+            .store(now_secs().saturating_sub(secs).max(1), Ordering::Relaxed);
+    }
+
+    /// Whether this backend was retired for staying unhealthy.
+    pub fn is_replacing(&self) -> bool {
+        self.replacing.load(Ordering::Relaxed)
+    }
+
+    /// Retire this backend for a fresh replica: stop admitting requests (it
+    /// is drained) and stop counting it as capacity. Returns `false` if it
+    /// was already being replaced.
+    pub fn mark_replacing(&self) -> bool {
+        if self.replacing.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        self.set_draining(true);
+        true
+    }
+
+    /// Record that this backend's "not replaced" warning was logged; `true`
+    /// the first time.
+    pub fn note_replace_refusal(&self) -> bool {
+        !self.replace_refusal_logged.swap(true, Ordering::Relaxed)
     }
 
     pub fn last_active(&self) -> u64 {
@@ -899,7 +966,10 @@ impl Deployment {
         if !self.spec.is_managed() {
             return false;
         }
-        let live = self.backends().len() + self.pending().len();
+        // A replica being replaced for staying unhealthy no longer counts: its
+        // successor must be allowed to boot while it drains.
+        let serving = self.backends().iter().filter(|b| !b.is_replacing()).count();
+        let live = serving + self.pending().len();
         (live as u32) < self.spec.scaling.max_replicas
     }
 

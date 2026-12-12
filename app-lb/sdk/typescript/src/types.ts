@@ -147,6 +147,13 @@ export interface HealthCheck {
   path?: string | null;
   port?: number;
   timeout_secs?: number;
+  /**
+   * Seconds a replica may stay unhealthy (refusing connections and failing its
+   * re-probes) before it is killed and a fresh one boots. Default 60; `0`
+   * never replaces. Not applied to `retain`/`suspend` deployments without a
+   * workspace, whose data lives on that VM.
+   */
+  replace_after_secs?: number;
 }
 
 export interface VmSpec {

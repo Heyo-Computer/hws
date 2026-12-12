@@ -71,7 +71,8 @@
       },
       "path": "/healthz",
       "port": 8080,
-      "timeout_secs": 2
+      "timeout_secs": 2,
+      "replace_after_secs": 90
     },
     "artifact": {
       "store": "http://127.0.0.1:8080",

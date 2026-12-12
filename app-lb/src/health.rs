@@ -225,6 +225,7 @@ mod tests {
             path: None,
             port: None,
             timeout_secs: 2,
+            replace_after_secs: None,
         };
         assert!(probe(addr, &check).await);
     }
@@ -289,6 +290,7 @@ mod tests {
             path: Some("/".into()),
             port: None,
             timeout_secs: 1,
+            replace_after_secs: None,
         };
         assert!(!probe(addr, &check).await);
     }

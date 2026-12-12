@@ -1271,6 +1271,9 @@ pub struct HealthCheck {
     pub path: Option<String>,
     pub port: Option<u16>,
     pub timeout_secs: u64,
+    /// Seconds a replica may stay unhealthy before it is replaced; absent
+    /// means app-lb's default, `0` never.
+    pub replace_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

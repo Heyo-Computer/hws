@@ -167,6 +167,7 @@ fn vm_spec() -> DeploymentSpec {
             path: Some("/healthz".into()),
             port: Some(8080),
             timeout_secs: 2,
+            replace_after_secs: Some(90),
         },
         upstreams: vec![],
         discovery: None,

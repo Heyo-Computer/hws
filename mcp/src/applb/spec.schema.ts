@@ -444,6 +444,15 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
           "maximum": 65535,
           "minimum": 0
         },
+        "replace_after_secs": {
+          "description": "How long a managed replica may stay unhealthy (failing to accept connections, and failing its re-probes) before it is killed and a fresh replica boots in its place.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "timeout_secs": {
           "description": "How long a single probe may take before it counts as a failure.",
           "type": "integer",
@@ -1460,6 +1469,15 @@ export const DEPLOYMENT_SPEC_FULL = {
           ],
           "format": "uint16",
           "maximum": 65535,
+          "minimum": 0
+        },
+        "replace_after_secs": {
+          "description": "How long a managed replica may stay unhealthy (failing to accept\nconnections, and failing its re-probes) before it is killed and a fresh\nreplica boots in its place. Defaults to 60; `0` never replaces one.\n\nNot applied to a deployment whose idle action is `retain` or `suspend`\nand has no workspace: its data lives on that VM's disk, and killing the\nVM would lose it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0
         },
         "timeout_secs": {

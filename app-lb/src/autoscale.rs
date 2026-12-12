@@ -814,7 +814,9 @@ impl Autoscaler {
         d: &Arc<Deployment>,
         fleet: &HashMap<String, SandboxInfo>,
     ) {
-        for backend in d.backends().iter().filter(|b| !b.is_healthy()) {
+        // A replica already being replaced stays retired even if it answers
+        // again: its successor is booting, and two would be one too many.
+        for backend in d.backends().iter().filter(|b| !b.is_healthy() && !b.is_replacing()) {
             let Some(info) = fleet.get(&backend.sandbox_id) else {
                 continue;
             };
@@ -829,6 +831,69 @@ impl Autoscaler {
                     sandbox = %backend.sandbox_id,
                     %addr,
                     "managed backend recovered",
+                );
+            }
+        }
+    }
+
+    /// Retire every replica that has stayed unhealthy for the deployment's
+    /// [`replace_after_secs`](crate::config::HealthCheck::replace_after_secs):
+    /// it is drained, stops counting as capacity (so this tick's scale-up
+    /// boots its successor), and is killed when reaped.
+    ///
+    /// A replica is marked unhealthy when a request cannot connect to it, and
+    /// [`Self::reprobe_unhealthy_managed`] restores it the moment a probe
+    /// passes. Until this existed a replica whose program died stayed in the
+    /// pool, unhealthy, forever: it still counted as capacity, so nothing
+    /// replaced it, and with one replica every request failed until someone
+    /// deleted the VM (2026-12-12 customer report: 6.5 minutes of errors).
+    ///
+    /// Runs after the re-probe, so a replica that recovered this tick is
+    /// healthy again and left alone.
+    fn replace_unhealthy(&self, d: &Arc<Deployment>) {
+        let Some(after) = d.spec.health.replace_after() else {
+            return;
+        };
+        // Killing is only safe where a replica's data does not live on it:
+        // `destroy` pools are interchangeable, and a workspace is captured
+        // before the kill. `retain`/`suspend` without one keep their data disk
+        // on the VM itself.
+        let disposable =
+            d.spec.scaling.idle_action == IdleAction::Destroy || Self::has_workspace(d);
+        for b in d.backends().iter() {
+            if b.is_healthy()
+                || b.is_replacing()
+                // Already leaving: scale-down chose it as surplus, so it needs
+                // no successor.
+                || b.is_draining()
+                // Never drained by this LB: draining ends in a kill.
+                || d.is_adopted(&b.sandbox_id)
+            {
+                continue;
+            }
+            let unhealthy_secs = b.unhealthy_for();
+            if unhealthy_secs < after {
+                continue;
+            }
+            if !disposable {
+                if b.note_replace_refusal() {
+                    tracing::warn!(
+                        deployment = %d.spec.id,
+                        sandbox = %b.sandbox_id,
+                        unhealthy_secs,
+                        idle_action = ?d.spec.scaling.idle_action,
+                        "replica has stayed unhealthy but is not replaced automatically: \
+                         its data lives on this VM (no workspace); restart or delete it",
+                    );
+                }
+                continue;
+            }
+            if b.mark_replacing() {
+                tracing::warn!(
+                    deployment = %d.spec.id,
+                    sandbox = %b.sandbox_id,
+                    unhealthy_secs,
+                    "replica has stayed unhealthy; replacing it",
                 );
             }
         }
@@ -926,9 +991,17 @@ impl Autoscaler {
         // A rolling replacement owns this tick's capacity decisions while it
         // runs: it counts revisions, which plain scaling does not.
         let rolling = self.step_rollout(d).await;
+        // A rollout replaces unhealthy replicas first on its own; outside one,
+        // a replica that stayed dead is retired here so the count below no
+        // longer includes it.
+        if !rolling {
+            self.replace_unhealthy(d);
+        }
 
         let desired = d.desired_replicas();
-        let ready = d.backends().len();
+        // A replica being replaced is still in the pool until it is reaped,
+        // but it is not capacity: its successor boots this tick.
+        let ready = d.backends().iter().filter(|b| !b.is_replacing()).count();
         let pending = d.pending().len();
         // An adopted VM that is not serving right now — stopped by its owner,
         // or failing its health check — still fills its slot. It is the
@@ -2364,9 +2437,34 @@ impl Autoscaler {
             // Memory suspension preserves the member identity. Cloud checks
             // app-lb readiness before using either URL; it is not a live route.
             if d.spec.scaling.idle_action != IdleAction::Suspend
+                || b.is_replacing()
                 || d.is_stale(b.revision().as_deref())
                 || !IngressSpec::wants_cloud(d.spec.ingress.as_ref()) {
                 self.unbind(d, &b).await;
+            }
+            // A replica retired for staying unhealthy is never kept: resuming it
+            // would bring the dead program back. Its workspace, if any, is
+            // still captured first.
+            if b.is_replacing() {
+                if Self::has_workspace(d) {
+                    tracing::info!(
+                        deployment = %d.spec.id,
+                        sandbox = %b.sandbox_id,
+                        "retiring unhealthy VM for workspace capture before the kill",
+                    );
+                    if let Err(e) = self.workspaces.retire(d, &b.sandbox_id, Then::Kill).await {
+                        tracing::warn!(
+                            deployment = %d.spec.id,
+                            sandbox = %b.sandbox_id,
+                            error = %e,
+                            "could not stop the unhealthy VM for capture; it is still running and \
+                             will be adopted and drained again next tick",
+                        );
+                    }
+                } else {
+                    self.spawn_terminate(d, b.sandbox_id.clone());
+                }
+                continue;
             }
             if d.spec.scaling.idle_action == IdleAction::Suspend {
                 d.mutate_state(|s| {
@@ -4836,6 +4934,7 @@ mod tests {
             path: Some("/healthz".into()),
             port: None,
             timeout_secs: 2,
+            replace_after_secs: None,
         };
 
         // Daemon side: nothing to do but wait.
@@ -4861,7 +4960,7 @@ mod tests {
         );
 
         // A TCP-only check names no path, so it must not claim to have requested one.
-        let tcp = crate::config::HealthCheck { expected_header: None, path: None, port: Some(9000), timeout_secs: 2 };
+        let tcp = crate::config::HealthCheck { expected_header: None, path: None, port: Some(9000), timeout_secs: 2, replace_after_secs: None };
         let msg = boot_stall(&info(heyo_sdk::SandboxStatus::Running, Some("172.16.0.2")), &tcp, 8080);
         assert!(msg.contains("TCP") && msg.contains("9000"), "{msg}");
     }
@@ -4964,6 +5063,145 @@ mod tests {
         a.reprobe_unhealthy_managed(&d, &fleet).await;
         assert!(backend.is_healthy(), "a successful re-probe restores routing");
         assert_eq!(d.backends()[0].sandbox_id, "sb-1", "recovery does not replace the VM");
+    }
+
+    /// The 2026-12-12 report: a replica whose program died was marked unhealthy
+    /// and then left in the pool, still counted as capacity, so nothing booted
+    /// a successor and every request failed until the VM was deleted by hand.
+    #[test]
+    fn a_replica_unhealthy_past_the_limit_is_retired_and_frees_its_slot() {
+        let mut one = spec();
+        one.scaling.min_replicas = 1;
+        one.scaling.max_replicas = 1;
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", one);
+        let d = reg.get("demo").unwrap();
+        let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
+        d.set_backends(vec![dead.clone()]);
+        assert!(!d.can_grow(), "a healthy replica fills the only slot");
+
+        dead.unhealthy_secs_ago(crate::config::DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS - 5);
+        a.replace_unhealthy(&d);
+        assert!(!dead.is_replacing(), "inside the grace period it may still come back");
+
+        dead.unhealthy_secs_ago(crate::config::DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS + 1);
+        a.replace_unhealthy(&d);
+        assert!(dead.is_replacing());
+        assert!(dead.is_draining(), "a retired replica admits nothing new");
+        assert!(d.can_grow(), "its successor may boot at max_replicas");
+
+        // Idempotent: a second tick neither double-counts nor un-retires it.
+        a.replace_unhealthy(&d);
+        assert!(dead.is_replacing() && dead.is_draining());
+    }
+
+    #[test]
+    fn replace_after_zero_never_retires_a_replica() {
+        let mut off = spec();
+        off.health.replace_after_secs = Some(0);
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", off);
+        let d = reg.get("demo").unwrap();
+        let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
+        dead.unhealthy_secs_ago(86_400);
+        d.set_backends(vec![dead.clone()]);
+        a.replace_unhealthy(&d);
+        assert!(!dead.is_replacing());
+    }
+
+    #[test]
+    fn a_custom_replace_after_is_honoured() {
+        let mut quick = spec();
+        quick.health.replace_after_secs = Some(10);
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", quick);
+        let d = reg.get("demo").unwrap();
+        let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
+        dead.unhealthy_secs_ago(11);
+        d.set_backends(vec![dead.clone()]);
+        a.replace_unhealthy(&d);
+        assert!(dead.is_replacing());
+    }
+
+    /// `retain` keeps a replica's data disk on the VM itself; without a
+    /// workspace to capture first, killing it would lose that data.
+    #[test]
+    fn a_retained_replica_without_a_workspace_is_never_killed_automatically() {
+        let mut retained = spec();
+        retained.scaling.idle_action = IdleAction::Retain;
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", retained);
+        let d = reg.get("demo").unwrap();
+        let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
+        dead.unhealthy_secs_ago(3_600);
+        d.set_backends(vec![dead.clone()]);
+        a.replace_unhealthy(&d);
+        assert!(!dead.is_replacing() && !dead.is_draining());
+        assert!(!dead.note_replace_refusal(), "the refusal was already logged, once");
+        dead.set_healthy(true);
+        assert!(dead.note_replace_refusal(), "recovering re-arms the warning");
+    }
+
+    /// Scale-down already chose it as surplus; replacing it would boot a VM
+    /// nobody asked for.
+    #[test]
+    fn a_draining_replica_is_not_replaced() {
+        let (a, reg) = autoscaler();
+        let d = reg.get("demo").unwrap();
+        let leaving = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
+        leaving.set_draining(true);
+        leaving.unhealthy_secs_ago(3_600);
+        d.set_backends(vec![leaving.clone()]);
+        a.replace_unhealthy(&d);
+        assert!(!leaving.is_replacing());
+    }
+
+    /// Once its successor is booting, a retired replica answering again must
+    /// not rejoin the pool: two replicas for one slot.
+    #[tokio::test]
+    async fn a_retired_replica_is_not_revived_by_the_reprobe() {
+        use heyo_sdk::SandboxStatus;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0; 256];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        let mut deployment_spec = spec();
+        deployment_spec.health.port = Some(addr.port());
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", deployment_spec);
+        let d = reg.get("demo").unwrap();
+        let retired = Arc::new(VmBackend::new("sb-1".into(), addr));
+        retired.unhealthy_secs_ago(3_600);
+        assert!(retired.mark_replacing());
+        d.set_backends(vec![retired.clone()]);
+        let fleet = HashMap::from([("sb-1".into(), info(SandboxStatus::Running, Some("127.0.0.1")))]);
+        a.reprobe_unhealthy_managed(&d, &fleet).await;
+        assert!(!retired.is_healthy(), "a retired replica stays out of rotation");
+    }
+
+    /// A retired replica is killed, never suspended: resuming it would bring
+    /// the dead program back. Even under `retain`, which otherwise suspends.
+    #[tokio::test]
+    async fn a_retired_replica_is_reaped_with_a_kill_not_a_suspend() {
+        let mut retained = spec();
+        retained.scaling.idle_action = IdleAction::Retain;
+        let (a, reg) = autoscaler_against("http://127.0.0.1:1", retained);
+        let d = reg.get("demo").unwrap();
+        let retired = Arc::new(VmBackend::new("sb-dead".into(), "10.0.0.1:8080".parse().unwrap()));
+        let healthy = Arc::new(VmBackend::new("sb-ok".into(), "10.0.0.2:8080".parse().unwrap()));
+        assert!(retired.mark_replacing());
+        d.set_backends(vec![retired.clone(), healthy.clone()]);
+        a.reap_drained(&d).await;
+        let left: Vec<_> = d.backends().iter().map(|b| b.sandbox_id.clone()).collect();
+        assert_eq!(left, vec!["sb-ok".to_string()], "the retired replica leaves the pool");
+        assert!(
+            !d.state().suspended.contains(&"sb-dead".to_string()),
+            "and is not kept suspended for a later resume",
+        );
     }
 
     #[tokio::test]

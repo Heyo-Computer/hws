@@ -1120,6 +1120,31 @@ pub struct HealthCheck {
     /// Defaults to 2.
     #[serde(default = "default_health_timeout_secs")]
     pub timeout_secs: u64,
+    /// How long a managed replica may stay unhealthy (failing to accept
+    /// connections, and failing its re-probes) before it is killed and a fresh
+    /// replica boots in its place. Defaults to 60; `0` never replaces one.
+    ///
+    /// Not applied to a deployment whose idle action is `retain` or `suspend`
+    /// and has no workspace: its data lives on that VM's disk, and killing the
+    /// VM would lose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_after_secs: Option<u64>,
+}
+
+/// See [`HealthCheck::replace_after_secs`]. Long enough to ride out a brief
+/// stall or a restart of the app inside the guest, short enough that a dead
+/// replica is not left in the pool for minutes.
+pub const DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS: u64 = 60;
+
+impl HealthCheck {
+    /// The unhealthy time after which a replica is replaced; `None` when
+    /// replacement is off.
+    pub fn replace_after(&self) -> Option<u64> {
+        match self.replace_after_secs.unwrap_or(DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS) {
+            0 => None,
+            secs => Some(secs),
+        }
+    }
 }
 
 impl Default for HealthCheck {
@@ -1129,6 +1154,7 @@ impl Default for HealthCheck {
             path: default_health_path(),
             port: None,
             timeout_secs: default_health_timeout_secs(),
+            replace_after_secs: None,
         }
     }
 }
