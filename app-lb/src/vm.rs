@@ -453,6 +453,15 @@ fn render_guest_log(logs: &[LogEntry], lines: usize) -> String {
 /// TCP-only client this replaced; a socket is faster, not more patient.
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The daemon's log stream for one sandbox, whatever transport carried it.
+/// Read-only: app-lb never writes to it, and dropping it closes it.
+pub type DaemonLogStream = std::pin::Pin<
+    Box<
+        dyn futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>>
+            + Send,
+    >,
+>;
+
 /// Talks to the heyvm daemon.
 #[derive(Clone)]
 pub struct VmManager {
@@ -1167,6 +1176,51 @@ impl VmManager {
                 "the guest did not answer `sync` in time; stopping it anyway",
             ),
         }
+    }
+
+    /// Attach to the daemon's live log stream for one sandbox
+    /// (`GET /sandboxes/:id/logs/stream`): `backlog` replayed lines, then
+    /// every new one, as the daemon's JSON text frames.
+    ///
+    /// Over the same transport and bearer as every other daemon call — its
+    /// unix socket when that is what the client dials. heyo-sdk has no typed
+    /// method for this stream, which is why the socket is opened here.
+    pub async fn log_stream(&self, sandbox_id: &str, backlog: u32) -> Result<DaemonLogStream, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::header;
+
+        let base = self.client.base_url().trim_end_matches('/');
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(format!("unsupported daemon URL {base:?}"));
+        };
+        let url = format!("{ws_base}/sandboxes/{sandbox_id}/logs/stream?backlog={backlog}");
+        let mut request = url.into_client_request().map_err(|e| format!("build log stream request: {e}"))?;
+        if let Some(key) = self.client.api_key() {
+            let value = format!("Bearer {key}").parse().map_err(|_| "daemon key is not a valid header".to_string())?;
+            request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        let stream: DaemonLogStream = match self.client.socket_path() {
+            Some(path) => {
+                let socket = tokio::net::UnixStream::connect(path)
+                    .await
+                    .map_err(|e| format!("connect to the daemon socket: {e}"))?;
+                let (ws, _) = tokio_tungstenite::client_async(request, socket)
+                    .await
+                    .map_err(|e| format!("attach to the daemon log stream: {e}"))?;
+                Box::pin(ws)
+            }
+            None => {
+                let (ws, _) = tokio_tungstenite::connect_async(request)
+                    .await
+                    .map_err(|e| format!("attach to the daemon log stream: {e}"))?;
+                Box::pin(ws)
+            }
+        };
+        Ok(stream)
     }
 
     /// Open an interactive PTY on a VM.

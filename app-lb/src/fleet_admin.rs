@@ -1215,6 +1215,22 @@ pub fn merge_metrics(me: &str, mut mine: Value, theirs: Vec<(String, Value)>, un
                             {
                                 h.push(Value::from(host.as_str()));
                             }
+                            // Its VMs on this member join the entry, each
+                            // tagged with the member that runs it: without
+                            // them a collector polling this answer never
+                            // learns those VMs exist, so never tails them.
+                            // The entry's pool and metrics stay the first
+                            // member's; only the VM list is fleet-wide.
+                            if let Some(vms) = d.get("vms").and_then(Value::as_array)
+                                && let Some(Value::Array(list)) =
+                                    existing.as_object_mut().map(|e| e.entry("vms").or_insert_with(|| json!([])))
+                            {
+                                for vm in vms {
+                                    let mut vm = vm.clone();
+                                    tag(&mut vm, "host", &host);
+                                    list.push(vm);
+                                }
+                            }
                         }
                         continue;
                     }

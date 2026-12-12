@@ -285,6 +285,7 @@ A pool is up when `pending == 0` and the count of `vms` that are `healthy && !dr
 | `DELETE /deployments/:id` | CRUD | Drain and reap every VM, release the routes, remove the deployment. `204`. |
 | `PATCH /deployments/:id/scaling` | CRUD | Merge a partial `scaling` object. VM deployments only. Always keeps the pool. |
 | `DELETE /deployments/:id/vms/:sandbox_id` | CRUD | Recycle one VM. `?force=true` kills it now. |
+| `GET /deployments/:id/vms/:sandbox_id/logs/stream` | CRUD | WebSocket: the daemon's live log stream for one VM, relayed. `?backlog=` (default and max 1000). |
 | `POST /deployments/:id/operations` | CRUD | Start a command detached in the VM; returns at once. See [exec and shell](api/exec-shell.md#background-operations). |
 | `GET /deployments/:id/operations[/:op]` | CRUD | List operations, or one refreshed from the guest with a page of its output. |
 | `DELETE /deployments/:id/operations/:op` | CRUD | Cancel an operation, or `?purge=true` to forget a finished one. |
@@ -345,6 +346,12 @@ The body is any subset of [`scaling`](app-lb.md#scaling). The merged policy is v
 #### `DELETE /deployments/:id/vms/:sandbox_id`
 
 The response is `202 {"sandbox_id": "...", "outcome": "draining"}`, or with `?force=true`, `200 {..., "outcome": "killed"}`. If the policy still wants the capacity, the autoscaler boots a replacement. Errors: `404` if there is no such VM, `400` for a non-VM deployment, `502` if the kill failed.
+
+#### `GET /deployments/:id/vms/:sandbox_id/logs/stream`
+
+A WebSocket that relays the heyvm daemon's `GET /sandboxes/:id/logs/stream` for one of the deployment's VMs. The frames are the daemon's own JSON text frames, `{"timestamp", "source", "level"?, "message"}`. The first `?backlog=` lines are replayed (default and maximum 1000, which is all the daemon keeps), then new lines follow until either side closes. Anything the client sends is ignored. app-lb dials the daemon with its own key, so the caller never needs one.
+
+In a fleet, the call is forwarded to the member that runs the VM. That is how app-obs tails VMs on other members. It never wakes a VM. Errors are returned before the upgrade: `404` if the deployment does not exist, or if the sandbox is not one of its VMs on the host that answers, and `502` if the daemon refused the stream.
 
 #### Upstream drain
 

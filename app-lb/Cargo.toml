@@ -123,6 +123,11 @@ arc-swap = "1"
 # client a daemon address is what lets the gate, the deployment→sandbox lookup
 # and the wake-a-suspended-VM step happen at all.
 axum = { version = "0.7", features = ["ws"] }
+# The daemon side of `GET /deployments/:id/vms/:sandbox_id/logs/stream`: app-lb
+# dials the daemon's log WebSocket and relays it. The version and features
+# heyo-sdk already builds, so this adds nothing to the tree; the daemon is
+# local (loopback or its unix socket), so no TLS.
+tokio-tungstenite = { version = "0.23", default-features = false, features = ["connect"] }
 serde.workspace = true
 serde_json.workspace = true
 # Parse authenticated retirement receipt timestamps without accepting an

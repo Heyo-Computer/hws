@@ -25,6 +25,8 @@ With `HEYVM_URL` set, app-obs opens a WebSocket to the daemon's `GET /sandboxes/
 
 Sandboxes on the host that no deployment manages (made with `heyvm`, the cloud API, or the desktop app) are reported by app-lb as `host_sandboxes`. app-obs tails those too and files them under the reserved deployment id `_unmanaged`, with `backend` set to the sandbox id.
 
+In a fleet, the app-lb poll lists every member's deployments. Each one, and each VM of a spread deployment that another member runs, is tagged with its `host`. The daemon at `HEYVM_URL` runs only this host's sandboxes. A VM on another member is therefore tailed through app-lb's `GET /deployments/{id}/vms/{sandbox}/logs/stream` at `APP_LB_URL`, with the same credentials as the poll. app-lb forwards the stream to the member that runs the VM, which relays its own daemon's stream. One app-obs collects the whole fleet's VM logs. Another member's unowned sandboxes are not tailed, because the relay is addressed by deployment.
+
 Unset `HEYVM_URL` disables native tailing.
 
 ### Push over HTTP
@@ -352,6 +354,7 @@ app-obs-dump /var/lib/app-obs/data/logs/deployment=web/date=2026-09-30 | head
 | --- | --- |
 | Dashboard shows no recent lines | Rows flush every `APP_OBS_FLUSH_SECS`; check `buffered_rows` in `/stats` |
 | No VM stdout/console lines at all | `HEYVM_URL` is unset, or `HEYVM_TOKEN` is missing for a daemon with `JWT_SECRET` |
+| Lines from this host's VMs, none from another fleet member's | That member's app-lb predates `GET /deployments/:id/vms/:sandbox_id/logs/stream`, or `APP_LB_PASSWORD` is missing (the relay is CRUD tier). Run app-obs with `RUST_LOG=app_obs=debug` to see the stream errors |
 | Metrics charts empty | app-lb unreachable at `APP_LB_URL`, or `APP_LB_PASSWORD` missing; the poller logs a warning each tick |
 | `dropped` climbing in `/stats` | Ingest queue full; raise `APP_OBS_QUEUE_CAPACITY` or reduce log volume |
 | Dashboard returns `503` or `504` | Query pool full or query too slow; narrow the window, or raise `APP_OBS_QUERY_CONCURRENCY` / `APP_OBS_QUERY_TIMEOUT_SECS` |

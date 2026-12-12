@@ -41,6 +41,12 @@ fn calls_are_classified_by_what_they_act_on() {
         classify(&Method::DELETE, "/deployments/web/vms/sb-1", None),
         Route::Deployment { id: "web".into(), vm: Some("sb-1".into()), owner: None, body_vm: false }
     );
+    // A VM's log stream runs where the VM does (app-obs tails another
+    // member's VMs this way).
+    assert_eq!(
+        classify(&get, "/deployments/web/vms/sb-1/logs/stream", Some("backlog=1000")),
+        Route::Deployment { id: "web".into(), vm: Some("sb-1".into()), owner: None, body_vm: false }
+    );
     assert_eq!(
         classify(&get, "/deployments/web/shell", Some("cols=80&sandbox_id=sb-2")),
         Route::Deployment { id: "web".into(), vm: Some("sb-2".into()), owner: None, body_vm: false }
@@ -411,6 +417,34 @@ fn a_duplicate_is_listed_under_the_hosts_that_answered_for_it() {
     );
     assert_eq!(merged[0]["hosts"], json!(["us5", "us6"]));
     assert_eq!(merged[0]["ready"], 3);
+}
+
+/// A spread deployment's VMs on every member are in the merged `/metrics`,
+/// each one on another member tagged with it — what app-obs reads to tail a
+/// VM's logs through the member that runs it.
+#[test]
+fn metrics_list_a_spread_deployments_vms_on_every_member() {
+    let mine = json!({"deployments": [{"id": "s", "vms": [{"sandbox_id": "sb-1"}]}], "matched": 1});
+    let theirs = vec![
+        ("us5".to_string(), json!({"deployments": [{"id": "s", "vms": [{"sandbox_id": "sb-2"}]}]})),
+        ("us6".to_string(), json!({"deployments": [{"id": "s", "vms": [{"sandbox_id": "sb-3"}, {"sandbox_id": "sb-4"}]}]})),
+    ];
+    let m = merge_metrics("us4", mine, theirs, &[]);
+    assert_eq!(m["deployments"].as_array().unwrap().len(), 1, "listed once");
+    let s = &m["deployments"][0];
+    assert_eq!(s["host"], "us4");
+    assert_eq!(s["hosts"], json!(["us4", "us5", "us6"]));
+    assert_eq!(
+        s["vms"],
+        json!([
+            {"sandbox_id": "sb-1"},
+            {"sandbox_id": "sb-2", "host": "us5"},
+            {"sandbox_id": "sb-3", "host": "us6"},
+            {"sandbox_id": "sb-4", "host": "us6"},
+        ]),
+        "this host's VM is untagged (the entry's host); the others name theirs",
+    );
+    assert_eq!(m["matched"], 1);
 }
 
 /// `lxc` runs through Incus, which heyvmd never lists: a host with Incus
