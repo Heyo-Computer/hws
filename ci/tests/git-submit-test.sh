@@ -33,7 +33,7 @@ PY
 CAPTURE="$tmp/payload.json" PORT="$tmp/port" python3 "$tmp/receiver.py" & server_pid=$!
 while [ ! -s "$tmp/port" ]; do sleep .05; done
 endpoint="http://127.0.0.1:$(cat "$tmp/port")"
-run_submit() { (cd "$tmp/client" && CI_ENDPOINT="$endpoint" CI_TOKEN=test "$submit" "$@"); }
+run_submit() { (cd "$tmp/client" && CI_ENDPOINT="$endpoint" CI_TOKEN=test "$submit" --no-wait "$@"); }
 
 # A published checkout is pinned to that SHA and carries no source repository.
 run_submit --submit-empty --only build >/dev/null

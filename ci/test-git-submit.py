@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,27 @@ SECRET = "shared-secret-must-not-leak"
 class SubmitHandler(http.server.BaseHTTPRequestHandler):
     requests = []
     response = b'{"runs":["test-run"],"url":"http://example/"}'
+    reads = []
+    progress = {}
+
+    def do_GET(self):
+        self.reads.append((self.path, dict(self.headers)))
+        run_id = self.path.rsplit('/', 1)[-1]
+        states = self.progress.get(run_id, ['success'])
+        state = states.pop(0) if len(states) > 1 else states[0]
+        if isinstance(state, int):
+            self.send_error(state)
+            return
+        body = json.dumps({
+            'run': {'id': run_id, 'workflow': {'name': run_id}, 'status': state,
+                    'finished': state in ('success', 'failure', 'cancelled')},
+            'jobs': [{'key': 'deploy', 'display': 'Deploy', 'status': state,
+                      'steps': [{'idx': 0, 'name': 'Cutover', 'status': state}]}],
+        }).encode()
+        self.send_response(200)
+        self.send_header('content-length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"]))
@@ -67,6 +89,8 @@ class GitSubmitTest(unittest.TestCase):
         self.git("switch", "-q", "feature")
         SubmitHandler.requests = []
         SubmitHandler.response = b'{"runs":["test-run"],"url":"http://example/"}'
+        SubmitHandler.reads = []
+        SubmitHandler.progress = {}
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SubmitHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -141,6 +165,64 @@ class GitSubmitTest(unittest.TestCase):
         self.assertEqual(path, "/api/submit")
         expected = "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
         self.assertEqual(headers["x-heyo-signature-256"], expected)
+        path, headers = SubmitHandler.reads[0]
+        expected = "sha256=" + hmac.new(SECRET.encode(), path.encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-Heyo-Signature-256"], expected)
+
+    def test_progress_waits_for_release_after_validation_and_retries_reads_only(self):
+        SubmitHandler.response = b'{"runs":["validation"],"submission":"release","url":"http://example/"}'
+        SubmitHandler.progress = {'release': [503, 'running', 'success']}
+        result = self.run_client(env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN})
+        self.assertIn('validation: success', result.stdout)
+        self.assertIn('release: running', result.stdout)
+        self.assertIn('release / Deploy / Cutover: running', result.stdout)
+        self.assertIn('release: success', result.stdout)
+        self.assertIn('Pipeline succeeded', result.stdout)
+        self.assertEqual(len(SubmitHandler.requests), 1)
+        self.assertEqual([path for path, _ in SubmitHandler.reads].count('/api/runs/release'), 3)
+        self.assertTrue(all(h['Authorization'] == f'Bearer {TOKEN}' for _, h in SubmitHandler.reads))
+
+    def test_failed_or_cancelled_pipeline_returns_failure(self):
+        for status in ('failure', 'cancelled'):
+            with self.subTest(status=status):
+                SubmitHandler.progress = {'test-run': [status]}
+                result = self.run_client(env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Pipeline did not succeed', result.stdout)
+
+    def test_unreadable_progress_is_unknown_not_success_or_a_resubmit(self):
+        SubmitHandler.progress = {'test-run': [401]}
+        result = self.run_client(env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Outcome unknown', result.stdout)
+        self.assertEqual(len(SubmitHandler.requests), 1)
+
+    def test_no_wait_returns_without_reading_pipeline(self):
+        result = self.run_client('--no-wait', env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN})
+        self.assertIn('submitted ', result.stdout)
+        self.assertEqual(SubmitHandler.reads, [])
+
+    def test_progress_streams_before_completion_and_interrupt_does_not_cancel(self):
+        SubmitHandler.progress = {'test-run': ['running']}
+        env = os.environ.copy()
+        env.update(CI_ENDPOINT=self.base, CICD_ENDPOINT=self.base, CI_TOKEN=TOKEN)
+        with subprocess.Popen([CLIENT], cwd=self.repo, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True) as process:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired) as waiting:
+                    process.communicate(timeout=5)
+                self.assertIn(b'test-run / Deploy / Cutover: running', waiting.exception.output)
+                os.killpg(process.pid, signal.SIGINT)
+                stdout, stderr = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 130)
+                self.assertIn('Accepted runs continue on CI', stdout)
+                self.assertNotIn(TOKEN, stdout + stderr)
+                self.assertEqual(len(SubmitHandler.requests), 1)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate()
 
     def test_full_api_submit_spelling(self):
         self.run_client(env={"CI_ENDPOINT": self.base + "/api/submit", "CI_TOKEN": TOKEN})
@@ -176,8 +258,14 @@ class GitSubmitTest(unittest.TestCase):
         head_before = self.git("rev-parse", "HEAD").stdout.strip()
         status_before = self.git("status", "--porcelain=v1").stdout
         remote_before = self.git("ls-remote", "origin").stdout
-        self.run_client("pr59", "--submit-empty",
-                        env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN})
+        trace = pathlib.Path(self.temp.name) / "packets.log"
+        result = self.run_client("pr59", "--submit-empty",
+                                 env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN,
+                                      "GIT_TRACE_PACKET": str(trace)})
+        self.assertNotIn(f"want {self.pr_sha}", trace.read_text(),
+                         "an available PR commit must not be downloaded again")
+        self.assertIn("Fetching PR #59", result.stderr)
+        self.assertIn("Sending submission to CI", result.stderr)
         _path, _headers, raw = SubmitHandler.requests.pop()
         payload = json.loads(raw)
         self.assertEqual(payload["after"], self.pr_sha)
@@ -191,6 +279,24 @@ class GitSubmitTest(unittest.TestCase):
         descriptor = json.loads(base64.b64decode(payload["source"]["contentBase64"]))
         self.assertEqual(payload["source"]["format"], "git-patch")
         self.assertEqual(descriptor["targetTree"], self.git("rev-parse", f"{self.pr_sha}^{{tree}}").stdout.strip())
+
+    def test_pr_selector_fetches_a_remote_head_missing_locally(self):
+        # Advance only the remote PR, leaving a stale PR commit in the checkout.
+        tree = self.git("rev-parse", f"{self.pr_sha}^{{tree}}").stdout.strip()
+        new_sha = subprocess.run(
+            ["git", "--git-dir", str(self.origin), "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid", "commit-tree", tree,
+             "-p", self.pr_sha, "-m", "remote-only update"],
+            check=True, text=True, capture_output=True).stdout.strip()
+        subprocess.run(["git", "--git-dir", str(self.origin), "update-ref",
+                        "refs/pull/59/head", new_sha], check=True)
+        self.assertNotEqual(subprocess.run(
+            ["git", "cat-file", "-e", new_sha], cwd=self.repo,
+            capture_output=True).returncode, 0)
+        self.run_client("pr59", env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN})
+        payload = json.loads(SubmitHandler.requests.pop()[2])
+        self.assertEqual(payload["after"], new_sha)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.feature_sha)
 
     def test_linked_worktree_bundles_use_the_shared_object_store(self):
         linked = pathlib.Path(self.temp.name) / "linked worktree"

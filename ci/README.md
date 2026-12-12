@@ -461,6 +461,23 @@ git submit --dirty      # include uncommitted tracked changes
 git submit --only apps  # run one workflow file, skip the rest
 ```
 
+The client follows accepted runs by default, printing workflow, job, and step
+transitions with elapsed times. It waits for the submission's release run as well
+as validation, so passing a build does not imply a successful merge or deployment.
+Unchanged runs print a heartbeat every 30 seconds. `--no-wait` returns immediately
+after acceptance. Ctrl-C stops watching without cancelling accepted runs.
+Exit status is 0 for pipeline success, 1 for failure or cancellation, and 2 when
+progress cannot be read after three attempts. In that last case, inspect the run
+links rather than resubmitting: the pipeline may still be running.
+
+Users update the installed client with `git submit --upgrade`, then check
+`git submit --version`. No repository checkout or credential change is needed.
+To release a new version, bump `GIT_SUBMIT_VERSION`, run
+`ci/publish-git-submit.sh <marketing-worktree>/src`, and publish those generated
+files through the marketing site's normal release workflow. That updates the
+public installer, immutable version directory, and checksum-verified `latest`
+channel. Merging the client source alone does not update the public download.
+
 Production CI must run as a managed application, not a particular runner or host. Its
 canonical URL belongs in `CI_PUBLIC_URL`; repository onboarding advertises that
 URL to `git submit`. app-lb discovers serving backends from the application's
