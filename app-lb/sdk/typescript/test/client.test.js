@@ -27,6 +27,19 @@ function stub(...replies) {
 
 const lb = (s, opts = {}) => new Heyctl({ server: "http://x:1", fetch: s.fetch, ...opts });
 
+test("deployment writes preserve source allowlists and authentication", async () => {
+  for (const source_allowlist of [undefined, null, [], ["203.0.113.10", "2001:db8:1234::/48"]]) {
+    const spec = { id: "web", routes: [{ host: "web.example.com" }],
+      upstreams: ["127.0.0.1:8080"], auth: { provider_ref: "proxy-jwt" } };
+    if (source_allowlist !== undefined) spec.source_allowlist = source_allowlist;
+    const s = stub({ status: 200, body: { spec } }, { status: 200, body: { spec } });
+    const client = lb(s);
+    assert.deepEqual((await client.createDeployment(spec)).spec, spec);
+    assert.deepEqual((await client.replaceDeployment("web", spec)).spec, spec);
+    assert.deepEqual(s.seen.map((request) => request.body), [spec, spec]);
+  }
+});
+
 test("a bare host and port becomes a URL", () => {
   assert.equal(normalizeServer("127.0.0.1:9090"), "http://127.0.0.1:9090");
   assert.equal(normalizeServer("http://x:1/"), "http://x:1");

@@ -46,6 +46,32 @@ const out = await lb.exec("web", "uname -a");
 
 Everything a deployment does is here: `deployment`/`deployments`, `replaceDeployment`, `patchScaling`, `startBuild`/`startPull` and `waitForJob`, rollouts, `exec` and an interactive `shell`, `deleteDeployment`. Writes take the spec as a plain object and send it as is.
 
+### Restrict HTTP access to your proxy
+
+Set `source_allowlist` on the deployment spec alongside its existing `auth` gate. Use your proxy's public egress IPs or CIDRs, not your end users' addresses. The following addresses are examples; replace them with your own. This requires an app-lb release that supports deployment source allowlists; older servers may ignore unknown fields.
+
+```ts
+// desiredSpec is your complete deployment spec, including its existing JWT auth gate.
+await lb.replaceDeployment(desiredSpec.id, {
+  ...desiredSpec,
+  source_allowlist: ["203.0.113.10", "198.51.100.0/24", "2001:db8:1234::/48"],
+});
+```
+
+The Rust SDK accepts the same field in its JSON spec:
+
+```rust
+// Keep the full desired spec, including auth, when replacing a deployment.
+desired_spec["source_allowlist"] = serde_json::json!(["203.0.113.10"]);
+lb.replace_deployment("web", &desired_spec).await?;
+```
+
+For an MCP agent, use `applb_spec_schema` to discover the field and include it in the full spec sent through `applb_deploy` or `applb_update`. No separate security-group tool is needed. The CLI accepts the same field in a deployment file applied with `heyctl apply`.
+
+An omitted field or `null` allows any source address; `[]` denies every client. Up to 64 IPv4/IPv6 addresses or CIDRs are accepted. Allowed sources must still pass JWT or other configured authentication. Denied or unknown sources receive HTTP 403 before VM wake. Client-supplied forwarding headers cannot bypass the restriction.
+
+This protects native app-lb HTTP routes, including WebSocket admission, not admin API access or arbitrary guest ports. Legacy `ingress.cloud` cannot be combined with the allowlist. It does not create a private AWS VPC connection. After enabling it, check that a request through your proxy with valid authentication succeeds, a request from another address is refused, and a request through the proxy without authentication is still refused.
+
 ## Plugins
 
 Each namespace [plugin](plugins.md) with an API has a client, and every call carries the namespace's wall: a `409` with `code: "plugin_not_installed"` until the namespace installs it.

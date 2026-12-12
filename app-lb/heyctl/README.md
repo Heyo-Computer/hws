@@ -24,6 +24,12 @@ imperative helpers (`create`, `scale`, `set`) that write those specs for you, an
 (`get`, `describe`, `top`) that render them back. What it drives is app-lb's admin API —
 deployments, their microVM pools, and the certificates app-lb issues for their hostnames.
 
+## Deployment source allowlists
+
+Include `source_allowlist` in the full JSON spec passed to `create_deployment` or `replace_deployment`, or in the deployment file used by `heyctl apply`. Use your proxy's public egress IPs/CIDRs alongside the existing `auth` gate. Omitted or `null` means unrestricted; `[]` denies all clients. The server must support this field before you rely on it.
+
+See the [SDK allowlist examples](../../docs/sdk.md#restrict-http-access-to-your-proxy) for Rust, TypeScript, and MCP usage and verification.
+
 ## Install
 
 ```sh

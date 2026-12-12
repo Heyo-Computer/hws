@@ -414,12 +414,11 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
         "given. A POST whose `id` already exists REPLACES that deployment and recycles its " +
         "VM pool — use applb_get_deployment first if unsure, and applb_scale for a " +
         "scaling-only change.\n\n" +
-        "What the schema cannot state, because it is a relationship between fields rather " +
-        "than a field: exactly one of `vm`, `upstreams` or `site`; `build` and `artifact` " +
+        "Cross-field rules: exactly one of `vm`, `upstreams` or `site`; `build` and `artifact` " +
         "are mutually exclusive; `vm.workspace` forces max_replicas 1, warm_pool 0 and the " +
         "firecracker driver. **applb_spec_schema returns every such rule**, plus the full " +
-        "detail of any block this tool summarises. TLS for an exact `host` route is " +
-        "automatic and needs no second call; a `host_suffix` route never gets its own " +
+        "detail of any block. TLS for an exact `host` route is " +
+        "automatic; a `host_suffix` route never gets its own " +
         "certificate. Runs applb_deploy's checks first (rules, store, start_command).",
       // Deliberately permissive, and deliberately *not* a transcription of the
       // schema above. app-lb accepts unknown fields — `DeploymentSpec` has no

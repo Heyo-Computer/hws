@@ -526,6 +526,8 @@ export interface DeploymentSpec {
   site?: SiteSpec;
   update?: UpdateSpec;
   auth?: AuthGate;
+  /** Client IPs/CIDRs allowed in addition to auth. Omitted/null is unrestricted; [] denies all. */
+  source_allowlist?: string[] | null;
   feed?: FeedSpec;
   placement?: Placement;
   /** How a template change replaces running replicas; rolling by default. */

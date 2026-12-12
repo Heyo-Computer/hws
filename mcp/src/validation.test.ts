@@ -189,6 +189,7 @@ test("a valid spec is passed through untouched, unknown fields and all", async (
       id: "web",
       routes: [{ host: "web.example.com" }],
       vm: { driver: "firecracker", port: 8080, start_command: "setsid nohup /srv/web </dev/null &" },
+      source_allowlist: ["203.0.113.10", "2001:db8:1234::/48"],
       a_field_added_after_this_client_shipped: { nested: true },
     };
     await tool("applb_create_deployment").handler({ spec });

@@ -55,6 +55,12 @@ listing every deployment, the secret store, and minting — so it cannot widen
 itself. `/metrics` is the exception: rather than refusing a scoped token it
 narrows the answer to what that token can see.
 
+## Deployment source allowlists
+
+Set `source_allowlist` in the full spec passed to `createDeployment` or `replaceDeployment` to admit only your proxy's public egress IPs/CIDRs. Keep your existing `auth` gate: allowed addresses must still authenticate. Omitted or `null` means unrestricted; `[]` denies all clients. The server must support this field before you rely on it.
+
+See the [SDK allowlist examples](../../../docs/sdk.md#restrict-http-access-to-your-proxy) for TypeScript, Rust, and MCP usage and verification.
+
 ## Sandboxes
 
 ```ts
