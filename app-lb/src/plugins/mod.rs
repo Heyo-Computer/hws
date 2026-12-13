@@ -151,6 +151,16 @@ pub trait Plugin: Send + Sync + 'static {
         false
     }
 
+    /// Whether, under this configuration, every fleet host serves the plugin,
+    /// not only its home: each starts it, answers its namespace and view
+    /// routes itself, and nothing is forwarded. For a plugin whose service is
+    /// one per host (app-obs on each host's loopback) rather than one per
+    /// fleet. Automatic installs stay the home host's, so the hosts never
+    /// race each other writing the record.
+    fn every_host(&self, _config: &Value) -> bool {
+        false
+    }
+
     /// Reject a namespace's install configuration before it is persisted.
     fn validate_install(&self, _namespace: &str, _config: &Value) -> Result<(), String> {
         Ok(())
@@ -524,13 +534,24 @@ impl PluginHost {
         self
     }
 
+    /// Whether this host is plugin `id`'s home: the one that acts for the
+    /// whole fleet (automatic installs).
     fn runs_here(&self, record: &PluginRecord) -> bool {
         record.runs_on(self.host.as_deref())
     }
 
+    /// Whether this host serves plugin `id`: its home, or any host when the
+    /// plugin runs on every host ([`Plugin::every_host`]).
+    fn serves_here(&self, id: &str, record: &PluginRecord) -> bool {
+        self.runs_here(record)
+            || self
+                .slot(id)
+                .is_some_and(|s| s.plugin.every_host(&record.config))
+    }
+
     /// Why a namespace action must go to another host, if it must.
     fn elsewhere(&self, id: &'static str, record: &PluginRecord) -> Option<SetError> {
-        (!self.runs_here(record)).then(|| SetError::Elsewhere {
+        (!self.serves_here(id, record)).then(|| SetError::Elsewhere {
             id,
             home: record.home.clone().unwrap_or_default(),
         })
@@ -542,7 +563,7 @@ impl PluginHost {
 
     /// Enabled, and run by this host.
     pub fn is_enabled(&self, id: &str) -> bool {
-        self.store.get(id).is_some_and(|r| r.enabled && self.runs_here(&r))
+        self.store.get(id).is_some_and(|r| r.enabled && self.serves_here(id, &r))
     }
 
     /// [`Plugin::shard_get`] for plugin `id`, with the configuration its
@@ -555,16 +576,22 @@ impl PluginHost {
 
     /// In fleet mode, the host that runs plugin `id`, if its record names one.
     /// `None` on a single server, and for a plugin homed nowhere yet.
+    /// `None` too for a plugin every host serves ([`Plugin::every_host`]):
+    /// there is nowhere to forward it.
     pub fn home_of(&self, id: &str) -> Option<String> {
         self.host.as_ref()?;
-        self.store.get(id)?.home
+        let record = self.store.get(id)?;
+        if self.slot(id).is_some_and(|s| s.plugin.every_host(&record.config)) {
+            return None;
+        }
+        record.home
     }
 
     /// Why plugin `id` does not answer here: switched off, or run by another
     /// fleet host. The second is not something `heyctl plugins enable` fixes.
     fn not_here(&self, id: &str) -> Response {
         match self.store.get(id) {
-            Some(r) if r.enabled && !self.runs_here(&r) => plugin_error(
+            Some(r) if r.enabled && !self.serves_here(id, &r) => plugin_error(
                 StatusCode::CONFLICT,
                 Some("plugin_elsewhere"),
                 format!(
@@ -587,7 +614,7 @@ impl PluginHost {
             let record = self.store.get(id);
             let desired = record
                 .as_ref()
-                .filter(|r| r.enabled && self.runs_here(r))
+                .filter(|r| r.enabled && self.serves_here(id, r))
                 .map(|r| r.config.clone());
             let _held = slot.lock.lock().await;
             if *slot.applied.lock().unwrap() == desired {
@@ -665,7 +692,7 @@ impl PluginHost {
             // Configured here and homed nowhere yet: this host runs it.
             home: current.home.or_else(|| self.host.clone()),
         };
-        let here = self.runs_here(&record);
+        let here = self.serves_here(id, &record);
         self.store.put(id, record).map_err(SetError::Io)?;
         if here {
             self.apply_slot(&slot, enabled.then_some(config.clone()))
@@ -673,6 +700,9 @@ impl PluginHost {
             if enabled {
                 self.refresh_installs(&slot, &config).await;
             }
+        } else if slot.applied.lock().unwrap().is_some() {
+            // This host served it (on every host) and no longer does.
+            self.apply_slot(&slot, None).await;
         }
         drop(_held);
         Ok(self.view(&slot).await)
@@ -932,7 +962,7 @@ impl PluginHost {
             let Some(record) = self.store.get(id).filter(|r| r.enabled) else {
                 continue;
             };
-            if !self.runs_here(&record) {
+            if !self.serves_here(id, &record) {
                 tracing::info!(plugin = id, home = ?record.home, "plugin runs on another fleet host; keeping its record, not starting it");
                 continue;
             }
@@ -1025,7 +1055,7 @@ impl PluginHost {
                         };
                         // Only the host that runs the plugin holds what its
                         // machine routes act on.
-                        if !host.runs_here(&record) {
+                        if !host.serves_here(id, &record) {
                             return host.not_here(id);
                         }
                         req.extensions_mut()

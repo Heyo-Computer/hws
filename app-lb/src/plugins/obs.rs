@@ -58,6 +58,13 @@ pub struct ObsConfig {
     /// plugin is switched on. A namespace that uninstalls is left alone.
     #[serde(default = "default_auto_install")]
     pub auto_install: bool,
+    /// Serve the plugin on every fleet host, each from its own app-obs at
+    /// `url` (loopback, so a different collector on each), instead of
+    /// forwarding every request to the plugin's home host. For per-host
+    /// collectors (`APP_OBS_SCOPE=host`), each of which answers for the
+    /// whole fleet; switch it on only once every host runs one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_host: bool,
 }
 
 fn default_poll_secs() -> u64 {
@@ -77,7 +84,23 @@ fn parse_config(config: &Value) -> Result<ObsConfig, String> {
     if let Some(r) = &cfg.api_token {
         r.validate().map_err(|e| format!("api_token: {e}"))?;
     }
+    if cfg.every_host && !is_loopback(&cfg.url) {
+        return Err("every_host needs url on loopback (e.g. http://127.0.0.1:9600), so each host reaches its own app-obs".into());
+    }
     Ok(cfg)
+}
+
+/// Whether `url` names this host itself: a loopback address or `localhost`.
+fn is_loopback(url: &str) -> bool {
+    match url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 // ---- the plugin -----------------------------------------------------------
@@ -116,7 +139,8 @@ impl Plugin for ObsPlugin {
                         "properties": {"secret": {"type": "string"}, "key": {"type": "string"}}
                     },
                     "poll_secs": {"type": "integer", "minimum": 5, "maximum": 3600, "default": DEFAULT_POLL_SECS},
-                    "auto_install": {"type": "boolean", "default": true, "description": "Install into every namespace automatically (new ones as they appear, existing ones when switched on); a namespace that uninstalls is left alone."}
+                    "auto_install": {"type": "boolean", "default": true, "description": "Install into every namespace automatically (new ones as they appear, existing ones when switched on); a namespace that uninstalls is left alone."},
+                    "every_host": {"type": "boolean", "default": false, "description": "Serve the plugin on every fleet host from its own app-obs at url (a loopback address), instead of forwarding to the plugin's home host. For per-host app-obs collectors (APP_OBS_SCOPE=host); switch on only once every host runs one."}
                 }
             }),
         }
@@ -186,6 +210,10 @@ impl Plugin for ObsPlugin {
 
     fn auto_install(&self, config: &Value) -> bool {
         parse_config(config).is_ok_and(|c| c.auto_install)
+    }
+
+    fn every_host(&self, config: &Value) -> bool {
+        parse_config(config).is_ok_and(|c| c.every_host)
     }
 
     fn validate_install(&self, _namespace: &str, config: &Value) -> Result<(), String> {
@@ -344,6 +372,86 @@ mod tests {
 
     fn configured(url: &str) -> Value {
         json!({"url": url, "api_token": {"secret": "app-obs", "key": "api_token"}})
+    }
+
+    #[test]
+    fn every_host_needs_a_loopback_url() {
+        let plugin = ObsPlugin::new(secrets_with("t"));
+        for ok in [
+            "http://127.0.0.1:9600",
+            "http://localhost:9600",
+            "http://[::1]:9600",
+        ] {
+            assert!(
+                plugin
+                    .validate(&json!({"url": ok, "every_host": true}))
+                    .is_ok(),
+                "{ok}"
+            );
+        }
+        let e = plugin
+            .validate(&json!({"url": "http://10.0.0.5:9600", "every_host": true}))
+            .unwrap_err();
+        assert!(e.contains("loopback"), "{e}");
+        assert!(
+            plugin
+                .validate(&json!({"url": "http://10.0.0.5:9600"}))
+                .is_ok(),
+            "fine when homed"
+        );
+    }
+
+    /// Homed on us5 by default; with `every_host`, us4 serves it too, from
+    /// its own app-obs, and nothing is forwarded. Automatic installs stay
+    /// us5's.
+    #[tokio::test]
+    async fn every_host_serves_the_plugin_on_every_member() {
+        let url = fake_obs("obs-svc-e").await;
+        let dir = TempDir::new("every");
+        let us5 = PluginHost::new(
+            vec![ObsPlugin::new(secrets_with("obs-svc-e"))],
+            PluginStore::new(&dir.0),
+        )
+        .with_host(Some("us5".into()));
+        let us4 = PluginHost::new(
+            vec![ObsPlugin::new(secrets_with("obs-svc-e"))],
+            PluginStore::new(&dir.0),
+        )
+        .with_host(Some("us4".into()));
+        us5.set("obs", true, Some(configured(&url))).await.unwrap();
+        us5.install("obs", "team-a", json!({}), None).await.unwrap();
+        us4.reconcile().await;
+
+        // Homed: us4 forwards to us5 and answers nothing itself.
+        assert_eq!(us4.home_of("obs").as_deref(), Some("us5"));
+        assert!(!us4.is_enabled("obs"));
+        let (code, body) = dispatch(&us4, "team-a", "GET", "/api/fleet", "").await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "plugin_elsewhere");
+
+        // Every host: us4 answers from its own app-obs, and there is no home
+        // to forward to.
+        let mut every = configured(&url);
+        every["every_host"] = json!(true);
+        us5.set("obs", true, Some(every)).await.unwrap();
+        us4.reconcile().await;
+        assert_eq!(us4.home_of("obs"), None);
+        assert!(us4.is_enabled("obs"));
+        let (code, body) = dispatch(&us4, "team-a", "GET", "/api/fleet?window=1h", "").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], "/ns/team-a/api/fleet");
+        assert!(us5.is_enabled("obs"), "and us5 still does");
+
+        // Automatic installs stay the home host's.
+        assert!(us4.auto_install("team-b", None).await.is_empty());
+        assert_eq!(us5.auto_install("team-b", None).await, ["obs"]);
+
+        // Switched back off from us4: us4 stops serving it at once.
+        us4.set("obs", true, Some(configured(&url))).await.unwrap();
+        assert!(!us4.is_enabled("obs"));
+        assert_eq!(us4.home_of("obs").as_deref(), Some("us5"));
+        us5.reconcile().await;
+        assert!(us5.is_enabled("obs"), "the home host keeps it");
     }
 
     #[test]
