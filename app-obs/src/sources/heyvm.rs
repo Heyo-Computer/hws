@@ -9,6 +9,15 @@
 //! module drinks from that: every line a managed VM prints lands here with
 //! zero guest cooperation, no shipper, no ingest token inside the guest.
 //!
+//! # Fleets
+//!
+//! In a fleet the poll lists every member's deployments, but the daemon this
+//! process is pointed at runs only this host's sandboxes. Another member's VM
+//! is tailed through app-lb instead — `GET /deployments/:id/vms/:sandbox/
+//! logs/stream`, which app-lb's fleet layer forwards to the member running the
+//! VM, whose app-lb relays its own daemon's stream. The frames are the
+//! daemon's, unchanged, so everything below applies to both.
+//!
 //! Which sandboxes to tail comes from the app-lb poll, because app-lb is the
 //! authority on which VM serves which deployment — the daemon knows sandboxes,
 //! not deployments. A backend the poller stops reporting gets its tailer
@@ -141,33 +150,72 @@ impl SeenRing {
     }
 }
 
+/// A server that speaks the daemon's log stream protocol: the daemon itself,
+/// or app-lb relaying another fleet member's.
+#[derive(Debug, Clone)]
+pub struct Upstream {
+    /// `ws://` or `wss://`, no trailing slash.
+    base: String,
+    /// The whole `Authorization` header value, when one is needed.
+    authorization: Option<Arc<String>>,
+}
+
+impl Upstream {
+    /// The daemon. `token` is its bearer, needed when it runs with
+    /// `JWT_SECRET` set.
+    pub fn daemon(base_url: &str, token: Option<String>) -> Self {
+        Self {
+            base: http_to_ws(base_url.trim_end_matches('/')),
+            authorization: token.map(|t| Arc::new(format!("Bearer {t}"))),
+        }
+    }
+
+    /// app-lb, with the same Basic credentials the metrics poll uses (`admin`
+    /// unless a user is set, and only when a password is).
+    pub fn applb(base_url: &str, user: Option<String>, password: Option<String>) -> Self {
+        let authorization = password.map(|password| {
+            let user = user.unwrap_or_else(|| "admin".into());
+            Arc::new(format!("Basic {}", base64(format!("{user}:{password}").as_bytes())))
+        });
+        Self { base: http_to_ws(base_url.trim_end_matches('/')), authorization }
+    }
+}
+
 /// Owns one tailer task per live VM backend and reconciles them against the
 /// target set the app-lb poller publishes.
 pub struct Tailers {
-    base_url: String,
-    /// Bearer token for the daemon, needed when it runs with `JWT_SECRET` set.
-    token: Option<Arc<String>>,
+    /// This host's daemon.
+    daemon: Upstream,
+    /// app-lb, for sandboxes another fleet member runs.
+    relay: Upstream,
     targets: tokio::sync::watch::Receiver<Vec<VmTarget>>,
     sink: Sink,
 }
 
 struct RunningTailer {
     deployment: String,
+    host: Option<String>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Tailers {
     pub fn new(
-        base_url: String,
-        token: Option<String>,
+        daemon: Upstream,
+        relay: Upstream,
         targets: tokio::sync::watch::Receiver<Vec<VmTarget>>,
         sink: Sink,
     ) -> Self {
-        Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            token: token.map(Arc::new),
-            targets,
-            sink,
+        Self { daemon, relay, targets, sink }
+    }
+
+    /// Where `target`'s stream is read from, and the path that names it there.
+    fn route(&self, target: &VmTarget) -> (Upstream, String) {
+        match &target.host {
+            None => (self.daemon.clone(), format!("/sandboxes/{}/logs/stream", target.backend)),
+            Some(_) => (
+                self.relay.clone(),
+                format!("/deployments/{}/vms/{}/logs/stream", target.deployment, target.backend),
+            ),
         }
     }
 
@@ -176,18 +224,21 @@ impl Tailers {
         let mut running: HashMap<String, RunningTailer> = HashMap::new();
 
         loop {
-            let wanted: HashMap<String, String> = self
+            let wanted: HashMap<String, VmTarget> = self
                 .targets
                 .borrow_and_update()
                 .iter()
-                .map(|t| (t.backend.clone(), t.deployment.clone()))
+                .map(|t| (t.backend.clone(), t.clone()))
                 .collect();
 
             // Stop what is no longer wanted (or moved deployments, which makes
-            // its stored attribution wrong), and forget tasks that died so the
-            // spawn pass below restarts them.
+            // its stored attribution wrong, or moved hosts, which makes its
+            // route wrong), and forget tasks that died so the spawn pass below
+            // restarts them.
             running.retain(|backend, tailer| {
-                let keep = wanted.get(backend) == Some(&tailer.deployment)
+                let keep = wanted
+                    .get(backend)
+                    .is_some_and(|t| t.deployment == tailer.deployment && t.host == tailer.host)
                     && !tailer.task.is_finished();
                 if !keep {
                     tailer.task.abort();
@@ -195,19 +246,29 @@ impl Tailers {
                 keep
             });
 
-            for (backend, deployment) in wanted {
+            for (backend, target) in wanted {
                 if running.contains_key(&backend) {
                     continue;
                 }
-                tracing::info!(sandbox = %backend, deployment = %deployment, "tailing daemon logs");
+                let (upstream, path) = self.route(&target);
+                match &target.host {
+                    None => tracing::info!(sandbox = %backend, deployment = %target.deployment, "tailing daemon logs"),
+                    Some(host) => tracing::info!(
+                        sandbox = %backend, deployment = %target.deployment, host = %host,
+                        "tailing daemon logs through app-lb (another fleet member runs it)",
+                    ),
+                }
                 let task = tokio::spawn(tail(
-                    self.base_url.clone(),
-                    self.token.clone(),
-                    deployment.clone(),
+                    upstream,
+                    path,
+                    target.deployment.clone(),
                     backend.clone(),
                     self.sink.clone(),
                 ));
-                running.insert(backend, RunningTailer { deployment, task });
+                running.insert(
+                    backend,
+                    RunningTailer { deployment: target.deployment, host: target.host, task },
+                );
             }
 
             // Sleep until the snapshot changes, waking periodically to respawn
@@ -228,8 +289,8 @@ impl Tailers {
 /// Stream one sandbox's logs forever, reconnecting with backoff. Ends only by
 /// abort from the manager.
 async fn tail(
-    base_url: String,
-    token: Option<Arc<String>>,
+    upstream: Upstream,
+    path: String,
     deployment: String,
     backend: String,
     sink: Sink,
@@ -239,7 +300,7 @@ async fn tail(
     let mut delay = BACKOFF_FLOOR;
 
     loop {
-        match stream_once(&base_url, token.as_deref(), &deployment, &backend, backlog, &mut seen, &sink).await {
+        match stream_once(&upstream, &path, &deployment, &backend, backlog, &mut seen, &sink).await {
             // A connection that carried frames was healthy; start the next
             // attempt from the floor rather than compounding old failures.
             Ok(frames) if frames > 0 => delay = BACKOFF_FLOOR,
@@ -265,25 +326,20 @@ type StreamError = Box<dyn std::error::Error + Send + Sync>;
 /// Returns how many text frames arrived, so the caller can tell a healthy
 /// stream that ended from a connect that never got anywhere.
 async fn stream_once(
-    base_url: &str,
-    token: Option<&String>,
+    upstream: &Upstream,
+    path: &str,
     deployment: &str,
     backend: &str,
     backlog: usize,
     seen: &mut SeenRing,
     sink: &Sink,
 ) -> Result<u64, StreamError> {
-    let url = format!(
-        "{}/sandboxes/{}/logs/stream?backlog={}",
-        http_to_ws(base_url),
-        backend,
-        backlog,
-    );
+    let url = format!("{}{}?backlog={}", upstream.base, path, backlog);
     let mut request = url.into_client_request()?;
-    if let Some(token) = token {
+    if let Some(authorization) = &upstream.authorization {
         request.headers_mut().insert(
             tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-            format!("Bearer {token}").parse()?,
+            authorization.as_str().parse()?,
         );
     }
 
@@ -324,6 +380,24 @@ async fn stream_once(
     }
 
     Ok(frames)
+}
+
+/// Standard, padded base64 — enough for a Basic header, without a dependency.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The daemon URL is configured as `http(s)://`, the same string every other
@@ -399,6 +473,96 @@ mod tests {
         assert_eq!(http_to_ws("garbage"), "garbage");
     }
 
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+            ("admin:pa:ss", "YWRtaW46cGE6c3M="),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn upstreams_carry_their_own_credentials() {
+        let daemon = Upstream::daemon("http://127.0.0.1:34099/", Some("tok".into()));
+        assert_eq!(daemon.base, "ws://127.0.0.1:34099");
+        assert_eq!(daemon.authorization.as_deref().map(String::as_str), Some("Bearer tok"));
+
+        let applb = Upstream::applb("http://127.0.0.1:9090", None, Some("pw".into()));
+        assert_eq!(applb.authorization.as_deref().map(String::as_str), Some("Basic YWRtaW46cHc="));
+        // No password, no header: app-lb's gate is off.
+        assert!(Upstream::applb("http://x", Some("u".into()), None).authorization.is_none());
+    }
+
+    fn tailers() -> Tailers {
+        let (_tx, rx) = tokio::sync::watch::channel(Vec::new());
+        let (sink, _rx) = Sink::new(1);
+        Tailers::new(
+            Upstream::daemon("http://daemon:34099", None),
+            Upstream::applb("http://applb:9090", None, None),
+            rx,
+            sink,
+        )
+    }
+
+    #[test]
+    fn this_hosts_sandboxes_go_to_the_daemon_and_others_through_app_lb() {
+        let tailers = tailers();
+        let local = VmTarget { deployment: "web".into(), backend: "sb-1".into(), host: None };
+        let (upstream, path) = tailers.route(&local);
+        assert_eq!(upstream.base, "ws://daemon:34099");
+        assert_eq!(path, "/sandboxes/sb-1/logs/stream");
+
+        let remote = VmTarget { host: Some("us4".into()), ..local };
+        let (upstream, path) = tailers.route(&remote);
+        assert_eq!(upstream.base, "ws://applb:9090");
+        assert_eq!(path, "/deployments/web/vms/sb-1/logs/stream");
+    }
+
+    #[tokio::test]
+    async fn the_relay_is_asked_by_deployment_with_basic_auth() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut seen_tx = Some(seen_tx);
+            let callback = |req: &Request, resp: Response| {
+                let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string());
+                seen_tx.take().unwrap().send((req.uri().to_string(), auth)).unwrap();
+                Ok(resp)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
+            socket
+                .send(Message::Text(r#"{"timestamp":1,"source":"stdout","message":"far away"}"#.into()))
+                .await
+                .unwrap();
+            socket.close(None).await.ok();
+        });
+
+        let relay = Upstream::applb(&format!("http://{addr}"), Some("ops".into()), Some("pw".into()));
+        let (sink, mut rx) = Sink::new(8);
+        let mut seen = SeenRing::new(SEEN_CAP);
+        let frames = stream_once(&relay, "/deployments/web/vms/sb-1/logs/stream", "web", "sb-1", 1000, &mut seen, &sink)
+            .await
+            .unwrap();
+        assert_eq!(frames, 1);
+
+        let (uri, auth) = seen_rx.await.unwrap();
+        assert_eq!(uri, "/deployments/web/vms/sb-1/logs/stream?backlog=1000");
+        assert_eq!(auth.as_deref(), Some("Basic b3BzOnB3"));
+        let Ok(Record::Log(log)) = rx.try_recv() else { panic!("expected the relayed line") };
+        assert_eq!((log.deployment.as_str(), log.backend.as_deref()), ("web", Some("sb-1")));
+    }
+
     /// A stand-in daemon: accepts one WebSocket, sends the given frames, then
     /// closes.
     async fn serve_frames(frames: Vec<String>) -> String {
@@ -425,14 +589,14 @@ mod tests {
         let (sink, mut rx) = Sink::new(64);
         let mut seen = SeenRing::new(SEEN_CAP);
         let url = serve_frames(vec![line(1), line(2)]).await;
-        let frames = stream_once(&url, None, "demo", "sb-abc", 100, &mut seen, &sink)
+        let frames = stream_once(&Upstream::daemon(&url, None), "/sandboxes/sb-abc/logs/stream", "demo", "sb-abc", 100, &mut seen, &sink)
             .await
             .unwrap();
         assert_eq!(frames, 2);
 
         // Reconnect: the daemon replays line 2, then delivers a new line 3.
         let url = serve_frames(vec![line(2), line(3)]).await;
-        let frames = stream_once(&url, None, "demo", "sb-abc", 100, &mut seen, &sink)
+        let frames = stream_once(&Upstream::daemon(&url, None), "/sandboxes/sb-abc/logs/stream", "demo", "sb-abc", 100, &mut seen, &sink)
             .await
             .unwrap();
         assert_eq!(frames, 2, "the duplicate frame still arrived on the wire");
@@ -461,7 +625,7 @@ mod tests {
         );
 
         let url = serve_frames(vec![repeated.clone(), repeated.clone(), repeated]).await;
-        stream_once(&url, None, "demo", "sb-abc", 1, &mut seen, &sink)
+        stream_once(&Upstream::daemon(&url, None), "/sandboxes/sb-abc/logs/stream", "demo", "sb-abc", 1, &mut seen, &sink)
             .await
             .unwrap();
 

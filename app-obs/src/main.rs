@@ -163,8 +163,12 @@ async fn run(cfg: Config) {
             tracing::info!(url = %heyvm_url, "tailing native sandbox logs from the daemon");
             tokio::spawn(
                 sources::heyvm::Tailers::new(
-                    heyvm_url,
-                    cfg.heyvm_token.clone(),
+                    sources::heyvm::Upstream::daemon(&heyvm_url, cfg.heyvm_token.clone()),
+                    sources::heyvm::Upstream::applb(
+                        &cfg.applb_url,
+                        cfg.applb_user.clone(),
+                        cfg.applb_password.clone(),
+                    ),
                     targets_rx,
                     sink.clone(),
                 )

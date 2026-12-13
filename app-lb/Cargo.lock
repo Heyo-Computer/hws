@@ -194,6 +194,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite 0.23.1",
  "tokio-util",
  "tower-service",
  "tracing",

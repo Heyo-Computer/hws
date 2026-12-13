@@ -11,4 +11,9 @@ pub struct VmTarget {
     pub deployment: String,
     /// The sandbox id, as the daemon knows it.
     pub backend: String,
+    /// The fleet member running it, when that is not the host this collector
+    /// polls. `None` is this host: its daemon is tailed directly. Another
+    /// member's sandbox is tailed through app-lb, which forwards the stream to
+    /// the member that runs it — this host's daemon has never heard of it.
+    pub host: Option<String>,
 }

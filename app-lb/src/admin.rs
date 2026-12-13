@@ -8323,6 +8323,89 @@ async fn shell(
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct LogStreamQuery {
+    /// Lines the daemon replays before following. Its store keeps 1000 per
+    /// sandbox, which is also the default.
+    #[serde(default)]
+    backlog: Option<u32>,
+}
+
+/// The daemon keeps 1000 lines per sandbox; asking for more replays no more.
+const LOG_STREAM_MAX_BACKLOG: u32 = 1000;
+
+/// `GET /deployments/:id/vms/:sandbox_id/logs/stream` — the daemon's live log
+/// stream for one of this deployment's VMs, relayed as a WebSocket: its JSON
+/// text frames, unchanged.
+///
+/// This is how a collector reaches a VM on another fleet member. The fleet
+/// layer forwards the call to the member that runs the VM (the sandbox is in
+/// the path), whose app-lb answers from its own daemon. Doing it here, rather
+/// than handing out each member's daemon address and key, keeps the daemons
+/// unreachable from anywhere but their own host.
+///
+/// CRUD tier: a VM's stdout can hold anything the app prints, secrets
+/// included, so it is at least as sensitive as the spec that boots it. It
+/// never wakes a VM — a stopped one has nothing to print.
+async fn vm_log_stream(
+    State(state): State<AdminState>,
+    Path((id, sandbox_id)): Path<(String, String)>,
+    Query(q): Query<LogStreamQuery>,
+    ws: axum::extract::WebSocketUpgrade,
+) -> Response {
+    // Every refusal happens before the upgrade, where it can still carry a
+    // status and a reason.
+    let Some(d) = state.registry.get(&id) else {
+        return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
+    };
+    if !d.backends().iter().any(|b| b.sandbox_id == sandbox_id) {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("no VM {sandbox_id:?} in deployment {id:?} on this host"),
+        )
+        .into_response();
+    }
+    let backlog = q.backlog.unwrap_or(LOG_STREAM_MAX_BACKLOG).min(LOG_STREAM_MAX_BACKLOG);
+    let upstream = match state.autoscaler.vms().log_stream(&sandbox_id, backlog).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            return err(StatusCode::BAD_GATEWAY, format!("could not attach to {sandbox_id}'s logs: {e}"))
+                .into_response();
+        }
+    };
+    ws.on_upgrade(move |socket| relay_log_stream(socket, upstream))
+}
+
+/// Copy the daemon's frames to the client until either side ends. Nothing the
+/// client sends is passed on: the stream is read-only.
+async fn relay_log_stream(socket: axum::extract::ws::WebSocket, mut upstream: crate::vm::DaemonLogStream) {
+    use axum::extract::ws::Message;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Daemon;
+
+    let (mut tx, mut rx) = socket.split();
+    loop {
+        tokio::select! {
+            frame = upstream.next() => match frame {
+                Some(Ok(Daemon::Text(text))) => {
+                    if tx.send(Message::Text(text)).await.is_err() {
+                        return;
+                    }
+                }
+                // Pings are answered by tungstenite as the stream is read;
+                // the protocol has no binary frames.
+                Some(Ok(Daemon::Ping(_) | Daemon::Pong(_) | Daemon::Binary(_) | Daemon::Frame(_))) => {}
+                Some(Ok(Daemon::Close(_)) | Err(_)) | None => break,
+            },
+            inbound = rx.next() => match inbound {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    let _ = tx.send(Message::Close(None)).await;
+}
+
 /// Copy between the client's WebSocket and the sandbox's PTY until either ends.
 async fn pump_shell(
     socket: axum::extract::ws::WebSocket,
@@ -9972,6 +10055,7 @@ fn router(state: AdminState) -> Router {
             post(apply_transfer),
         )
         .route("/deployments/:id/shell", get(shell))
+        .route("/deployments/:id/vms/:sandbox_id/logs/stream", get(vm_log_stream))
         // Grouped with the CRUD routes so it inherits the `APP_LB_ADMIN_AUTH`
         // gate: it reports which hostnames app-lb holds keys for.
         .route("/certs", get(certs))
@@ -13293,6 +13377,111 @@ mod tests {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
                 let (status, _) = ask(Some(Caller::Operator), Some("../x")).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST);
+            }
+        }
+
+        mod log_stream_tests {
+            use super::*;
+            use futures::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message as Ws};
+
+            /// A daemon whose log stream answers with one frame naming what it
+            /// was asked for: the sandbox, the backlog, and the bearer.
+            fn daemon() -> Router {
+                Router::new().route(
+                    "/sandboxes/:id/logs/stream",
+                    get(|Path(id): Path<String>,
+                         Query(q): Query<std::collections::HashMap<String, String>>,
+                         headers: axum::http::HeaderMap,
+                         ws: axum::extract::WebSocketUpgrade| async move {
+                        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+                        ws.on_upgrade(move |mut socket| async move {
+                            let frame = serde_json::json!({"id": id, "backlog": q.get("backlog"), "bearer": bearer});
+                            let _ = socket.send(axum::extract::ws::Message::Text(frame.to_string())).await;
+                            let _ = socket.send(axum::extract::ws::Message::Close(None)).await;
+                        })
+                    }),
+                )
+            }
+
+            async fn serve(f: &Fixture) -> String {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let app = router(f.state.clone());
+                tokio::spawn(async move {
+                    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()
+                });
+                format!("ws://{addr}")
+            }
+
+            async fn open(
+                base: &str,
+                path: &str,
+            ) -> Result<
+                tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+                tungstenite::Error,
+            > {
+                let mut request = format!("{base}{path}").into_client_request().unwrap();
+                request
+                    .headers_mut()
+                    .insert(header::AUTHORIZATION, "Basic b3BlcmF0b3I6cGFzc3dvcmQ=".parse().unwrap());
+                tokio_tungstenite::connect_async(request).await.map(|(ws, _)| ws)
+            }
+
+            fn status(e: tungstenite::Error) -> StatusCode {
+                match e {
+                    tungstenite::Error::Http(response) => response.status(),
+                    other => panic!("expected an HTTP refusal, got {other}"),
+                }
+            }
+
+            #[tokio::test]
+            async fn a_deployments_vm_log_stream_is_relayed_from_the_daemon() {
+                let mut f = fixture_with_backend(true, daemon(), None).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true;
+                f.registry.get("obsolete").unwrap().set_backends(vec![Arc::new(
+                    crate::deployment::VmBackend::new("sb-1".into(), "127.0.0.1:1".parse().unwrap()),
+                )]);
+                let base = serve(&f).await;
+
+                let mut ws = open(&base, "/deployments/obsolete/vms/sb-1/logs/stream?backlog=5").await.unwrap();
+                let Some(Ok(Ws::Text(text))) = ws.next().await else { panic!("expected the daemon's frame") };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(frame["id"], "sb-1");
+                assert_eq!(frame["backlog"], "5");
+                assert_eq!(frame["bearer"], "Bearer retirement-test-key", "app-lb's own daemon key, not the caller's");
+                assert!(matches!(ws.next().await, Some(Ok(Ws::Close(_))) | None), "the daemon's close is passed on");
+
+                // The backlog is capped at what the daemon keeps, and defaults to it.
+                let mut ws = open(&base, "/deployments/obsolete/vms/sb-1/logs/stream?backlog=999999").await.unwrap();
+                let Some(Ok(Ws::Text(text))) = ws.next().await else { panic!() };
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["backlog"], "1000");
+                let mut ws = open(&base, "/deployments/obsolete/vms/sb-1/logs/stream").await.unwrap();
+                let Some(Ok(Ws::Text(text))) = ws.next().await else { panic!() };
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["backlog"], "1000");
+            }
+
+            #[tokio::test]
+            async fn only_this_deployments_vms_on_this_host_are_streamed() {
+                let mut f = fixture_with_backend(true, daemon(), None).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true;
+                f.registry.get("obsolete").unwrap().set_backends(vec![Arc::new(
+                    crate::deployment::VmBackend::new("sb-1".into(), "127.0.0.1:1".parse().unwrap()),
+                )]);
+                let base = serve(&f).await;
+
+                // Another sandbox on the daemon is not this deployment's to read.
+                let e = open(&base, "/deployments/obsolete/vms/sb-other/logs/stream").await.unwrap_err();
+                assert_eq!(status(e), StatusCode::NOT_FOUND);
+                let e = open(&base, "/deployments/missing/vms/sb-1/logs/stream").await.unwrap_err();
+                assert_eq!(status(e), StatusCode::NOT_FOUND);
+
+                // CRUD tier: no credential, no stream.
+                let request = format!("{base}/deployments/obsolete/vms/sb-1/logs/stream").into_client_request().unwrap();
+                let e = tokio_tungstenite::connect_async(request).await.unwrap_err();
+                assert_eq!(status(e), StatusCode::UNAUTHORIZED);
             }
         }
 

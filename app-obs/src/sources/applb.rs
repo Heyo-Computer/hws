@@ -44,6 +44,27 @@ struct MetricsResponse {
     /// with none — the honest reading, since such an app-lb never looked.
     #[serde(default)]
     host_sandboxes: Vec<HostSandboxView>,
+    /// A fleet answer's members, this host first (app-lb's `merge_metrics`
+    /// lists the member that answered before the ones it asked). Empty from
+    /// an app-lb that is not in a fleet, where everything is on this host.
+    #[serde(default)]
+    members: Vec<MemberView>,
+}
+
+/// One fleet member, as a merged `/metrics` lists it. Only the name is read.
+#[derive(Debug, Clone, Deserialize)]
+struct MemberView {
+    host: String,
+}
+
+/// The fleet member an entry of a merged `/metrics` came from. app-lb tags
+/// every deployment and unowned sandbox with it, and every VM of a spread
+/// deployment that another member runs; untagged means this host.
+fn remote_host(tag: Option<&str>, this_host: Option<&str>) -> Option<String> {
+    match (tag, this_host) {
+        (Some(tag), Some(this_host)) if tag != this_host => Some(tag.to_string()),
+        _ => None,
+    }
 }
 
 /// One sandbox app-lb reports but does not manage. Everything but the id is
@@ -74,6 +95,9 @@ pub(crate) struct HostSandboxView {
     pub account_id: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// The fleet member it runs on; see [`remote_host`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl HostSandboxView {
@@ -112,6 +136,9 @@ pub(crate) struct DeploymentView {
     pub pool: PoolStatus,
     #[serde(default)]
     pub vms: Vec<VmView>,
+    /// The fleet member that listed it; see [`remote_host`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub metrics: DeploymentMetrics,
 }
 
@@ -136,6 +163,10 @@ pub(crate) struct VmView {
     /// sandbox. Stored as `backend` for that reason; the wire name is app-lb's.
     #[serde(rename(deserialize = "sandbox_id"))]
     pub backend: String,
+    /// The fleet member running this VM when it is not the deployment's own
+    /// `host`: a spread deployment's VM on another member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub in_flight: u32,
     #[serde(default)]
     pub healthy: bool,
@@ -416,7 +447,14 @@ fn now_ms() -> i64 {
 /// is still the authority on what is on the host, it has simply said "this
 /// one is nobody's". They are tailed while live and dropped when they stop,
 /// which is the same lifecycle a pool's VM gets.
+///
+/// In a fleet the poll answers for every member. A deployment's VMs on
+/// another member carry that member's name, and are tailed through app-lb's
+/// relay rather than this host's daemon, which does not run them. Another
+/// member's unowned sandboxes are left out: the relay is addressed by
+/// deployment, and they belong to none.
 fn vm_targets(snapshot: &MetricsResponse) -> Vec<VmTarget> {
+    let this_host = snapshot.members.first().map(|m| m.host.as_str());
     let mut targets = Vec::new();
     for deployment in &snapshot.deployments {
         for vm in &deployment.vms {
@@ -426,17 +464,23 @@ fn vm_targets(snapshot: &MetricsResponse) -> Vec<VmTarget> {
                 None => !vm.backend.contains(':'),
             };
             if is_vm {
+                let tag = vm.host.as_deref().or(deployment.host.as_deref());
                 targets.push(VmTarget {
                     deployment: deployment.id.clone(),
                     backend: vm.backend.clone(),
+                    host: remote_host(tag, this_host),
                 });
             }
         }
     }
     for sandbox in snapshot.host_sandboxes.iter().filter(|s| s.is_live()) {
+        if remote_host(sandbox.host.as_deref(), this_host).is_some() {
+            continue;
+        }
         targets.push(VmTarget {
             deployment: UNMANAGED_DEPLOYMENT.into(),
             backend: sandbox.sandbox_id.clone(),
+            host: None,
         });
     }
     targets
@@ -833,16 +877,19 @@ mod tests {
                 VmTarget {
                     deployment: "demo".into(),
                     backend: "sb-aaa".into(),
+                    host: None,
                 },
                 VmTarget {
                     deployment: "demo".into(),
                     backend: "sb-bbb".into(),
+                    host: None,
                 },
                 // The running hand-made sandbox is tailed too, under the
                 // reserved partition; the stopped one prints nothing.
                 VmTarget {
                     deployment: UNMANAGED_DEPLOYMENT.into(),
                     backend: "sb-hand".into(),
+                    host: None,
                 },
             ],
         );
@@ -883,6 +930,57 @@ mod tests {
         snapshot.deployments[0].kind = Some("static".into());
         snapshot.host_sandboxes.clear();
         assert!(vm_targets(&snapshot).is_empty());
+    }
+
+    /// A merged fleet answer, as app-lb's `merge_metrics` shapes it: members
+    /// with this host first, every entry tagged with the member it came from,
+    /// and a spread deployment's VMs on other members tagged individually.
+    fn fleet_snapshot() -> MetricsResponse {
+        let mut v: serde_json::Value = serde_json::from_str(SNAPSHOT).unwrap();
+        v["members"] = serde_json::json!([{"host": "us5"}, {"host": "us4"}]);
+        v["deployments"][0]["host"] = "us5".into();
+        v["deployments"][0]["vms"][1]["host"] = "us4".into();
+        let mut theirs = v["deployments"][0].clone();
+        theirs["id"] = "farm".into();
+        theirs["host"] = "us4".into();
+        theirs["vms"] = serde_json::json!([{"sandbox_id": "sb-far", "in_flight": 0, "healthy": true,
+            "draining": false, "uptime_secs": 1, "cpu_percent": null, "memory_bytes": null}]);
+        v["deployments"].as_array_mut().unwrap().push(theirs);
+        v["host_sandboxes"][0]["host"] = "us5".into();
+        let mut remote = v["host_sandboxes"][0].clone();
+        remote["sandbox_id"] = "sb-elsewhere".into();
+        remote["host"] = "us4".into();
+        v["host_sandboxes"].as_array_mut().unwrap().push(remote);
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn another_members_vms_are_targeted_with_their_host() {
+        let targets = vm_targets(&fleet_snapshot());
+        let host_of = |backend: &str| {
+            targets
+                .iter()
+                .find(|t| t.backend == backend)
+                .map(|t| t.host.clone())
+        };
+        // This host's VM: its own daemon.
+        assert_eq!(host_of("sb-aaa"), Some(None));
+        // A spread deployment's VM on us4: tagged on the VM itself.
+        assert_eq!(host_of("sb-bbb"), Some(Some("us4".into())));
+        // A deployment that lives only on us4: tagged on the deployment.
+        assert_eq!(host_of("sb-far"), Some(Some("us4".into())));
+        // Unowned sandboxes: this host's are tailed, another member's are not
+        // (the relay is addressed by deployment, and they have none).
+        assert_eq!(host_of("sb-hand"), Some(None));
+        assert_eq!(host_of("sb-elsewhere"), None);
+    }
+
+    #[test]
+    fn without_a_member_list_everything_is_local() {
+        // An app-lb outside a fleet, or one predating the tags.
+        let mut snapshot = fleet_snapshot();
+        snapshot.members.clear();
+        assert!(vm_targets(&snapshot).iter().all(|t| t.host.is_none()));
     }
 
     #[test]

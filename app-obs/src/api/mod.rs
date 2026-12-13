@@ -1263,6 +1263,7 @@ mod tests {
     fn backend(name: &str, healthy: bool, draining: bool) -> VmView {
         VmView {
             backend: name.into(),
+            host: None,
             in_flight: 0,
             healthy,
             draining,
@@ -1301,6 +1302,7 @@ mod tests {
                     memory_bytes: None,
                 },
                 vms: backends,
+                host: None,
                 metrics: DeploymentMetrics {
                     requests: StatusCounts {
                         total: 0,
@@ -1432,6 +1434,7 @@ mod tests {
                 memory_bytes: None,
             },
             vms: Vec::new(),
+            host: None,
             metrics: DeploymentMetrics {
                 requests: StatusCounts {
                     total: 0,
