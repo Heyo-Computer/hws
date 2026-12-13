@@ -58,6 +58,8 @@ pub struct VmBackend {
     /// cloud routes the deployment's URL to. `None` until bound, and again
     /// once unbound on drain. See [`crate::config::IngressSpec`].
     bind: Mutex<Option<(String, Option<bool>)>>,
+    /// Control-plane confirmation only; never consulted on the packet path.
+    packet_namespace: Mutex<Option<String>>,
     /// The template revision this VM was booted from (see
     /// [`Deployment::current_revision`]). `None` means "not recorded": a
     /// static upstream, or a VM placed by the blue/green engine. Such a VM is
@@ -155,6 +157,7 @@ impl VmBackend {
             mem_bytes: AtomicU64::new(0),
             has_usage: AtomicBool::new(false),
             bind: Mutex::new(None),
+            packet_namespace: Mutex::new(None),
             revision: Mutex::new(None),
             draining_since: AtomicU64::new(0),
             unhealthy_since: AtomicU64::new(0),
@@ -207,6 +210,14 @@ impl VmBackend {
     /// Record (or forget) the daemon-side bind.
     pub fn set_bind(&self, subdomain: Option<String>, public: Option<bool>) {
         *self.bind.lock().unwrap_or_else(|e| e.into_inner()) = subdomain.map(|name| (name, public));
+    }
+
+    pub fn namespace_is_verified(&self, namespace: &str) -> bool {
+        self.packet_namespace.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(namespace)
+    }
+
+    pub fn set_namespace_verified(&self, namespace: String) {
+        *self.packet_namespace.lock().unwrap_or_else(|e| e.into_inner()) = Some(namespace);
     }
 
     /// Seconds this VM has been in the pool.

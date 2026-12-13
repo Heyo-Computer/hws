@@ -1196,6 +1196,7 @@ mod tests {
         let owner = VmOwner {
             account_id: Some("acc-1".into()),
             user_id: Some("u-1".into()),
+            namespace: None,
         };
         let body = incus()
             .create_body(&spec("nginx:1.27"), "applb-web-01", &owner, HashMap::new())

@@ -8,7 +8,7 @@
 //! All VM creation happens here and never in a proxy filter, so a slow boot can
 //! never stall request handling.
 
-use crate::config::{IdleAction, IngressSpec};
+use crate::config::{Driver, IdleAction, IngressSpec};
 use crate::deployment::{BootOrigin, Deployment, PendingVm, VmBackend, now_secs};
 use crate::health;
 use crate::metrics::Metrics;
@@ -1303,7 +1303,17 @@ impl Autoscaler {
             id: d.spec.id.clone(),
         };
         for b in d.backends().iter() {
-            let keep = want && (!b.is_draining()
+            if requires_packet_namespace(d) && !b.namespace_is_verified(&d.spec.namespace) {
+                match self.vms().assign_namespace(&b.sandbox_id, &d.spec.namespace).await {
+                    Ok(()) => b.set_namespace_verified(d.spec.namespace.clone()),
+                    Err(error) => {
+                        tracing::warn!(deployment = %d.spec.id, sandbox = %b.sandbox_id, %error, "guest packet namespace reconciliation failed");
+                    }
+                }
+            }
+            let keep = want
+                && (!requires_packet_namespace(d) || b.namespace_is_verified(&d.spec.namespace))
+                && (!b.is_draining()
                 || (d.spec.scaling.idle_action == IdleAction::Suspend
                     && !d.is_stale(b.revision().as_deref())));
             match (keep, b.bind()) {
@@ -3596,6 +3606,10 @@ fn snapshot_candidate(interval: Option<u64>, backends: &[Arc<VmBackend>]) -> Opt
         .map(|b| b.sandbox_id.clone())
 }
 
+fn requires_packet_namespace(d: &Deployment) -> bool {
+    d.spec.account_id.is_some() && matches!(d.spec.driver(), Some(Driver::Firecracker | Driver::Kvm))
+}
+
 /// Whether `d` needs nothing this tick beyond a usage sample.
 ///
 /// This is the fast path that makes a fleet of thousands viable: at rest, a
@@ -3610,6 +3624,9 @@ fn at_rest(
     owned_running: &HashMap<&str, usize>,
 ) -> bool {
     let backends = d.backends();
+    if requires_packet_namespace(d) && backends.iter().any(|b| !b.namespace_is_verified(&d.spec.namespace)) {
+        return false;
+    }
     if !d.state().suspending.is_empty() { return false; }
     // A rolling replacement advances only in `reconcile_one`.
     if d.state().rollout_progress.as_ref().is_some_and(|p| p.is_active()) {
@@ -4157,6 +4174,8 @@ mod tests {
             binds: Arc<Mutex<Vec<Value>>>,
             posts: Arc<AtomicUsize>,
             fail_next_create: Arc<std::sync::atomic::AtomicBool>,
+            namespaces: Arc<Mutex<std::collections::HashMap<String, String>>>,
+            ignore_namespace: Arc<std::sync::atomic::AtomicBool>,
         }
 
         async fn serve(daemon: FakeDaemon) -> String {
@@ -4171,6 +4190,7 @@ mod tests {
                     }]))
                 }))
                 .route("/sandboxes/:id/proxy", get(list).post(create).delete(remove))
+                .route("/sandboxes/:id", axum::routing::patch(assign_namespace))
                 .with_state(daemon);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -4178,6 +4198,15 @@ mod tests {
                 axum::serve(listener, app).await.unwrap();
             });
             format!("http://{addr}")
+        }
+
+        async fn assign_namespace(State(d): State<FakeDaemon>, Path(id): Path<String>, Json(body): Json<Value>) -> Json<Value> {
+            if d.ignore_namespace.load(Ordering::Relaxed) {
+                return Json(json!({"id": id}));
+            }
+            let namespace = body["namespace"].as_str().unwrap().to_owned();
+            d.namespaces.lock().unwrap().insert(id.clone(), namespace.clone());
+            Json(json!({"id": id, "namespace": namespace}))
         }
 
         async fn list(State(d): State<FakeDaemon>, Path(id): Path<String>) -> Json<Value> {
@@ -4237,6 +4266,56 @@ mod tests {
             let mut s = spec();
             s.ingress = Some(IngressSpec { cloud: true, public });
             s
+        }
+
+        #[tokio::test]
+        async fn existing_guest_requires_confirmed_namespace_before_cloud_binding() {
+            let daemon = FakeDaemon::default();
+            daemon.ignore_namespace.store(true, Ordering::Relaxed);
+            let url = serve(daemon.clone()).await;
+            let mut s = cloud_spec(true);
+            s.account_id = Some("tenant-a".into());
+            s.namespace = "team-a".into();
+            let (a, reg) = autoscaler_against(&url, s);
+            let d = reg.get("demo").unwrap();
+            let backend = ready_backend("sb-1");
+            d.set_backends(vec![backend.clone()]);
+
+            a.reconcile_ingress(&d).await;
+            assert!(daemon.binds.lock().unwrap().is_empty());
+            assert!(!backend.namespace_is_verified("team-a"));
+
+            daemon.ignore_namespace.store(false, Ordering::Relaxed);
+            a.reconcile_ingress(&d).await;
+            assert_eq!(daemon.namespaces.lock().unwrap().get("sb-1").map(String::as_str), Some("team-a"));
+            assert_eq!(daemon.binds.lock().unwrap().len(), 1);
+
+            // A settled guest needs no further namespace request. An old
+            // daemon response cannot disturb the confirmed, unchanged scope.
+            daemon.ignore_namespace.store(true, Ordering::Relaxed);
+            a.reconcile_ingress(&d).await;
+            assert_eq!(daemon.binds.lock().unwrap().len(), 1);
+
+            let mut changed = d.spec.clone();
+            changed.namespace = "team-b".into();
+            let changed = reg.upsert(changed);
+            changed.set_backends(vec![backend.clone()]);
+            a.reconcile_ingress(&changed).await;
+            assert!(daemon.binds.lock().unwrap().is_empty(), "unconfirmed scope withdraws the old Cloud bind");
+            daemon.ignore_namespace.store(false, Ordering::Relaxed);
+            a.reconcile_ingress(&changed).await;
+            assert_eq!(daemon.namespaces.lock().unwrap().get("sb-1").map(String::as_str), Some("team-b"));
+            assert_eq!(daemon.binds.lock().unwrap().len(), 1);
+
+            let mut private = changed.spec.clone();
+            private.namespace = "private-db".into();
+            private.ingress = None;
+            private.routes.clear();
+            let private = reg.upsert(private);
+            private.set_backends(vec![backend]);
+            a.reconcile_ingress(&private).await;
+            assert_eq!(daemon.namespaces.lock().unwrap().get("sb-1").map(String::as_str), Some("private-db"));
+            assert!(daemon.binds.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
