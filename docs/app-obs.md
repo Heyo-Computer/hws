@@ -198,6 +198,8 @@ app-obs is one collector per region, shared by every tenant. Tenants reach it th
 
 app-lb checks the caller's namespace access and forwards to app-obs's `/ns/<ns>/…` routes with the service token. The tenant's own credential never reaches app-obs.
 
+In a forwarding fleet, a namespace request for a pinned deployment's `/api/deployments/<id>/logs` follows the deployment to its home member, even when the namespace console is on another member. The original namespace path and caller credential reach that member, which checks access again before querying its collector. This does not turn namespace tokens into fleet-wide credentials or aggregate a spread deployment's history across collectors. Gateway observation bindings alone do not enable fleet forwarding.
+
 ### What gets collected
 
 Each poll, app-obs reads each deployment's namespace from app-lb's `/metrics`, and the installed namespaces from `GET /api/plugins/obs/installs` using the same `APP_LB_USER`/`APP_LB_PASSWORD`. Every record from every source passes the same gate: the poll, the daemon tail, `/ingest` and syslog.

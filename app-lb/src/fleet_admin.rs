@@ -162,6 +162,13 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
         // their share of a fleet-wide query without any of them listening
         // beyond loopback. Answered there, never fanned out or forwarded on.
         ["fleet", "obs", host, _, ..] if method == Method::GET => Route::Owned(Some(host.to_string())),
+        // Deployment logs belong to the deployment's host, not to the host
+        // serving the namespace console. Forward the original namespace path
+        // and credential so the receiving host still checks both scopes.
+        ["namespaces", _, "plugins", "obs", "api", "deployments", id, "logs"]
+            if method == Method::GET => Route::Deployment {
+                id: id.to_string(), vm: query_vm(), owner: None, body_vm: false,
+            },
         ["api", "plugins", id, ..] => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id] if method != Method::GET => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id, _, ..] => Route::Plugin(id.to_string()),

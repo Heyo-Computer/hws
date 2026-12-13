@@ -883,7 +883,7 @@ impl Autoscaler {
                         unhealthy_secs,
                         idle_action = ?d.spec.scaling.idle_action,
                         "replica has stayed unhealthy but is not replaced automatically: \
-                         its data lives on this VM (no workspace); restart or delete it",
+                         its data lives on this VM (no workspace); attempting in-place workload recovery",
                     );
                 }
                 continue;
@@ -946,6 +946,47 @@ impl Autoscaler {
         }
     }
 
+    /// Recover a dead managed command without stopping the guest or touching
+    /// its rootfs/data disks. A refusal stays unhealthy and keeps its slot;
+    /// only the ordinary readiness probe can readmit it.
+    async fn recover_retained_workloads(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>) {
+        let Some(after) = d.spec.health.replace_after() else { return; };
+        if d.spec.scaling.idle_action == IdleAction::Destroy || Self::has_workspace(d) {
+            return;
+        }
+        let Some(_change) = self.registry.try_change_guard() else { return; };
+        if !self.is_live(d) || crate::rollout::reserved(d) || d.spec.scaling.max_replicas == 0 {
+            return;
+        }
+        for b in d.backends().iter() {
+            if b.is_healthy() || b.is_draining() || b.is_replacing() || b.in_flight() != 0
+                || d.is_adopted(&b.sandbox_id) || b.unhealthy_for() < after
+                || !fleet.get(&b.sandbox_id).is_some_and(|info|
+                    info.status == heyo_sdk::SandboxStatus::Running
+                    && vm::owner_of(&info.name) == Some(d.spec.id.as_str()))
+                || !b.claim_workload_recovery(after.max(60)) {
+                continue;
+            }
+            let timeout = Duration::from_secs(5);
+            let result = tokio::time::timeout(timeout, self.vms().exec(
+                &b.sandbox_id,
+                include_str!("recover_workload.sh"),
+                heyo_sdk::CommandRunOptions { cwd: None, env: None, timeout: Some(timeout) },
+            )).await;
+            match result {
+                Ok(Ok(output)) if output.exit_code == 0 => tracing::info!(
+                    deployment = %d.spec.id, sandbox = %b.sandbox_id,
+                    "managed workload relaunched in place; waiting for readiness"),
+                Ok(Ok(output)) => tracing::warn!(deployment = %d.spec.id, sandbox = %b.sandbox_id,
+                    exit_code = output.exit_code, "workload recovery refused; VM and data remain owned"),
+                Ok(Err(error)) => tracing::warn!(deployment = %d.spec.id, sandbox = %b.sandbox_id,
+                    %error, "workload recovery failed; VM and data remain owned"),
+                Err(_) => tracing::warn!(deployment = %d.spec.id, sandbox = %b.sandbox_id,
+                    "workload recovery timed out; VM and data remain owned"),
+            }
+        }
+    }
+
     async fn reconcile_one(
         &self,
         d: &Arc<Deployment>,
@@ -996,6 +1037,7 @@ impl Autoscaler {
         // longer includes it.
         if !rolling {
             self.replace_unhealthy(d);
+            self.recover_retained_workloads(d, fleet).await;
         }
 
         let desired = d.desired_replicas();
@@ -5189,6 +5231,65 @@ mod tests {
         a.reprobe_unhealthy_managed(&d, &fleet).await;
         assert!(backend.is_healthy(), "a successful re-probe restores routing");
         assert_eq!(d.backends()[0].sandbox_id, "sb-1", "recovery does not replace the VM");
+    }
+
+    #[tokio::test]
+    async fn retained_dead_workloads_recover_in_the_same_vm_after_the_grace_period() {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::sync::atomic::AtomicBool;
+        for action in [IdleAction::Retain, IdleAction::Suspend] {
+            let running = Arc::new(AtomicBool::new(false));
+            let health = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = health.local_addr().unwrap();
+            let serving = running.clone();
+            let health_task = tokio::spawn(async move {
+                axum::serve(health, Router::new().route("/", get(move || {
+                    let ok = serving.load(Ordering::Relaxed);
+                    async move { if ok { axum::http::StatusCode::OK } else { axum::http::StatusCode::SERVICE_UNAVAILABLE } }
+                }))).await.unwrap();
+            });
+            let launched = running.clone();
+            let daemon = Router::new()
+                .route("/deployed-sandboxes", get(|| async {
+                    Json(serde_json::json!([{
+                        "id":"sb-1", "name":"applb-demo-000000000001", "status":"running",
+                        "image":"img", "guest_ip":"127.0.0.1", "uptime_secs":0,
+                        "ttl_seconds":0, "is_deployed":true, "status_changed_at":"", "urls":[]
+                    }]))
+                }))
+                .route("/sandbox/sb-1/exec", post(move || {
+                    launched.store(true, Ordering::Relaxed);
+                    async { Json(serde_json::json!({"stdout":"", "stderr":"", "output":"", "exit_code":0})) }
+                }))
+                .fallback(|| async { Json(serde_json::json!({})) });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let daemon_task = tokio::spawn(async move { axum::serve(listener, daemon).await.unwrap() });
+            let mut s = spec();
+            s.scaling.idle_action = action;
+            s.scaling.min_replicas = 1;
+            s.scaling.max_replicas = 1;
+            s.vm.as_mut().unwrap().port = addr.port();
+            s.vm.as_mut().unwrap().ttl_seconds = 0;
+            let (scaler, registry) = autoscaler_against(&url, s);
+            let d = registry.get("demo").unwrap();
+            let backend = Arc::new(VmBackend::new("sb-1".into(), addr));
+            backend.unhealthy_secs_ago(59);
+            d.set_backends(vec![backend.clone()]);
+            scaler.reconcile().await;
+            assert!(!running.load(Ordering::Relaxed), "do not restart a transient failure");
+            backend.unhealthy_secs_ago(61);
+            scaler.reconcile().await;
+            assert!(running.load(Ordering::Relaxed), "the control loop recovers the workload");
+            assert!(!backend.is_healthy(), "exec success alone cannot admit traffic");
+            scaler.reconcile().await;
+            assert!(d.backends()[0].is_healthy(), "the subsequent probe admits the recovered app");
+            assert_eq!(d.backends().len(), 1);
+            assert_eq!(d.backends()[0].sandbox_id, "sb-1");
+            assert!(d.pending().is_empty() && d.state().suspended.is_empty());
+            health_task.abort();
+            daemon_task.abort();
+        }
     }
 
     /// The 2026-12-12 report: a replica whose program died was marked unhealthy
