@@ -64,7 +64,7 @@ jobs:
           set -eu
           component='${{ matrix.component }}'
           case "$component" in
-            app-lb) binaries='app-lb heyctl' ;;
+            app-lb) binaries='app-lb heyctl app-lb-fleet-import' ;;
             artifacts) binaries=art ;;
             heyosecret|orchestrator) binaries="$component" ;;
             *) exit 1 ;;

@@ -5312,6 +5312,13 @@ that host's. A replace of an existing deployment goes to the host that runs it.
 
 ### Joining a host
 
+The release artifact includes `app-lb-fleet-import` alongside `app-lb` and
+`heyctl`, with its checksum in `SHA256SUMS`. Run the importer as a separate
+program; never pass its arguments to the proxy executable. Before joining two
+independent registries, reconcile duplicate deployment IDs and shared identity
+records. The importer can replace existing non-deployment records, including
+the whole token and secret documents; a join is not an automatic union.
+
 1. **Credentials.** Deliver the fleet database's password and the fleet's
    `APP_LB_SECRET_KEY` to the new host as ciphertext only (encrypted to that
    host's key, from HeyoSecret). Never paste them.
