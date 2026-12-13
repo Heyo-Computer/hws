@@ -125,6 +125,10 @@ pub struct Config {
     pub require_install: bool,
     /// `APP_OBS_SCOPE`: `fleet` (the default) or `host`. See [`Scope`].
     pub scope: Scope,
+    /// `APP_OBS_SHARD_TIMEOUT_SECS`: how long a fleet-wide query waits for
+    /// another member's part before answering without it, as partial. Only
+    /// used with `Scope::Host`.
+    pub shard_timeout: Duration,
 }
 
 impl Default for Config {
@@ -153,6 +157,7 @@ impl Default for Config {
             alerts_file: default_alerts_file(&default_data_dir()),
             require_install: true,
             scope: Scope::Fleet,
+            shard_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -232,6 +237,9 @@ impl Config {
                     tracing::warn!(value = %v, "APP_OBS_SCOPE is neither `fleet` nor `host`; using `fleet`")
                 }
             }
+        }
+        if let Some(v) = parse_env("APP_OBS_SHARD_TIMEOUT_SECS") {
+            cfg.shard_timeout = Duration::from_secs(v);
         }
         if let Some(v) = parse_env("APP_OBS_QUERY_TIMEOUT_SECS") {
             cfg.query_timeout = Duration::from_secs(v);

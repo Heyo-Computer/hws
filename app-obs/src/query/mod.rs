@@ -202,7 +202,7 @@ impl Window {
 /// Every measure is optional for the same reason it is in storage: a null means
 /// "not reported", which is different from zero and has to stay different all
 /// the way to the chart.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 pub struct MetricBucket {
     /// Bucket start, epoch milliseconds UTC.
     pub t: i64,
@@ -224,7 +224,7 @@ pub struct MetricBucket {
 }
 
 /// One time bucket of a deployment's log volume.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 pub struct LogBucket {
     pub t: i64,
     pub lines: u64,
@@ -232,7 +232,7 @@ pub struct LogBucket {
 }
 
 /// A single stored log line.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct LogRow {
     /// Epoch milliseconds UTC.
     pub ts: i64,

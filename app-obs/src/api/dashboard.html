@@ -779,6 +779,15 @@ function banner(message, bad) {
   el.classList.toggle("bad", !!bad);
 }
 
+/// Say when a fleet-wide answer is missing a member's part: per-host
+/// collectors answer together, and one that is down or slow is left out
+/// rather than failing the page.
+function coverageBanner(data) {
+  if (data && data.partial) {
+    banner(`partial answer: no part from ${(data.missing || []).join(", ")}`, true);
+  }
+}
+
 /// What the page should say about how current it is.
 function freshnessNote(f) {
   const parts = [];
@@ -851,6 +860,7 @@ function renderFleet(data) {
   }
 
   $("fleet-note").textContent = freshnessNote(data.freshness);
+  coverageBanner(data);
   renderHostSandboxes(data.host_sandboxes);
   renderFleetTables(data);
   stamp(data.generated_at_ms);
@@ -1036,6 +1046,7 @@ function renderDetail(data) {
   if (arriving) loadLogs(false);
 
   $("log-note").textContent = freshnessNote(data.freshness);
+  coverageBanner(data);
   stamp(data.generated_at_ms);
 }
 
@@ -1101,7 +1112,9 @@ async function loadLogs(append) {
     // straddles a page edge, so the de-duplication belongs here.
     let added = 0;
     for (const row of data.rows) {
-      const key = `${row.ts}|${row.source}|${row.message}`;
+      // The backend too: two VMs (on two fleet members, say) printing the
+      // same line in the same millisecond are two lines.
+      const key = `${row.ts}|${row.backend || row.host || ""}|${row.source}|${row.message}`;
       if (state.logSeen.has(key)) continue;
       state.logSeen.add(key);
       state.logRows.push(row);
@@ -1111,6 +1124,7 @@ async function loadLogs(append) {
     // range is completed there, and paging never moves them.
     state.logRange = { from_ms: data.from_ms, to_ms: data.to_ms };
     state.logNext = data.next_before_ms;
+    coverageBanner(data);
     renderLogs(added === 0 && append);
     renderRange();
   } catch (e) {
