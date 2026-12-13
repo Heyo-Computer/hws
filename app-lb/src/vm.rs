@@ -271,6 +271,7 @@ const GUEST_LOG_MAX_CHARS: usize = 2000;
 pub struct VmOwner {
     pub account_id: Option<String>,
     pub user_id: Option<String>,
+    pub namespace: Option<String>,
 }
 
 impl VmOwner {
@@ -278,6 +279,7 @@ impl VmOwner {
         Self {
             account_id: spec.account_id.clone(),
             user_id: spec.user_id.clone(),
+            namespace: Some(spec.namespace.clone()),
         }
     }
 }
@@ -324,7 +326,13 @@ fn create_request(
         image_sha256: spec.image_download_url.as_ref().and(spec.image_sha256.clone()),
         sandbox_path: archive_key.as_ref().map(|_| crate::config::DEFAULT_WORKSPACE_PATH.to_string()),
         s3_archive_key: archive_key,
-        extra: rootfs_extra(spec),
+        extra: {
+            let mut extra = rootfs_extra(spec);
+            if let Some(namespace) = &owner.namespace {
+                extra.insert("namespace".into(), serde_json::Value::from(namespace.clone()));
+            }
+            extra
+        },
         ..DaemonCreateRequest::default()
     }
 }
@@ -964,6 +972,21 @@ impl VmManager {
     /// The daemon-side proxy binds of a VM: `GET /sandboxes/{id}/proxy`.
     pub async fn binds(&self, sandbox_id: &str) -> Result<Vec<ProxyBind>, VmError> {
         Ok(self.daemon.list_binds(sandbox_id).await?)
+    }
+
+    /// Upgrade existing guests without recycling their disks or processes.
+    /// Older daemons ignore unknown PATCH fields, so require an explicit echo.
+    pub async fn assign_namespace(&self, sandbox_id: &str, namespace: &str) -> Result<(), VmError> {
+        let body: serde_json::Value = self.client.request(
+            reqwest::Method::PATCH,
+            &format!("/sandboxes/{}", form_urlencoded::byte_serialize(sandbox_id.as_bytes()).collect::<String>()),
+            Some(&serde_json::json!({"namespace": namespace})),
+            heyo_sdk::RequestOptions::default(),
+        ).await?;
+        if body["namespace"].as_str() != Some(namespace) {
+            return Err(VmError::Runtime("daemon did not confirm guest packet namespace; upgrade the runtime first".into()));
+        }
+        Ok(())
     }
 
     /// Bind a VM's port on the daemon as a proxy endpoint that is a member of
@@ -2118,6 +2141,7 @@ mod tests {
         let owner = VmOwner {
             account_id: Some("acc-1".into()),
             user_id: Some("u-1".into()),
+            namespace: Some("team-a".into()),
         };
         let owned = serde_json::to_value(create_request(
             &template(), "applb-demo-01".into(), vec![], None,
@@ -2126,12 +2150,14 @@ mod tests {
         .unwrap();
         assert_eq!(owned["account_id"], "acc-1");
         assert_eq!(owned["user_id"], "u-1");
+        assert_eq!(owned["namespace"], "team-a");
         assert_eq!(owned["mounts"], json!([{"tree_id": "abc", "sandbox_path": "/data", "read_only": true}]));
 
         // An account with no user — the spec was stamped by hand — is fine.
         let half = VmOwner {
             account_id: Some("acc-1".into()),
             user_id: None,
+            namespace: None,
         };
         let body = serde_json::to_value(create_request(&template(), "x".into(), vec![], None, vec![], &half)).unwrap();
         assert_eq!(body["account_id"], "acc-1");
@@ -2142,7 +2168,8 @@ mod tests {
             "id": "web", "routes": [], "upstreams": ["127.0.0.1:1"],
         }))
         .unwrap();
-        assert_eq!(VmOwner::of(&spec), VmOwner::default());
+        assert_eq!(VmOwner::of(&spec).namespace.as_deref(), Some("default"));
+        assert_eq!(VmOwner::of(&spec).account_id, None);
         spec.account_id = Some("acc-2".into());
         assert_eq!(VmOwner::of(&spec).account_id.as_deref(), Some("acc-2"));
     }

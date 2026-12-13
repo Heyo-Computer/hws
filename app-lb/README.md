@@ -4850,6 +4850,27 @@ this field because that legacy path bypasses app-lb. Do not expose the guest thr
 other direct routes if the allowlist is intended to be its only entry point.
 ACME certificate challenges remain available independently of deployment admission.
 
+### Guest packet namespaces
+
+Managed Firecracker/KVM creates carry the deployment namespace to heyvm. The
+runtime's same-host TAP firewall permits guest-to-guest traffic only within the
+same account and namespace, using kernel maps and sets rather than a per-packet
+control-plane lookup. Namespace metadata survives daemon restart and VM transfer.
+
+Upgrade heyvm before app-lb. Reconciliation assigns existing managed guests their
+namespace without restarting them, including deployments without public routes.
+It requires the runtime to confirm the assignment; old runtimes that silently
+ignore the PATCH field do not count as success. Failed assignments retry and
+prevent Cloud bindings from being retained or created. Native app-lb routes keep
+their existing HTTP policy while migration is pending. Successful confirmation
+is cached for that backend and namespace, so settled guests add no daemon calls.
+
+This is not a general security-group packet policy: `source_allowlist` controls
+HTTP admission, while the runtime namespace policy covers same-host TAP-to-TAP
+traffic. Guest-to-host, cross-host, and non-TAP traffic need separate enforcement.
+Verify cross-namespace denial and same-namespace access after migrating both
+regions; an HTTP health check alone does not prove packet isolation.
+
 ## Managed mode: federated auth and namespaces
 
 Everything above assumes the operator of app-lb is the operator of what runs
