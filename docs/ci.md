@@ -493,6 +493,7 @@ on:
 | `outputs` | Job outputs, readable as `needs.<job>.outputs.<name>`. |
 | `continue-on-error` | Job failure does not fail the run. |
 | `timeout-minutes` | Default 60. |
+| `reuse` | `inputs`: take an earlier successful result of this job instead of running it, when the files the workflow's `on.submit.paths` name are byte-identical. See [Reusing a build](../ci/README.md#reusing-a-build-reuse-inputs). |
 | `steps` | Required, non-empty. |
 
 ### `vm:`

@@ -36,6 +36,11 @@ pub struct Artifact {
     pub uri: String,
     pub sha256: String,
     pub size_bytes: u64,
+    /// The commit these bytes were built from, when it is not the manifest's
+    /// `revision`: a build reused under `reuse: inputs` (see `crate::reuse`).
+    /// Absent otherwise, so manifests written before reuse are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -80,7 +85,7 @@ pub async fn register(store: &Store, request: Request, actor: &str) -> Result<se
         revision: publication.get("sha"), publication_run_id: request.publication_run_id.clone(),
         components: BTreeMap::new() };
     for (component, selection) in &request.components {
-        let artifact = submission::artifact(store, &request.publication_run_id,
+        let (artifact, built) = submission::artifact_built(store, &request.publication_run_id,
             &selection.workflow, &selection.artifact, Some(&selection.job)).await.map_err(anyhow::Error::msg)?;
         ensure!(artifact.sink != "disk", "release artifacts must be in shared storage, not a runner-local disk");
         let run = submission::artifact_run(store, &request.publication_run_id, &selection.workflow)
@@ -96,7 +101,8 @@ pub async fn register(store: &Store, request: Request, actor: &str) -> Result<se
             job: selection.job.clone(), workflow: selection.workflow.clone(), name: selection.artifact.clone(),
             sink: artifact.sink.into(), uri: artifact.uri,
             sha256: artifact.digest.expect("submission::artifact requires digest").to_lowercase(),
-            size_bytes: artifact.size_bytes });
+            size_bytes: artifact.size_bytes,
+            built_revision: (built != manifest.revision).then_some(built) });
     }
     let value = serde_json::to_value(&manifest)?;
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(&value)?));

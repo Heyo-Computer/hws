@@ -1146,6 +1146,20 @@ impl Dispatcher {
                 continue;
             }
 
+            // `reuse: inputs`: an earlier job with these exact inputs already
+            // produced this job's result. Never fails the job: a key that
+            // cannot be computed just means it runs.
+            if plan.reuse.is_some() {
+                match crate::reuse::try_reuse(self, run_id, &job.id, &plan).await {
+                    Ok(true) => {
+                        changed = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(run = run_id, job = %plan.key, "reuse: {e}; building instead"),
+                }
+            }
+
             if !plan.native_labels.is_empty() {
                 crate::native::enqueue(&self.store, &job.id, run_id, &plan.native_labels)
                     .await.map_err(DispatchError::Native)?;
@@ -3665,7 +3679,15 @@ impl Dispatcher {
                     },
                 })).collect::<Result<Vec<_>, DispatchError>>()?;
                 let selected = select_download(&artifact_run, &name, producer.as_deref(), &candidates)?;
-                let outputs = download_outputs(selected, transfer)?;
+                let mut outputs = download_outputs(selected, transfer)?;
+                // The commit the bytes were built from: the producer's run, or
+                // for a reused producer (`reuse: inputs`) its source's run. A
+                // release that annotates or verifies a build reads this, not
+                // `ci.sha`.
+                let built = crate::reuse::built_revision(&self.store,
+                    &crate::store::job_id(&selected.run_id, &selected.job_key)).await
+                    .map_err(DispatchError::Artifact)?;
+                outputs["revision"] = serde_json::Value::String(built);
                 let Some(remote) = remote else {
                     return Ok((format!("[ci] artifact {name:?} from job {:?}: sha256 {}, {} bytes (not transferred)\n",
                         selected.job_key, outputs["digest"].as_str().unwrap_or_default(), selected.stored.size_bytes), outputs));
