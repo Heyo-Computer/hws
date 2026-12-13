@@ -119,6 +119,11 @@ pub enum Route {
     Metrics,
 }
 
+/// Whether the query string sets `key` to exactly `value`.
+fn query_has(query: Option<&str>, key: &str, value: &str) -> bool {
+    query.is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == key && v == value))
+}
+
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let query_vm = || {
@@ -132,6 +137,11 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
     match segs.as_slice() {
         ["deployments"] if method == Method::GET => Route::List,
         ["deployments"] if method == Method::POST => Route::Register,
+        // `scope=host` asks for this host's own answer, as a fleet hop gets
+        // it: a per-host collector (app-obs with `APP_OBS_SCOPE=host`) keeps
+        // this member's share of the history, and the merged answer keeps
+        // only the first member's figures for a spread deployment.
+        ["metrics"] if method == Method::GET && query_has(query, "scope", "host") => Route::Local,
         ["metrics"] if method == Method::GET => Route::Metrics,
         ["deployments", id] => Route::Deployment { id: id.to_string(), vm: None, owner: None, body_vm: false },
         ["deployments", id, rest @ ..] => {

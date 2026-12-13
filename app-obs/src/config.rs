@@ -39,6 +39,30 @@ fn default_applb_url() -> String {
     "http://127.0.0.1:9090".into()
 }
 
+/// Which VMs this collector is responsible for. See `APP_OBS_SCOPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// Everything app-lb's fleet answer lists: this host's VMs, and every
+    /// other member's through app-lb's log relay. One collector for the
+    /// whole fleet, which is how a single app-obs has always run.
+    #[default]
+    Fleet,
+    /// Only what runs on this host: its VMs, its unmanaged sandboxes and its
+    /// own app-lb's metrics. Every member runs its own collector, and the
+    /// fleet's history is the union of theirs.
+    Host,
+}
+
+impl Scope {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fleet" => Some(Self::Fleet),
+            "host" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: String,
@@ -99,6 +123,8 @@ pub struct Config {
     /// plugin is installed in it on app-lb. On by default; `0` collects every
     /// namespace, as before namespaces existed. See `namespaces`.
     pub require_install: bool,
+    /// `APP_OBS_SCOPE`: `fleet` (the default) or `host`. See [`Scope`].
+    pub scope: Scope,
 }
 
 impl Default for Config {
@@ -126,6 +152,7 @@ impl Default for Config {
             query_timeout: Duration::from_secs(30),
             alerts_file: default_alerts_file(&default_data_dir()),
             require_install: true,
+            scope: Scope::Fleet,
         }
     }
 }
@@ -195,6 +222,17 @@ impl Config {
         if let Ok(v) = std::env::var("APP_OBS_REQUIRE_INSTALL") {
             cfg.require_install = !matches!(v.trim(), "0" | "false" | "no" | "off");
         }
+        if let Ok(v) = std::env::var("APP_OBS_SCOPE") {
+            match Scope::parse(&v) {
+                Some(scope) => cfg.scope = scope,
+                // A typo must not quietly collect the whole fleet a second
+                // time beside the members' own collectors, nor quietly
+                // collect only this host: keep the default, and say so.
+                None => {
+                    tracing::warn!(value = %v, "APP_OBS_SCOPE is neither `fleet` nor `host`; using `fleet`")
+                }
+            }
+        }
         if let Some(v) = parse_env("APP_OBS_QUERY_TIMEOUT_SECS") {
             cfg.query_timeout = Duration::from_secs(v);
         }
@@ -223,5 +261,19 @@ fn parse_env<T: std::str::FromStr>(key: &str) -> Option<T> {
             tracing::warn!(key, value = %raw, "ignoring unparseable value; using the default");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scope;
+
+    #[test]
+    fn scope_names_parse_and_anything_else_is_refused() {
+        assert_eq!(Scope::parse("fleet"), Some(Scope::Fleet));
+        assert_eq!(Scope::parse(" Host "), Some(Scope::Host));
+        assert_eq!(Scope::parse("hosts"), None);
+        assert_eq!(Scope::parse(""), None);
+        assert_eq!(Scope::default(), Scope::Fleet);
     }
 }

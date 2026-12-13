@@ -154,6 +154,7 @@ async fn run(cfg: Config) {
             live_tx,
             Some(targets_tx),
             directory.clone(),
+            cfg.scope,
         )
         .run(),
     );

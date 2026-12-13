@@ -808,6 +808,7 @@ A feed event:
 | `namespace=<ns>` | One namespace. |
 | `summary=true` | Drop per-VM rows and host sandboxes. |
 | `limit=`, `offset=` | Page through `deployments`. |
+| `scope=host` | In a fleet, this member's own answer instead of the merged one: its own deployments, with its own pool and traffic figures, and no `members`. For a per-host collector. |
 
 The keys are described under [Metrics](app-lb.md#metrics). The response begins:
 

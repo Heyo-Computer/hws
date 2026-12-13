@@ -34,6 +34,13 @@ fn calls_are_classified_by_what_they_act_on() {
     assert_eq!(classify(&post, "/deployments", None), Route::Register);
     assert_eq!(classify(&get, "/metrics", Some("summary=true")), Route::Metrics);
     assert_eq!(
+        classify(&get, "/metrics", Some("scope=host")),
+        Route::Local,
+        "one member's own answer"
+    );
+    assert_eq!(classify(&get, "/metrics", Some("summary=true&scope=host")), Route::Local);
+    assert_eq!(classify(&get, "/metrics", Some("scope=fleet")), Route::Metrics);
+    assert_eq!(
         classify(&get, "/deployments/web", None),
         Route::Deployment { id: "web".into(), vm: None, owner: None, body_vm: false }
     );

@@ -27,6 +27,8 @@ Sandboxes on the host that no deployment manages (made with `heyvm`, the cloud A
 
 In a fleet, the app-lb poll lists every member's deployments. Each one, and each VM of a spread deployment that another member runs, is tagged with its `host`. The daemon at `HEYVM_URL` runs only this host's sandboxes. A VM on another member is therefore tailed through app-lb's `GET /deployments/{id}/vms/{sandbox}/logs/stream` at `APP_LB_URL`, with the same credentials as the poll. app-lb forwards the stream to the member that runs the VM, which relays its own daemon's stream. One app-obs collects the whole fleet's VM logs. Another member's unowned sandboxes are not tailed, because the relay is addressed by deployment.
 
+That is `APP_OBS_SCOPE=fleet`, the default. With `APP_OBS_SCOPE=host`, app-obs collects only what runs on its own host: it asks app-lb for `GET /metrics?scope=host`, which a fleet member answers with its own deployments, VMs, unmanaged sandboxes and traffic figures rather than the merged fleet answer. Nothing is relayed. Each member then runs its own app-obs, and the fleet's history is the union of theirs. If app-lb predates `scope=host` and merges anyway, app-obs keeps only this host's part and logs a warning once. A spread deployment that another member lists first is then missed until app-lb is upgraded, because the merged entry carries that member's figures.
+
 Unset `HEYVM_URL` disables native tailing.
 
 ### Push over HTTP
@@ -249,6 +251,7 @@ Configuration is environment-only; there is no config file and no CLI flags.
 | `APP_OBS_REQUIRE_INSTALL` | `1` | Collect a tenant namespace only once the obs plugin is installed in it on app-lb. `0` collects every namespace. See [What gets collected](#what-gets-collected) |
 | `HEYVM_URL` | unset | heyvm daemon to tail native logs from, e.g. `http://127.0.0.1:34099`. Unset disables native tailing |
 | `HEYVM_TOKEN` | unset | Bearer token for the daemon, when it runs with `JWT_SECRET` |
+| `APP_OBS_SCOPE` | `fleet` | `fleet` collects every fleet member's VMs, relaying the others' through app-lb. `host` collects only this host's VMs, unmanaged sandboxes and app-lb figures, for one app-obs per member. Any other value logs a warning and uses `fleet`. See [Native tail from the heyvm daemon](#native-tail-from-the-heyvm-daemon) |
 | `APP_OBS_POLL_SECS` | `10` | Metrics poll interval |
 | `APP_OBS_RETAIN_DAYS` | `30` | Days of partitions to keep |
 | `APP_OBS_FLUSH_ROWS` | `10000` | Flush a partition at this many buffered rows |

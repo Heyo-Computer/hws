@@ -8,6 +8,7 @@
 //! Only the fields consumed here are declared; serde ignores the rest, so
 //! app-lb can add to its response without breaking this.
 
+use crate::config::Scope;
 use crate::ingest::Sink;
 use crate::namespaces::{Directory, Gate};
 use crate::sources::VmTarget;
@@ -237,6 +238,10 @@ pub struct Poller {
     /// Set once an app-lb without the installs endpoint has been reported, so
     /// a fleet that is simply older says so once rather than every tick.
     warned_no_installs: AtomicBool,
+    scope: Scope,
+    /// Set once an app-lb that answered `scope=host` with a fleet answer has
+    /// been reported; see [`restrict_to_host`].
+    warned_merged: AtomicBool,
 }
 
 /// The part of app-lb's `GET /api/plugins/obs/installs` this reads.
@@ -272,6 +277,7 @@ impl Poller {
         live: tokio::sync::watch::Sender<Option<LiveStatus>>,
         targets: Option<tokio::sync::watch::Sender<Vec<VmTarget>>>,
         directory: Arc<Directory>,
+        scope: Scope,
     ) -> Self {
         // app-lb's admin API is loopback and answers promptly or not at all; a
         // short timeout keeps a wedged connection from stalling the poll loop
@@ -287,9 +293,18 @@ impl Poller {
         let auth = password.map(|p| (user.unwrap_or_else(|| "admin".into()), p));
 
         let base = base_url.trim_end_matches('/');
+        // `scope=host` asks a fleet member's app-lb for its own answer
+        // instead of the merged one: its own deployments with its own pool
+        // and traffic figures. The merged answer keeps only the first
+        // member's figures for a spread deployment, which is right for a
+        // fleet-wide view and wrong for one member's share of the history.
+        let url = match scope {
+            Scope::Fleet => format!("{base}/metrics"),
+            Scope::Host => format!("{base}/metrics?scope=host"),
+        };
         Self {
             client,
-            url: format!("{base}/metrics"),
+            url,
             auth,
             interval,
             sink,
@@ -299,6 +314,8 @@ impl Poller {
             directory,
             installs_url: format!("{base}/api/plugins/obs/installs"),
             warned_no_installs: AtomicBool::new(false),
+            scope,
+            warned_merged: AtomicBool::new(false),
         }
     }
 
@@ -369,7 +386,18 @@ impl Poller {
             request = request.basic_auth(user, Some(password));
         }
         let response = request.send().await?.error_for_status()?;
-        let snapshot: MetricsResponse = response.json().await?;
+        let mut snapshot: MetricsResponse = response.json().await?;
+        if self.scope == Scope::Host
+            && restrict_to_host(&mut snapshot)
+            && !self.warned_merged.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                url = %self.url,
+                "app-lb answered scope=host with the fleet's merged answer (it predates \
+                 the parameter); keeping only this host's part, but a spread \
+                 deployment another member lists first is missed until app-lb is upgraded",
+            );
+        }
 
         // Attribution and the gate before a single row is sent, so this poll's
         // rows are judged by this poll's answer.
@@ -412,6 +440,30 @@ impl Poller {
         }
         Ok(count)
     }
+}
+
+/// Cut a fleet answer down to this host's part, for a collector with
+/// `APP_OBS_SCOPE=host` whose app-lb merged anyway. Returns whether there
+/// was anything to cut: an answer with no member list is this host's alone.
+///
+/// "This host" is the first member, as in [`vm_targets`]. Kept: deployments
+/// this host listed, minus their VMs another member runs, and this host's
+/// unmanaged sandboxes. A spread deployment that another member listed first
+/// carries that member's pool and traffic figures, so it is dropped whole —
+/// keeping it would store another member's figures as this host's, and they
+/// are that member's collector's to keep.
+fn restrict_to_host(snapshot: &mut MetricsResponse) -> bool {
+    let Some(this_host) = snapshot.members.first().map(|m| m.host.clone()) else {
+        return false;
+    };
+    let mine = |tag: Option<&str>| remote_host(tag, Some(&this_host)).is_none();
+    snapshot.deployments.retain(|d| mine(d.host.as_deref()));
+    for deployment in &mut snapshot.deployments {
+        deployment.vms.retain(|vm| mine(vm.host.as_deref()));
+    }
+    snapshot.host_sandboxes.retain(|s| mine(s.host.as_deref()));
+    snapshot.members.truncate(1);
+    true
 }
 
 /// Deployment id → namespace, as `/metrics` reports it.
@@ -936,6 +988,10 @@ mod tests {
     /// with this host first, every entry tagged with the member it came from,
     /// and a spread deployment's VMs on other members tagged individually.
     fn fleet_snapshot() -> MetricsResponse {
+        serde_json::from_value(fleet_snapshot_json()).unwrap()
+    }
+
+    fn fleet_snapshot_json() -> serde_json::Value {
         let mut v: serde_json::Value = serde_json::from_str(SNAPSHOT).unwrap();
         v["members"] = serde_json::json!([{"host": "us5"}, {"host": "us4"}]);
         v["deployments"][0]["host"] = "us5".into();
@@ -951,7 +1007,7 @@ mod tests {
         remote["sandbox_id"] = "sb-elsewhere".into();
         remote["host"] = "us4".into();
         v["host_sandboxes"].as_array_mut().unwrap().push(remote);
-        serde_json::from_value(v).unwrap()
+        v
     }
 
     #[test]
@@ -981,6 +1037,68 @@ mod tests {
         let mut snapshot = fleet_snapshot();
         snapshot.members.clear();
         assert!(vm_targets(&snapshot).iter().all(|t| t.host.is_none()));
+    }
+
+    #[test]
+    fn host_scope_keeps_only_this_hosts_part_of_a_fleet_answer() {
+        let mut snapshot = fleet_snapshot();
+        assert!(restrict_to_host(&mut snapshot));
+        let targets = vm_targets(&snapshot);
+        let mut backends: Vec<_> = targets.iter().map(|t| t.backend.as_str()).collect();
+        backends.sort();
+        // This host's pool VM and its own unowned sandbox; nothing relayed.
+        assert_eq!(backends, ["sb-aaa", "sb-hand"]);
+        assert!(targets.iter().all(|t| t.host.is_none()));
+        // No row names another member's deployment or VM.
+        let rows = flatten(&snapshot);
+        let named = |want: &str| {
+            rows.iter().any(|r| match r {
+                Record::Metric(m) => m.deployment == want || m.backend.as_deref() == Some(want),
+                _ => false,
+            })
+        };
+        assert!(named("sb-aaa"));
+        assert!(!named("farm"));
+        assert!(!named("sb-far"));
+        assert!(!named("sb-bbb"));
+        assert!(!named("sb-elsewhere"));
+    }
+
+    #[test]
+    fn host_scope_drops_a_spread_deployment_another_member_listed_first() {
+        // The merged entry carries the first member's pool and traffic, so
+        // storing it here would file us4's figures as this host's.
+        let mut snapshot = fleet_snapshot();
+        snapshot.members.reverse();
+        assert!(restrict_to_host(&mut snapshot));
+        assert_eq!(
+            snapshot
+                .deployments
+                .iter()
+                .map(|d| d.id.as_str())
+                .collect::<Vec<_>>(),
+            ["farm"]
+        );
+        assert_eq!(snapshot.deployments[0].vms.len(), 1);
+        let sandboxes: Vec<_> = snapshot
+            .host_sandboxes
+            .iter()
+            .map(|s| s.sandbox_id.as_str())
+            .collect();
+        assert!(sandboxes.contains(&"sb-elsewhere"));
+        assert!(
+            !sandboxes.contains(&"sb-hand"),
+            "us5's sandbox kept on us4: {sandboxes:?}"
+        );
+    }
+
+    #[test]
+    fn host_scope_leaves_a_local_answer_alone() {
+        // What an app-lb that honours `scope=host` returns: no member list.
+        let mut snapshot = parse();
+        let before = vm_targets(&snapshot);
+        assert!(!restrict_to_host(&mut snapshot));
+        assert_eq!(vm_targets(&snapshot), before);
     }
 
     #[test]
@@ -1058,6 +1176,64 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[tokio::test]
+    async fn a_host_scoped_poller_asks_for_and_keeps_only_this_hosts_answer() {
+        use axum::extract::RawQuery;
+        use axum::routing::get;
+        // An app-lb that predates `scope=host`: it merges regardless. The
+        // query it was sent is kept to check the poller asked.
+        let asked = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen = asked.clone();
+        let merged = fleet_snapshot_json();
+        let app = axum::Router::new().route(
+            "/metrics",
+            get(move |RawQuery(q): RawQuery| {
+                *seen.lock().unwrap() = q;
+                let body = merged.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = Arc::new(Directory::new(false));
+        let (sink, mut rx) = Sink::new(1024);
+        let sink = sink.with_directory(directory.clone());
+        let (live, _) = tokio::sync::watch::channel(None);
+        let (targets_tx, targets_rx) = tokio::sync::watch::channel(Vec::new());
+        let poller = Poller::new(
+            &format!("http://{addr}"),
+            None,
+            None,
+            Duration::from_secs(10),
+            sink,
+            "test".into(),
+            live,
+            Some(targets_tx),
+            directory,
+            Scope::Host,
+        );
+        poller.poll_once().await.unwrap();
+
+        assert_eq!(asked.lock().unwrap().as_deref(), Some("scope=host"));
+        let mut tailed: Vec<_> = targets_rx
+            .borrow()
+            .iter()
+            .map(|t| t.backend.clone())
+            .collect();
+        tailed.sort();
+        assert_eq!(tailed, ["sb-aaa", "sb-hand"]);
+        let mut deployments = std::collections::BTreeSet::new();
+        while let Ok(r) = rx.try_recv() {
+            deployments.insert(r.deployment().to_string());
+        }
+        assert!(
+            !deployments.contains("farm"),
+            "another member's deployment was stored: {deployments:?}"
+        );
+    }
+
     /// Poll once and return the deployments whose rows reached the queue.
     async fn collected(installs: Option<&'static str>) -> std::collections::BTreeSet<String> {
         let url = fake_applb(installs).await;
@@ -1075,6 +1251,7 @@ mod tests {
             live,
             None,
             directory,
+            Scope::Fleet,
         );
         poller.poll_once().await.unwrap();
         let mut out = std::collections::BTreeSet::new();
