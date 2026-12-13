@@ -170,13 +170,13 @@ impl Upstream {
         }
     }
 
-    /// app-lb, with the same Basic credentials the metrics poll uses (`admin`
-    /// unless a user is set, and only when a password is).
-    pub fn applb(base_url: &str, user: Option<String>, password: Option<String>) -> Self {
-        let authorization = password.map(|password| {
+    /// app-lb uses the same credentials as the metrics poll. A service bearer
+    /// token takes precedence over the legacy Basic credentials.
+    pub fn applb(base_url: &str, user: Option<String>, password: Option<String>, token: Option<String>) -> Self {
+        let authorization = token.map(|token| Arc::new(format!("Bearer {token}"))).or_else(|| password.map(|password| {
             let user = user.unwrap_or_else(|| "admin".into());
             Arc::new(format!("Basic {}", base64(format!("{user}:{password}").as_bytes())))
-        });
+        }));
         Self { base: http_to_ws(base_url.trim_end_matches('/')), authorization }
     }
 }
@@ -184,8 +184,8 @@ impl Upstream {
 /// Owns one tailer task per live VM backend and reconciles them against the
 /// target set the app-lb poller publishes.
 pub struct Tailers {
-    /// This host's daemon.
-    daemon: Upstream,
+    /// This host's daemon, absent when all managed guests use the relay.
+    daemon: Option<Upstream>,
     /// app-lb, for sandboxes another fleet member runs.
     relay: Upstream,
     targets: tokio::sync::watch::Receiver<Vec<VmTarget>>,
@@ -200,7 +200,7 @@ struct RunningTailer {
 
 impl Tailers {
     pub fn new(
-        daemon: Upstream,
+        daemon: Option<Upstream>,
         relay: Upstream,
         targets: tokio::sync::watch::Receiver<Vec<VmTarget>>,
         sink: Sink,
@@ -210,9 +210,9 @@ impl Tailers {
 
     /// Where `target`'s stream is read from, and the path that names it there.
     fn route(&self, target: &VmTarget) -> (Upstream, String) {
-        match &target.host {
-            None => (self.daemon.clone(), format!("/sandboxes/{}/logs/stream", target.backend)),
-            Some(_) => (
+        match (&target.host, &self.daemon) {
+            (None, Some(daemon)) => (daemon.clone(), format!("/sandboxes/{}/logs/stream", target.backend)),
+            _ => (
                 self.relay.clone(),
                 format!("/deployments/{}/vms/{}/logs/stream", target.deployment, target.backend),
             ),
@@ -228,6 +228,8 @@ impl Tailers {
                 .targets
                 .borrow_and_update()
                 .iter()
+                // The deployment-scoped relay cannot name unmanaged guests.
+                .filter(|t| self.daemon.is_some() || t.deployment != super::applb::UNMANAGED_DEPLOYMENT)
                 .map(|t| (t.backend.clone(), t.clone()))
                 .collect();
 
@@ -251,13 +253,8 @@ impl Tailers {
                     continue;
                 }
                 let (upstream, path) = self.route(&target);
-                match &target.host {
-                    None => tracing::info!(sandbox = %backend, deployment = %target.deployment, "tailing daemon logs"),
-                    Some(host) => tracing::info!(
-                        sandbox = %backend, deployment = %target.deployment, host = %host,
-                        "tailing daemon logs through app-lb (another fleet member runs it)",
-                    ),
-                }
+                tracing::info!(sandbox = %backend, deployment = %target.deployment,
+                    relay = self.daemon.is_none() || target.host.is_some(), "tailing sandbox logs");
                 let task = tokio::spawn(tail(
                     upstream,
                     path,
@@ -495,18 +492,18 @@ mod tests {
         assert_eq!(daemon.base, "ws://127.0.0.1:34099");
         assert_eq!(daemon.authorization.as_deref().map(String::as_str), Some("Bearer tok"));
 
-        let applb = Upstream::applb("http://127.0.0.1:9090", None, Some("pw".into()));
+        let applb = Upstream::applb("http://127.0.0.1:9090", None, Some("pw".into()), None);
         assert_eq!(applb.authorization.as_deref().map(String::as_str), Some("Basic YWRtaW46cHc="));
         // No password, no header: app-lb's gate is off.
-        assert!(Upstream::applb("http://x", Some("u".into()), None).authorization.is_none());
+        assert!(Upstream::applb("http://x", Some("u".into()), None, None).authorization.is_none());
     }
 
     fn tailers() -> Tailers {
         let (_tx, rx) = tokio::sync::watch::channel(Vec::new());
         let (sink, _rx) = Sink::new(1);
         Tailers::new(
-            Upstream::daemon("http://daemon:34099", None),
-            Upstream::applb("http://applb:9090", None, None),
+            Some(Upstream::daemon("http://daemon:34099", None)),
+            Upstream::applb("http://applb:9090", None, None, None),
             rx,
             sink,
         )
@@ -514,11 +511,16 @@ mod tests {
 
     #[test]
     fn this_hosts_sandboxes_go_to_the_daemon_and_others_through_app_lb() {
-        let tailers = tailers();
+        let mut tailers = tailers();
         let local = VmTarget { deployment: "web".into(), backend: "sb-1".into(), host: None };
         let (upstream, path) = tailers.route(&local);
         assert_eq!(upstream.base, "ws://daemon:34099");
         assert_eq!(path, "/sandboxes/sb-1/logs/stream");
+
+        tailers.daemon = None;
+        let (upstream, path) = tailers.route(&local);
+        assert_eq!(upstream.base, "ws://applb:9090");
+        assert_eq!(path, "/deployments/web/vms/sb-1/logs/stream");
 
         let remote = VmTarget { host: Some("us4".into()), ..local };
         let (upstream, path) = tailers.route(&remote);
@@ -527,40 +529,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_relay_is_asked_by_deployment_with_basic_auth() {
+    async fn the_relay_is_asked_by_deployment_with_service_credentials() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut seen_tx = Some(seen_tx);
-            let callback = |req: &Request, resp: Response| {
-                let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string());
-                seen_tx.take().unwrap().send((req.uri().to_string(), auth)).unwrap();
-                Ok(resp)
-            };
-            let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
-            socket
-                .send(Message::Text(r#"{"timestamp":1,"source":"stdout","message":"far away"}"#.into()))
+        for token in [None, Some("collector-token".to_string())] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut seen_tx = Some(seen_tx);
+                let callback = |req: &Request, resp: Response| {
+                    let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string());
+                    seen_tx.take().unwrap().send((req.uri().to_string(), auth)).unwrap();
+                    Ok(resp)
+                };
+                let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
+                socket
+                    .send(Message::Text(r#"{"timestamp":1,"source":"stdout","message":"far away"}"#.into()))
+                    .await
+                    .unwrap();
+                socket.close(None).await.ok();
+            });
+
+            let relay = Upstream::applb(&format!("http://{addr}"), Some("ops".into()), Some("pw".into()), token.clone());
+            let (sink, mut rx) = Sink::new(8);
+            let mut seen = SeenRing::new(SEEN_CAP);
+            let frames = stream_once(&relay, "/deployments/web/vms/sb-1/logs/stream", "web", "sb-1", 1000, &mut seen, &sink)
                 .await
                 .unwrap();
-            socket.close(None).await.ok();
-        });
+            assert_eq!(frames, 1);
 
-        let relay = Upstream::applb(&format!("http://{addr}"), Some("ops".into()), Some("pw".into()));
-        let (sink, mut rx) = Sink::new(8);
-        let mut seen = SeenRing::new(SEEN_CAP);
-        let frames = stream_once(&relay, "/deployments/web/vms/sb-1/logs/stream", "web", "sb-1", 1000, &mut seen, &sink)
-            .await
-            .unwrap();
-        assert_eq!(frames, 1);
-
-        let (uri, auth) = seen_rx.await.unwrap();
-        assert_eq!(uri, "/deployments/web/vms/sb-1/logs/stream?backlog=1000");
-        assert_eq!(auth.as_deref(), Some("Basic b3BzOnB3"));
-        let Ok(Record::Log(log)) = rx.try_recv() else { panic!("expected the relayed line") };
-        assert_eq!((log.deployment.as_str(), log.backend.as_deref()), ("web", Some("sb-1")));
+            let (uri, auth) = seen_rx.await.unwrap();
+            assert_eq!(uri, "/deployments/web/vms/sb-1/logs/stream?backlog=1000");
+            assert_eq!(auth.as_deref(), Some(if token.is_some() { "Bearer collector-token" } else { "Basic b3BzOnB3" }));
+            let Ok(Record::Log(log)) = rx.try_recv() else { panic!("expected the relayed line") };
+            assert_eq!((log.deployment.as_str(), log.backend.as_deref()), ("web", Some("sb-1")));
+        }
     }
 
     /// A stand-in daemon: accepts one WebSocket, sends the given frames, then

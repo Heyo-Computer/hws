@@ -148,6 +148,7 @@ async fn run(cfg: Config) {
             &cfg.applb_url,
             cfg.applb_user.clone(),
             cfg.applb_password.clone(),
+            cfg.applb_token.clone(),
             cfg.poll_interval,
             sink.clone(),
             cfg.source.clone(),
@@ -158,27 +159,31 @@ async fn run(cfg: Config) {
         .run(),
     );
 
-    match cfg.heyvm_url.clone() {
-        Some(heyvm_url) => {
-            tracing::info!(url = %heyvm_url, "tailing native sandbox logs from the daemon");
-            tokio::spawn(
-                sources::heyvm::Tailers::new(
-                    sources::heyvm::Upstream::daemon(&heyvm_url, cfg.heyvm_token.clone()),
-                    sources::heyvm::Upstream::applb(
-                        &cfg.applb_url,
-                        cfg.applb_user.clone(),
-                        cfg.applb_password.clone(),
-                    ),
-                    targets_rx,
-                    sink.clone(),
-                )
-                .run(),
-            );
-        }
-        None => tracing::info!(
-            "daemon log tailing disabled (set HEYVM_URL to collect sandbox \
-             stdout/stderr/console without an in-guest shipper)",
-        ),
+    if cfg.relay_logs || cfg.heyvm_url.is_some() {
+        let daemon = if cfg.relay_logs {
+            tracing::info!("tailing managed sandbox logs through app-lb");
+            None
+        } else {
+            cfg.heyvm_url.as_ref().map(|url| {
+                sources::heyvm::Upstream::daemon(url, cfg.heyvm_token.clone())
+            })
+        };
+        tokio::spawn(
+            sources::heyvm::Tailers::new(
+                daemon,
+                sources::heyvm::Upstream::applb(
+                    &cfg.applb_url,
+                    cfg.applb_user.clone(),
+                    cfg.applb_password.clone(),
+                    cfg.applb_token.clone(),
+                ),
+                targets_rx,
+                sink.clone(),
+            )
+            .run(),
+        );
+    } else {
+        tracing::info!("native log tailing disabled (set HEYVM_URL or APP_OBS_RELAY_LOGS=1)");
     }
 
     tokio::spawn(Retention::new(&cfg.data_dir, cfg.retain_days).run());

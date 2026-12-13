@@ -41,16 +41,8 @@ on:
 
 jobs:
   release:
-    # Pinned like app-lb — the warm VM, its cache disk and the image catalog
-    # live on the orchestrator's own host — and for one reason more: this is
-    # the slowest build in the repository, so a stray placement pays the full
-    # cold datafusion build.
-    #
-    # Nothing orders this after `app-lb.yml` any more; a `needs` cannot cross
-    # workflow files. A commit touching both, or the shared image, runs the two
-    # side by side on one host — 12 vCPUs and 24 GB between them, each slower
-    # than alone. Accepted, for being able to run this one by itself.
-    uses: default
+    # Use an eligible managed Firecracker host, as app-lb does. Pinning the
+    # orchestrator's own host with `uses: default` rejects namespace builds.
     vm:
       driver: firecracker
       build:
@@ -226,6 +218,12 @@ jobs:
         # stay under this, and this under the job's 210 and the VM's
         # `ttl_seconds` of 14400.
         timeout-minutes: 195
+
+      - name: Test the collector
+        working-directory: /workspace/app-obs
+        env: *rust_cache_env
+        run: sh /workspace/.ci/rust-cache.sh cargo test --release --locked --bin app-obs
+        timeout-minutes: 10
 
       # `app-obs` takes no arguments either — it reads `APP_OBS_*` from the
       # environment and runs until killed — so it gets the same link check that
