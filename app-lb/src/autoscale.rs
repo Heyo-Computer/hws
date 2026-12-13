@@ -1303,8 +1303,11 @@ impl Autoscaler {
             id: d.spec.id.clone(),
         };
         for b in d.backends().iter() {
-            match (want && !b.is_draining(), b.bind()) {
-                (true, None) => match self.vms().bind(&b.sandbox_id, port, public, &tag).await {
+            let keep = want && (!b.is_draining()
+                || (d.spec.scaling.idle_action == IdleAction::Suspend
+                    && !d.is_stale(b.revision().as_deref())));
+            match (keep, b.bind()) {
+                (true, _) if b.bind_is_public() != Some(public) => match self.vms().bind(&b.sandbox_id, port, public, &tag).await {
                     Ok(subdomain) => {
                         tracing::info!(
                             deployment = %d.spec.id,
@@ -1313,17 +1316,20 @@ impl Autoscaler {
                             port,
                             "bound VM port on the daemon for the cloud URL",
                         );
-                        b.set_bind(Some(subdomain));
+                        b.set_bind(Some(subdomain), Some(public));
                     }
-                    Err(e) => tracing::warn!(
-                        deployment = %d.spec.id,
-                        sandbox = %b.sandbox_id,
-                        error = %e,
-                        "could not bind VM port on the daemon; will retry next tick",
-                    ),
+                    Err(e) => {
+                        // Withdrawal may have succeeded before creation failed.
+                        // A later spec reversal must re-read the daemon too.
+                        b.set_bind(b.bind(), None);
+                        tracing::warn!(
+                            deployment = %d.spec.id,
+                            sandbox = %b.sandbox_id,
+                            error = %e,
+                            "could not bind VM port on the daemon; will retry next tick",
+                        );
+                    }
                 },
-                (false, Some(_)) if want && d.spec.scaling.idle_action == IdleAction::Suspend
-                    && !d.is_stale(b.revision().as_deref()) => {},
                 (false, Some(_)) => self.unbind(d, b).await,
                 _ => {}
             }
@@ -1344,7 +1350,7 @@ impl Autoscaler {
                     %subdomain,
                     "unbound VM port on the daemon",
                 );
-                b.set_bind(None);
+                b.set_bind(None, None);
             }
             // Kept as bound and retried: the daemon drops every bind of a
             // sandbox it deletes anyway, so a VM on its way out cannot leak
@@ -4343,6 +4349,47 @@ mod tests {
             assert_eq!(daemon.posts.load(Ordering::Relaxed), 0);
         }
 
+        #[tokio::test]
+        async fn binding_visibility_tracks_updates_and_recovers_after_failed_replacement() {
+            for restart in [false, true] {
+                let daemon = FakeDaemon::default();
+                let url = serve(daemon.clone()).await;
+                let (a, reg) = autoscaler_against(&url, cloud_spec(true));
+                let public = reg.get("demo").unwrap();
+                public.set_backends(vec![ready_backend("sb-1")]);
+                a.reconcile_ingress(&public).await;
+                let foreign = json!({"sandbox_id":"sb-1", "subdomain":"other-ns", "port":8080,
+                    "is_public":true, "deployment":{"namespace":"other", "id":"demo"}});
+                daemon.binds.lock().unwrap().push(foreign.clone());
+
+                let private = reg.upsert(cloud_spec(false));
+                private.set_backends(if restart { vec![ready_backend("sb-1")] }
+                    else { public.backends().as_ref().clone() });
+                daemon.fail_next_create.store(true, Ordering::Relaxed);
+                a.reconcile_ingress(&private).await;
+                assert_eq!(*daemon.binds.lock().unwrap(), vec![foreign.clone()],
+                    "withdraw owned incompatible aliases, preserve the other namespace");
+
+                // Reversing the desired policy after a partial failure cannot
+                // reuse cached visibility for a bind that no longer exists.
+                let restored = reg.upsert(cloud_spec(true));
+                restored.set_backends(private.backends().as_ref().clone());
+                a.reconcile_ingress(&restored).await;
+                assert_eq!(daemon.binds.lock().unwrap().len(), 2);
+                let private = reg.upsert(cloud_spec(false));
+                private.set_backends(restored.backends().as_ref().clone());
+                a.reconcile_ingress(&private).await;
+                let binds = daemon.binds.lock().unwrap().clone();
+                assert_eq!(binds.len(), 2);
+                assert!(binds.contains(&foreign));
+                let owned = binds.iter().find(|b| b["deployment"]["namespace"] == "default").unwrap();
+                assert_eq!(owned["is_public"], false);
+                assert_eq!(private.backends()[0].bind().as_deref(), owned["subdomain"].as_str());
+                a.reconcile_ingress(&private).await;
+                assert_eq!(*daemon.binds.lock().unwrap(), binds);
+            }
+        }
+
         /// A bind for another deployment, or another port, is not this one's.
         #[tokio::test]
         async fn does_not_adopt_a_bind_that_is_not_its_own() {
@@ -4379,7 +4426,7 @@ mod tests {
             let (a, reg) = autoscaler_against(&url, spec());
             let d = reg.get("demo").unwrap();
             let b = ready_backend("sb-1");
-            b.set_bind(Some("old".into()));
+            b.set_bind(Some("old".into()), None);
             d.set_backends(vec![b.clone()]);
 
             a.reconcile_ingress(&d).await;
@@ -6337,7 +6384,7 @@ mod tests {
         let d = registry.get("demo").unwrap();
 
         let first = VmBackend::new("sb-1".into(), "127.0.0.1:41080".parse().unwrap());
-        first.set_bind(Some("abc123".into()));
+        first.set_bind(Some("abc123".into()), Some(false));
         first.set_healthy(false);
         first.set_revision(Some("rev-a".into()));
         d.set_backends(vec![Arc::new(first)]);
@@ -6351,6 +6398,7 @@ mod tests {
         assert_eq!(backends.len(), 1, "a moved port is not a dead VM");
         assert_eq!(backends[0].address, "127.0.0.1:41999");
         assert_eq!(backends[0].bind().as_deref(), Some("abc123"));
+        assert_eq!(backends[0].bind_is_public(), Some(false));
         assert!(!backends[0].is_healthy(), "health carries over; the reprobe decides");
         assert_eq!(backends[0].revision().as_deref(), Some("rev-a"), "a moved port is not a new revision");
 

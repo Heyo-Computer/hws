@@ -984,13 +984,23 @@ impl VmManager {
         deployment: &ProxyDeployment,
     ) -> Result<String, VmError> {
         self.refuse_if_protected(sandbox_id, "bind a port of")?;
-        if let Some(existing) = self
+        let mut reusable = None;
+        for existing in self
             .binds(sandbox_id)
             .await?
             .into_iter()
-            .find(|b| b.port == port && b.deployment.as_ref() == Some(deployment))
+            .filter(|b| b.port == port && b.deployment.as_ref() == Some(deployment))
         {
-            return Ok(existing.subdomain);
+            if existing.is_public == public {
+                reusable = Some(existing.subdomain);
+            } else {
+                // Withdraw incompatible visibility before creating a replacement.
+                // Never report a private bind while an old public alias survives.
+                self.unbind(sandbox_id, &existing.subdomain).await?;
+            }
+        }
+        if let Some(subdomain) = reusable {
+            return Ok(subdomain);
         }
         let created = self
             .daemon
