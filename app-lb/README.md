@@ -5318,6 +5318,10 @@ program; never pass its arguments to the proxy executable. Before joining two
 independent registries, reconcile duplicate deployment IDs and shared identity
 records. The importer can replace existing non-deployment records, including
 the whole token and secret documents; a join is not an automatic union.
+For encrypted source secrets, export needs that host's `APP_LB_SECRET_KEY`.
+It decrypts only in memory inside the encrypted bundle; apply seals the secrets
+with the destination fleet key. Missing or wrong source keys refuse export,
+and apply refuses old bundles whose ciphertext the fleet key cannot open.
 
 1. **Credentials.** Deliver the fleet database's password and the fleet's
    `APP_LB_SECRET_KEY` to the new host as ciphertext only (encrypted to that

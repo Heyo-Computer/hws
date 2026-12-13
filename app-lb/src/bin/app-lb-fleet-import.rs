@@ -61,7 +61,9 @@ Usage:
 
 --dry-run (alone) reads the APP_LB_* paths app-lb does and reports counts.
 --export reads them too, and writes one bundle encrypted to PUB.pem. It never
-writes the state, and needs no fleet credential. By default it carries tenant
+writes the state, and needs no fleet credential. Encrypted source secrets need
+the source host's APP_LB_SECRET_KEY; apply re-seals them with the fleet key.
+By default it carries tenant
 identity (a shadow); --join also carries the host's plugins (homed on it), the
 postgres ownership map, its ACME account and certificates. --host-scoped ID
 carries per-host deployment ID as ID-NAME.
@@ -199,6 +201,10 @@ fn main() -> ExitCode {
             .unwrap_or_else(|_| PathBuf::from("app-lb-auth-key"))
     });
     let result = if args.export {
+        let source_key = std::env::var("APP_LB_SECRET_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| secrets_seal::derive_key(&key));
         export(
             &layout,
             &auth_key,
@@ -209,6 +215,7 @@ fn main() -> ExitCode {
                 join: args.join,
                 host_scoped: args.host_scoped.clone(),
             },
+            source_key.as_deref(),
         )
     } else if let Some(bundle) = &args.apply {
         apply(
@@ -433,8 +440,18 @@ fn export(
     to_key: &Path,
     out: &Path,
     scope: &Scope,
+    source_key: Option<&[u8]>,
 ) -> Result<(), String> {
-    let records = read_records(layout, auth_key, from, scope)?;
+    let mut records = read_records(layout, auth_key, from, scope)?;
+    // Decrypt only in memory, inside the encrypted transport envelope. Keeping
+    // source ciphertext would make the destination depend on the source key.
+    for record in records.iter_mut().filter(|r| r.kind == "secrets") {
+        let secrets = secrets_seal::open_file(source_key.unwrap_or(&[]), &record.body)
+            .map_err(|_| "cannot export secrets: supply the source host's APP_LB_SECRET_KEY".to_string())?;
+        record.body = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "encryption": "none", "secrets": secrets,
+        })).map_err(|e| e.to_string())?;
+    }
     let mut kinds = shadow_kinds();
     if scope.join {
         kinds.extend(JOIN_KINDS.iter().map(|k| k.to_string()));
@@ -726,7 +743,14 @@ fn apply_to(
     }
     let stored = |r: &Record| -> Result<Vec<u8>, String> {
         match r.kind.as_str() {
-            "secrets" => secrets_seal::seal_file(secret_key, &r.body).map_err(|e| e.to_string()),
+            "secrets" => {
+                // Older exports may carry source ciphertext. Refuse a bundle
+                // this fleet cannot open instead of persisting unusable secrets.
+                secrets_seal::open_file(secret_key, &r.body).map_err(|_| {
+                    "bundle secrets cannot be opened with the fleet key; export again with the source key".to_string()
+                })?;
+                secrets_seal::seal_file(secret_key, &r.body).map_err(|e| e.to_string())
+            }
             "auth-key" | "acme-account" | "cert-keys" => {
                 fleet_seal::seal(secret_key, &r.kind, &r.key, &r.body).map_err(|e| e.to_string())
             }
@@ -1245,7 +1269,30 @@ mod import_tests {
                 .unwrap();
         host.migrate().unwrap();
         let src = source();
-        let bundle = bundle_of(
+        let source_key = secrets_seal::derive_key("source-host");
+        let sealed_source = secrets_seal::seal_file(
+            &source_key, &std::fs::read(src.layout().secrets_path).unwrap(),
+        ).unwrap();
+        src.put("app-lb-secrets.json", &sealed_source);
+        let (public, private) = keypair();
+        src.put("fleet.pub", &public);
+        let output = src.0.join("export.bundle");
+        for key in [None, Some([0u8; 32].as_slice())] {
+            assert!(export(&src.layout(), &src.0.join("app-lb-auth-key"), "us5",
+                &src.0.join("fleet.pub"), &output, &Scope::default(), key).is_err());
+            assert!(!output.exists(), "a missing or wrong source key must not publish a bundle");
+        }
+        let export_bundle = || {
+            export(&src.layout(), &src.0.join("app-lb-auth-key"), "us5",
+                &src.0.join("fleet.pub"), &output, &Scope::default(), Some(&source_key)).unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            assert!(!bytes.windows(5).any(|window| window == b"t0ken"));
+            serde_json::from_slice::<Bundle>(&envelope::open(&private, &bytes).unwrap()).unwrap()
+        };
+        let bundle = export_bundle();
+        assert_eq!(std::fs::read(src.layout().secrets_path).unwrap(), sealed_source);
+        // Old exporters copied ciphertext that only the source host could read.
+        let legacy = bundle_of(
             read_records(
                 &src.layout(),
                 &src.0.join("app-lb-auth-key"),
@@ -1278,6 +1325,9 @@ mod import_tests {
             vec!["deployments".into()],
         )
         .unwrap();
+        assert!(apply_to(&pg, &legacy, &key, false, false).is_err());
+        assert!(pg.get("secrets", DOC_KEY).unwrap().is_none());
+        assert!(pg.get("deployments", "web").unwrap().is_none(), "refusal writes no partial import");
         let report = apply_to(&pg, &bundle, &key, false, false).unwrap();
         assert!(report.contains("kept deployments/app-lb-admin"), "{report}");
         assert!(!report.contains("t0ken"));
@@ -1289,6 +1339,10 @@ mod import_tests {
         assert_eq!(
             secrets_seal::open_file(&key, &secrets).unwrap()[0]["id"],
             "github"
+        );
+        assert_eq!(
+            secrets_seal::open_file(&key, &secrets).unwrap()[0]["data"]["token"],
+            "t0ken"
         );
         let (auth, _) = pg.get("auth-key", DOC_KEY).unwrap().unwrap();
         assert_eq!(
@@ -1308,15 +1362,7 @@ mod import_tests {
 
         // The source deregisters `web`: the next bundle deletes it.
         std::fs::remove_file(src.0.join("app-lb-state.d/web.json")).unwrap();
-        let bundle = bundle_of(
-            read_records(
-                &src.layout(),
-                &src.0.join("app-lb-auth-key"),
-                "us5",
-                &Scope::default(),
-            )
-            .unwrap(),
-        );
+        let bundle = export_bundle();
         let dry = apply_to(&pg, &bundle, &key, true, false).unwrap();
         assert!(dry.contains("dry run"));
         assert!(
