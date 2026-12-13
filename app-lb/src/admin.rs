@@ -192,6 +192,9 @@ struct AdminState {
     /// operation or plugin there, merges listings, and places new pools
     /// (`fleet_admin`).
     fleet_admin: Option<Arc<crate::fleet_admin::FleetAdmin>>,
+    /// In fleet mode: app-obs's alert rules and their send records, for
+    /// `/fleet/obs-alerts` (`obs_alerts`).
+    obs_alerts: Option<Arc<crate::obs_alerts::ObsAlerts>>,
     /// The last pull of the token authority's fleet tokens, if one is bound.
     token_sync: Arc<std::sync::Mutex<TokenSyncStatus>>,
     /// heyvm's image catalog as app-lb manages it; `None` in tests.
@@ -424,6 +427,7 @@ impl AdminApi {
                 tunnels: None,
                 tunnels_per_namespace: crate::tunnel_dialer::per_namespace_limit(),
                 fleet_store: None,
+                obs_alerts: None,
                 fleet_admin: None,
                 token_sync: Default::default(),
                 images: None,
@@ -498,6 +502,11 @@ impl AdminApi {
 
     pub fn with_fleet_store(mut self, fleet: Option<Arc<crate::fleet_sync::Fleet>>) -> Self {
         self.state.fleet_store = fleet;
+        self
+    }
+
+    pub fn with_obs_alerts(mut self, alerts: Option<Arc<crate::obs_alerts::ObsAlerts>>) -> Self {
+        self.state.obs_alerts = alerts;
         self
     }
 
@@ -9844,7 +9853,7 @@ fn obs_shard_path(rest: &str) -> Option<String> {
         api,
         ["api", "fleet"]
             | ["api", "deployments", _]
-            | ["api", "deployments", _, "logs"]
+            | ["api", "deployments", _, "logs" | "errors"]
             | ["api", "security", "events" | "summary"]
     ) || (segs.first() != Some(&"ns") && api == ["api", "platform-status"]);
     allowed.then(|| format!("/{}", segs.join("/")))
@@ -10291,6 +10300,11 @@ fn router(state: AdminState) -> Router {
     let fleet_hosts = Router::new()
         .route("/fleet-hosts", get(list_fleet_hosts))
         .route("/fleet-hosts/:host", put(set_fleet_host_state))
+        // app-obs's alert rules, and its evaluator's lease and send records.
+        .route("/fleet/obs-alerts", get(list_obs_alerts))
+        .route("/fleet/obs-alerts/:id", put(put_obs_alert).delete(delete_obs_alert))
+        .route("/fleet/obs-alerts/:id/fired", post(claim_obs_alert))
+        .route("/fleet/obs-alerts-lease", post(obs_alerts_lease))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_crud_auth));
 
     let fleet = Router::new()
@@ -10447,6 +10461,7 @@ fn mutates_fleet_state(method: &axum::http::Method, path: &str) -> bool {
         "/security",
         "/api/plugins",
         "/fleet-hosts",
+        "/fleet/obs-alerts",
     ];
     const HOST: &[&str] = &["/exec", "/shell", "/regional-probe", "/regional-active-probe"];
     // Routes that act on a VM on this host, matched by the segment after the
@@ -10469,6 +10484,152 @@ fn mutates_fleet_state(method: &axum::http::Method, path: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct FleetHostState {
     state: String,
+}
+
+// ---- app-obs alert rules (`obs_alerts`) ------------------------------------
+
+/// The rule store, for a fleet-wide caller in fleet mode.
+#[allow(clippy::result_large_err)]
+fn obs_alerts_for(state: &AdminState, caller: &Caller) -> Result<Arc<crate::obs_alerts::ObsAlerts>, Response> {
+    if matches!(caller, Caller::Ungated) || !caller.covers_fleet() {
+        return Err(forbidden("app-obs alert rules are fleet-wide"));
+    }
+    state
+        .obs_alerts
+        .clone()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "this host is not in fleet mode").into_response())
+}
+
+fn obs_alert_error(e: crate::obs_alerts::RuleError) -> Response {
+    use crate::obs_alerts::RuleError;
+    match e {
+        RuleError::BadId => err(StatusCode::BAD_REQUEST, "a rule id is 1–64 letters, digits, '-' or '_'").into_response(),
+        RuleError::BadBody(why) => err(StatusCode::BAD_REQUEST, why).into_response(),
+        RuleError::Exists => err(StatusCode::CONFLICT, "a rule with that id exists").into_response(),
+        RuleError::Store(e) => err(StatusCode::SERVICE_UNAVAILABLE, format!("fleet store unavailable: {e}")).into_response(),
+    }
+}
+
+/// `GET /fleet/obs-alerts` — every app-obs alert rule, as app-obs stored it.
+async fn list_obs_alerts(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>) -> Response {
+    let alerts = match obs_alerts_for(&state, &caller) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match alerts.list() {
+        Ok(rules) => Json(rules).into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, format!("could not read the rules: {e}")).into_response(),
+    }
+}
+
+/// `PUT /fleet/obs-alerts/:id` — store a rule. `If-None-Match: *` creates
+/// only, answering 409 if the rule exists (how app-obs imports its old file
+/// without overwriting a rule changed since).
+async fn put_obs_alert(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let alerts = match obs_alerts_for(&state, &caller) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let create_only = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == b"*");
+    match alerts.put(&id, &body, create_only) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => obs_alert_error(e),
+    }
+}
+
+/// `DELETE /fleet/obs-alerts/:id` — remove a rule. 204 whether or not it was
+/// there.
+async fn delete_obs_alert(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>,
+) -> Response {
+    let alerts = match obs_alerts_for(&state, &caller) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match alerts.delete(&id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => obs_alert_error(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ObsAlertClaim {
+    /// Start of the minute evaluated, epoch ms.
+    minute: i64,
+}
+
+/// `POST /fleet/obs-alerts/:id/fired` `{"minute": <ms>}` — claim the
+/// notification for a rule and minute. 200 means send it; 409 means it was
+/// already claimed (by this or another evaluator) and must not be sent; 404
+/// means the rule is gone.
+async fn claim_obs_alert(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>,
+    Json(body): Json<ObsAlertClaim>,
+) -> Response {
+    use crate::obs_alerts::Claim;
+    let alerts = match obs_alerts_for(&state, &caller) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match alerts.claim(&id, body.minute) {
+        Ok(Claim::Claimed) => Json(serde_json::json!({"claimed": true})).into_response(),
+        Ok(Claim::AlreadySent) => err(StatusCode::CONFLICT, "already claimed for this minute").into_response(),
+        Ok(Claim::NoRule) => err(StatusCode::NOT_FOUND, "no such rule").into_response(),
+        Err(e) => obs_alert_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ObsAlertsLeaseRequest {
+    /// The epoch the caller holds, to renew; absent to acquire.
+    #[serde(default)]
+    epoch: Option<u64>,
+}
+
+/// `POST /fleet/obs-alerts-lease` `{"epoch"?}` — take or renew the alert
+/// evaluator's lease for this host's app-obs. 200 `{epoch, ttl_ms}` while
+/// it is this host's; 409 while another host's app-obs holds it. The lease
+/// lasts `ttl_ms` from the call, so it lapses soon after its app-obs stops
+/// renewing it, whatever app-lb is doing.
+async fn obs_alerts_lease(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    body: Option<Json<ObsAlertsLeaseRequest>>,
+) -> Response {
+    if let Err(r) = obs_alerts_for(&state, &caller) {
+        return r;
+    }
+    let Some(fleet) = state.fleet_store.clone() else {
+        return err(StatusCode::NOT_FOUND, "this host is not in fleet mode").into_response();
+    };
+    let pg = fleet.pg();
+    let ttl = crate::fleet_sync::LEASE_TTL;
+    let lease = crate::obs_alerts::LEASE;
+    let held = match body.and_then(|Json(b)| b.epoch) {
+        Some(epoch) => match pg.renew(lease, epoch, ttl).await {
+            Ok(true) => Ok(Some(epoch)),
+            Ok(false) => pg.acquire(lease, ttl).await,
+            Err(e) => Err(e),
+        },
+        None => pg.acquire(lease, ttl).await,
+    };
+    match held {
+        Ok(Some(epoch)) => Json(serde_json::json!({"epoch": epoch, "ttl_ms": ttl.as_millis() as u64})).into_response(),
+        Ok(None) => err(StatusCode::CONFLICT, "another host's app-obs evaluates alerts").into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, format!("fleet store unavailable: {e}")).into_response(),
+    }
 }
 
 /// `GET /fleet-hosts` — the fleet's hosts and their lifecycle states, and,
@@ -12881,6 +13042,154 @@ mod tests {
 
         /// Hostnames a namespace may claim, and tunnels registered through
         /// the namespace surface.
+        /// app-obs's alert rules, evaluator lease and send records
+        /// (`/fleet/obs-alerts`): fleet-wide callers only, fleet mode only.
+        mod obs_alert_routes {
+            use super::*;
+            use crate::fleet_store::{FileCollection, FileOptions};
+            use crate::tokens::{AdminScope, NewToken};
+
+            async fn gated(fleet: bool) -> Fixture {
+                let mut f = fixture(true).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true;
+                f.state.gate_view = true;
+                if fleet {
+                    f.state.obs_alerts = Some(Arc::new(crate::obs_alerts::ObsAlerts::new(
+                        Arc::new(FileCollection::new(f.root.join("obs-alerts"), ".json", FileOptions::PLAIN)),
+                        Arc::new(FileCollection::new(f.root.join("obs-alerts/fired"), ".json", FileOptions::PLAIN)),
+                    )));
+                }
+                f
+            }
+
+            fn operator() -> String {
+                use base64::Engine;
+                format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("operator:password"))
+            }
+
+            fn namespace_token(f: &Fixture) -> String {
+                let token = f.state.tokens.mint(NewToken { tunnel: false,
+                    fleet: false,
+                    name: "obs alerts test".into(),
+                    admin: AdminScope::Admin,
+                    namespace: Some("team-a".into()),
+                    deployments: vec![],
+                    expires_in_secs: None,
+                }, now_secs()).unwrap().1;
+                format!("Bearer {token}")
+            }
+
+            async fn send(f: &Fixture, method: &str, path: &str, auth: &str, headers: &[(&str, &str)], body: String) -> (StatusCode, serde_json::Value) {
+                let mut req = Request::builder().method(method).uri(path)
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::HOST, "admin.test:9090")
+                    .header(header::CONTENT_TYPE, "application/json");
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                let mut app = router(f.state.clone());
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app, cx)).await.unwrap();
+                let response = app.call(req.body(Body::from(body)).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+            }
+
+            fn rule(id: &str) -> String {
+                serde_json::json!({"id": id, "deployment": "web", "metric": "errors", "threshold": 0}).to_string()
+            }
+
+            #[tokio::test]
+            async fn rules_are_kept_claimed_once_and_deleted() {
+                let f = gated(true).await;
+                let op = operator();
+                let (status, v) = send(&f, "PUT", "/fleet/obs-alerts/r1", &op, &[], rule("r1")).await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+                let (status, v) = send(&f, "GET", "/fleet/obs-alerts", &op, &[], String::new()).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(v[0]["id"], "r1");
+                assert_eq!(v[0]["threshold"], 0, "the body comes back as stored");
+
+                // Create-only never overwrites: how app-obs imports its old file.
+                let (status, _) = send(&f, "PUT", "/fleet/obs-alerts/r1", &op, &[("if-none-match", "*")], rule("r1")).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                let (status, _) = send(&f, "PUT", "/fleet/obs-alerts/r1", &op, &[], rule("r2")).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "the body names another rule");
+
+                let claim = |m: i64| serde_json::json!({"minute": m}).to_string();
+                let (status, v) = send(&f, "POST", "/fleet/obs-alerts/r1/fired", &op, &[], claim(60_000)).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                let (status, _) = send(&f, "POST", "/fleet/obs-alerts/r1/fired", &op, &[], claim(60_000)).await;
+                assert_eq!(status, StatusCode::CONFLICT, "a minute is sent once");
+                let (status, _) = send(&f, "POST", "/fleet/obs-alerts/nope/fired", &op, &[], claim(60_000)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+
+                let (status, _) = send(&f, "DELETE", "/fleet/obs-alerts/r1", &op, &[], String::new()).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+                let (status, _) = send(&f, "DELETE", "/fleet/obs-alerts/r1", &op, &[], String::new()).await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "idempotent");
+                let (_, v) = send(&f, "GET", "/fleet/obs-alerts", &op, &[], String::new()).await;
+                assert_eq!(v, serde_json::json!([]));
+            }
+
+            #[tokio::test]
+            async fn a_namespace_token_cannot_touch_the_fleets_rules() {
+                let f = gated(true).await;
+                let ns = namespace_token(&f);
+                for (method, path, body) in [
+                    ("GET", "/fleet/obs-alerts", String::new()),
+                    ("PUT", "/fleet/obs-alerts/r1", rule("r1")),
+                    ("DELETE", "/fleet/obs-alerts/r1", String::new()),
+                    ("POST", "/fleet/obs-alerts/r1/fired", r#"{"minute":0}"#.to_string()),
+                    ("POST", "/fleet/obs-alerts-lease", "{}".to_string()),
+                ] {
+                    let (status, _) = send(&f, method, path, &ns, &[], body).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                }
+            }
+
+            #[tokio::test]
+            async fn outside_a_fleet_there_are_no_fleet_rules() {
+                let f = gated(false).await;
+                let (status, _) = send(&f, "GET", "/fleet/obs-alerts", &operator(), &[], String::new()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                let (status, _) = send(&f, "POST", "/fleet/obs-alerts-lease", &operator(), &[], "{}".into()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+            }
+
+            /// Against a real PostgreSQL (`APP_LB_FLEET_TEST_DATABASE_URL`):
+            /// one host's app-obs holds the lease and renews it; the other's
+            /// is refused until the holder stops renewing.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn the_evaluator_lease_follows_whichever_app_obs_renews_it() {
+                let Some(pg_a) = crate::fleet_pg::tests::test_store("obsalerts", "host-a") else {
+                    eprintln!("skipped: no test database");
+                    return;
+                };
+                let pg_b = crate::fleet_pg::tests::peer(&pg_a, "host-b");
+                let mut a = gated(true).await;
+                a.state.fleet_store = Some(crate::fleet_sync::Fleet::new(pg_a, a.root.join("meta.json"), vec![0; 32]));
+                let mut b = gated(true).await;
+                b.state.fleet_store = Some(crate::fleet_sync::Fleet::new(pg_b, b.root.join("meta.json"), vec![0; 32]));
+                let op = operator();
+
+                let (status, v) = send(&a, "POST", "/fleet/obs-alerts-lease", &op, &[], "{}".into()).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                let epoch = v["epoch"].as_u64().unwrap();
+                assert_eq!(v["ttl_ms"], crate::fleet_sync::LEASE_TTL.as_millis() as u64);
+                let (status, _) = send(&b, "POST", "/fleet/obs-alerts-lease", &op, &[], "{}".into()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "held by host-a's app-obs");
+                let renew = serde_json::json!({"epoch": epoch}).to_string();
+                let (status, v) = send(&a, "POST", "/fleet/obs-alerts-lease", &op, &[], renew.clone()).await;
+                assert_eq!((status, v["epoch"].as_u64()), (StatusCode::OK, Some(epoch)), "renewed at the same epoch");
+                // Someone else's epoch renews nothing.
+                let wrong = serde_json::json!({"epoch": epoch + 7}).to_string();
+                let (status, _) = send(&b, "POST", "/fleet/obs-alerts-lease", &op, &[], wrong).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
+        }
+
         mod namespace_hosts {
             use super::*;
             use crate::tokens::{AdminScope, NewToken};

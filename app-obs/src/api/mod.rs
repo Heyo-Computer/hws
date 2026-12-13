@@ -108,6 +108,9 @@ pub struct ApiState {
     /// host's share (`APP_OBS_SCOPE=host`). `None` answers from this store
     /// alone, as a single collector for the whole fleet always has.
     pub shards: Option<Arc<Shards>>,
+    /// The alert rules as fleet state, with per-host collectors. `None`
+    /// keeps them in `alerts_file`.
+    pub fleet_rules: Option<Arc<crate::alerts::FleetRules>>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -120,6 +123,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/platform-status", get(platform_status))
         .route("/api/deployments/{id}", get(detail))
         .route("/api/deployments/{id}/logs", get(logs))
+        .route("/api/deployments/{id}/errors", get(minute_errors))
         .route("/api/alerts", get(list_alerts).post(create_alert))
         .route("/api/alerts/{id}", delete(delete_alert))
         .route("/api/security/events", get(security::events))
@@ -955,7 +959,75 @@ struct CreateAlertRequest {
 /// lock rather than a re-read from disk, so the list and the checker always
 /// agree about what is configured.
 async fn list_alerts(State(state): State<ApiState>) -> Json<Vec<Alert>> {
+    refresh_rules(&state).await;
     Json(state.alerts.read().await.clone())
+}
+
+/// With the rules as fleet state, read them now: the shared list follows the
+/// store only every few seconds, and a rule just created through another
+/// member must be there to list or delete. Keeps the last list if the store
+/// cannot be read.
+async fn refresh_rules(state: &ApiState) {
+    if let Some(rules) = &state.fleet_rules {
+        match rules.list().await {
+            Ok(list) => *state.alerts.write().await = list,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the fleet's alert rules; answering from the last list")
+            }
+        }
+    }
+}
+
+/// Whether `deployment` is one a rule may watch: one this collector holds, or,
+/// with per-host collectors, one another member does. With `ns`, one in that
+/// namespace.
+async fn deployment_known(state: &ApiState, deployment: &str, ns: Option<&str>) -> bool {
+    let here = match ns {
+        Some(ns) => state.directory.namespace_of(deployment).as_deref() == Some(ns),
+        None => state.engine.deployments().iter().any(|d| d == deployment),
+    };
+    if here {
+        return true;
+    }
+    let Some(shards) = &state.shards else {
+        return false;
+    };
+    // A member's fleet list names the deployments it holds anything for (in
+    // the namespace, with `ns`); a detail view would answer for any id.
+    let path = match ns {
+        Some(ns) => format!("/ns/{ns}/api/fleet"),
+        None => "/api/fleet".to_string(),
+    };
+    shards
+        .gather::<FleetResponse>(&path, Some("window=7d"))
+        .await
+        .parts
+        .iter()
+        .any(|(_, part)| part.deployments.iter().any(|row| row.id == deployment))
+}
+
+#[derive(Debug, Deserialize)]
+struct MinuteParams {
+    minute: i64,
+}
+
+/// `GET /api/deployments/{id}/errors?minute=<ms>` — the errors this
+/// collector counted for a deployment in one whole minute, for the fleet's
+/// alert evaluator. Never fans out.
+async fn minute_errors(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Query(params): Query<MinuteParams>,
+) -> Result<Json<crate::alerts::MinuteErrors>, ApiError> {
+    if params.minute.rem_euclid(60_000) != 0 {
+        return Err(ApiError::BadRequest(
+            "minute must be the start of a minute, in epoch ms".into(),
+        ));
+    }
+    let errors = crate::alerts::errors_in_minute(&state.engine, &id, params.minute)
+        .await
+        .map_err(ApiError::Query)?;
+    Ok(Json(crate::alerts::MinuteErrors { errors }))
 }
 
 /// `GET /ns/{ns}/api/alerts` — the rules this namespace created, and no others.
@@ -965,6 +1037,7 @@ async fn ns_list_alerts(
     Path(ns): Path<String>,
 ) -> Result<Json<Vec<Alert>>, ApiError> {
     let ns = namespace_param(&ns)?;
+    refresh_rules(&state).await;
     Ok(Json(
         state
             .alerts
@@ -990,7 +1063,7 @@ async fn ns_create_alert(
     Json(req): Json<CreateAlertRequest>,
 ) -> Result<(StatusCode, Json<Alert>), AlertsApiError> {
     let ns = namespace_param(&ns).map_err(|_| AlertsApiError::UnknownDeployment)?;
-    if state.directory.namespace_of(&req.deployment).as_deref() != Some(ns) {
+    if !deployment_known(&state, &req.deployment, Some(ns)).await {
         return Err(AlertsApiError::UnknownDeployment);
     }
     if !public_https_url(&req.webhook_url) {
@@ -1019,7 +1092,7 @@ async fn create_alert(
     State(state): State<ApiState>,
     Json(req): Json<CreateAlertRequest>,
 ) -> Result<(StatusCode, Json<Alert>), AlertsApiError> {
-    if !state.engine.deployments().contains(&req.deployment) {
+    if !deployment_known(&state, &req.deployment, None).await {
         return Err(AlertsApiError::UnknownDeployment);
     }
     // `reqwest` builds any URL; validate the scheme so a stored rule cannot be
@@ -1046,6 +1119,14 @@ async fn store_alert(
         namespace,
     };
 
+    if let Some(rules) = &state.fleet_rules {
+        rules
+            .put(&alert, false)
+            .await
+            .map_err(AlertsApiError::Fleet)?;
+        state.alerts.write().await.push(alert.clone());
+        return Ok((StatusCode::CREATED, Json(alert)));
+    }
     let path = state.alerts_file.clone();
     {
         let mut alerts = state.alerts.write().await;
@@ -1070,6 +1151,22 @@ async fn remove_alert(
     state: &ApiState,
     matches: impl Fn(&Alert) -> bool,
 ) -> Result<StatusCode, AlertsApiError> {
+    if let Some(rules) = &state.fleet_rules {
+        refresh_rules(state).await;
+        let ids: Vec<String> = state
+            .alerts
+            .read()
+            .await
+            .iter()
+            .filter(|a| matches(a))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in &ids {
+            rules.delete(id).await.map_err(AlertsApiError::Fleet)?;
+        }
+        state.alerts.write().await.retain(|a| !ids.contains(&a.id));
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let path = state.alerts_file.clone();
     let mut alerts = state.alerts.write().await;
     let before = alerts.len();
@@ -1147,6 +1244,8 @@ enum AlertsApiError {
     BadWebhook,
     PrivateWebhook,
     Persist(std::io::Error),
+    /// The fleet store, through app-lb, did not take the change.
+    Fleet(String),
 }
 
 impl IntoResponse for AlertsApiError {
@@ -1164,6 +1263,13 @@ impl IntoResponse for AlertsApiError {
                 StatusCode::BAD_REQUEST,
                 "webhook_url must be an https URL on a public host",
             ),
+            Self::Fleet(e) => {
+                tracing::error!(error = %e, "the fleet store did not take an alert rule change");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the fleet's alert rules cannot be changed right now",
+                )
+            }
             Self::Persist(e) => {
                 tracing::error!(error = %e, "could not persist alerts file");
                 (
@@ -1905,6 +2011,7 @@ mod ns_tests {
             alerts_file: dir.join("alerts.json").display().to_string(),
             directory,
             shards: None,
+            fleet_rules: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2157,6 +2264,7 @@ mod shard_tests {
             alerts_file: dir.join("alerts.json").display().to_string(),
             directory,
             shards,
+            fleet_rules: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2424,5 +2532,438 @@ mod shard_tests {
         let (_, body) = get_json(&us5, "/api/deployments/web/logs?window=1h").await;
         assert_eq!(messages(&body), [("alone".to_string(), String::new())]);
         assert!(body.get("partial").is_none());
+    }
+}
+
+#[cfg(test)]
+mod fleet_alert_tests {
+    //! Alert rules as fleet state: two per-host collectors behind fake
+    //! app-lbs that share one rule store, one send record per rule and the
+    //! fleet relay, the way app-lb's `/fleet/obs-alerts` and `/fleet/obs/…`
+    //! behave.
+    use super::*;
+    use crate::alerts::{FleetRules, evaluate_minute};
+    use crate::store::schema::{MetricRecord, Record};
+    use crate::store::writer::Writer;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const TOKEN: &str = "svc-token";
+
+    /// The fleet store and the members' app-obs, as every fake app-lb sees them.
+    #[derive(Default)]
+    struct Fleet {
+        rules: Mutex<BTreeMap<String, serde_json::Value>>,
+        fired: Mutex<HashMap<String, i64>>,
+        obs: Mutex<HashMap<String, String>>,
+    }
+
+    async fn fake_lb(
+        this_host: &'static str,
+        members: &'static [&'static str],
+        fleet: Arc<Fleet>,
+    ) -> String {
+        use axum::body::Bytes;
+        use axum::extract::Path as P;
+        use axum::http::HeaderMap;
+        use axum::routing::{post, put};
+        let hosts: Vec<serde_json::Value> = members
+            .iter()
+            .map(|h| serde_json::json!({"host": h, "live": true}))
+            .collect();
+        let (f1, f2, f3, f4, f5) = (
+            fleet.clone(),
+            fleet.clone(),
+            fleet.clone(),
+            fleet.clone(),
+            fleet.clone(),
+        );
+        let app = Router::new()
+            .route(
+                "/fleet-hosts",
+                get(move || {
+                    let hosts = hosts.clone();
+                    async move { Json(serde_json::json!({"this_host": this_host, "hosts": hosts})) }
+                }),
+            )
+            .route(
+                "/fleet/obs/{member}/{*rest}",
+                get(
+                    move |P((member, rest)): P<(String, String)>, RawQuery(q): RawQuery| {
+                        let fleet = f1.clone();
+                        async move {
+                            let Some(base) = fleet.obs.lock().unwrap().get(&member).cloned() else {
+                                return StatusCode::BAD_GATEWAY.into_response();
+                            };
+                            let r = reqwest::Client::new()
+                                .get(format!("{base}/{rest}?{}", q.unwrap_or_default()))
+                                .bearer_auth(TOKEN)
+                                .send()
+                                .await
+                                .unwrap();
+                            let status = StatusCode::from_u16(r.status().as_u16()).unwrap();
+                            (status, r.bytes().await.unwrap()).into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/fleet/obs-alerts",
+                get(move || {
+                    let fleet = f2.clone();
+                    async move {
+                        Json(
+                            fleet
+                                .rules
+                                .lock()
+                                .unwrap()
+                                .values()
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fleet/obs-alerts/{id}",
+                put(move |P(id): P<String>, headers: HeaderMap, body: Bytes| {
+                    let fleet = f3.clone();
+                    async move {
+                        let mut rules = fleet.rules.lock().unwrap();
+                        if headers.get("if-none-match").is_some() && rules.contains_key(&id) {
+                            return StatusCode::CONFLICT;
+                        }
+                        rules.insert(id, serde_json::from_slice(&body).unwrap());
+                        StatusCode::NO_CONTENT
+                    }
+                })
+                .delete(move |P(id): P<String>| {
+                    let fleet = f4.clone();
+                    async move {
+                        fleet.rules.lock().unwrap().remove(&id);
+                        fleet.fired.lock().unwrap().remove(&id);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/fleet/obs-alerts/{id}/fired",
+                post(
+                    move |P(id): P<String>, Json(body): Json<serde_json::Value>| {
+                        let fleet = f5.clone();
+                        async move {
+                            let minute = body["minute"].as_i64().unwrap();
+                            if !fleet.rules.lock().unwrap().contains_key(&id) {
+                                return StatusCode::NOT_FOUND;
+                            }
+                            let mut fired = fleet.fired.lock().unwrap();
+                            if fired.get(&id).is_some_and(|m| *m >= minute) {
+                                return StatusCode::CONFLICT;
+                            }
+                            fired.insert(id, minute);
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/fleet/obs-alerts-lease",
+                post(|| async { Json(serde_json::json!({"epoch": 1, "ttl_ms": 15_000})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// One member's collector. `samples` are (deployment, ts ms, errors_total).
+    async fn member(
+        name: &str,
+        samples: &[(&str, i64, u64)],
+        lb: &str,
+    ) -> (
+        String,
+        Arc<Engine>,
+        Arc<Shards>,
+        Arc<FleetRules>,
+        Arc<tokio::sync::RwLock<Vec<Alert>>>,
+    ) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "app-obs-fleet-alerts-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
+        let mut namespaces = HashMap::new();
+        for (dep, ts, errors) in samples {
+            namespaces.insert(dep.to_string(), "team-a".to_string());
+            writer
+                .push(Record::Metric(MetricRecord {
+                    ts_millis: *ts,
+                    deployment: (*dep).into(),
+                    requests_total: Some(errors * 10),
+                    errors_total: Some(*errors),
+                    ready: Some(1),
+                    namespace: Some("team-a".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        writer.flush_all().unwrap();
+        let directory = Arc::new(Directory::new(false));
+        directory.set_namespaces(namespaces);
+        let engine = Arc::new(Engine::new(&dir, 2, Duration::from_secs(30)).await.unwrap());
+        let shards = Arc::new(Shards::new(lb, None, None, None, Duration::from_secs(5)));
+        shards.refresh().await;
+        let rules = Arc::new(FleetRules::new(shards.clone()));
+        let cache = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let (sink, _rx) = Sink::new(16);
+        let (live_tx, live) = tokio::sync::watch::channel(None);
+        std::mem::forget(live_tx);
+        let state = ApiState {
+            engine: engine.clone(),
+            sink,
+            api_token: Some(Arc::new(TOKEN.into())),
+            buffered: Arc::new(AtomicUsize::new(0)),
+            flush_secs: 60,
+            retain_days: 30,
+            live,
+            stale_after_secs: 30,
+            ui_cookies: Arc::new(crate::heyo_ui::CookieConfig::default()),
+            alerts: cache.clone(),
+            alerts_file: dir.join("alerts.json").display().to_string(),
+            directory,
+            shards: Some(shards.clone()),
+            fleet_rules: Some(rules.clone()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        (format!("http://{addr}"), engine, shards, rules, cache)
+    }
+
+    /// A webhook receiver: every body it was sent.
+    async fn receiver() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let got: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let g = got.clone();
+        let app = Router::new().route(
+            "/hook",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let g = g.clone();
+                async move {
+                    g.lock().unwrap().push(body);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, got)
+    }
+
+    fn alert(id: &str, deployment: &str, threshold: f64, webhook: &str) -> Alert {
+        Alert {
+            id: id.into(),
+            deployment: deployment.into(),
+            metric: AlertMetric::Errors,
+            threshold,
+            webhook_url: webhook.into(),
+            namespace: None,
+        }
+    }
+
+    async fn call(
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut r = reqwest::Client::new()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(TOKEN);
+        if let Some(body) = body {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Ten minutes back, on a minute boundary.
+    fn a_settled_minute() -> i64 {
+        (Utc::now().timestamp_millis() / 60_000 - 10) * 60_000
+    }
+
+    #[tokio::test]
+    async fn a_minutes_errors_are_counted_across_members_and_sent_once() {
+        let m = a_settled_minute();
+        let fleet = Arc::new(Fleet::default());
+        let lb5 = fake_lb("us5", &["us5", "us4"], fleet.clone()).await;
+        let lb4 = fake_lb("us4", &["us5", "us4"], fleet.clone()).await;
+        // `web` saw 5 errors on us5 and 3 on us4 in minute `m`; the sample
+        // before it is what each count is differenced against.
+        let (us5, engine5, shards5, rules5, _) = member(
+            "us5",
+            &[("web", m - 30_000, 100), ("web", m + 30_000, 105)],
+            &lb5,
+        )
+        .await;
+        let (us4, engine4, shards4, rules4, _) = member(
+            "us4",
+            &[("web", m - 30_000, 10), ("web", m + 30_000, 13)],
+            &lb4,
+        )
+        .await;
+        fleet.obs.lock().unwrap().insert("us5".into(), us5.clone());
+        fleet.obs.lock().unwrap().insert("us4".into(), us4.clone());
+
+        // Each member answers for its own store only.
+        let (_, own) = call(
+            &us4,
+            reqwest::Method::GET,
+            &format!("/api/deployments/web/errors?minute={m}"),
+            None,
+        )
+        .await;
+        assert_eq!(own["errors"], 3.0);
+        let (status, _) = call(
+            &us4,
+            reqwest::Method::GET,
+            "/api/deployments/web/errors?minute=1",
+            None,
+        )
+        .await;
+        assert_eq!(status, 400, "a minute is a minute boundary");
+
+        let (hook, got) = receiver().await;
+        let over = alert("over", "web", 7.0, &hook);
+        let under = alert("under", "web", 8.0, &hook);
+        for a in [&over, &under] {
+            assert!(rules5.put(a, false).await.unwrap());
+        }
+        let rules = vec![over, under];
+
+        let sent = evaluate_minute(&engine5, &shards5, &rules5, &rules, m, || true).await;
+        assert_eq!(sent, 1, "8 errors is over 7 and not over 8");
+        let bodies = got.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["errors"], 8.0);
+        assert_eq!(bodies[0]["minute"], m);
+        assert_eq!(bodies[0]["deployment"], "web");
+
+        // Another evaluator on the same minute (a new lease holder, or an old
+        // one that has not noticed) finds it claimed.
+        assert_eq!(
+            evaluate_minute(&engine4, &shards4, &rules4, &rules, m, || true).await,
+            0
+        );
+        // An evaluator that has lost the lease claims nothing.
+        assert_eq!(
+            evaluate_minute(&engine5, &shards5, &rules5, &rules, m + 60_000, || false).await,
+            0
+        );
+        assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rules_are_fleet_state_whichever_member_is_asked() {
+        let m = a_settled_minute();
+        let fleet = Arc::new(Fleet::default());
+        let lb5 = fake_lb("us5", &["us5", "us4"], fleet.clone()).await;
+        let lb4 = fake_lb("us4", &["us5", "us4"], fleet.clone()).await;
+        let (us5, ..) = member("us5", &[("web", m, 0)], &lb5).await;
+        let (us4, ..) = member("us4", &[("solo", m, 0)], &lb4).await;
+        fleet.obs.lock().unwrap().insert("us5".into(), us5.clone());
+        fleet.obs.lock().unwrap().insert("us4".into(), us4.clone());
+
+        let new = |dep: &str| serde_json::json!({"deployment": dep, "threshold": 1, "webhook_url": "https://hooks.example/x"});
+        let (status, created) =
+            call(&us5, reqwest::Method::POST, "/api/alerts", Some(new("web"))).await;
+        assert_eq!(status, 201, "{created}");
+        // A deployment only another member runs is still one a rule may watch.
+        let (status, body) = call(
+            &us5,
+            reqwest::Method::POST,
+            "/api/alerts",
+            Some(new("solo")),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let (status, _) = call(
+            &us5,
+            reqwest::Method::POST,
+            "/api/alerts",
+            Some(new("nowhere")),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            fleet.rules.lock().unwrap().len(),
+            2,
+            "both are in the fleet store"
+        );
+
+        // The other member lists them at once, and can delete one.
+        let (_, listed) = call(&us4, reqwest::Method::GET, "/api/alerts", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+        let id = created["id"].as_str().unwrap();
+        let (status, _) = call(
+            &us4,
+            reqwest::Method::DELETE,
+            &format!("/api/alerts/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert!(!fleet.rules.lock().unwrap().contains_key(id));
+        let (_, listed) = call(&us5, reqwest::Method::GET, "/api/alerts", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    }
+
+    #[tokio::test]
+    async fn the_old_rules_file_is_imported_without_overwriting_the_fleets() {
+        let fleet = Arc::new(Fleet::default());
+        let lb = fake_lb("us5", &["us5"], fleet.clone()).await;
+        let (_, _, _, rules, cache) = member("us5", &[], &lb).await;
+        // Already in the fleet store, changed since: left alone.
+        let mut kept = alert("same", "web", 99.0, "https://hooks.example/a");
+        rules.put(&kept, false).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("app-obs-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("alerts.json");
+        kept.threshold = 1.0;
+        crate::alerts::save(
+            &file,
+            &[kept, alert("old", "web", 5.0, "https://hooks.example/b")],
+        )
+        .unwrap();
+
+        let task = tokio::spawn(crate::alerts::keep_fleet_rules(
+            rules,
+            cache.clone(),
+            file.clone(),
+        ));
+        for _ in 0..100 {
+            if !file.exists() && cache.read().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        assert!(!file.exists(), "the file is renamed once imported");
+        assert!(file.with_extension("json.imported").exists());
+        let stored = fleet.rules.lock().unwrap().clone();
+        assert_eq!(stored["same"]["threshold"], 99.0, "the fleet's rule wins");
+        assert_eq!(stored["old"]["threshold"], 5.0);
+        assert_eq!(
+            cache.read().await.len(),
+            2,
+            "the shared list follows the store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

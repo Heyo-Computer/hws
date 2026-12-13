@@ -57,6 +57,7 @@ mod mounts;
 mod namespaces;
 mod net_guard;
 mod obs;
+mod obs_alerts;
 mod operations;
 mod onboarding;
 mod plugins;
@@ -1594,6 +1595,9 @@ fn main() {
         .with_wakes(wakes.clone())
         .with_fleet_store(fleet_stores.as_ref().map(|fs| fs.fleet.clone()))
         .with_fleet_admin(fleet_admin.clone())
+        .with_obs_alerts(fleet_stores.as_ref().map(|fs| {
+            Arc::new(obs_alerts::ObsAlerts::new(fs.obs_alerts.clone(), fs.obs_alert_fired.clone()))
+        }))
         .with_operations(operations.clone())
         .with_tunnel_dialer(tunnel_dialer.clone())
         .with_transfers(transfers.clone()),

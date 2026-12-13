@@ -142,6 +142,7 @@ The API listener (default `127.0.0.1:9600`) serves a single self-contained HTML 
 | `GET /api/alerts` | token | All alert rules |
 | `POST /api/alerts` | token | Create an alert rule |
 | `DELETE /api/alerts/{id}` | token | Delete an alert rule (`204` even if already gone) |
+| `GET /api/deployments/{id}/errors?minute=` | token | Errors this collector counted for a deployment in one whole minute (`minute` = its start, epoch ms): `{"errors": n}`, or `null` with no data. For the fleet's alert evaluator ([Alerts with per-host collectors](#alerts-with-per-host-collectors)) |
 | `GET /stats` | token | Ingest counters (`accepted`, `dropped`, `gated`), `buffered_rows`, and the install gate as `collecting` |
 | `GET /ns/{ns}/…` | token | One namespace's dashboard, API and alerts; see [Per-namespace plugin](#per-namespace-plugin) |
 | `GET /healthz` | open | `ok`. Never waits on a query slot |
@@ -186,7 +187,7 @@ How parts are merged:
 
 A member that is not live, runs no app-obs, errors, or takes longer than `APP_OBS_SHARD_TIMEOUT_SECS` (default 5) is left out. The answer then carries `"partial": true` and `"missing": ["us4 (timed out)", …]`, and the dashboard shows it as a banner. A complete answer carries neither field. A member answering `404` has nothing for that query. The answer is `404` only when no member has anything.
 
-The security record, alerts and `/api/platform-status` are still this collector's own.
+The security record and `/api/platform-status` are still this collector's own. Alert rules are fleet state; see [Alerts with per-host collectors](#alerts-with-per-host-collectors).
 
 There is no SQL passthrough. Every query is built by the server, so partition pruning and row caps always apply. Queries run in a bounded pool (`APP_OBS_QUERY_CONCURRENCY`) with a deadline (`APP_OBS_QUERY_TIMEOUT_SECS`); a query that arrives while the pool is full gets `503`, and one that runs past its deadline gets `504`.
 
@@ -258,6 +259,19 @@ curl -XPOST localhost:9600/api/alerts \
 | `metric` | no | `errors` (the only metric today) |
 
 Rules are stored in `APP_OBS_ALERTS_FILE` (default `<APP_OBS_DATA_DIR>/alerts.json`) and rewritten atomically on every change. A corrupt file stops app-obs from starting rather than silently dropping every rule. Webhook delivery has a 10-second timeout and is not retried; a failed query never fires an alert.
+
+### Alerts with per-host collectors
+
+With `APP_OBS_SCOPE=host`, no collector's own file can hold the fleet's rules, and every collector checking them on its own would send the same alert several times. Instead:
+
+- **Rules are fleet state.** Every collector keeps them in app-lb's fleet store (`/fleet/obs-alerts`, with the credentials it polls app-lb with), so creating, listing and deleting a rule works the same through any member. A rule may watch a deployment that only another member runs.
+- **One evaluator for the fleet.** Every five seconds, each collector asks app-lb for the evaluator's lease (`/fleet/obs-alerts-lease`, 15 s), and the one that holds it evaluates. The lease is renewed by app-obs itself, so if that collector stops, the lease lapses within 15 s and another collector takes it, even if app-lb on that host keeps running.
+- **Whole minutes, counted fleet-wide.** The evaluator works through one whole minute at a time, once every collector has had time to flush it. That is about one minute plus `APP_OBS_FLUSH_SECS` plus 15 s after the minute ends. It counts the deployment's errors in that minute from its own store and from every other live member's (`GET /api/deployments/{id}/errors?minute=`, through the fleet relay). A member that does not answer counts as no errors, so a partial count can miss an alert but never raise a false one.
+- **Sent once.** Before posting, the evaluator claims the rule and minute in the fleet store (`/fleet/obs-alerts/{id}/fired`). A claim succeeds once, so a minute is never notified twice: not when the lease moves, and not when a former holder has not yet noticed it lost the lease. A failover can miss a minute.
+- **The webhook body** gains `"minute"`, the start of the minute counted, in epoch ms.
+- **Importing the old file.** On first start as a per-host collector, app-obs copies the rules from its `alerts.json` into the fleet store, never overwriting a rule that is already there, then renames the file to `alerts.json.imported`.
+
+`APP_OBS_SCOPE=host` needs app-lb in fleet mode. Without it, creating or deleting a rule answers `503`, and nothing is evaluated.
 
 ## Configuration
 

@@ -1169,6 +1169,12 @@ pub struct FleetStores {
     /// The networks the admin API has been used from, for the SIEM's
     /// `admin.new-source` rule (`siem::SourceBook`).
     pub siem_sources: Arc<FleetDocument>,
+    /// app-obs's alert rules, one record per rule, opaque to app-lb
+    /// (`obs_alerts`).
+    pub obs_alerts: Arc<FleetCollection>,
+    /// Per alert rule, the last minute a notification was claimed for, so
+    /// one is sent at most once however many evaluators run (`obs_alerts`).
+    pub obs_alert_fired: Arc<FleetCollection>,
 }
 
 impl FleetStores {
@@ -1300,6 +1306,16 @@ impl FleetStores {
             siem_sources: fleet.document(
                 "siem-sources",
                 FileDocument::new(siem_sources_path(&layout.state_path), FileOptions::PLAIN),
+                plain,
+            ),
+            obs_alerts: fleet.collection(
+                "obs-alerts",
+                FileCollection::new(layout.obs_alerts_dir(), ".json", FileOptions::PLAIN),
+                plain,
+            ),
+            obs_alert_fired: fleet.collection(
+                "obs-alert-fired",
+                FileCollection::new(layout.obs_alerts_dir().join("fired"), ".json", FileOptions::PLAIN),
                 plain,
             ),
             host: host.to_string(),

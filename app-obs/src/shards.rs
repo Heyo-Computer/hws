@@ -142,14 +142,28 @@ impl Shards {
         self.members.read().unwrap().clone()
     }
 
+    /// A request to this collector's app-lb, at `path`, with its credentials.
+    pub fn applb(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.authorize(
+            self.client
+                .request(method, format!("{}{path}", self.applb_base)),
+        )
+    }
+
     fn get(&self, url: String) -> reqwest::RequestBuilder {
-        let mut request = self.client.get(url);
+        self.authorize(self.client.get(url))
+    }
+
+    /// The service token when there is one, else Basic: every request to
+    /// app-lb, the fleet alert routes included, carries the same credential.
+    fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+            request.bearer_auth(token)
         } else if let Some((user, password)) = &self.auth {
-            request = request.basic_auth(user, Some(password));
+            request.basic_auth(user, Some(password))
+        } else {
+            request
         }
-        request
     }
 
     /// Ask app-lb who the members are. A failure keeps the last answer: a
@@ -396,6 +410,36 @@ pub fn next_before(rows: &[LogRow], limit: usize) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fleet_alert_requests_carry_the_service_token() {
+        let shards = Shards::new(
+            "http://127.0.0.1:9090",
+            None,
+            Some("pw".into()),
+            Some("applb_x".into()),
+            Duration::from_secs(1),
+        );
+        let request = shards
+            .applb(reqwest::Method::POST, "/fleet/obs-alerts-lease")
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()["authorization"], "Bearer applb_x");
+
+        let basic = Shards::new(
+            "http://x",
+            None,
+            Some("pw".into()),
+            None,
+            Duration::from_secs(1),
+        );
+        let request = basic
+            .applb(reqwest::Method::GET, "/fleet/obs-alerts")
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()["authorization"], "Basic YWRtaW46cHc=");
+    }
+
     use super::*;
 
     fn row(ts: i64, message: &str) -> LogRow {
