@@ -29,6 +29,8 @@ In a fleet, the app-lb poll lists every member's deployments. Each one, and each
 
 That is `APP_OBS_SCOPE=fleet`, the default. With `APP_OBS_SCOPE=host`, app-obs collects only what runs on its own host: it asks app-lb for `GET /metrics?scope=host`, which a fleet member answers with its own deployments, VMs, unmanaged sandboxes and traffic figures rather than the merged fleet answer. Nothing is relayed. Each member then runs its own app-obs, and the fleet's history is the union of theirs. If app-lb predates `scope=host` and merges anyway, app-obs keeps only this host's part and logs a warning once. A spread deployment that another member lists first is then missed until app-lb is upgraded, because the merged entry carries that member's figures.
 
+A fleet member's app-lb also serves `GET /fleet/obs/<member>/<path>`, which reads from that member's own app-obs (see [the HTTP API](http-api.md)). Every member reads its app-obs at the obs plugin's configured `url`, so in a fleet that URL must be a loopback address that is the same on every member, such as `http://127.0.0.1:9600`, with one `APP_OBS_API_TOKEN` shared by every member's app-obs.
+
 Unset `HEYVM_URL` disables native tailing.
 
 ### Push over HTTP

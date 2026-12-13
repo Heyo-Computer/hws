@@ -157,6 +157,25 @@ impl Plugin for ObsPlugin {
         })
     }
 
+    /// Every fleet member runs its own app-obs at the configured `url`, which
+    /// is a loopback address and so names each member's own. This reads it
+    /// whether or not the plugin runs here.
+    async fn shard_get(&self, config: &Value, path_and_query: &str) -> Option<Response> {
+        let up = match parse_config(config) {
+            Ok(cfg) => Upstream {
+                url: cfg.url,
+                api_token: cfg.api_token,
+            },
+            Err(e) => {
+                return Some(crate::plugins::ns_proxy::fail(
+                    axum::http::StatusCode::CONFLICT,
+                    format!("the obs plugin's configuration is invalid: {e}"),
+                ));
+            }
+        };
+        Some(self.proxy.operator_get_from(&up, path_and_query).await)
+    }
+
     fn dashboard_path(&self) -> Option<&'static str> {
         Some("ui")
     }

@@ -67,6 +67,13 @@ fn calls_are_classified_by_what_they_act_on() {
         Route::Deployment { id: "web".into(), vm: None, owner: Some("us5".into()), body_vm: false }
     );
     assert_eq!(classify(&get, "/jobs/us4~job-1", None), Route::Owned(Some("us4".into())));
+    assert_eq!(
+        classify(&get, "/fleet/obs/us5/api/deployments/web/logs", Some("window=1h")),
+        Route::Owned(Some("us5".into())),
+        "answered by the member it names"
+    );
+    assert_eq!(classify(&post, "/fleet/obs/us5/api/fleet", None), Route::Local, "reads only");
+    assert_eq!(classify(&get, "/fleet/obs/us5", None), Route::Local);
     assert_eq!(classify(&get, "/jobs/job-1", None), Route::Owned(None), "an old id is local");
     assert_eq!(classify(&Method::PUT, "/transfers/us5~abc", None), Route::Owned(Some("us5".into())));
     assert_eq!(classify(&get, "/api/plugins/ci/runs", None), Route::Plugin("ci".into()));

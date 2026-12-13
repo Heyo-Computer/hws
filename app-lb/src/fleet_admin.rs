@@ -157,6 +157,11 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
             Route::Deployment { id: id.to_string(), vm, owner, body_vm }
         }
         ["jobs", job, ..] | ["transfers", job, ..] => Route::Owned(owner_of(job).map(str::to_string)),
+        // One member's own app-obs, read through its app-lb: the member named
+        // in the path answers, so a per-host collector can ask its peers for
+        // their share of a fleet-wide query without any of them listening
+        // beyond loopback. Answered there, never fanned out or forwarded on.
+        ["fleet", "obs", host, _, ..] if method == Method::GET => Route::Owned(Some(host.to_string())),
         ["api", "plugins", id, ..] => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id] if method != Method::GET => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id, _, ..] => Route::Plugin(id.to_string()),
@@ -343,6 +348,11 @@ impl FleetAdmin {
             Ok(home) => Ok(elsewhere(&home)),
             Err(e) => Err(error(StatusCode::SERVICE_UNAVAILABLE, "fleet_home_unreachable", e)),
         }
+    }
+
+    /// This member's name in the fleet (`APP_LB_FLEET_HOST`).
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     fn plugin_target(&self, id: &str) -> Option<String> {

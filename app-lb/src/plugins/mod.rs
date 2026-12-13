@@ -130,6 +130,15 @@ pub trait Plugin: Send + Sync + 'static {
         Router::new()
     }
 
+    /// Read `path_and_query` from this host's own copy of the plugin's fleet
+    /// service, with the service credential in `config` (the plugin's fleet
+    /// record). For a service every fleet member runs one of, whose plugin
+    /// is homed on one host: the answer is this member's share, whichever
+    /// host the plugin runs on. `None` for a plugin with no such service.
+    async fn shard_get(&self, _config: &Value, _path_and_query: &str) -> Option<Response> {
+        None
+    }
+
     /// Whether a namespace can install this plugin. See the module docs.
     fn per_namespace(&self) -> bool {
         false
@@ -534,6 +543,14 @@ impl PluginHost {
     /// Enabled, and run by this host.
     pub fn is_enabled(&self, id: &str) -> bool {
         self.store.get(id).is_some_and(|r| r.enabled && self.runs_here(&r))
+    }
+
+    /// [`Plugin::shard_get`] for plugin `id`, with the configuration its
+    /// fleet record holds. `None` when the plugin is unknown, switched off,
+    /// or has no per-host service.
+    pub async fn shard_get(&self, id: &str, path_and_query: &str) -> Option<Response> {
+        let record = self.store.get(id).filter(|r| r.enabled)?;
+        self.slot(id)?.plugin.shard_get(&record.config, path_and_query).await
     }
 
     /// In fleet mode, the host that runs plugin `id`, if its record names one.
