@@ -494,6 +494,21 @@ pub fn artifact(
     })
 }
 
+/// The commit a bundle component's bytes were built from, when that is not the
+/// bundle's own revision (a reused build; see `crate::reuse`). `None` for
+/// every component recorded before reuse existed and every fresh build.
+pub fn component_built_revision(manifest: &Value, workflow: &str, name: &str, producer: Option<&str>) -> Option<String> {
+    let components = manifest["components"].as_object()?;
+    let mut matches = components.values().filter(|a| {
+        a["workflow"] == workflow && a["name"] == name && producer.is_none_or(|job| a["job"] == job)
+    });
+    let one = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    one["built_revision"].as_str().map(str::to_string)
+}
+
 pub async fn admit(
     d: &Dispatcher,
     mut request: Request,

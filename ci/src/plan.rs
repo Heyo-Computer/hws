@@ -64,6 +64,53 @@ pub struct JobPlan {
     /// Frozen operator policy and resolved target identities, absent on legacy jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_policy: Option<crate::release_policy::Snapshot>,
+    /// Present when the job opted into `reuse: inputs`: the path globs whose
+    /// contents, with the workflow file, decide whether an earlier result is
+    /// this job's result. Frozen here so a redelivery keys the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<ReusePlan>,
+}
+
+/// What `reuse: inputs` hashes, beyond the job's identity. See `crate::reuse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusePlan {
+    /// The workflow's `on.submit.paths`.
+    pub paths: Vec<String>,
+}
+
+/// Step actions a reused job may contain. Everything else either reaches
+/// outside the job's inputs (another job's artifacts, a deployment, a
+/// release) or has an effect a copied result would silently not have.
+const REUSABLE_ACTIONS: &[&str] = &["ci/upload-artifact"];
+
+/// Why `job` cannot opt into `reuse: inputs`, if it cannot.
+fn reuse_refusal(wf: &Workflow, job: &crate::workflow::Job) -> Option<String> {
+    if wf.on_submit.paths.is_empty() {
+        return Some(
+            "`reuse: inputs` needs the workflow's `on.submit.paths`: they name the files whose \
+             contents decide whether an earlier result is still this job's result"
+                .into(),
+        );
+    }
+    if let Some(action) = job
+        .steps
+        .iter()
+        .filter_map(|s| s.uses.as_deref())
+        .find(|uses| !REUSABLE_ACTIONS.contains(uses))
+    {
+        return Some(format!(
+            "`reuse: inputs` cannot copy the effect of `uses: {action}`; only {} may appear in a reused job",
+            REUSABLE_ACTIONS.join(", ")
+        ));
+    }
+    // A dependency's outputs are not part of the key, so a job reading them
+    // could be handed a result computed from different ones. `needs:` for
+    // ordering alone is fine.
+    let text = serde_json::to_string(job).unwrap_or_default();
+    if text.contains("needs.") {
+        return Some("`reuse: inputs` cannot read `needs.*`: a dependency's outputs are not part of the key".into());
+    }
+    None
 }
 
 impl JobPlan {
@@ -137,6 +184,15 @@ impl Plan {
                     max_parallel: strategy.and_then(|s| s.max_parallel),
                     fail_fast: strategy.map(|s| s.fail_fast).unwrap_or(true),
                     release_policy: None,
+                    reuse: match job.reuse {
+                        None => None,
+                        Some(crate::workflow::Reuse::Inputs) => {
+                            if let Some(why) = reuse_refusal(wf, job) {
+                                return Err(PlanError::Workflow(format!("job {id:?}: {why}")));
+                            }
+                            Some(ReusePlan { paths: wf.on_submit.paths.clone() })
+                        }
+                    },
                 };
                 substitute_matrix(&mut cell);
                 crate::host_maintenance::validate_plan(&cell).map_err(|e| PlanError::Workflow(e.to_string()))?;
@@ -907,5 +963,67 @@ jobs:
         .unwrap_err();
         assert!(matches!(err, PlanError::BadMatrix { .. }), "{err:?}");
         assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn reuse_carries_the_declared_inputs_into_every_cell() {
+        let p = plan(
+            r#"
+on: { submit: { paths: ["app-lb/**", "Cargo.lock"] } }
+jobs:
+  build:
+    reuse: inputs
+    needs: [lint]
+    strategy: { matrix: { arch: [x86_64, aarch64] } }
+    steps:
+      - run: cargo build --target ${{ matrix.arch }}
+      - uses: ci/upload-artifact
+        with: { name: "app-lb-${{ matrix.arch }}", path: dist }
+  lint:
+    steps: [{ run: "true" }]
+"#,
+        )
+        .unwrap();
+        let cells: Vec<_> = p.jobs.iter().filter(|j| j.base_id == "build").collect();
+        assert_eq!(cells.len(), 2);
+        for cell in cells {
+            assert_eq!(cell.reuse.as_ref().unwrap().paths, ["app-lb/**", "Cargo.lock"]);
+        }
+        assert!(p.jobs.iter().find(|j| j.key == "lint").unwrap().reuse.is_none(), "opt-in only");
+    }
+
+    #[test]
+    fn reuse_is_refused_where_a_copied_result_could_be_wrong() {
+        for (why, yaml) in [
+            ("no declared inputs", r#"
+jobs:
+  build:
+    reuse: inputs
+    steps: [{ run: make }]
+"#),
+            ("an effect elsewhere", r#"
+on: { submit: { paths: ["src/**"] } }
+jobs:
+  build:
+    reuse: inputs
+    steps:
+      - run: make
+      - uses: ci/deploy-service
+        with: { url: "https://x" }
+"#),
+            ("a dependency's outputs", r#"
+on: { submit: { paths: ["src/**"] } }
+jobs:
+  version:
+    steps: [{ run: "true" }]
+  build:
+    reuse: inputs
+    needs: [version]
+    steps: [{ run: "make VERSION=${{ needs.version.outputs.v }}" }]
+"#),
+        ] {
+            let err = plan(yaml).unwrap_err().to_string();
+            assert!(err.contains("reuse: inputs") && err.contains("build"), "{why}: {err}");
+        }
     }
 }

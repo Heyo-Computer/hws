@@ -617,9 +617,14 @@ async fn collect(store: &Store, build: &Value) -> Result<Option<Value>> {
             Some(run.get::<&str, _>("sha")) == build["revision"].as_str(),
             "build revision mismatch"
         );
-        let artifacts = sqlx::query("SELECT a.* FROM ci_artifact a JOIN ci_job j ON j.id=a.job_id
+        // A reused producer (`reuse: inputs`) is admitted only with a sound
+        // source; its bytes are recorded with the commit they were built from.
+        let query = format!("SELECT a.*, j.id AS producer_job FROM ci_artifact a JOIN ci_job j ON j.id=a.job_id
             WHERE a.run_id=$1 AND a.name=$2 AND j.job_key=$3 AND j.status='success' AND j.carried_from IS NULL
-            AND NOT EXISTS(SELECT 1 FROM ci_step s WHERE s.job_id=j.id AND s.status IN ('failure','cancelled'))")
+            AND {}
+            AND NOT EXISTS(SELECT 1 FROM ci_step s WHERE s.job_id=j.id AND s.status IN ('failure','cancelled'))",
+            crate::reuse::sound());
+        let artifacts = sqlx::query(&query)
             .bind(run.get::<&str,_>("id")).bind(&selection.artifact).bind(&selection.job).fetch_all(store.pool()).await?;
         ensure!(
             artifacts.len() == 1,
@@ -650,6 +655,12 @@ async fn collect(store: &Store, build: &Value) -> Result<Option<Value>> {
                 uri: a.get("uri"),
                 sha256: digest.to_lowercase(),
                 size_bytes: size as u64,
+                built_revision: {
+                    let built = crate::reuse::built_revision(store, &a.get::<String, _>("producer_job"))
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                    (Some(built.as_str()) != build["revision"].as_str()).then_some(built)
+                },
             },
         );
     }

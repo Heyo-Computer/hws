@@ -773,6 +773,79 @@ between two packages must rebuild both, not only the destination. The runner
 reconstructs the exact base revision plus patch and verifies the target tree;
 the CI service never expands a repository archive.
 
+#### Reusing a build: `reuse: inputs`
+
+A path filter decides whether a workflow runs. It cannot help when the workflow
+must run because a release needs its artifact, though the files that artifact is
+built from have not changed since the last build. `reuse: inputs` covers that
+case:
+
+```yaml
+on:
+  submit:
+    paths: ['app-lb/**', 'pg-fc/api/**', Cargo.lock]
+jobs:
+  build:
+    reuse: inputs
+    steps:
+      - run: cargo build --release
+      - uses: ci/upload-artifact
+        with: { name: app-lb, path: dist }
+```
+
+Before such a job is queued, the CI service computes its **input key** from:
+
+- the submitted source itself, which it rebuilds from the recorded base revision
+  and patch and checks against the submitter's target tree;
+- the Git object of every file that `on.submit.paths` matches, plus the workflow
+  file;
+- the repository, namespace, workflow, job, matrix cell and `vars`.
+
+A job with the same key that ran and succeeded is taken in place of a new run:
+its steps, logs, outputs and artifact records, with each record naming the same
+content-addressed bytes. The run page says which job it came from
+(`reused job X of run Y`).
+
+A source must meet all of the following:
+
+- it ran in the same namespace and repository;
+- it was a fresh run, not a reuse or a carried retry;
+- it was not in a validation-only submission;
+- every step it planned succeeded;
+- all of its artifacts are in the retained artifact store.
+
+The submission and release gates check each of these again from the database.
+A reuse whose source stops satisfying them is refused at the gate, before
+anything is published.
+
+Reuse never fails a job. If the key cannot be computed (the base cannot be
+fetched, or the patch does not reproduce the tree) or nothing matches, the job
+builds as usual and the reason is logged.
+
+The planner refuses `reuse:` where a copied result could be wrong:
+
+- a workflow with no `on.submit.paths`: nothing declares what the job reads;
+- a step that `uses:` anything other than `ci/upload-artifact`: a deployment or
+  publication has effects elsewhere that a copy would not repeat;
+- any `needs.*` expression: a dependency's outputs are not part of the key.
+
+**The declared paths are a promise.** Anything the build reads outside them
+(another directory, a network fetch, a secret's value) is not in the key. A
+change to such an input still reuses the old result.
+
+**A reused artifact was built from another commit.** Its bytes, and any
+revision compiled into them, belong to the source run's commit. To consumers
+these artifacts look like this:
+
+- `ci/download-artifact` reports that commit as its `revision` output.
+- Release bundles record it as `built_revision` when it differs from the bundle
+  revision.
+- `ci/rollout-host-app-lb` installs and health-checks against that commit
+  rather than the release revision.
+- Every other consumer that resolves a validated artifact refuses a reused one.
+  It would otherwise check the bytes against the release revision and fail
+  after doing work.
+
 #### When the diff cannot be read
 
 A root commit has no parent, and a base unavailable to the submitter cannot be

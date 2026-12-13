@@ -228,6 +228,9 @@ pub async fn validations(store: &Store, release_run_id: &str) -> Result<Vec<Stri
 struct EvidenceJob {
     status: String,
     carried: bool,
+    /// Took an earlier job's result (`reuse: inputs`), and whether that job is
+    /// a sound source for it (`crate::reuse::sound`). Fresh jobs are sound.
+    reuse_sound: bool,
     plan: JobPlan,
     steps: Vec<(i32, String)>,
 }
@@ -249,6 +252,12 @@ fn strict_validation(jobs: &[EvidenceJob]) -> Result<(), String> {
         if job.carried {
             return Err(format!(
                 "validation job {:?} was carried from another run",
+                job.plan.base_id
+            ));
+        }
+        if !job.reuse_sound {
+            return Err(format!(
+                "validation job {:?} reused a job whose inputs or evidence do not match",
                 job.plan.base_id
             ));
         }
@@ -283,13 +292,15 @@ fn strict_validation(jobs: &[EvidenceJob]) -> Result<(), String> {
 }
 
 async fn evidence(store: &Store, run_id: &str) -> Result<Vec<EvidenceJob>, String> {
-    let rows = sqlx::query(
-        "SELECT j.status,j.carried_from IS NOT NULL AS carried,j.plan,
+    let query = format!(
+        "SELECT j.status,j.carried_from IS NOT NULL AS carried,j.plan,{} AS reuse_sound,
                 COALESCE(jsonb_agg(jsonb_build_array(s.idx,s.status) ORDER BY s.idx)
                          FILTER (WHERE s.id IS NOT NULL AND s.idx >= 0),'[]'::jsonb) AS steps
            FROM ci_job j LEFT JOIN ci_step s ON s.job_id=j.id
           WHERE j.run_id=$1 GROUP BY j.id ORDER BY j.created_at,j.id",
-    )
+        crate::reuse::sound(),
+    );
+    let rows = sqlx::query(&query)
     .bind(run_id)
     .fetch_all(store.pool())
     .await
@@ -299,6 +310,7 @@ async fn evidence(store: &Store, run_id: &str) -> Result<Vec<EvidenceJob>, Strin
             Ok(EvidenceJob {
                 status: row.get("status"),
                 carried: row.get("carried"),
+                reuse_sound: row.get("reuse_sound"),
                 plan: serde_json::from_value(row.get("plan"))
                     .map_err(|e| format!("decode validation job plan: {e}"))?,
                 steps: serde_json::from_value(row.get("steps"))
@@ -377,6 +389,7 @@ pub async fn gate(store: &Store, release_run_id: &str) -> Result<Gate, String> {
                 // a misleading successful rollup.
                 if let Some(job) = jobs.iter().find(|j| {
                     j.carried
+                        || !j.reuse_sound
                         || j.plan.continue_on_error
                         || j.plan.steps.iter().any(|s| s.continue_on_error)
                 }) {
@@ -440,16 +453,51 @@ pub async fn artifact_run(
 }
 
 /// Resolve immutable artifact provenance, never a caller-supplied run or URL.
+///
+/// Refuses an artifact that a reused job (`reuse: inputs`) carries: its bytes
+/// were built from another commit, and a consumer that checks a build against
+/// the release revision would refuse it later, after doing work. Consumers
+/// that understand where a build came from use [`artifact_built`].
 pub async fn artifact(
     store: &Store, release_run_id: &str, workflow: &str, name: &str,
     producer: Option<&str>,
 ) -> Result<crate::artifacts::StoredArtifact, String> {
+    let (stored, built, release) = artifact_provenance(store, release_run_id, workflow, name, producer).await?;
+    if built != release {
+        return Err(format!(
+            "validated artifact {workflow}:{name} was reused from a build of {built}; this consumer accepts only a build of the release revision"
+        ));
+    }
+    Ok(stored)
+}
+
+/// [`artifact`], and the commit its bytes were built from: the release
+/// revision, or for a reused job (`reuse: inputs`) the revision of the job it
+/// reused, whose inputs the gate has proven identical.
+pub async fn artifact_built(
+    store: &Store, release_run_id: &str, workflow: &str, name: &str,
+    producer: Option<&str>,
+) -> Result<(crate::artifacts::StoredArtifact, String), String> {
+    let (stored, built, _) = artifact_provenance(store, release_run_id, workflow, name, producer).await?;
+    Ok((stored, built))
+}
+
+/// The artifact, the revision it was built from, and the revision it is
+/// validated for.
+async fn artifact_provenance(
+    store: &Store, release_run_id: &str, workflow: &str, name: &str,
+    producer: Option<&str>,
+) -> Result<(crate::artifacts::StoredArtifact, String, String), String> {
     if let Some(bundle) = crate::release_environment::bundle_for_run(store, release_run_id).await.map_err(|e| e.to_string())? {
-        return crate::release_environment::artifact(&bundle["manifest"], workflow, name, producer).map_err(|e| e.to_string());
+        let stored = crate::release_environment::artifact(&bundle["manifest"], workflow, name, producer).map_err(|e| e.to_string())?;
+        let revision = bundle["manifest"]["revision"].as_str().unwrap_or_default().to_string();
+        let built = crate::release_environment::component_built_revision(&bundle["manifest"], workflow, name, producer)
+            .unwrap_or_else(|| revision.clone());
+        return Ok((stored, built, revision));
     }
     let run = artifact_run(store, release_run_id, workflow).await?;
     let rows = sqlx::query(
-        "SELECT a.* FROM ci_artifact a JOIN ci_job j ON j.id=a.job_id
+        "SELECT a.*, j.id AS producer_job FROM ci_artifact a JOIN ci_job j ON j.id=a.job_id
          WHERE a.run_id=$1 AND a.name=$2 AND j.status='success'
            AND ($3::text IS NULL OR j.job_key=$3)",
     ).bind(&run).bind(name).bind(producer).fetch_all(store.pool()).await
@@ -457,19 +505,22 @@ pub async fn artifact(
     let [row] = rows.as_slice() else {
         return Err(format!("validated artifact {workflow}:{name} is missing or ambiguous"));
     };
+    let built = crate::reuse::built_revision(store, &row.get::<String, _>("producer_job")).await?;
+    let release = store.get_run(&run).await.map_err(|e| e.to_string())?
+        .ok_or("validation run not found")?.sha;
     let digest: String = row.get::<Option<String>, _>("digest")
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("validated artifact has no SHA256 digest")?;
     let size: i64 = row.get("size_bytes");
     if size <= 0 { return Err("validated artifact is empty".into()); }
-    Ok(crate::artifacts::StoredArtifact {
+    Ok((crate::artifacts::StoredArtifact {
         sink: match row.get::<String, _>("sink").as_str() {
             "disk" => "disk", "s3" => "s3", "artifacts" => "artifacts",
             _ => return Err("validated artifact uses an unknown sink".into()),
         },
         digest: Some(digest), size_bytes: size as u64,
         uri: row.get("uri"), public_url: row.get("public_url"),
-    })
+    }, built, release))
 }
 
 #[cfg(test)]
@@ -532,6 +583,7 @@ jobs:
         EvidenceJob {
             status: status.into(),
             carried: false,
+            reuse_sound: true,
             plan: crate::plan::Plan::build(&workflow).unwrap().jobs.remove(0),
             steps: steps.iter().map(|(i, s)| (*i, (*s).into())).collect(),
         }
@@ -554,6 +606,11 @@ jobs:
         let mut carried = job("success", &[(0, "success"), (1, "success")]);
         carried.carried = true;
         assert!(strict_validation(&[carried]).is_err());
+        // A sound reuse is admitted like a fresh run; an unsound one never.
+        assert!(strict_validation(&[job("success", &[(0, "success"), (1, "success")])]).is_ok());
+        let mut unsound = job("success", &[(0, "success"), (1, "success")]);
+        unsound.reuse_sound = false;
+        assert!(strict_validation(&[unsound]).unwrap_err().contains("reused"));
         let mut tolerant = job("success", &[(0, "success"), (1, "success")]);
         tolerant.plan.continue_on_error = true;
         assert!(strict_validation(&[tolerant]).is_err());

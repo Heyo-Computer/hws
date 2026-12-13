@@ -155,6 +155,19 @@ impl fmt::Display for Target {
     }
 }
 
+/// `reuse:` on a job: when to take an earlier job's result instead of running.
+///
+/// `inputs` reuses a successful run of the same job whose inputs were byte for
+/// byte the same. The inputs are the workflow's own `on.submit.paths` (the
+/// files that decide whether it runs at all), the workflow file, the matrix
+/// cell and the repository's `vars`. The orchestrator computes them from the
+/// submitted source, never from anything a client says. See `crate::reuse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reuse {
+    Inputs,
+}
+
 /// What to do when the named runner cannot take the job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -325,6 +338,9 @@ pub struct Job {
     pub timeout_minutes: Option<u64>,
     #[serde(default)]
     pub fallback: Fallback,
+    /// Take an earlier identical job's result instead of running. See [`Reuse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<Reuse>,
     pub steps: Vec<Step>,
 }
 

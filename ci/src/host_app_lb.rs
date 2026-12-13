@@ -114,7 +114,13 @@ pub async fn deploy(d: &Dispatcher, msg: &JobMessage, plan: &crate::plan::JobPla
         crate::release::deployment_source(&d.store, &msg.run_id).await
     }.map_err(anyhow::Error::msg)?;
     ensure!(release_sha == run.sha, "artifact must match exact merged revision");
-    let artifact = crate::submission::artifact(&d.store, &msg.run_id, workflow, artifact, None).await.map_err(anyhow::Error::msg)?;
+    // The revision the binary was compiled with, which the bundle, the host's
+    // own install check and its public health header all report. The release
+    // revision, unless the build was reused (`reuse: inputs`) from an earlier
+    // commit whose app-lb inputs the submission gate proved identical.
+    let (artifact, built) = crate::submission::artifact_built(&d.store, &msg.run_id, workflow, artifact, None)
+        .await.map_err(anyhow::Error::msg)?;
+    ensure!(bundle::valid_sha(&built, 40), "artifact has no exact build revision");
     ensure!(artifact.sink == "artifacts" && artifact.size_bytes <= bundle::LIMIT, "host rollout requires a bounded HTTP artifact");
     let blob = artifact.digest.as_ref().ok_or_else(|| anyhow::anyhow!("missing artifact digest"))?;
     let store = d.config.artifacts.as_ref().ok_or_else(|| anyhow::anyhow!("missing artifact store"))?.url.trim_end_matches('/').to_string();
@@ -123,12 +129,12 @@ pub async fn deploy(d: &Dispatcher, msg: &JobMessage, plan: &crate::plan::JobPla
     let intent: Intent = if let Some(value) = existing {
         let saved: Intent = serde_json::from_value(value)?;
         ensure!(saved.target == target && saved.store == store && saved.request["artifact_sha256"] == *blob
-            && saved.request["revision"] == run.sha, "host rollout inputs changed on replay");
+            && saved.request["revision"] == built, "host rollout inputs changed on replay");
         saved
     } else {
         let bytes = retry_transport("artifact download", PREFLIGHT_BACKOFF,
             || fetch_bundle(&store, blob, artifact.size_bytes)).await?;
-        let binary = bundle::executable(&bytes, &run.sha).map_err(anyhow::Error::msg)?;
+        let binary = bundle::executable(&bytes, &built).map_err(anyhow::Error::msg)?;
         let endpoint = format!("{}/deployments/{}/update/rollouts", target.url.trim_end_matches('/'), target.deployment);
         let snapshot: Value = retry_transport("host update snapshot", PREFLIGHT_BACKOFF, || async {
             let response = client()?.get(&endpoint).bearer_auth(token).send().await?;
@@ -139,7 +145,7 @@ pub async fn deploy(d: &Dispatcher, msg: &JobMessage, plan: &crate::plan::JobPla
             && snapshot["artifact_store"].as_str().map(|s| s.trim_end_matches('/')) == Some(store.as_str()) && snapshot["health_url"] == target.health_url,
             "host mapping identity differs from trusted CI mapping");
         let intent = Intent { target, store, request: json!({"operation_id":id,"artifact_sha256":blob,"binary_sha256":bundle::sha(&binary),
-            "revision":run.sha,"expected_binary_sha256":snapshot["binary_sha256"],"expected_config_sha256":snapshot["config_sha256"]}) };
+            "revision":built,"expected_binary_sha256":snapshot["binary_sha256"],"expected_config_sha256":snapshot["config_sha256"]}) };
         let value = serde_json::to_value(&intent)?;
         let mut tx = d.store.pool().begin().await?;
         eligible(&mut tx, msg).await?;

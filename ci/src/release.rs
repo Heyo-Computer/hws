@@ -35,6 +35,8 @@ fn verify_change_coverage(changes: &crate::paths::Changes, diff: &[u8]) -> Resul
 struct GateJob {
     status: String,
     carried: bool,
+    /// See `crate::reuse::sound`: false only for a reuse of an unsound source.
+    reuse_sound: bool,
     plan: JobPlan,
     steps: Vec<(i32, String)>,
 }
@@ -60,6 +62,9 @@ fn gate(plan: &JobPlan, jobs: &[GateJob]) -> Result<(), String> {
             }
             if cell.carried {
                 return Err("carried release validations are not accepted".into());
+            }
+            if !cell.reuse_sound {
+                return Err(format!("release dependency {need:?} reused a job whose inputs or evidence do not match"));
             }
             let expected = cell.plan.steps.len();
             if expected == 0
@@ -111,15 +116,17 @@ pub async fn merge(
         return Err("submission publication must preserve the exact validated revision".into());
     }
 
-    let rows = sqlx::query(
-        "SELECT j.status, j.plan, j.carried_from IS NOT NULL AS carried,
+    let query = format!(
+        "SELECT j.status, j.plan, j.carried_from IS NOT NULL AS carried, {} AS reuse_sound,
                 COALESCE(jsonb_agg(jsonb_build_array(s.idx,s.status) ORDER BY s.idx)
                          FILTER (WHERE s.id IS NOT NULL AND s.idx >= 0), '[]'::jsonb) AS steps
            FROM ci_job j
            LEFT JOIN ci_step s ON s.job_id=j.id
           WHERE j.run_id=$1 AND j.base_id = ANY($2)
           GROUP BY j.id",
-    )
+        crate::reuse::sound(),
+    );
+    let rows = sqlx::query(&query)
     .bind(&msg.run_id)
     .bind(&plan.needs)
     .fetch_all(store.pool())
@@ -132,6 +139,7 @@ pub async fn merge(
         jobs.push(GateJob {
             status: row.get("status"),
             carried: row.get("carried"),
+            reuse_sound: row.get("reuse_sound"),
             plan: serde_json::from_value(row.get("plan"))
                 .map_err(|e| format!("decode dependency plan: {e}"))?,
             steps,
@@ -416,6 +424,7 @@ mod tests {
         let job = |status: &str, carried, steps: &[(i32, &str)]| GateJob {
             status: status.into(),
             carried,
+            reuse_sound: true,
             plan: validation.clone(),
             steps: steps.iter().map(|(i, s)| (*i, (*s).into())).collect(),
         };
@@ -460,6 +469,7 @@ mod tests {
         let tolerated = GateJob {
             status: "success".into(),
             carried: false,
+            reuse_sound: true,
             plan: tolerated,
             steps: vec![(0, "success".into()), (1, "success".into())],
         };
