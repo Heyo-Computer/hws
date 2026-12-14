@@ -501,6 +501,72 @@
         }
       }
     },
+    "CompanyIngressRule": {
+      "type": "object",
+      "properties": {
+        "destination_port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "from_role": {
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/CompanyProtocol"
+        },
+        "source_port": {
+          "description": "Explicit stateless reverse permission; this does not track connections.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_role",
+        "protocol"
+      ]
+    },
+    "CompanyPolicy": {
+      "description": "Account/namespace are supplied by the authenticated deployment door, never\nby this policy. Rules cannot cross either boundary or the company boundary.",
+      "type": "object",
+      "properties": {
+        "company": {
+          "type": "string"
+        },
+        "ingress": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CompanyIngressRule"
+          }
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "company",
+        "role"
+      ]
+    },
+    "CompanyProtocol": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
     "DiscoverySource": {
       "type": "object",
       "properties": {
@@ -1576,6 +1642,17 @@
       "description": "The VM template. Mirrors `SandboxCreateOptions`, minus the fields the LB owns\n(`name` is generated per-replica; `wait_for_ready` is always zero because the\nautoscaler polls readiness itself rather than blocking its reconcile loop).\n\nNote the SDK cannot express vcpu/memory directly — `size_class` is the only\nresource knob, and the daemon resolves it host-side. It cannot express\n`mounts` either, which is why [`crate::vm::VmManager::create`] builds the\ncreate body itself rather than handing the SDK a `SandboxCreateOptions`.\n`PartialEq` is load-bearing: an in-place edit keeps the running pool only\nwhen the VM *template* is unchanged, so the update path compares old and new\n`VmSpec`s to decide whether the VMs must be rebuilt.",
       "type": "object",
       "properties": {
+        "company_policy": {
+          "description": "Same-host company isolation and explicit ingress permissions. Requires\ncorrelated creates and a daemon with company-policy-v1 admission.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompanyPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "correlated_creates": {
           "description": "Require durable heyvmd operation receipts for autoscaler allocations.\nRequires an internal daemon credential and /sandbox-creations support;\nunknown outcomes never fall back to legacy create or name matching.",
           "type": "boolean"

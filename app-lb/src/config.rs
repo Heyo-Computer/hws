@@ -10480,7 +10480,15 @@ mod tests {
                 .expect("a schema serializes");
             let mut closed = Vec::new();
             find_closed(&schema, String::from("#"), &mut closed);
-            assert!(closed.is_empty(), "these object schemas forbid unknown keys: {closed:?}");
+            // Policy inputs intentionally reject unknown keys so a misspelled
+            // restriction cannot silently become an unrestricted setting.
+            assert_eq!(closed, ["#/$defs/CompanyIngressRule", "#/$defs/CompanyPolicy"]);
+            assert!(serde_json::from_value::<CompanyPolicy>(serde_json::json!({
+                "company":"alpha", "role":"api", "namespace":"forged"
+            })).is_err());
+            assert!(serde_json::from_value::<CompanyIngressRule>(serde_json::json!({
+                "from_role":"api", "protocol":"tcp", "destination_port":80, "unexpected":true
+            })).is_err());
         }
 
         /// The names of the types a rendered schema defines, for a failure
