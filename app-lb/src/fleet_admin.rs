@@ -111,6 +111,8 @@ pub enum Route {
     Owned(Option<String>),
     /// Acts where plugin `id` runs.
     Plugin(String),
+    /// Reads the central collector, or the deployment's per-host collector.
+    ObsLogs { id: String, vm: Option<String> },
     /// `POST /deployments`: a new deployment is placed.
     Register,
     /// `GET /deployments`.
@@ -162,12 +164,11 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
         // their share of a fleet-wide query without any of them listening
         // beyond loopback. Answered there, never fanned out or forwarded on.
         ["fleet", "obs", host, _, ..] if method == Method::GET => Route::Owned(Some(host.to_string())),
-        // Deployment logs belong to the deployment's host, not to the host
-        // serving the namespace console. Forward the original namespace path
-        // and credential so the receiving host still checks both scopes.
+        // The configured collector topology decides where stored logs live.
+        // Keep the namespace path and credential intact across the hop.
         ["namespaces", _, "plugins", "obs", "api", "deployments", id, "logs"]
-            if method == Method::GET => Route::Deployment {
-                id: id.to_string(), vm: query_vm(), owner: None, body_vm: false,
+            if method == Method::GET => Route::ObsLogs {
+                id: id.to_string(), vm: query_vm(),
             },
         ["api", "plugins", id, ..] => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id] if method != Method::GET => Route::Plugin(id.to_string()),
@@ -366,6 +367,14 @@ impl FleetAdmin {
         self.plugins.home_of(id).filter(|h| h != &self.host)
     }
 
+    #[allow(clippy::result_large_err)]
+    fn obs_target(&self, id: &str, vm: Option<&str>) -> Result<Option<String>, Response> {
+        match self.plugins.home_of("obs") {
+            Some(home) => Ok((home != self.host).then_some(home)),
+            None => self.deployment_target(id, vm, None),
+        }
+    }
+
     // -- the middleware --
 
     /// Whether this call may leave this host — be forwarded, or fan out to
@@ -420,6 +429,11 @@ impl FleetAdmin {
                 Some(host) => self.forward(&host, req).await,
                 None => next.run(req).await,
             },
+            Route::ObsLogs { id, vm } => match self.obs_target(&id, vm.as_deref()) {
+                Ok(Some(host)) => self.forward(&host, req).await,
+                Ok(None) => next.run(req).await,
+                Err(response) => response,
+            },
             Route::Register => self.place(None, req, next).await,
             Route::Deployment { id, vm, owner, body_vm } => {
                 let known = self.registry.get(&id).is_some() || self.registry.foreign().contains_key(&id);
@@ -462,6 +476,7 @@ impl FleetAdmin {
         let route = classify(req.method(), req.uri().path(), req.uri().query());
         let onward = match &route {
             Route::Deployment { id, vm, owner, .. } => self.deployment_target(id, vm.as_deref(), owner.as_deref()).ok().flatten(),
+            Route::ObsLogs { id, vm } => self.obs_target(id, vm.as_deref()).ok().flatten(),
             Route::Owned(owner) => owner.clone().filter(|h| h != &self.host),
             Route::Plugin(id) => self.plugin_target(id),
             _ => None,

@@ -15048,6 +15048,9 @@ mod tests {
                 p.a.registry.set_foreign_for_test(vec![web]);
                 for (f, name) in [(&p.a, "us4"), (&p.b, "us5")] {
                     obs_on(f, &fake_obs(name).await).await;
+                    let mut record = f.state.plugins.store().get("obs").unwrap();
+                    record.config["every_host"] = json!(true);
+                    f.state.plugins.store().put("obs", record).unwrap();
                     f.state.plugins.install("obs", "team-a", json!({}), None).await.unwrap();
                     f.state.plugins.install("obs", "team-b", json!({}), None).await.unwrap();
                 }
@@ -15073,6 +15076,47 @@ mod tests {
                 assert_eq!(status, StatusCode::UNAUTHORIZED);
                 // The ingress accepting a token is insufficient: its owner
                 // must accept it too. Never substitute the peer credential.
+                p.b.state.tokens.replace_mirror("us4", crate::tokens::FleetExport { tokens: vec![] }).unwrap();
+                let (status, _, _) = send(&p.a_url, "GET", path, &auth, None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+            }
+
+            #[tokio::test]
+            async fn namespace_logs_use_the_central_collector_even_when_the_guest_runs_elsewhere() {
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                };
+                let p = pair_with(true, gate, gate).await;
+                let mut local = spec("local-web", "us4");
+                local.namespace = "team-a".into();
+                p.a.registry.upsert(local.clone());
+                p.b.registry.set_foreign_for_test(vec![local]);
+                obs_on(&p.b, &fake_obs("us5").await).await;
+                p.b.state.plugins.install("obs", "team-a", json!({}), None).await.unwrap();
+                p.a.state.plugins.store().put("obs", p.b.state.plugins.store().get("obs").unwrap()).unwrap();
+                let (_, raw) = p.a.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: true, name: "central logs reader".into(),
+                    admin: crate::tokens::AdminScope::View, namespace: Some("team-a".into()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                p.b.state.tokens.replace_mirror("us4", p.a.state.tokens.fleet_export(now_secs())).unwrap();
+                let bearer = format!("Bearer {raw}");
+                let auth = [("authorization", bearer.as_str())];
+                let path = "/namespaces/team-a/plugins/obs/api/deployments/local-web/logs?window=7d&limit=5";
+                for base in [&p.a_url, &p.b_url] {
+                    let (status, _, body) = send(base, "GET", path, &auth, None).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(body["member"], "us5");
+                    assert_eq!(body["path"], "/ns/team-a/api/deployments/local-web/logs");
+                    assert_eq!(body["query"], "window=7d&limit=5");
+                    assert_eq!(body["auth"], "Bearer obs-service-token");
+                    let (status, _, _) = send(base, "GET", &path.replace("team-a", "team-b"), &auth, None).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    let (status, _, _) = send(base, "GET", path, &[], None).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED);
+                }
                 p.b.state.tokens.replace_mirror("us4", crate::tokens::FleetExport { tokens: vec![] }).unwrap();
                 let (status, _, _) = send(&p.a_url, "GET", path, &auth, None).await;
                 assert_eq!(status, StatusCode::UNAUTHORIZED);

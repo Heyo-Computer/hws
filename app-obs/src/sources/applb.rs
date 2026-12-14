@@ -222,6 +222,7 @@ pub struct Poller {
     client: reqwest::Client,
     url: String,
     auth: Option<(String, String)>,
+    token: Option<String>,
     interval: Duration,
     sink: Sink,
     source: String,
@@ -271,6 +272,7 @@ impl Poller {
         base_url: &str,
         user: Option<String>,
         password: Option<String>,
+        token: Option<String>,
         interval: Duration,
         sink: Sink,
         source: String,
@@ -287,9 +289,8 @@ impl Poller {
             .build()
             .unwrap_or_default();
 
-        // Only Basic auth, and only when a password is set — matching app-lb,
-        // where the gate turns on with `APP_LB_DASHBOARD_PASSWORD` and the user
-        // defaults to `admin`.
+        // Keep Basic auth for existing installations. A configured service
+        // token takes precedence on both metrics and install-list requests.
         let auth = password.map(|p| (user.unwrap_or_else(|| "admin".into()), p));
 
         let base = base_url.trim_end_matches('/');
@@ -306,6 +307,7 @@ impl Poller {
             client,
             url,
             auth,
+            token,
             interval,
             sink,
             source,
@@ -328,7 +330,9 @@ impl Poller {
             return;
         }
         let mut request = self.client.get(&self.installs_url);
-        if let Some((user, password)) = &self.auth {
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        } else if let Some((user, password)) = &self.auth {
             request = request.basic_auth(user, Some(password));
         }
         let response = match request.send().await {
@@ -382,7 +386,9 @@ impl Poller {
 
     async fn poll_once(&self) -> Result<usize, reqwest::Error> {
         let mut request = self.client.get(&self.url);
-        if let Some((user, password)) = &self.auth {
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        } else if let Some((user, password)) = &self.auth {
             request = request.basic_auth(user, Some(password));
         }
         let response = request.send().await?.error_for_status()?;
@@ -1145,7 +1151,7 @@ mod tests {
 
     /// A fake app-lb: `/metrics` with `demo` in `default` and `web` in
     /// `team-a`, and `installs` as given (`None` = a 404, an older app-lb).
-    async fn fake_applb(installs: Option<&'static str>) -> String {
+    async fn fake_applb(installs: Option<&'static str>, authorization: Option<&'static str>) -> String {
         use axum::routing::get;
         let mut snapshot: serde_json::Value = serde_json::from_str(SNAPSHOT).unwrap();
         let mut web = snapshot["deployments"][0].clone();
@@ -1169,6 +1175,14 @@ mod tests {
                     )
                 }),
             );
+        }
+        if let Some(expected) = authorization {
+            app = app.layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.headers().get("authorization").and_then(|v| v.to_str().ok()) != Some(expected) {
+                    return axum::response::IntoResponse::into_response(axum::http::StatusCode::UNAUTHORIZED);
+                }
+                next.run(request).await
+            }));
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1206,6 +1220,7 @@ mod tests {
             &format!("http://{addr}"),
             None,
             None,
+            None,
             Duration::from_secs(10),
             sink,
             "test".into(),
@@ -1236,13 +1251,14 @@ mod tests {
 
     /// Poll once and return the deployments whose rows reached the queue.
     async fn collected(installs: Option<&'static str>) -> std::collections::BTreeSet<String> {
-        let url = fake_applb(installs).await;
+        let url = fake_applb(installs, None).await;
         let directory = Arc::new(Directory::new(true));
         let (sink, mut rx) = Sink::new(1024);
         let sink = sink.with_directory(directory.clone());
         let (live, _) = tokio::sync::watch::channel(None);
         let poller = Poller::new(
             &url,
+            None,
             None,
             None,
             Duration::from_secs(10),
@@ -1273,6 +1289,26 @@ mod tests {
             got.contains(HOST_DEPLOYMENT),
             "the platform's rows are always kept"
         );
+    }
+
+    #[tokio::test]
+    async fn service_credentials_authorize_metrics_and_namespace_installs() {
+        for (token, expected) in [(None, "Basic b3BzOnB3"), (Some("collector-token".to_string()), "Bearer collector-token")] {
+            let url = fake_applb(Some(r#"{"enabled":true,"namespaces":["team-a"]}"#), Some(expected)).await;
+            let directory = Arc::new(Directory::new(true));
+            let (sink, mut rx) = Sink::new(1024);
+            let sink = sink.with_directory(directory.clone());
+            let (live, _) = tokio::sync::watch::channel(None);
+            let poller = Poller::new(&url, Some("ops".into()), Some("pw".into()), token,
+                Duration::from_secs(10), sink, "test".into(), live, None, directory, Scope::Fleet);
+            poller.poll_once().await.unwrap();
+            let mut deployments = std::collections::BTreeSet::new();
+            while let Ok(row) = rx.try_recv() {
+                deployments.insert(row.deployment().to_string());
+            }
+            assert!(deployments.contains("web"), "authenticated install list allows team-a");
+            assert!(!deployments.contains("demo"), "default remains excluded");
+        }
     }
 
     #[tokio::test]

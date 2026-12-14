@@ -2214,7 +2214,13 @@ mod shard_tests {
                         }
                     },
                 ),
-            );
+            )
+            .layer(axum::middleware::from_fn(|request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.headers().get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer collector-service-token") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                next.run(request).await
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2222,7 +2228,7 @@ mod shard_tests {
     }
 
     async fn shards_via(lb: &Lb) -> Arc<Shards> {
-        let shards = Arc::new(Shards::new(&lb.url, None, None, Duration::from_secs(5)));
+        let shards = Arc::new(Shards::new(&lb.url, Some("ops".into()), Some("unused-basic-password".into()), Some("collector-service-token".into()), Duration::from_secs(5)));
         shards.refresh().await;
         shards
     }

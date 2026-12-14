@@ -4,7 +4,7 @@ app-obs collects logs and metrics for the deployments [app-lb](app-lb.md) manage
 
 ## What it is
 
-app-obs is a single host process (not a microVM) that runs next to app-lb. It:
+app-obs runs as a single process, either next to app-lb on the host or in a managed VM using app-lb's authenticated log relay. It:
 
 - **tails every managed VM's console and `start_command` output** from the heyvm daemon, with no shipper or code inside the guest;
 - **accepts pushed logs** from applications over HTTP (JSON) and syslog (UDP and TCP);
@@ -13,7 +13,7 @@ app-obs is a single host process (not a microVM) that runs next to app-lb. It:
 - **serves a dashboard and JSON API** with a fleet view, per-deployment charts, a filterable log viewer, and a live platform status view;
 - **fires webhook alerts** when a deployment's error count crosses a threshold.
 
-It is fronted by app-lb as a static (`proxy_pass`) deployment, the same way the pg-fc and queue dashboards are.
+app-lb fronts its API using a static (`proxy_pass`) deployment for a host process or a managed deployment for a VM.
 
 app-obs is never part of the data plane. If it is down, app-lb keeps serving traffic, and guests that push to a dead ingest port get a connection error rather than blocking.
 
@@ -27,11 +27,11 @@ Sandboxes on the host that no deployment manages (made with `heyvm`, the cloud A
 
 In a fleet, the app-lb poll lists every member's deployments. Each one, and each VM of a spread deployment that another member runs, is tagged with its `host`. The daemon at `HEYVM_URL` runs only this host's sandboxes. A VM on another member is therefore tailed through app-lb's `GET /deployments/{id}/vms/{sandbox}/logs/stream` at `APP_LB_URL`, with the same credentials as the poll. app-lb forwards the stream to the member that runs the VM, which relays its own daemon's stream. One app-obs collects the whole fleet's VM logs. Another member's unowned sandboxes are not tailed, because the relay is addressed by deployment.
 
-That is `APP_OBS_SCOPE=fleet`, the default. With `APP_OBS_SCOPE=host`, app-obs collects only what runs on its own host: it asks app-lb for `GET /metrics?scope=host`, which a fleet member answers with its own deployments, VMs, unmanaged sandboxes and traffic figures rather than the merged fleet answer. Nothing is relayed. Each member then runs its own app-obs, and the fleet's history is the union of theirs; see [Fleet-wide answers from per-host collectors](#fleet-wide-answers-from-per-host-collectors). If app-lb predates `scope=host` and merges anyway, app-obs keeps only this host's part and logs a warning once. A spread deployment that another member lists first is then missed until app-lb is upgraded, because the merged entry carries that member's figures.
+That is `APP_OBS_SCOPE=fleet`, the default. With `APP_OBS_SCOPE=host`, app-obs collects only what runs on its own host: it asks app-lb for `GET /metrics?scope=host`, which a fleet member answers with its own deployments, VMs, unmanaged sandboxes and traffic figures rather than the merged fleet answer. It does not collect other hosts' logs. Each member then runs its own app-obs, and the fleet's history is the union of theirs; see [Fleet-wide answers from per-host collectors](#fleet-wide-answers-from-per-host-collectors). If app-lb predates `scope=host` and merges anyway, app-obs keeps only this host's part and logs a warning once. A spread deployment that another member lists first is then missed until app-lb is upgraded, because the merged entry carries that member's figures.
 
 A fleet member's app-lb also serves `GET /fleet/obs/<member>/<path>`, which reads from that member's own app-obs (see [the HTTP API](http-api.md)). Every member reads its app-obs at the obs plugin's configured `url`, so in a fleet that URL must be a loopback address that is the same on every member, such as `http://127.0.0.1:9600`, with one `APP_OBS_API_TOKEN` shared by every member's app-obs.
 
-Unset `HEYVM_URL` disables native tailing.
+Without `HEYVM_URL`, native tailing is disabled unless `APP_OBS_RELAY_LOGS=1` is set. Relay-only collectors read managed guests through app-lb, including guests on the local member, and do not collect unmanaged guests. Combine `APP_OBS_RELAY_LOGS=1` with `APP_OBS_SCOPE=host` for a managed collector per host. `APP_LB_TOKEN` authenticates polling, log streams, fleet discovery and peer queries.
 
 ### Push over HTTP
 
@@ -89,7 +89,9 @@ The syslog tag becomes the deployment id when it is a valid id; otherwise record
 
 Every `APP_OBS_POLL_SECS`, app-obs fetches app-lb's `GET /metrics` and writes one metric row per deployment (plus per-backend rows). Whole-host CPU and memory are stored under the reserved deployment id `_host`. Don't register deployments named `_host` or `_unmanaged`.
 
-When app-lb has admin auth enabled, set `APP_LB_PASSWORD`; the poller then sends HTTP basic auth with `APP_LB_USER` (default `admin`).
+When app-lb has admin auth enabled, set `APP_LB_TOKEN` to a dedicated service bearer credential. It takes precedence over `APP_LB_PASSWORD`, which still enables HTTP Basic auth with `APP_LB_USER` (default `admin`) for existing installations. The same credential authenticates metrics, namespace install discovery, and relayed log streams.
+
+For a collector running in a managed VM, set `APP_OBS_RELAY_LOGS=1` to collect managed guests through app-lb's authenticated log relay. This needs no direct daemon access or `HEYVM_TOKEN`, and takes precedence over `HEYVM_URL`. Unmanaged guests are excluded in this mode because they have no deployment-scoped relay route. Keep credentials in secret references, not plain deployment environment values.
 
 ### Back-pressure
 
@@ -198,11 +200,11 @@ app-obs is one collector per region, shared by every tenant. Tenants reach it th
 
 app-lb checks the caller's namespace access and forwards to app-obs's `/ns/<ns>/…` routes with the service token. The tenant's own credential never reaches app-obs.
 
-In a forwarding fleet, a namespace request for a pinned deployment's `/api/deployments/<id>/logs` follows the deployment to its home member, even when the namespace console is on another member. The original namespace path and caller credential reach that member, which checks access again before querying its collector. This does not turn namespace tokens into fleet-wide credentials or aggregate a spread deployment's history across collectors. Gateway observation bindings alone do not enable fleet forwarding.
+In a forwarding fleet, a namespace request for `/api/deployments/<id>/logs` goes to the obs plugin's home when one central collector serves the fleet. With `every_host` enabled, it follows the deployment to its home member instead. The original namespace path and caller credential reach that member, which checks access again before querying its collector. This does not turn namespace tokens into fleet-wide credentials or aggregate a spread deployment's history across collectors. Gateway observation bindings alone do not enable fleet forwarding.
 
 ### What gets collected
 
-Each poll, app-obs reads each deployment's namespace from app-lb's `/metrics`, and the installed namespaces from `GET /api/plugins/obs/installs` using the same `APP_LB_USER`/`APP_LB_PASSWORD`. Every record from every source passes the same gate: the poll, the daemon tail, `/ingest` and syslog.
+Each poll, app-obs reads each deployment's namespace from app-lb's `/metrics`, and the installed namespaces from `GET /api/plugins/obs/installs` using the same service credential. Every record from every source passes the same gate: the poll, the daemon tail, `/ingest` and syslog.
 
 - **Tenant deployments** are collected only when their namespace has installed the plugin. Records for other namespaces are dropped before they are written (counted as `gated` in `/stats`), and their sandboxes are not tailed.
 - **Platform rows and deployments app-lb has not reported** are always collected, stamped `_`.
@@ -272,9 +274,11 @@ Configuration is environment-only; there is no config file and no CLI flags.
 | `APP_LB_URL` | `http://127.0.0.1:9090` | app-lb admin API to poll |
 | `APP_LB_USER` | `admin` | Basic-auth user for app-lb; only used when `APP_LB_PASSWORD` is set |
 | `APP_LB_PASSWORD` | unset | Set when app-lb requires admin auth |
+| `APP_LB_TOKEN` | unset | Service bearer credential for metrics, install discovery and relayed logs; overrides Basic auth |
+| `APP_OBS_RELAY_LOGS` | `0` | `1` collects managed guests through app-lb, without daemon access; overrides `HEYVM_URL` |
 | `APP_OBS_SOURCE` | `app-lb` | Collector name carried in platform-status snapshots |
 | `APP_OBS_REQUIRE_INSTALL` | `1` | Collect a tenant namespace only once the obs plugin is installed in it on app-lb. `0` collects every namespace. See [What gets collected](#what-gets-collected) |
-| `HEYVM_URL` | unset | heyvm daemon to tail native logs from, e.g. `http://127.0.0.1:34099`. Unset disables native tailing |
+| `HEYVM_URL` | unset | heyvm daemon to tail native logs from, e.g. `http://127.0.0.1:34099`. Unset disables native tailing unless `APP_OBS_RELAY_LOGS=1` |
 | `HEYVM_TOKEN` | unset | Bearer token for the daemon, when it runs with `JWT_SECRET` |
 | `APP_OBS_SCOPE` | `fleet` | `fleet` collects every fleet member's VMs, relaying the others' through app-lb. `host` collects only this host's VMs, unmanaged sandboxes and app-lb figures, for one app-obs per member. Any other value logs a warning and uses `fleet`. See [Native tail from the heyvm daemon](#native-tail-from-the-heyvm-daemon) |
 | `APP_OBS_SHARD_TIMEOUT_SECS` | `5` | With `APP_OBS_SCOPE=host`, how long a fleet-wide query waits for another member's part before answering without it, as partial. See [Fleet-wide answers from per-host collectors](#fleet-wide-answers-from-per-host-collectors) |
@@ -382,9 +386,9 @@ app-obs-dump /var/lib/app-obs/data/logs/deployment=web/date=2026-09-30 | head
 | Symptom | Check |
 | --- | --- |
 | Dashboard shows no recent lines | Rows flush every `APP_OBS_FLUSH_SECS`; check `buffered_rows` in `/stats` |
-| No VM stdout/console lines at all | `HEYVM_URL` is unset, or `HEYVM_TOKEN` is missing for a daemon with `JWT_SECRET` |
-| Lines from this host's VMs, none from another fleet member's | That member's app-lb predates `GET /deployments/:id/vms/:sandbox_id/logs/stream`, or `APP_LB_PASSWORD` is missing (the relay is CRUD tier). Run app-obs with `RUST_LOG=app_obs=debug` to see the stream errors |
-| Metrics charts empty | app-lb unreachable at `APP_LB_URL`, or `APP_LB_PASSWORD` missing; the poller logs a warning each tick |
+| No VM stdout/console lines at all | Neither `HEYVM_URL` nor `APP_OBS_RELAY_LOGS=1` is set, or the chosen upstream rejects the configured credential |
+| Lines from this host's VMs, none from another fleet member's | That member's app-lb predates `GET /deployments/:id/vms/:sandbox_id/logs/stream`, or the service credential lacks CRUD access to the deployment. Run app-obs with `RUST_LOG=app_obs=debug` to see the stream errors |
+| Metrics charts empty | app-lb unreachable at `APP_LB_URL`, or its configured bearer/Basic credential is rejected; the poller logs a warning each tick |
 | `dropped` climbing in `/stats` | Ingest queue full; raise `APP_OBS_QUEUE_CAPACITY` or reduce log volume |
 | Dashboard returns `503` or `504` | Query pool full or query too slow; narrow the window, or raise `APP_OBS_QUERY_CONCURRENCY` / `APP_OBS_QUERY_TIMEOUT_SECS` |
 | Push returns `401` | Wrong or missing `Authorization: Bearer` for `APP_OBS_INGEST_TOKEN` |

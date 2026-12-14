@@ -12,8 +12,7 @@ reqwest = { version = "0.13.4", default-features = false, features = ["json", "r
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
-# The daemon's log stream is a WebSocket; plain (non-TLS) is enough because
-# the daemon is reached over loopback or the host network, never the internet.
-tokio-tungstenite = "0.24"
+# Managed collectors reach app-lb's log relay over HTTPS, with system trust roots.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

@@ -113,6 +113,7 @@ pub struct Shards {
     client: reqwest::Client,
     applb_base: String,
     auth: Option<(String, String)>,
+    token: Option<String>,
     members: RwLock<Members>,
 }
 
@@ -121,6 +122,7 @@ impl Shards {
         applb_url: &str,
         user: Option<String>,
         password: Option<String>,
+        token: Option<String>,
         timeout: Duration,
     ) -> Self {
         Self {
@@ -131,6 +133,7 @@ impl Shards {
                 .unwrap_or_default(),
             applb_base: applb_url.trim_end_matches('/').to_string(),
             auth: password.map(|p| (user.unwrap_or_else(|| "admin".into()), p)),
+            token,
             members: RwLock::new(Members::default()),
         }
     }
@@ -141,7 +144,9 @@ impl Shards {
 
     fn get(&self, url: String) -> reqwest::RequestBuilder {
         let mut request = self.client.get(url);
-        if let Some((user, password)) = &self.auth {
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        } else if let Some((user, password)) = &self.auth {
             request = request.basic_auth(user, Some(password));
         }
         request

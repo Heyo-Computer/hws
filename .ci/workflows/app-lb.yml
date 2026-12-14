@@ -1,5 +1,4 @@
-# Build the `app-lb` release binaries — the proxy, plus `heyctl`, the CLI and
-# client SDK for its admin API — and upload them as one artifact.
+# Build the proxy, heyctl CLI and fleet migration helper as one artifact.
 #
 # Submitted from the repository root, with an ordinary bundle:
 #
@@ -206,6 +205,7 @@ jobs:
           cargo fetch --locked
           df -P / "$CARGO_TARGET_DIR"
           sh /workspace/.ci/rust-cache.sh cargo test --locked --bin app-lb || exit $?
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin app-lb-fleet-import || exit $?
           if ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --workspace --bins; then
             echo "=== build failed; guest kernel log tail ==="
             dmesg | tail -100 || true
@@ -230,7 +230,7 @@ jobs:
       - name: Smoke-test the binaries
         run: |
           set -eu
-          for b in app-lb heyctl; do
+          for b in app-lb heyctl app-lb-fleet-import; do
             bin="$CARGO_TARGET_DIR/release/$b"
             [ -x "$bin" ] || { echo "FATAL: $b was not built at $bin" >&2; exit 1; }
             if ldd "$bin" | grep 'not found'; then
@@ -240,7 +240,8 @@ jobs:
           done
           "$CARGO_TARGET_DIR/release/heyctl" --version
           "$CARGO_TARGET_DIR/release/heyctl" --help > /dev/null
-          echo "ok: app-lb links cleanly, heyctl runs"
+          "$CARGO_TARGET_DIR/release/app-lb-fleet-import" --help > /dev/null
+          echo "ok: app-lb links cleanly, heyctl and fleet importer run"
 
       # `ci/upload-artifact` tars its `path` relative to the *job's* working
       # directory — /workspace, the repository root — not the step's. And
@@ -258,7 +259,7 @@ jobs:
         run: |
           set -eu
           mkdir -p dist
-          for b in app-lb heyctl; do
+          for b in app-lb heyctl app-lb-fleet-import; do
             src="$CARGO_TARGET_DIR/release/$b"
             [ -f "$src" ] || { echo "FATAL: $b was not built at $src" >&2; exit 1; }
             cp "$src" "dist/$b"
@@ -285,7 +286,7 @@ jobs:
           run       ${{ ci.run_id }}
           EOF
           printf '%s\n' '${{ ci.sha }}' > dist/REVISION
-          ( cd dist && sha256sum app-lb heyctl REVISION > SHA256SUMS )
+          ( cd dist && sha256sum app-lb heyctl app-lb-fleet-import REVISION > SHA256SUMS )
           ls -la dist
           cat dist/BUILD-INFO
 
@@ -313,7 +314,7 @@ jobs:
         with:
           name: app-lb
           description: >-
-            The app-lb proxy and the heyctl CLI, release binaries for
+            The app-lb proxy, heyctl CLI and fleet migration helper, release binaries for
             x86_64-linux, with the supervisor unit and SHA256SUMS.
             Built from ${{ ci.branch }}.
           path: dist
