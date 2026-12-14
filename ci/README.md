@@ -2774,6 +2774,20 @@ job. Cancellation, timeout, mapping drift, missing identity, ambiguous launcher
 history, failure, or rollback retain the target fence. Only an exact authenticated
 success receipt uncordons it.
 
+The existing bootstrap recovery API also accepts an explicit retirement of a
+settled failure **before delivery was armed**. The operation must have no launcher
+job, no result suggesting delivery, and no competing fence or unreleased
+coordinator work. Recovery serializes with host admission, rechecks the persisted
+identity and failure state, marks only the bootstrap operation superseded, and
+records `ci.host.bootstrap.retired.v1`. It returns `retired_before_delivery`;
+repeating the request returns the same result without another event. The failed
+run, job, step and deployment history remain unchanged. This path makes no host
+calls and does not require the obsolete target mapping to remain configured.
+Armed or delivered operations cannot use retirement; their existing receipt and
+live-verification recovery requirements still apply. Correct the managed mapping
+and submit a new release separately after retirement; recovery never reruns an
+installer or starts a deployment.
+
 The coordinator polls `/deployments/{launcher}/jobs` and selects the persisted
 job ID, preserving namespace-scoped access. It does not require fleet-wide
 `/jobs/{id}` access. Missing or duplicate job IDs and mismatched deployment or
