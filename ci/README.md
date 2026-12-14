@@ -2788,6 +2788,12 @@ live-verification recovery requirements still apply. Correct the managed mapping
 and submit a new release separately after retirement; recovery never reruns an
 installer or starts a deployment.
 
+An operator whose running controller predates this API can use
+`ci --retire-undelivered-bootstrap RUN_ID OPERATION_ID` with that controller's
+`CI_DATABASE_URL` and `CI_LOG_DIR`. This invokes the same transactional guards
+and audit path without starting a controller or contacting a host. It cannot
+recover an armed or delivered operation.
+
 Disk admission can also fail after image preparation but before a sandbox is
 created. A conclusive no-space refusal now fails the job instead of leaving it
 running indefinitely. Authenticated **Re-run failed jobs** reconciles that exact

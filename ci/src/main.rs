@@ -106,19 +106,24 @@ async fn main() {
             }
             return;
         }
-        if args[0] == "--recover-disk-admission" && args.len() == 2 {
-            let result: anyhow::Result<u64> = async {
+        if (args[0] == "--recover-disk-admission" && args.len() == 2)
+            || (args[0] == "--retire-undelivered-bootstrap" && args.len() == 3) {
+            let result: anyhow::Result<serde_json::Value> = async {
                 let database = std::env::var("CI_DATABASE_URL")?;
                 let logs = std::env::var("CI_LOG_DIR").unwrap_or_else(|_| "logs".into());
                 // This database-only operation needs one transaction, not a
                 // controller pool or credentials for remote execution.
                 let store = Store::connect_with_pool(&database, logs.into(), std::time::Duration::from_secs(30), 1).await?;
-                store.recover_disk_admission(&args[1]).await.map_err(Into::into)
+                if args[0] == "--retire-undelivered-bootstrap" {
+                    host_heyvm_bootstrap_coordinator::retire_pre_delivery(&store, &args[1], &args[2]).await
+                } else {
+                    Ok(serde_json::json!({"recovered":store.recover_disk_admission(&args[1]).await?}))
+                }
             }.await;
             match result {
-                Ok(count) => println!("Recovered {count} proven disk-admission refusals; job history preserved."),
+                Ok(result) => println!("{result}"),
                 Err(error) => {
-                    eprintln!("Disk-admission recovery refused: {error}");
+                    eprintln!("Recovery refused: {error}");
                     std::process::exit(1);
                 }
             }

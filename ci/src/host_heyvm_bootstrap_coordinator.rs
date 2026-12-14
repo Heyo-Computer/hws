@@ -328,7 +328,7 @@ pub async fn owns_job(store:&Store,job:&str)->Result<bool>{Ok(sqlx::query_scalar
 
 /// Retire only an operation that durably never armed delivery. No launcher calls,
 /// mapping changes, or run/job status rewrites are needed to release this fence.
-async fn retire_pre_delivery(store: &Store, run_id: &str, id: &str) -> Result<Value> {
+pub(crate) async fn retire_pre_delivery(store: &Store, run_id: &str, id: &str) -> Result<Value> {
     let mut tx = store.pool().begin().await?;
     let runner: String = sqlx::query_scalar("SELECT h.runner_hd_id FROM ci_host_heyvm_bootstrap h JOIN ci_service_deployment s ON s.id=h.id WHERE h.id=$1 AND s.run_id=$2")
         .bind(id).bind(run_id).fetch_one(&mut *tx).await?;
