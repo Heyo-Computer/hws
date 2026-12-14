@@ -127,6 +127,9 @@ pub fn validate(old: &DeploymentSpec, next: &DeploymentSpec) -> Result<(), Strin
     }
     for spec in [old, next] {
         let vm = spec.vm.as_ref().ok_or("rollout requires a managed Firecracker service")?;
+        if vm.company_policy.is_some() {
+            return Err("company policy requires the durable autoscaler allocation path; rollout-candidate creation is not supported".into());
+        }
         if vm.driver != Driver::Firecracker || vm.workspace.is_some() || vm.workspace_archive.is_some()
             || vm.mounts.iter().any(|m| !m.read_only) || spec.ingress.as_ref().is_some_and(|i| i.cloud)
             || vm.open_ports.iter().any(|port| *port != vm.port) || spec.routes.is_empty() {
@@ -830,6 +833,30 @@ mod tests {
             request.operation_id = id;
             assert_eq!(e.admit(&d, request).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn company_policy_rollout_is_refused_without_reserving_deployment() {
+        let (dir, registry, _, _, e, _) = setup();
+        let mut source = spec();
+        source.account_id = Some("acct-one".into());
+        source.placement = Some(crate::config::Placement::pinned("us3"));
+        source.vm.as_mut().unwrap().correlated_creates = true;
+        let d = registry.upsert(source);
+        registry.persist_one("svc").unwrap();
+        let mut next = d.spec.clone();
+        next.vm.as_mut().unwrap().company_policy = Some(serde_json::from_value(
+            serde_json::json!({"company":"alpha", "role":"api"})
+        ).unwrap());
+        next.validate().unwrap();
+        let request = Request { operation_id: "policy-rollout".into(),
+            expected_revision: d.state().rollout_revision.clone(), spec: next };
+        assert!(e.admit(&d, request).unwrap_err().contains("company policy"));
+        assert!(!reserved(&d));
+        assert!(d.state().rollouts.is_empty());
+        let reloaded = Registry::new(dir.path().join("state.json"));
+        reloaded.load().unwrap();
+        assert!(reloaded.get("svc").unwrap().state().rollouts.is_empty());
     }
 
     #[tokio::test]
