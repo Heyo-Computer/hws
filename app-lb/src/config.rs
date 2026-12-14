@@ -7239,6 +7239,11 @@ mod tests {
         s.placement = Some(Placement::pinned("us3"));
         s.vm.as_mut().unwrap().correlated_creates = true;
         s.validate().unwrap();
+        s.placement = Some(serde_json::from_value(serde_json::json!({
+            "mode":"spread", "hosts":["us3", "eu1"]
+        })).unwrap());
+        assert!(s.validate().is_err(), "company policy must not spread replicas across hosts");
+        s.placement = Some(Placement::pinned("us3"));
         let wire = serde_json::to_value(&s).unwrap();
         assert_eq!(wire["vm"]["company_policy"]["ingress"][0]["destination_port"], 5432);
         s.vm.as_mut().unwrap().company_policy.as_mut().unwrap().ingress[0].source_port = Some(5432);

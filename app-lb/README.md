@@ -2490,6 +2490,14 @@ a namespace supplied through the authenticated deployment door, pinned placement
 Firecracker/KVM, and `vm.correlated_creates: true`. The runtime must advertise
 `companyPolicyV1` and have enforcing nftables guest isolation enabled.
 
+This first version is single-host. Pin **every deployment belonging to the
+company** to the same `placement.home`, for example
+`"placement": {"mode": "pinned", "home": "us3"}`. Spread placement is rejected;
+app-lb does not move these replicas to another host when their home is full or
+unavailable. Different deployments are pinned independently: matching company
+labels do not automatically colocate them or connect different hosts. Choose
+one home before creating the company's deployments and keep it consistent.
+
 For a database VM, add this to its `vm` template:
 
 ```json
