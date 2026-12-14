@@ -130,6 +130,15 @@ pub trait Plugin: Send + Sync + 'static {
         Router::new()
     }
 
+    /// Read `path_and_query` from this host's own copy of the plugin's fleet
+    /// service, with the service credential in `config` (the plugin's fleet
+    /// record). For a service every fleet member runs one of, whose plugin
+    /// is homed on one host: the answer is this member's share, whichever
+    /// host the plugin runs on. `None` for a plugin with no such service.
+    async fn shard_get(&self, _config: &Value, _path_and_query: &str) -> Option<Response> {
+        None
+    }
+
     /// Whether a namespace can install this plugin. See the module docs.
     fn per_namespace(&self) -> bool {
         false
@@ -139,6 +148,16 @@ pub trait Plugin: Send + Sync + 'static {
     /// every namespace: when one is created, when a deployment first lands
     /// in one, and in every known namespace when the plugin is switched on.
     fn auto_install(&self, _config: &Value) -> bool {
+        false
+    }
+
+    /// Whether, under this configuration, every fleet host serves the plugin,
+    /// not only its home: each starts it, answers its namespace and view
+    /// routes itself, and nothing is forwarded. For a plugin whose service is
+    /// one per host (app-obs on each host's loopback) rather than one per
+    /// fleet. Automatic installs stay the home host's, so the hosts never
+    /// race each other writing the record.
+    fn every_host(&self, _config: &Value) -> bool {
         false
     }
 
@@ -515,13 +534,24 @@ impl PluginHost {
         self
     }
 
+    /// Whether this host is plugin `id`'s home: the one that acts for the
+    /// whole fleet (automatic installs).
     fn runs_here(&self, record: &PluginRecord) -> bool {
         record.runs_on(self.host.as_deref())
     }
 
+    /// Whether this host serves plugin `id`: its home, or any host when the
+    /// plugin runs on every host ([`Plugin::every_host`]).
+    fn serves_here(&self, id: &str, record: &PluginRecord) -> bool {
+        self.runs_here(record)
+            || self
+                .slot(id)
+                .is_some_and(|s| s.plugin.every_host(&record.config))
+    }
+
     /// Why a namespace action must go to another host, if it must.
     fn elsewhere(&self, id: &'static str, record: &PluginRecord) -> Option<SetError> {
-        (!self.runs_here(record)).then(|| SetError::Elsewhere {
+        (!self.serves_here(id, record)).then(|| SetError::Elsewhere {
             id,
             home: record.home.clone().unwrap_or_default(),
         })
@@ -533,21 +563,35 @@ impl PluginHost {
 
     /// Enabled, and run by this host.
     pub fn is_enabled(&self, id: &str) -> bool {
-        self.store.get(id).is_some_and(|r| r.enabled && self.runs_here(&r))
+        self.store.get(id).is_some_and(|r| r.enabled && self.serves_here(id, &r))
+    }
+
+    /// [`Plugin::shard_get`] for plugin `id`, with the configuration its
+    /// fleet record holds. `None` when the plugin is unknown, switched off,
+    /// or has no per-host service.
+    pub async fn shard_get(&self, id: &str, path_and_query: &str) -> Option<Response> {
+        let record = self.store.get(id).filter(|r| r.enabled)?;
+        self.slot(id)?.plugin.shard_get(&record.config, path_and_query).await
     }
 
     /// In fleet mode, the host that runs plugin `id`, if its record names one.
     /// `None` on a single server, and for a plugin homed nowhere yet.
+    /// `None` too for a plugin every host serves ([`Plugin::every_host`]):
+    /// there is nowhere to forward it.
     pub fn home_of(&self, id: &str) -> Option<String> {
         self.host.as_ref()?;
-        self.store.get(id)?.home
+        let record = self.store.get(id)?;
+        if self.slot(id).is_some_and(|s| s.plugin.every_host(&record.config)) {
+            return None;
+        }
+        record.home
     }
 
     /// Why plugin `id` does not answer here: switched off, or run by another
     /// fleet host. The second is not something `heyctl plugins enable` fixes.
     fn not_here(&self, id: &str) -> Response {
         match self.store.get(id) {
-            Some(r) if r.enabled && !self.runs_here(&r) => plugin_error(
+            Some(r) if r.enabled && !self.serves_here(id, &r) => plugin_error(
                 StatusCode::CONFLICT,
                 Some("plugin_elsewhere"),
                 format!(
@@ -570,7 +614,7 @@ impl PluginHost {
             let record = self.store.get(id);
             let desired = record
                 .as_ref()
-                .filter(|r| r.enabled && self.runs_here(r))
+                .filter(|r| r.enabled && self.serves_here(id, r))
                 .map(|r| r.config.clone());
             let _held = slot.lock.lock().await;
             if *slot.applied.lock().unwrap() == desired {
@@ -648,7 +692,7 @@ impl PluginHost {
             // Configured here and homed nowhere yet: this host runs it.
             home: current.home.or_else(|| self.host.clone()),
         };
-        let here = self.runs_here(&record);
+        let here = self.serves_here(id, &record);
         self.store.put(id, record).map_err(SetError::Io)?;
         if here {
             self.apply_slot(&slot, enabled.then_some(config.clone()))
@@ -656,6 +700,9 @@ impl PluginHost {
             if enabled {
                 self.refresh_installs(&slot, &config).await;
             }
+        } else if slot.applied.lock().unwrap().is_some() {
+            // This host served it (on every host) and no longer does.
+            self.apply_slot(&slot, None).await;
         }
         drop(_held);
         Ok(self.view(&slot).await)
@@ -915,7 +962,7 @@ impl PluginHost {
             let Some(record) = self.store.get(id).filter(|r| r.enabled) else {
                 continue;
             };
-            if !self.runs_here(&record) {
+            if !self.serves_here(id, &record) {
                 tracing::info!(plugin = id, home = ?record.home, "plugin runs on another fleet host; keeping its record, not starting it");
                 continue;
             }
@@ -1008,7 +1055,7 @@ impl PluginHost {
                         };
                         // Only the host that runs the plugin holds what its
                         // machine routes act on.
-                        if !host.runs_here(&record) {
+                        if !host.serves_here(id, &record) {
                             return host.not_here(id);
                         }
                         req.extensions_mut()
@@ -1230,6 +1277,48 @@ mod tests {
         single.store.load();
         assert!(single.is_enabled("probe"));
         assert!(PluginRecord { enabled: true, ..Default::default() }.runs_on(Some("us4")));
+    }
+
+    #[tokio::test]
+    async fn namespace_logs_read_the_local_collector_with_every_host_enabled() {
+        let dir = TempDir::new();
+        let collector = Router::new().fallback(|request: Request| async move {
+            axum::Json(serde_json::json!({"path": request.uri().to_string(), "rows": ["eu1-log"]}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let secrets = Arc::new(crate::secrets::SecretStore::new(dir.0.join("secrets.json"), None));
+        let owner = PluginHost::new(vec![obs::ObsPlugin::new(secrets.clone())], PluginStore::new(&dir.0))
+            .with_host(Some("us3".into()));
+        owner.set("obs", true, Some(serde_json::json!({"url": url}))).await.unwrap();
+        owner.install("obs", "team-a", serde_json::json!({}), None).await.unwrap();
+        let peer = PluginHost::new(vec![obs::ObsPlugin::new(secrets)], PluginStore::new(&dir.0))
+            .with_host(Some("eu1".into()));
+        peer.store.load();
+        assert!(peer.start_enabled().await.is_empty());
+        let request = || Request::get("/api/deployments/web/logs?window=7d&limit=5")
+            .body(axum::body::Body::empty()).unwrap();
+        assert_eq!(peer.dispatch_namespace("obs", "team-a", request()).await.status(), StatusCode::CONFLICT);
+        owner.set("obs", true, Some(serde_json::json!({"url": url, "every_host": true}))).await.unwrap();
+        peer.reconcile().await;
+        let response = peer.dispatch_namespace("obs", "team-a", request()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({
+            "path": "/ns/team-a/api/deployments/web/logs?window=7d&limit=5", "rows": ["eu1-log"]
+        }));
+        assert_eq!(peer.dispatch_namespace("obs", "team-b", request()).await.status(), StatusCode::CONFLICT);
+        for (method, path) in [("GET", "/api/deployments/%2e%2e/logs"),
+                               ("GET", "/../team-b/api/deployments/web/logs")] {
+            let req = Request::builder().method(method).uri(path).body(axum::body::Body::empty()).unwrap();
+            assert_ne!(peer.dispatch_namespace("obs", "team-a", req).await.status(), StatusCode::OK);
+        }
+        owner.set("obs", false, None).await.unwrap();
+        peer.store.load();
+        assert_eq!(peer.dispatch_namespace("obs", "team-a", request()).await.status(), StatusCode::CONFLICT);
+        server.abort();
     }
 
     /// A change made on another fleet host is applied by the home host when

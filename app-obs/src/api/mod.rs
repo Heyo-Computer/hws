@@ -33,16 +33,18 @@ use crate::namespaces::{Directory, is_platform_id, is_valid_namespace};
 use crate::query::{
     Engine, HOST_DEPLOYMENT, LogBucket, LogFilter, MAX_LOG_LIMIT, MetricBucket, QueryError, Window,
 };
+use crate::shards::{self, Gathered, Shards};
 use crate::sources::applb::{HostSandboxView, LiveStatus};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chrono::{DateTime, TimeZone, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -102,6 +104,10 @@ pub struct ApiState {
     pub alerts_file: String,
     /// Which namespace each deployment is in, for the `/ns/{ns}` routes.
     pub directory: Arc<Directory>,
+    /// The other fleet members' collectors, when this one holds only its own
+    /// host's share (`APP_OBS_SCOPE=host`). `None` answers from this store
+    /// alone, as a single collector for the whole fleet always has.
+    pub shards: Option<Arc<Shards>>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -397,14 +403,34 @@ struct LogParams {
 /// timer, so the newest rows are legitimately not queryable yet. Without saying
 /// so, a dashboard that has just been shown a burst of traffic looks like it lost
 /// it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Freshness {
     buffered_rows: usize,
     flush_secs: u64,
     dropped: u64,
 }
 
-#[derive(Debug, Serialize)]
+/// Whether a fleet-wide answer is whole. Absent from an answer that is: one
+/// from a single collector, or one every fleet member contributed to.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Coverage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+    /// The members whose part is missing, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
+}
+
+impl Coverage {
+    fn of(missing: Vec<String>) -> Self {
+        Self {
+            partial: !missing.is_empty(),
+            missing,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct FleetResponse {
     generated_at_ms: i64,
     from_ms: i64,
@@ -425,9 +451,12 @@ struct FleetResponse {
     /// reported none (or predates reporting them). Their history is the
     /// `_unmanaged` row above, keyed by `backend`.
     host_sandboxes: Option<Vec<HostSandboxView>>,
+    /// Which fleet members' parts this answer lacks; see [`Coverage`].
+    #[serde(flatten)]
+    coverage: Coverage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct FleetRow {
     id: String,
     /// Coarse series behind the row's sparkline.
@@ -439,7 +468,7 @@ struct FleetRow {
     error_logs: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct DetailResponse {
     id: String,
     generated_at_ms: i64,
@@ -457,9 +486,12 @@ struct DetailResponse {
     error_logs: u64,
     /// Backends that logged in the window, for the log filter.
     backends: Vec<String>,
+    /// Which fleet members' parts this answer lacks; see [`Coverage`].
+    #[serde(flatten)]
+    coverage: Coverage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct LogsResponse {
     id: String,
     from_ms: i64,
@@ -471,13 +503,18 @@ struct LogsResponse {
     /// the caller drops lines it already has.
     next_before_ms: Option<i64>,
     limit: usize,
+    /// Which fleet members' parts this answer lacks; see [`Coverage`].
+    #[serde(flatten)]
+    coverage: Coverage,
 }
 
 async fn fleet(
     State(state): State<ApiState>,
     Query(params): Query<WindowParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<FleetResponse>, ApiError> {
-    fleet_view(&state, params, None).await
+    let mine = fleet_view(&state, params, None).await.map(|j| j.0);
+    whole(&state, "/api/fleet", query.as_deref(), mine, merge_fleet).await
 }
 
 /// `GET /ns/{ns}/api/fleet`
@@ -485,9 +522,160 @@ async fn ns_fleet(
     State(state): State<ApiState>,
     Path(ns): Path<String>,
     Query(params): Query<WindowParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<FleetResponse>, ApiError> {
     let ns = namespace_param(&ns)?;
-    fleet_view(&state, params, Some(ns)).await
+    let mine = fleet_view(&state, params, Some(ns)).await.map(|j| j.0);
+    whole(
+        &state,
+        &format!("/ns/{ns}/api/fleet"),
+        query.as_deref(),
+        mine,
+        merge_fleet,
+    )
+    .await
+}
+
+/// This collector's answer, made whole with every other fleet member's part
+/// when it holds only its own host's share (see [`crate::shards`]).
+///
+/// `mine` is this collector's own answer. A `404` from it only means this
+/// host has nothing for the query; the answer is `404` only when no member
+/// has anything, and the members that could not be asked are not known to
+/// have nothing, so their absence makes it partial rather than a `404`.
+async fn whole<T: DeserializeOwned>(
+    state: &ApiState,
+    path: &str,
+    query: Option<&str>,
+    mine: Result<T, ApiError>,
+    merge: fn(Vec<(String, T)>, Coverage) -> T,
+) -> Result<Json<T>, ApiError> {
+    let shards = match &state.shards {
+        Some(shards) if !shards::is_local_only(query) => shards,
+        _ => return mine.map(Json),
+    };
+    let mine = match mine {
+        Ok(answer) => Some(answer),
+        Err(ApiError::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    let Gathered { parts, missing } = shards.gather::<T>(path, query).await;
+    let mut all: Vec<(String, T)> = Vec::with_capacity(parts.len() + 1);
+    if let Some(mine) = mine {
+        all.push((shards.members().this_host, mine));
+    }
+    all.extend(parts);
+    if all.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(merge(all, Coverage::of(missing))))
+}
+
+/// One deployment's metric and log-volume series, one of each per member.
+type RowParts = (Vec<Vec<MetricBucket>>, Vec<Vec<LogBucket>>);
+
+/// Several members' fleet views as one. Rows join on deployment id; the
+/// host usage chart stays the first part's (this host's), since hosts'
+/// CPU and memory do not add up to anything; host sandboxes are listed
+/// together, each named with its member.
+fn merge_fleet(parts: Vec<(String, FleetResponse)>, coverage: Coverage) -> FleetResponse {
+    let mut parts = parts.into_iter();
+    let (first_member, mut out) = parts.next().expect("whole() never merges nothing");
+    let mut rows: BTreeMap<String, RowParts> = BTreeMap::new();
+    let mut add_rows = |rows_in: Vec<FleetRow>| {
+        for row in rows_in {
+            let e = rows.entry(row.id).or_default();
+            e.0.push(row.buckets);
+            e.1.push(row.log_buckets);
+        }
+    };
+    add_rows(std::mem::take(&mut out.deployments));
+    let tag = |member: &str, sandboxes: Vec<HostSandboxView>| -> Vec<HostSandboxView> {
+        sandboxes
+            .into_iter()
+            .map(|mut s| {
+                if s.host.is_none() && !member.is_empty() {
+                    s.host = Some(member.to_string());
+                }
+                s
+            })
+            .collect()
+    };
+    out.host_sandboxes = out.host_sandboxes.take().map(|s| tag(&first_member, s));
+    for (member, part) in parts {
+        add_rows(part.deployments);
+        merge_freshness(&mut out.freshness, part.freshness);
+        if let Some(theirs) = part.host_sandboxes {
+            out.host_sandboxes
+                .get_or_insert_with(Vec::new)
+                .extend(tag(&member, theirs));
+        }
+    }
+    out.deployments = rows
+        .into_iter()
+        .map(|(id, (metrics, volume))| {
+            let buckets = shards::merge_metric_buckets(metrics);
+            let log_buckets = shards::merge_log_buckets(volume);
+            FleetRow {
+                latest: latest_of(&buckets),
+                log_lines: log_buckets.iter().map(|b| b.lines).sum(),
+                error_logs: log_buckets.iter().map(|b| b.errors).sum(),
+                id,
+                buckets,
+                log_buckets,
+            }
+        })
+        .collect();
+    out.coverage = coverage;
+    out
+}
+
+/// Several members' detail views of one deployment as one.
+fn merge_detail(parts: Vec<(String, DetailResponse)>, coverage: Coverage) -> DetailResponse {
+    let mut parts = parts.into_iter();
+    let (_, mut out) = parts.next().expect("whole() never merges nothing");
+    let mut metrics = vec![std::mem::take(&mut out.buckets)];
+    let mut volume = vec![std::mem::take(&mut out.log_buckets)];
+    let mut backends: BTreeSet<String> = std::mem::take(&mut out.backends).into_iter().collect();
+    for (_, part) in parts {
+        metrics.push(part.buckets);
+        volume.push(part.log_buckets);
+        backends.extend(part.backends);
+        merge_freshness(&mut out.freshness, part.freshness);
+    }
+    out.buckets = shards::merge_metric_buckets(metrics);
+    out.log_buckets = shards::merge_log_buckets(volume);
+    out.latest = latest_of(&out.buckets);
+    out.log_lines = out.log_buckets.iter().map(|b| b.lines).sum();
+    out.error_logs = out.log_buckets.iter().map(|b| b.errors).sum();
+    out.backends = backends.into_iter().collect();
+    out.coverage = coverage;
+    out
+}
+
+/// Several members' pages of one deployment's logs as one page.
+fn merge_logs(parts: Vec<(String, LogsResponse)>, coverage: Coverage) -> LogsResponse {
+    let limit = parts.iter().map(|(_, p)| p.limit).max().unwrap_or(1);
+    let mut rows = Vec::with_capacity(parts.len());
+    let mut first: Option<LogsResponse> = None;
+    for (member, mut part) in parts {
+        rows.push((member, std::mem::take(&mut part.rows)));
+        first.get_or_insert(part);
+    }
+    let mut out = first.expect("whole() never merges nothing");
+    out.rows = shards::merge_log_rows(rows, limit);
+    out.next_before_ms = shards::next_before(&out.rows, limit);
+    out.limit = limit;
+    out.coverage = coverage;
+    out
+}
+
+/// How stale the fleet's stores might be, all together: every member's
+/// buffered and dropped rows, and the longest flush interval.
+fn merge_freshness(into: &mut Freshness, other: Freshness) {
+    into.buffered_rows += other.buffered_rows;
+    into.dropped += other.dropped;
+    into.flush_secs = into.flush_secs.max(other.flush_secs);
 }
 
 async fn fleet_view(
@@ -568,6 +756,7 @@ async fn fleet_view(
                 .as_ref()
                 .map(|live| live.host_sandboxes.clone()),
         },
+        coverage: Coverage::default(),
     }))
 }
 
@@ -599,8 +788,11 @@ async fn detail(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Query(params): Query<WindowParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<DetailResponse>, ApiError> {
-    detail_view(&state, id, params, None).await
+    let path = format!("/api/deployments/{id}");
+    let mine = detail_view(&state, id, params, None).await.map(|j| j.0);
+    whole(&state, &path, query.as_deref(), mine, merge_detail).await
 }
 
 /// `GET /ns/{ns}/api/deployments/{id}`
@@ -608,12 +800,15 @@ async fn ns_detail(
     State(state): State<ApiState>,
     Path((ns, id)): Path<(String, String)>,
     Query(params): Query<WindowParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<DetailResponse>, ApiError> {
     let ns = namespace_param(&ns)?;
     if !visible_in(&state, ns, &id) {
         return Err(ApiError::NotFound);
     }
-    detail_view(&state, id, params, Some(ns)).await
+    let path = format!("/ns/{ns}/api/deployments/{id}");
+    let mine = detail_view(&state, id, params, Some(ns)).await.map(|j| j.0);
+    whole(&state, &path, query.as_deref(), mine, merge_detail).await
 }
 
 async fn detail_view(
@@ -665,6 +860,7 @@ async fn detail_view(
         buckets,
         log_buckets,
         backends,
+        coverage: Coverage::default(),
     }))
 }
 
@@ -672,8 +868,11 @@ async fn logs(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Query(params): Query<LogParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<LogsResponse>, ApiError> {
-    logs_view(&state, id, params, None).await
+    let path = format!("/api/deployments/{id}/logs");
+    let mine = logs_view(&state, id, params, None).await.map(|j| j.0);
+    whole(&state, &path, query.as_deref(), mine, merge_logs).await
 }
 
 /// `GET /ns/{ns}/api/deployments/{id}/logs`
@@ -681,19 +880,22 @@ async fn ns_logs(
     State(state): State<ApiState>,
     Path((ns, id)): Path<(String, String)>,
     Query(params): Query<LogParams>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<LogsResponse>, ApiError> {
     let ns = namespace_param(&ns)?;
     if !visible_in(&state, ns, &id) {
         return Err(ApiError::NotFound);
     }
+    let path = format!("/ns/{ns}/api/deployments/{id}/logs");
     let gone = state.directory.namespace_of(&id).is_none();
-    let response = logs_view(&state, id, params, Some(ns)).await?;
+    let mine = logs_view(&state, id, params, Some(ns)).await.map(|j| j.0);
     // As for the detail view: a deleted deployment with nothing under this
     // namespace is indistinguishable from one that never existed.
-    if gone && response.rows.is_empty() && response.next_before_ms.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    Ok(response)
+    let mine = match mine {
+        Ok(r) if gone && r.rows.is_empty() && r.next_before_ms.is_none() => Err(ApiError::NotFound),
+        other => other,
+    };
+    whole(&state, &path, query.as_deref(), mine, merge_logs).await
 }
 
 async fn logs_view(
@@ -733,6 +935,7 @@ async fn logs_view(
         rows,
         next_before_ms,
         limit,
+        coverage: Coverage::default(),
     }))
 }
 
@@ -1701,6 +1904,7 @@ mod ns_tests {
             alerts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             alerts_file: dir.join("alerts.json").display().to_string(),
             directory,
+            shards: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1876,5 +2080,349 @@ mod ns_tests {
         assert!(head.contains("window.self !== window.top"));
         assert!(head.contains(r#"classList.add("embedded")"#));
         assert!(head.contains(".embedded .topbar-brand"));
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    //! Two collectors, each holding its own host's share, behind a fake
+    //! app-lb that lists the members and relays `/fleet/obs/<member>/…` to
+    //! each one's app-obs the way app-lb's fleet hop does.
+    use super::*;
+    use crate::store::schema::{LogRecord, MetricRecord, Record};
+    use crate::store::writer::Writer;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const TOKEN: &str = "svc-token";
+
+    /// One member's collector: `lines` are (deployment, age in ms, message),
+    /// all in namespace `team-a`.
+    async fn member(
+        name: &str,
+        lines: &[(&str, i64, &str)],
+        shards: Option<Arc<Shards>>,
+    ) -> String {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("app-obs-shard-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = Utc::now().timestamp_millis();
+        let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
+        let mut deployments = HashMap::new();
+        for (dep, age, message) in lines {
+            deployments.insert(dep.to_string(), "team-a".to_string());
+            writer
+                .push(Record::Log(LogRecord {
+                    ts_millis: now - age,
+                    deployment: (*dep).into(),
+                    backend: Some(format!("sb-{name}")),
+                    source: "stdout".into(),
+                    level: None,
+                    message: (*message).into(),
+                    fields: None,
+                    host: None,
+                    namespace: Some("team-a".into()),
+                }))
+                .unwrap();
+            writer
+                .push(Record::Metric(MetricRecord {
+                    ts_millis: now - age,
+                    deployment: (*dep).into(),
+                    ready: Some(1),
+                    namespace: Some("team-a".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        writer.flush_all().unwrap();
+        let directory = Arc::new(Directory::new(false));
+        directory.set_namespaces(deployments);
+        let engine = Arc::new(Engine::new(&dir, 2, Duration::from_secs(30)).await.unwrap());
+        let (sink, _rx) = Sink::new(16);
+        let (_live_tx, live) = tokio::sync::watch::channel(None);
+        let state = ApiState {
+            engine,
+            sink,
+            api_token: Some(Arc::new(TOKEN.into())),
+            buffered: Arc::new(AtomicUsize::new(0)),
+            flush_secs: 60,
+            retain_days: 30,
+            live,
+            stale_after_secs: 30,
+            ui_cookies: Arc::new(crate::heyo_ui::CookieConfig::default()),
+            alerts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            alerts_file: dir.join("alerts.json").display().to_string(),
+            directory,
+            shards,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::mem::forget(_live_tx);
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// The fake app-lb. `obs` maps each member to its app-obs; a live member
+    /// with none answers 502, as app-lb's relay does. Every relayed query is
+    /// recorded so a test can see what the peers were asked.
+    struct Lb {
+        url: String,
+        obs: Arc<Mutex<HashMap<String, String>>>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn lb(this_host: &'static str, live: &[&str]) -> Lb {
+        use axum::extract::Path as P;
+        let hosts: Vec<serde_json::Value> = live
+            .iter()
+            .map(|h| serde_json::json!({"host": h, "live": true}))
+            .collect();
+        let obs: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (o, a) = (obs.clone(), asked.clone());
+        let app = Router::new()
+            .route(
+                "/fleet-hosts",
+                get(move || {
+                    let hosts = hosts.clone();
+                    async move { Json(serde_json::json!({"this_host": this_host, "hosts": hosts})) }
+                }),
+            )
+            .route(
+                "/fleet/obs/{member}/{*rest}",
+                get(
+                    move |P((member, rest)): P<(String, String)>, RawQuery(q): RawQuery| {
+                        let (o, a) = (o.clone(), a.clone());
+                        async move {
+                            let q = q.unwrap_or_default();
+                            a.lock().unwrap().push(format!("{member} /{rest}?{q}"));
+                            let Some(base) = o.lock().unwrap().get(&member).cloned() else {
+                                return (StatusCode::BAD_GATEWAY, "no app-obs on that member")
+                                    .into_response();
+                            };
+                            let r = reqwest::Client::new()
+                                .get(format!("{base}/{rest}?{q}"))
+                                .bearer_auth(TOKEN)
+                                .send()
+                                .await
+                                .unwrap();
+                            let status = StatusCode::from_u16(r.status().as_u16()).unwrap();
+                            (status, r.bytes().await.unwrap()).into_response()
+                        }
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn(|request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.headers().get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer collector-service-token") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                next.run(request).await
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Lb { url, obs, asked }
+    }
+
+    async fn shards_via(lb: &Lb) -> Arc<Shards> {
+        let shards = Arc::new(Shards::new(&lb.url, Some("ops".into()), Some("unused-basic-password".into()), Some("collector-service-token".into()), Duration::from_secs(5)));
+        shards.refresh().await;
+        shards
+    }
+
+    async fn get_json(base: &str, path: &str) -> (u16, serde_json::Value) {
+        let r = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// us5 and us4, each with its own lines for `web`; us4 alone has `solo`.
+    async fn pair(live: &[&str]) -> (String, Lb) {
+        let us5_lb = lb("us5", live).await;
+        let us4_lb = lb("us4", live).await;
+        let us5 = member(
+            "us5",
+            &[("web", 1_000, "five-a"), ("web", 3_000, "five-b")],
+            Some(shards_via(&us5_lb).await),
+        )
+        .await;
+        let us4 = member(
+            "us4",
+            &[
+                ("web", 2_000, "four-a"),
+                ("web", 4_000, "four-b"),
+                ("solo", 1_500, "only on us4"),
+            ],
+            Some(shards_via(&us4_lb).await),
+        )
+        .await;
+        for l in [&us5_lb, &us4_lb] {
+            l.obs.lock().unwrap().insert("us5".into(), us5.clone());
+            l.obs.lock().unwrap().insert("us4".into(), us4.clone());
+        }
+        (us5, us5_lb)
+    }
+
+    fn messages(body: &serde_json::Value) -> Vec<(String, String)> {
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["message"].as_str().unwrap().to_string(),
+                    r["host"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_logs_page_spans_every_members_store() {
+        let (us5, lb) = pair(&["us5", "us4"]).await;
+        let (status, body) = get_json(&us5, "/api/deployments/web/logs?window=1h&limit=3").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            messages(&body),
+            [
+                ("five-a".into(), "us5".into()),
+                ("four-a".into(), "us4".into()),
+                ("five-b".into(), "us5".into())
+            ]
+        );
+        assert!(
+            body["next_before_ms"].is_i64(),
+            "a full page offers the next one: {body}"
+        );
+        assert!(
+            body.get("partial").is_none(),
+            "a whole answer says nothing: {body}"
+        );
+
+        // The next page, from the cursor, finishes the stream.
+        let before = body["next_before_ms"].as_i64().unwrap();
+        let (_, next) = get_json(
+            &us5,
+            &format!("/api/deployments/web/logs?window=1h&limit=3&before={before}"),
+        )
+        .await;
+        let rest: Vec<String> = messages(&next).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(
+            rest,
+            ["five-b", "four-b"],
+            "the inclusive cursor repeats the edge line"
+        );
+
+        // The peer was asked for its own part only, so it never fanned out.
+        let asked = lb.asked.lock().unwrap().clone();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|q| q.starts_with("us4 ") && q.contains("shard=local")),
+            "{asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peers_part_is_its_own_store_only() {
+        let (us5, _lb) = pair(&["us5", "us4"]).await;
+        let (_, body) = get_json(&us5, "/api/deployments/web/logs?window=1h&shard=local").await;
+        let got: Vec<String> = messages(&body).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(got, ["five-a", "five-b"]);
+    }
+
+    #[tokio::test]
+    async fn a_deployment_only_another_member_runs_is_answered_from_there() {
+        let (us5, _lb) = pair(&["us5", "us4"]).await;
+        let (status, body) = get_json(&us5, "/ns/team-a/api/deployments/solo/logs?window=1h").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            messages(&body),
+            [("only on us4".to_string(), "us4".to_string())]
+        );
+        let (status, body) = get_json(&us5, "/api/deployments/solo?window=1h").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["log_lines"], 1);
+        // Nowhere at all is still a 404.
+        let (status, _) = get_json(&us5, "/ns/team-a/api/deployments/nowhere/logs?window=1h").await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn the_fleet_view_joins_rows_across_members() {
+        let (us5, lb) = pair(&["us5", "us4"]).await;
+        let (status, body) = get_json(&us5, "/api/fleet?window=1h").await;
+        assert_eq!(status, 200, "{body}");
+        let rows = body["deployments"].as_array().unwrap();
+        let lines = |id: &str| {
+            rows.iter()
+                .find(|r| r["id"] == id)
+                .map(|r| r["log_lines"].as_u64().unwrap())
+        };
+        assert_eq!(lines("web"), Some(4));
+        assert_eq!(lines("solo"), Some(1));
+        // One `web` row, not one per member.
+        assert_eq!(rows.iter().filter(|r| r["id"] == "web").count(), 1);
+        // `ready` is a gauge: the merged series is each member's own series
+        // added up, bucket by bucket.
+        let ready = |body: &serde_json::Value| -> f64 {
+            body["deployments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == "web")
+                .map(|r| {
+                    r["buckets"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|b| b["ready"].as_f64())
+                        .sum()
+                })
+                .unwrap_or(0.0)
+        };
+        let us4 = lb.obs.lock().unwrap().get("us4").cloned().unwrap();
+        let (_, mine) = get_json(&us5, "/api/fleet?window=1h&shard=local").await;
+        let (_, theirs) = get_json(&us4, "/api/fleet?window=1h&shard=local").await;
+        assert!(ready(&mine) > 0.0 && ready(&theirs) > 0.0);
+        assert_eq!(ready(&body), ready(&mine) + ready(&theirs));
+    }
+
+    #[tokio::test]
+    async fn a_member_that_cannot_answer_makes_the_answer_partial_not_an_error() {
+        // us6 is live in the fleet but runs no app-obs: the relay answers 502.
+        let (us5, _lb) = pair(&["us5", "us4", "us6"]).await;
+        let (status, body) = get_json(&us5, "/api/deployments/web/logs?window=1h").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["partial"], true);
+        let missing = body["missing"].as_array().unwrap();
+        assert_eq!(missing.len(), 1, "{body}");
+        assert!(
+            missing[0].as_str().unwrap().starts_with("us6 (HTTP 502"),
+            "{body}"
+        );
+        assert_eq!(
+            messages(&body).len(),
+            4,
+            "the members that answered are all there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_collector_answers_alone() {
+        // No shards: the fleet-scope collector, exactly as before.
+        let us5 = member("solo-us5", &[("web", 1_000, "alone")], None).await;
+        let (_, body) = get_json(&us5, "/api/deployments/web/logs?window=1h").await;
+        assert_eq!(messages(&body), [("alone".to_string(), String::new())]);
+        assert!(body.get("partial").is_none());
     }
 }

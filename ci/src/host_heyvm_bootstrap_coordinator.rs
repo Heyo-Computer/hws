@@ -326,11 +326,50 @@ pub(crate) async fn release(d:&Dispatcher,id:&str)->Result<()> {
 
 pub async fn owns_job(store:&Store,job:&str)->Result<bool>{Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_service_deployment d JOIN ci_host_heyvm_bootstrap h ON h.id=d.id WHERE d.job_id=$1)").bind(job).fetch_one(store.pool()).await?)}
 
-/// Explicit receipt-only recovery. Never redeliver the original installer or rewrite run history.
+/// Retire only an operation that durably never armed delivery. No launcher calls,
+/// mapping changes, or run/job status rewrites are needed to release this fence.
+pub(crate) async fn retire_pre_delivery(store: &Store, run_id: &str, id: &str) -> Result<Value> {
+    let mut tx = store.pool().begin().await?;
+    let runner: String = sqlx::query_scalar("SELECT h.runner_hd_id FROM ci_host_heyvm_bootstrap h JOIN ci_service_deployment s ON s.id=h.id WHERE h.id=$1 AND s.run_id=$2")
+        .bind(id).bind(run_id).fetch_one(&mut *tx).await?;
+    crate::host_maintenance::lock_host_admission(&mut tx, &runner).await?;
+    let row = sqlx::query("SELECT h.*,s.job_id,s.status AS deployment_status,j.status AS job_status,r.status AS run_status,r.repo_url FROM ci_host_heyvm_bootstrap h JOIN ci_service_deployment s ON s.id=h.id JOIN ci_job j ON j.id=s.job_id AND j.run_id=s.run_id JOIN ci_run r ON r.id=s.run_id WHERE h.id=$1 AND s.run_id=$2 FOR UPDATE OF h,s,j,r")
+        .bind(id).bind(run_id).fetch_one(&mut *tx).await?;
+    ensure!(crate::repos::same_repo(REPOSITORY, &row.get::<String,_>("repo_url")), "only the private Heyo repository may recover hosts");
+    ensure!(!row.get::<bool,_>("delivery_armed") && row.get::<Option<String>,_>("launcher_job_id").is_none(), "delivery was armed or has a launcher job; retirement refused");
+    ensure!(matches!(row.get::<String,_>("run_status").as_str(), "failure" | "cancelled")
+        && matches!(row.get::<String,_>("job_status").as_str(), "failure" | "cancelled")
+        && row.get::<String,_>("deployment_status") == "failed", "original run, job and deployment must be settled failures");
+    let req: Request = serde_json::from_value(row.get("request"))?;
+    ensure!(req.artifact.operation_id == id && req.target.runner_hd_id == runner, "stored operation identity differs");
+    let previous: Option<Value> = row.get("result");
+    if row.get::<String,_>("phase") == "superseded"
+        && previous.as_ref().is_some_and(|v| v["status"] == "retired_before_delivery" && v["operation_id"] == id)
+    {
+        return Ok(previous.unwrap());
+    }
+    ensure!(row.get::<String,_>("phase") == "failed" && previous.is_none(), "operation is not an unambiguous pre-delivery failure");
+    let job: String = row.get("job_id");
+    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_host_maintenance WHERE runner_hd_id=$1 AND phase<>'passed') OR EXISTS(SELECT 1 FROM ci_host_heyvm_bootstrap WHERE runner_hd_id=$1 AND id<>$2 AND phase NOT IN ('passed','superseded')) OR EXISTS(SELECT 1 FROM ci_runner_drain WHERE runner_hd_id=$1) OR EXISTS(SELECT 1 FROM ci_host_work WHERE runner_hd_id=$1 OR job_id=$3) OR EXISTS(SELECT 1 FROM ci_vm_pool WHERE claimed_by_job=$3)")
+        .bind(&runner).bind(id).bind(&job).fetch_one(&mut *tx).await?;
+    ensure!(!blocked, "another owner or unreleased coordinator work blocks retirement");
+    let result = json!({"operation_id":id,"status":"retired_before_delivery","retired_at":chrono::Utc::now()});
+    sqlx::query("UPDATE ci_host_heyvm_bootstrap SET phase='superseded',result=$2,updated_at=now() WHERE id=$1")
+        .bind(id).bind(&result).execute(&mut *tx).await?;
+    Store::add_event(&mut tx,run_id,Some(&job),None,None,"ci.host.bootstrap.retired.v1","retired_before_delivery",
+        Some("Explicit recovery retired a failed bootstrap that never armed delivery and has no launcher job. Original failed run, job and deployment preserved; host fence released.")).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Explicit recovery. Never redeliver the original installer or rewrite run history.
 pub async fn recover(d:&Dispatcher,run_id:&str,id:&str)->Result<Value> {
     let _effect = d.executor.effect_permit_for(Some(id)).await.map_err(anyhow::Error::msg)?;
     let run=d.store.get_run(run_id).await?.ok_or_else(||anyhow::anyhow!("missing run"))?;
     ensure!(crate::repos::same_repo(REPOSITORY,&run.repo_url),"only the private Heyo repository may recover hosts");
+    let armed: bool = sqlx::query_scalar("SELECT h.delivery_armed FROM ci_host_heyvm_bootstrap h JOIN ci_service_deployment s ON s.id=h.id WHERE h.id=$1 AND s.run_id=$2")
+        .bind(id).bind(run_id).fetch_one(d.store.pool()).await?;
+    if !armed { return retire_pre_delivery(&d.store,run_id,id).await; }
     let mut tx=d.store.pool().begin().await?;
     let runner:String=sqlx::query_scalar("SELECT h.runner_hd_id FROM ci_host_heyvm_bootstrap h JOIN ci_service_deployment s ON s.id=h.id WHERE h.id=$1 AND s.run_id=$2")
         .bind(id).bind(run_id).fetch_one(&mut *tx).await?;
@@ -484,6 +523,40 @@ mod tests {
         sqlx::query("UPDATE ci_host_heyvm_bootstrap SET request=$1").bind(corrupt).execute(store.pool()).await.unwrap();
         assert!(download_artifact(&store,&sink,key,"op",&token).await.is_err());
         assert_eq!(reqwest::get(format!("{origin}/blobs/{}",sha(data))).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+
+        // The same operation can release its fence only before delivery, while
+        // retaining the original failure and revoking its artifact grant.
+        sqlx::query("UPDATE ci_host_heyvm_bootstrap SET request=$1,phase='failed'").bind(&req).execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET status='cancelled',repo_url=$1").bind(REPOSITORY).execute(store.pool()).await.unwrap();
+        sqlx::raw_sql("UPDATE ci_job SET status='failure'; UPDATE ci_service_deployment SET status='failed',phase='failed';")
+            .execute(store.pool()).await.unwrap();
+        let history_sql = "SELECT jsonb_build_array((SELECT to_jsonb(r) FROM ci_run r),(SELECT to_jsonb(j) FROM ci_job j),(SELECT to_jsonb(s) FROM ci_service_deployment s),(SELECT to_jsonb(t) FROM ci_step t))";
+        let before: Value = sqlx::query_scalar(history_sql).fetch_one(store.pool()).await.unwrap();
+        assert!(retire_pre_delivery(&store,"wrong-run","op").await.is_err());
+        for (change, reset) in [
+            ("UPDATE ci_host_heyvm_bootstrap SET delivery_armed=true", "UPDATE ci_host_heyvm_bootstrap SET delivery_armed=false"),
+            ("UPDATE ci_host_heyvm_bootstrap SET launcher_job_id='delivered'", "UPDATE ci_host_heyvm_bootstrap SET launcher_job_id=NULL"),
+            ("UPDATE ci_host_heyvm_bootstrap SET phase='registering'", "UPDATE ci_host_heyvm_bootstrap SET phase='failed'"),
+            ("UPDATE ci_host_heyvm_bootstrap SET result='{}'", "UPDATE ci_host_heyvm_bootstrap SET result=NULL"),
+            ("UPDATE ci_run SET status='running'", "UPDATE ci_run SET status='cancelled'"),
+            ("UPDATE ci_job SET status='running'", "UPDATE ci_job SET status='failure'"),
+            ("INSERT INTO ci_runner_drain(runner_hd_id,operation_id) VALUES('runner','00000000-0000-0000-0000-000000000001')", "DELETE FROM ci_runner_drain"),
+            ("UPDATE ci_host_heyvm_bootstrap SET request=jsonb_set(request,'{artifact,operation_id}','\"other\"')", "UPDATE ci_host_heyvm_bootstrap SET request=jsonb_set(request,'{artifact,operation_id}','\"op\"')"),
+        ] {
+            sqlx::raw_sql(change).execute(store.pool()).await.unwrap();
+            let snapshot: Value = sqlx::query_scalar("SELECT to_jsonb(h) FROM ci_host_heyvm_bootstrap h").fetch_one(store.pool()).await.unwrap();
+            assert!(retire_pre_delivery(&store,"run","op").await.is_err(), "{change}");
+            assert_eq!(sqlx::query_scalar::<_,Value>("SELECT to_jsonb(h) FROM ci_host_heyvm_bootstrap h").fetch_one(store.pool()).await.unwrap(), snapshot);
+            sqlx::raw_sql(reset).execute(store.pool()).await.unwrap();
+        }
+        assert!(crate::host_maintenance::cordoned(&store,"runner").await.unwrap());
+        let retired = retire_pre_delivery(&store,"run","op").await.unwrap();
+        assert_eq!(retired["status"], "retired_before_delivery");
+        assert!(!crate::host_maintenance::cordoned(&store,"runner").await.unwrap());
+        assert_eq!(retire_pre_delivery(&store,"run","op").await.unwrap(), retired);
+        assert_eq!(sqlx::query_scalar::<_,Value>(history_sql).fetch_one(store.pool()).await.unwrap(), before);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_event_outbox WHERE event_type='ci.host.bootstrap.retired.v1'").fetch_one(store.pool()).await.unwrap(), 1);
+        assert!(download_artifact(&store,&sink,key,"op",&token).await.unwrap().is_none());
         server.abort();store.pool().close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
         admin.close().await;

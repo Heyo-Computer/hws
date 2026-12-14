@@ -2774,6 +2774,42 @@ job. Cancellation, timeout, mapping drift, missing identity, ambiguous launcher
 history, failure, or rollback retain the target fence. Only an exact authenticated
 success receipt uncordons it.
 
+The existing bootstrap recovery API also accepts an explicit retirement of a
+settled failure **before delivery was armed**. The operation must have no launcher
+job, no result suggesting delivery, and no competing fence or unreleased
+coordinator work. Recovery serializes with host admission, rechecks the persisted
+identity and failure state, marks only the bootstrap operation superseded, and
+records `ci.host.bootstrap.retired.v1`. It returns `retired_before_delivery`;
+repeating the request returns the same result without another event. The failed
+run, job, step and deployment history remain unchanged. This path makes no host
+calls and does not require the obsolete target mapping to remain configured.
+Armed or delivered operations cannot use retirement; their existing receipt and
+live-verification recovery requirements still apply. Correct the managed mapping
+and submit a new release separately after retirement; recovery never reruns an
+installer or starts a deployment.
+
+An operator whose running controller predates this API can use
+`ci --retire-undelivered-bootstrap RUN_ID OPERATION_ID` with that controller's
+`CI_DATABASE_URL` and `CI_LOG_DIR`. This invokes the same transactional guards
+and audit path without starting a controller or contacting a host. It cannot
+recover an armed or delivered operation.
+
+Disk admission can also fail after image preparation but before a sandbox is
+created. A conclusive no-space refusal now fails the job instead of leaving it
+running indefinitely. Authenticated **Re-run failed jobs** reconciles that exact
+refusal before retrying. For a controller that cannot yet run the new recovery
+code, an operator can run `ci --recover-disk-admission RUN_ID` with the target
+controller's `CI_DATABASE_URL` and `CI_LOG_DIR`, then use its normal retry API.
+This command does not start a controller, VM, build, or deployment.
+
+Recovery requires a terminal run/job, matching executor and attempt, the exact
+persisted admission refusal, and no sandbox, checkout, VM log, or pool ownership.
+New diagnostics bind the attempt; historical diagnostics are accepted only for
+attempt one. Claims clear earlier diagnostics. Timeouts, failed cache evictions,
+uncertain image submissions, and ambiguous execution remain fenced. Recovery
+preserves failed history and writes one `ci.job.disk_admission_recovered.v1` event;
+repeated recovery does not write another event.
+
 The coordinator polls `/deployments/{launcher}/jobs` and selects the persisted
 job ID, preserving namespace-scoped access. It does not require fleet-wide
 `/jobs/{id}` access. Missing or duplicate job IDs and mismatched deployment or

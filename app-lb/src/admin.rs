@@ -9778,6 +9778,78 @@ async fn fleet_gateway_metrics(State(state): State<AdminState>, axum::Extension(
     }
 }
 
+/// `GET /fleet/obs/:host/*rest` — one read from fleet member `host`'s own
+/// app-obs, for a per-host collector gathering a fleet-wide answer.
+///
+/// The fleet layer forwards the call to `host` (one hop), and that member
+/// answers it here from its own app-obs on loopback, with the service token
+/// in the obs plugin's fleet record. So no app-obs listens beyond loopback,
+/// and the caller's credential never reaches one. Fleet-wide callers only:
+/// the answer is unnarrowed. Reads only, from an allowlist of app-obs's JSON
+/// routes ([`obs_shard_path`]); the query string passes through, since
+/// app-obs parses it as typed parameters and nothing else.
+async fn fleet_obs_shard(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Path((host, rest)): Path<(String, String)>,
+    uri: axum::http::Uri,
+) -> Response {
+    if matches!(caller, Caller::Ungated) || !caller.covers_fleet() {
+        return forbidden("authenticated fleet view required");
+    }
+    let Some(fleet) = state.fleet_admin.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "this app-lb is not in a fleet").into_response();
+    };
+    if host != fleet.host() {
+        // Reached only with fleet hops off: on, the fleet layer forwarded it.
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("fleet member {host} is not this host ({}), and fleet hops are off", fleet.host()),
+        )
+        .into_response();
+    }
+    let Some(path) = obs_shard_path(&rest) else {
+        return err(StatusCode::NOT_FOUND, "not an app-obs read this relay serves").into_response();
+    };
+    let path_and_query = match uri.query() {
+        Some(q) if !q.is_empty() => format!("{path}?{q}"),
+        _ => path,
+    };
+    match state.plugins.shard_get("obs", &path_and_query).await {
+        Some(response) => response,
+        None => err(StatusCode::CONFLICT, "the obs plugin is switched off").into_response(),
+    }
+}
+
+/// The app-obs path `rest` names, if it is one of the reads
+/// [`fleet_obs_shard`] relays: the fleet list, one deployment, its logs, and
+/// the security record, each fleet-wide or under `ns/<ns>/`. Every segment
+/// is a plain name, so nothing can climb out of app-obs's API.
+fn obs_shard_path(rest: &str) -> Option<String> {
+    let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    let plain = |s: &&str| {
+        !s.is_empty()
+            && *s != "."
+            && *s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    };
+    if !segs.iter().all(plain) {
+        return None;
+    }
+    let api = match segs.as_slice() {
+        ["ns", _, api @ ..] => api,
+        api => api,
+    };
+    let allowed = matches!(
+        api,
+        ["api", "fleet"]
+            | ["api", "deployments", _]
+            | ["api", "deployments", _, "logs"]
+            | ["api", "security", "events" | "summary"]
+    ) || (segs.first() != Some(&"ns") && api == ["api", "platform-status"]);
+    allowed.then(|| format!("/{}", segs.join("/")))
+}
+
 /// `GET /fleet/network` — region → gateway → deployments → VMs, with ingress
 /// addresses and guest addresses. Fleet-wide callers only.
 async fn fleet_network(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
@@ -10226,6 +10298,7 @@ fn router(state: AdminState) -> Router {
         .route("/fleet/deployments", get(fleet_deployments))
         .route("/fleet/gateways/:id/metrics", get(fleet_gateway_metrics))
         .route("/fleet/network", get(fleet_network))
+        .route("/fleet/obs/:host/*rest", get(fleet_obs_shard))
         .route("/fleet/tokens", get(fleet_tokens_export))
         .route("/services", get(services_snapshot))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_fleet_view));
@@ -14862,6 +14935,147 @@ mod tests {
 
             fn served_by(h: &reqwest::header::HeaderMap) -> Option<&str> {
                 h.get(SERVED_BY).and_then(|v| v.to_str().ok())
+            }
+
+            /// One member's own app-obs: answers every allowlisted read with
+            /// its name, the path and query it was asked, and the credential
+            /// it was shown, so a test can see who answered and as whom.
+            async fn fake_obs(name: &'static str) -> String {
+                let app = axum::Router::new().fallback(move |req: axum::extract::Request| async move {
+                    let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
+                    Json(json!({"member": name, "path": req.uri().path(), "query": req.uri().query(), "auth": auth}))
+                });
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", l.local_addr().unwrap());
+                tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+                url
+            }
+
+            /// The obs plugin switched on with `url`, its service token in the
+            /// secret store, as every member's copy of the fleet record holds it.
+            async fn obs_on(f: &Fixture, url: &str) {
+                f.state.secrets.put(crate::secrets::SecretSpec {
+                    id: "app-obs".into(), namespace: crate::config::DEFAULT_NAMESPACE.into(), description: None,
+                    data: [("api_token".to_string(), "obs-service-token".to_string())].into(), updated_at: 0,
+                });
+                f.state.plugins.set("obs", true, Some(json!({
+                    "url": url, "api_token": {"secret": "app-obs", "key": "api_token"}, "auto_install": false,
+                }))).await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn a_member_reads_each_members_own_app_obs_through_the_fleet_hop() {
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                };
+                let p = pair_with(true, gate, gate).await;
+                obs_on(&p.a, &fake_obs("us4").await).await;
+                obs_on(&p.b, &fake_obs("us5").await).await;
+                let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("operator:password"));
+                let auth = [("authorization", basic.as_str())];
+
+                // Another member's share: one hop, answered by its own app-obs.
+                let (status, h, body) = send(&p.a_url, "GET", "/fleet/obs/us5/api/deployments/web/logs?window=1h&limit=5", &auth, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(served_by(&h), Some("us5"));
+                assert_eq!(body["member"], "us5");
+                assert_eq!(body["path"], "/api/deployments/web/logs");
+                assert_eq!(body["query"], "window=1h&limit=5");
+                // The service token, never the caller's credential.
+                assert_eq!(body["auth"], "Bearer obs-service-token");
+
+                // This member's own, answered here; and the namespaced form.
+                let (status, _, body) = send(&p.a_url, "GET", "/fleet/obs/us4/ns/team-a/api/fleet", &auth, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["member"], "us4");
+                assert_eq!(body["path"], "/ns/team-a/api/fleet");
+
+                // Outside the allowlist, or climbing out of it: refused on the
+                // member that would have answered.
+                for path in ["/fleet/obs/us5/api/alerts", "/fleet/obs/us5/dashboard", "/fleet/obs/us5/api/deployments/%2e%2e/alerts",
+                    "/fleet/obs/us5/ns/team-a/api/platform-status", "/fleet/obs/us4/healthz"] {
+                    let (status, _, body) = send(&p.a_url, "GET", path, &auth, None).await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+                }
+                // No credential: refused before anything is forwarded.
+                let (status, _, _) = send(&p.a_url, "GET", "/fleet/obs/us5/api/fleet", &[], None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                // Reads only.
+                let (status, _, _) = send(&p.a_url, "POST", "/fleet/obs/us5/api/fleet", &auth, Some(json!({}))).await;
+                assert!(status.is_client_error() && status != StatusCode::OK, "{status}");
+            }
+
+            #[tokio::test]
+            async fn a_namespace_token_cannot_read_a_members_unnarrowed_app_obs() {
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                };
+                let p = pair_with(true, gate, gate).await;
+                obs_on(&p.a, &fake_obs("us4").await).await;
+                let (_, raw) = p.a.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: true, name: "team-a reader".into(),
+                    admin: crate::tokens::AdminScope::Admin, namespace: Some("team-a".into()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                let bearer = format!("Bearer {raw}");
+                let (status, _, body) = send(&p.a_url, "GET", "/fleet/obs/us4/ns/team-a/api/fleet", &[("authorization", &bearer)], None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            }
+
+            #[tokio::test]
+            async fn an_ungated_member_does_not_relay_app_obs() {
+                let p = pair(true, |_| {}).await;
+                obs_on(&p.a, &fake_obs("us4").await).await;
+                let (status, _, body) = send(&p.a_url, "GET", "/fleet/obs/us4/api/fleet", &[], None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            }
+
+            #[tokio::test]
+            async fn namespace_logs_follow_the_deployment_and_keep_the_namespace_gate() {
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                };
+                let p = pair_with(true, gate, gate).await;
+                let mut web = spec("web", "us5");
+                web.namespace = "team-a".into();
+                p.b.registry.upsert(web.clone());
+                p.a.registry.set_foreign_for_test(vec![web]);
+                for (f, name) in [(&p.a, "us4"), (&p.b, "us5")] {
+                    obs_on(f, &fake_obs(name).await).await;
+                    f.state.plugins.install("obs", "team-a", json!({}), None).await.unwrap();
+                    f.state.plugins.install("obs", "team-b", json!({}), None).await.unwrap();
+                }
+                let (_, raw) = p.a.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: true, name: "logs reader".into(),
+                    admin: crate::tokens::AdminScope::View, namespace: Some("team-a".into()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                p.b.state.tokens.replace_mirror("us4", p.a.state.tokens.fleet_export(now_secs())).unwrap();
+                let bearer = format!("Bearer {raw}");
+                let auth = [("authorization", bearer.as_str())];
+                let path = "/namespaces/team-a/plugins/obs/api/deployments/web/logs?window=1h&limit=5";
+                let (status, headers, body) = send(&p.a_url, "GET", path, &auth, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(served_by(&headers), Some("us5"));
+                assert_eq!(body["member"], "us5");
+                assert_eq!(body["path"], "/ns/team-a/api/deployments/web/logs");
+                assert_eq!(body["query"], "window=1h&limit=5");
+                assert_eq!(body["auth"], "Bearer obs-service-token");
+                let (status, _, _) = send(&p.a_url, "GET", &path.replace("team-a", "team-b"), &auth, None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                let (status, _, _) = send(&p.a_url, "GET", path, &[], None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                // The ingress accepting a token is insufficient: its owner
+                // must accept it too. Never substitute the peer credential.
+                p.b.state.tokens.replace_mirror("us4", crate::tokens::FleetExport { tokens: vec![] }).unwrap();
+                let (status, _, _) = send(&p.a_url, "GET", path, &auth, None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
             }
 
             #[tokio::test]

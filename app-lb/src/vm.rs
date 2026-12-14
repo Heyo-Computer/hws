@@ -1648,6 +1648,35 @@ mod tests {
     use serde_json::json;
     use crate::config::{Driver, MountSpec};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workload_recovery_is_single_flight_and_preserves_existing_data() {
+        use std::process::Command;
+        let home = tempfile::tempdir().unwrap();
+        let runtime = home.path().join(".heyo/bounded-logs");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let data = home.path().join("customer-data");
+        std::fs::write(&data, "original data").unwrap();
+        let recover = || Command::new("sh").arg("-c").arg(include_str!("recover_workload.sh"))
+            .env("HOME", home.path()).output().unwrap();
+        assert_eq!(recover().status.code(), Some(78), "an unknown launcher is never guessed");
+        std::fs::write(runtime.join("command.sh"), "exit 0\n").unwrap();
+        std::fs::write(runtime.join("writer.sh"),
+            "echo launch >> \"${0%/*}/launches\"; sleep 2\n").unwrap();
+        let (first, second) = std::thread::scope(|s| {
+            let a = s.spawn(&recover);
+            let b = s.spawn(&recover);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let mut codes = [first.status.code().unwrap(), second.status.code().unwrap()];
+        codes.sort();
+        assert_eq!(codes, [0, 75], "a lost reply or concurrent call cannot launch two writers");
+        assert_eq!(recover().status.code(), Some(75));
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(std::fs::read_to_string(runtime.join("launches")).unwrap(), "launch\n");
+        assert_eq!(std::fs::read_to_string(data).unwrap(), "original data");
+    }
+
     /// A mount store over a directory that does not exist, which is all the
     /// tests that never resolve a mount need.
     fn test_mounts() -> MountStore {

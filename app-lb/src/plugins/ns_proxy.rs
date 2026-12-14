@@ -295,7 +295,14 @@ impl NsProxy {
                 format!("the {} plugin is not configured", self.plugin_id),
             );
         };
-        let req = match self.request(&up, reqwest::Method::GET, path_and_query) {
+        self.operator_get_from(&up, path_and_query).await
+    }
+
+    /// [`NsProxy::operator_get`] against `up` rather than the upstream this
+    /// host's plugin was applied with: for a fleet member reading its own
+    /// copy of a fleet service that the plugin's home host runs the proxy for.
+    pub async fn operator_get_from(&self, up: &Upstream, path_and_query: &str) -> Response {
+        let req = match self.request(up, reqwest::Method::GET, path_and_query) {
             Ok(r) => r.header(reqwest::header::ACCEPT, "application/json"),
             Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
         };

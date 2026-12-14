@@ -83,6 +83,9 @@ pub struct VmBackend {
     /// Whether "unhealthy but not replaced" has been logged for this backend,
     /// so a deployment that cannot be replaced automatically warns once.
     replace_refusal_logged: AtomicBool,
+    /// Last in-place workload recovery attempt; throttles failures without
+    /// freeing the VM's capacity slot or risking its disks.
+    workload_recovery_at: AtomicU64,
 }
 
 impl VmBackend {
@@ -122,6 +125,7 @@ impl VmBackend {
             self.replace_refusal_logged.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        moved.workload_recovery_at.store(self.workload_recovery_at.load(Ordering::Relaxed), Ordering::Relaxed);
         moved
     }
 
@@ -163,6 +167,7 @@ impl VmBackend {
             unhealthy_since: AtomicU64::new(0),
             replacing: AtomicBool::new(false),
             replace_refusal_logged: AtomicBool::new(false),
+            workload_recovery_at: AtomicU64::new(0),
         }
     }
 
@@ -319,6 +324,13 @@ impl VmBackend {
     /// the first time.
     pub fn note_replace_refusal(&self) -> bool {
         !self.replace_refusal_logged.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn claim_workload_recovery(&self, every: u64) -> bool {
+        let now = now_secs();
+        self.workload_recovery_at.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            (last == 0 || now.saturating_sub(last) >= every).then_some(now)
+        }).is_ok()
     }
 
     pub fn last_active(&self) -> u64 {

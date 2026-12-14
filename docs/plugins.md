@@ -57,7 +57,9 @@ Installing needs `admin` over the whole namespace: the operator, a fleet admin t
 
 ### obs
 
-Operator configuration: `url` (app-obs's API listener, required), `api_token` (a reference to `APP_OBS_API_TOKEN`), `poll_secs`, `auto_install` (default `true`). No per-namespace configuration.
+Operator configuration: `url` (app-obs's API listener, required), `api_token` (a reference to `APP_OBS_API_TOKEN`), `poll_secs`, `auto_install` (default `true`), `every_host` (default `false`). No per-namespace configuration.
+
+In a fleet, a plugin runs on one host, its home, and other hosts forward its requests there. With `"every_host": true`, every host serves `obs` itself, each from the app-obs at `url` on its own loopback, and nothing is forwarded. This is for per-host collectors (`APP_OBS_SCOPE=host`, see [app-obs](app-obs.md)), each of which answers for the whole fleet. `url` must then be a loopback address, and every host needs an app-obs there with the same `APP_OBS_API_TOKEN`, so switch it on only once all hosts run one. Automatic installs stay with the home host.
 
 Installing starts collection for every deployment in the namespace; uninstalling stops it, and what was collected ages out with app-obs's retention. Reads go through app-lb with the namespace's own token: fleet overview, per-deployment metrics, paged logs and error alerts. See the [obs API](api/obs.md).
 

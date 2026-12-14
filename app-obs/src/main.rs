@@ -20,6 +20,7 @@ mod ingest;
 mod namespaces;
 mod query;
 mod retention;
+mod shards;
 mod sources;
 mod store;
 
@@ -155,6 +156,7 @@ async fn run(cfg: Config) {
             live_tx,
             Some(targets_tx),
             directory.clone(),
+            cfg.scope,
         )
         .run(),
     );
@@ -227,6 +229,19 @@ async fn run(cfg: Config) {
     let checker_engine = engine.clone();
     tokio::spawn(alerts::checker(checker_engine, alerts.clone()));
 
+    // A collector that holds only its own host's share answers fleet-wide
+    // queries by asking the other members for theirs (see `shards`).
+    let shards = (cfg.scope == config::Scope::Host).then(|| {
+        let shards = Arc::new(shards::Shards::new(
+            &cfg.applb_url,
+            cfg.applb_user.clone(),
+            cfg.applb_password.clone(),
+            cfg.applb_token.clone(),
+            cfg.shard_timeout,
+        ));
+        tokio::spawn(shards.clone().run(cfg.poll_interval));
+        shards
+    });
     let api_state = ApiState {
         engine,
         sink: sink.clone(),
@@ -240,6 +255,7 @@ async fn run(cfg: Config) {
         alerts: alerts.clone(),
         alerts_file: alerts_file.clone(),
         directory,
+        shards,
     };
     let api_addr = cfg.api_addr.clone();
     tokio::spawn(async move {

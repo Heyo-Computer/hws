@@ -1536,7 +1536,7 @@ impl Store {
         let row = sqlx::query(
             "UPDATE ci_job
                 SET status = 'running', runner_hd_id = $2, attempt = $3,
-                    executor_boot = $4,
+                    executor_boot = $4, error = NULL,
                     started_at = COALESCE(started_at, now())
               WHERE id = $1
                 AND status IN ('pending','queued')
@@ -1648,6 +1648,46 @@ impl Store {
     pub async fn has_unresolved_execution(&self, run_id: &str) -> Result<bool, StoreError> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_host_work w JOIN ci_job j ON j.id=w.job_id WHERE j.run_id=$1) OR EXISTS(SELECT 1 FROM ci_native_job WHERE run_id=$1 AND state='leased')")
             .bind(run_id).fetch_one(&self.pool).await.map_err(StoreError::sql)
+    }
+
+    /// Recover only the old executor's conclusive, pre-create disk refusal.
+    /// Its exact persisted diagnostic proves the acquisition future returned
+    /// before begin_build/create, after any idle-cache eviction was verified.
+    /// Missing VM rows alone, timeouts, and failed evictions are not evidence.
+    pub async fn recover_disk_admission(&self, run: &str) -> Result<u64, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(StoreError::sql)?;
+        let rows = sqlx::query("SELECT j.id,j.job_key,j.error,j.attempt,w.runner_hd_id FROM ci_job j JOIN ci_host_work w ON w.job_id=j.id JOIN ci_run r ON r.id=j.run_id WHERE j.run_id=$1 AND r.status IN ('failure','cancelled') AND j.status IN ('failure','cancelled') AND j.sandbox_id IS NULL AND j.executor_boot IS NOT NULL AND w.executor_boot=j.executor_boot AND w.attempt=j.attempt AND w.runner_hd_id=j.runner_hd_id AND w.phase='execution' AND (w.image_submission IS NULL OR w.image_submission='acknowledged') AND NOT EXISTS (SELECT 1 FROM ci_step s WHERE s.job_id=j.id AND s.idx>=-2) AND NOT EXISTS (SELECT 1 FROM ci_vm_pool p WHERE p.claimed_by_job=j.id OR p.last_job=j.id) FOR UPDATE OF j,w")
+            .bind(run).fetch_all(&mut *tx).await.map_err(StoreError::sql)?;
+        let mut recovered = 0;
+        for row in rows {
+            let runner: String = row.get("runner_hd_id");
+            let error: Option<String> = row.get("error");
+            let prefix = format!("Execution outcome requires reconciliation; automatic retry withheld: {runner} has ");
+            let Some((free, required)) = error.as_deref().and_then(|e| e.strip_prefix(&prefix))
+                .and_then(|e| e.split_once(" free disk bytes and no idle caches left; this job requires ")) else { continue };
+            let attempt: i32 = row.get("attempt");
+            let required = if let Some((required, bound)) = required.split_once(" [attempt=") {
+                if bound.strip_suffix(']').and_then(|n| n.parse::<i32>().ok()) != Some(attempt) { continue }
+                required
+            } else {
+                // Old executors did not clear diagnostics when claiming another
+                // attempt. Only their first-attempt refusal is unambiguous.
+                if attempt != 1 { continue }
+                required
+            };
+            let (Ok(free), Ok(required)) = (free.parse::<u64>(), required.parse::<u64>()) else { continue };
+            if free >= required { continue }
+            let job: String = row.get("id");
+            sqlx::query("DELETE FROM ci_host_work WHERE job_id=$1").bind(&job)
+                .execute(&mut *tx).await.map_err(StoreError::sql)?;
+            sqlx::query("UPDATE ci_job SET executor_boot=NULL WHERE id=$1").bind(&job)
+                .execute(&mut *tx).await.map_err(StoreError::sql)?;
+            Self::add_event(&mut tx, run, Some(&job), Some(&row.get::<String,_>("job_key")), None,
+                "ci.job.disk_admission_recovered.v1", "recovered", error.as_deref()).await?;
+            recovered += 1;
+        }
+        tx.commit().await.map_err(StoreError::sql)?;
+        Ok(recovered)
     }
 
     /// Count an actual pre-claim failure, independent of transport deliveries.
@@ -4179,6 +4219,49 @@ jobs:
             "drain does not prevent already-owned work from finishing");
         assert_eq!(store.get_job(&job).await.unwrap().unwrap().status, "success");
         assert_eq!(store.get_job(&waiting).await.unwrap().unwrap().executor_boot, Some(other));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CI_TEST_DATABASE_URL"]
+    async fn disk_admission_recovery_preserves_history_and_fences_ambiguous_execution() {
+        let store = test_store().await;
+        for case in ["refused", "timeout", "eviction", "vm", "checkout", "wrong_boot", "uncertain", "active", "pool", "stale_attempt", "bound_attempt"] {
+            let run = crate::vm::new_id();
+            store.create_run(&run, &RunRequest::default(), &test_plan()).await.unwrap();
+            let job = job_id(&run, "build-x86_64");
+            let owner = crate::executor::ExecutorInstance::register(store.pool().clone(), &run).await.unwrap();
+            let boot = owner.boot_id();
+            let attempt = if case.ends_with("attempt") { 2 } else { 1 };
+            sqlx::query("UPDATE ci_job SET error='old diagnostic' WHERE id=$1").bind(&job).execute(store.pool()).await.unwrap();
+            assert_eq!(store.claim_job_for_boot(&job, "runner", attempt, boot).await.unwrap(), JobClaim::Claimed);
+            assert!(store.get_job(&job).await.unwrap().unwrap().error.is_none());
+            assert!(store.begin_job_execution(&job, attempt, boot).await.unwrap());
+            let error = match case {
+                "timeout" => "Execution outcome requires reconciliation; automatic retry withheld: operation timed out",
+                "eviction" => "Execution outcome requires reconciliation; automatic retry withheld: runner idle-cache cleanup failed: unknown outcome",
+                "bound_attempt" => "Execution outcome requires reconciliation; automatic retry withheld: runner has 49 free disk bytes and no idle caches left; this job requires 59 [attempt=2]",
+                _ => "Execution outcome requires reconciliation; automatic retry withheld: runner has 49 free disk bytes and no idle caches left; this job requires 59",
+            };
+            sqlx::query("UPDATE ci_job SET error=$2 WHERE id=$1").bind(&job).bind(error).execute(store.pool()).await.unwrap();
+            if case != "active" { store.cancel_run(&run).await.unwrap(); }
+            match case {
+                "vm" => { sqlx::query("UPDATE ci_job SET sandbox_id='sb-existing' WHERE id=$1").bind(&job).execute(store.pool()).await.unwrap(); }
+                "checkout" => { store.create_step(&format!("{job}.checkout"), &job, -1, "Checkout", None).await.unwrap(); }
+                "wrong_boot" => { sqlx::query("UPDATE ci_host_work SET executor_boot=$2 WHERE job_id=$1").bind(&job).bind(Uuid::new_v4()).execute(store.pool()).await.unwrap(); }
+                "uncertain" => { sqlx::query("UPDATE ci_host_work SET image_submission='uncertain' WHERE job_id=$1").bind(&job).execute(store.pool()).await.unwrap(); }
+                "pool" => { sqlx::query("INSERT INTO ci_vm_pool(sandbox_id,runner_hd_id,fingerprint,status,claimed_by_job) VALUES($1,'runner','fp','claimed',$2)").bind(&run).bind(&job).execute(store.pool()).await.unwrap(); }
+                _ => {}
+            }
+            let before = store.get_job(&job).await.unwrap().unwrap();
+            let safe = matches!(case, "refused" | "bound_attempt");
+            assert_eq!(store.recover_disk_admission(&run).await.unwrap(), u64::from(safe), "{case}");
+            assert_eq!(store.has_unresolved_execution(&run).await.unwrap(), !safe, "{case}");
+            let after = store.get_job(&job).await.unwrap().unwrap();
+            assert_eq!(after.status, before.status, "{case}");
+            assert_eq!(after.error, before.error, "{case}");
+            assert_eq!(after.attempt, before.attempt, "{case}");
+            assert_eq!(store.recover_disk_admission(&run).await.unwrap(), 0, "idempotent {case}");
+        }
     }
 
     #[tokio::test]

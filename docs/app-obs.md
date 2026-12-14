@@ -27,7 +27,11 @@ Sandboxes on the host that no deployment manages (made with `heyvm`, the cloud A
 
 In a fleet, the app-lb poll lists every member's deployments. Each one, and each VM of a spread deployment that another member runs, is tagged with its `host`. The daemon at `HEYVM_URL` runs only this host's sandboxes. A VM on another member is therefore tailed through app-lb's `GET /deployments/{id}/vms/{sandbox}/logs/stream` at `APP_LB_URL`, with the same credentials as the poll. app-lb forwards the stream to the member that runs the VM, which relays its own daemon's stream. One app-obs collects the whole fleet's VM logs. Another member's unowned sandboxes are not tailed, because the relay is addressed by deployment.
 
-Without `HEYVM_URL`, native tailing is disabled unless `APP_OBS_RELAY_LOGS=1` is set. Relay-only collectors read managed guests through app-lb, including guests on the local member, and do not collect unmanaged guests.
+That is `APP_OBS_SCOPE=fleet`, the default. With `APP_OBS_SCOPE=host`, app-obs collects only what runs on its own host: it asks app-lb for `GET /metrics?scope=host`, which a fleet member answers with its own deployments, VMs, unmanaged sandboxes and traffic figures rather than the merged fleet answer. It does not collect other hosts' logs. Each member then runs its own app-obs, and the fleet's history is the union of theirs; see [Fleet-wide answers from per-host collectors](#fleet-wide-answers-from-per-host-collectors). If app-lb predates `scope=host` and merges anyway, app-obs keeps only this host's part and logs a warning once. A spread deployment that another member lists first is then missed until app-lb is upgraded, because the merged entry carries that member's figures.
+
+A fleet member's app-lb also serves `GET /fleet/obs/<member>/<path>`, which reads from that member's own app-obs (see [the HTTP API](http-api.md)). Every member reads its app-obs at the obs plugin's configured `url`, so in a fleet that URL must be a loopback address that is the same on every member, such as `http://127.0.0.1:9600`, with one `APP_OBS_API_TOKEN` shared by every member's app-obs.
+
+Without `HEYVM_URL`, native tailing is disabled unless `APP_OBS_RELAY_LOGS=1` is set. Relay-only collectors read managed guests through app-lb, including guests on the local member, and do not collect unmanaged guests. Combine `APP_OBS_RELAY_LOGS=1` with `APP_OBS_SCOPE=host` for a managed collector per host. `APP_LB_TOKEN` authenticates polling, log streams, fleet discovery and peer queries.
 
 ### Push over HTTP
 
@@ -163,6 +167,27 @@ The API listener (default `127.0.0.1:9600`) serves a single self-contained HTML 
 | `limit` | Default 200, maximum 1000 |
 | `before` | Epoch-ms page boundary, **inclusive**. De-duplicate lines at the boundary millisecond on the client |
 
+### Fleet-wide answers from per-host collectors
+
+With `APP_OBS_SCOPE=host`, each collector holds only its own host's share. The fleet list (`/api/fleet`), a deployment (`/api/deployments/{id}`) and its logs (`/api/deployments/{id}/logs`), and their `/ns/{ns}/…` forms are answered for the whole fleet by whichever collector receives them:
+
+1. It answers its own part from its own store.
+2. It asks every other live member for that member's part through app-lb's `GET /fleet/obs/<member>/<path>`, with the same query plus `shard=local`. The relay forwards one hop to the member, which answers from its own store and never asks further.
+3. It merges the parts.
+
+It learns the members from app-lb's `GET /fleet-hosts` every `APP_OBS_POLL_SECS`, with the credentials it polls with (`APP_LB_USER`, `APP_LB_PASSWORD`), which must be fleet-wide.
+
+How parts are merged:
+
+- **Log lines:** newest first across every member, cut to `limit`. `next_before_ms` pages through all members together. A line with no `host` gets its member's name.
+- **Metric series:** joined on bucket start, which every member computes the same way for the same window. Request and error rates, CPU, memory, in-flight and pool counts add up. Mean latency and p50 are averaged, weighted by request rate. p90 and p99 take the highest member's value. Percentiles can't be combined exactly from summaries, so the fleet p50, p90 and p99 are approximations.
+- **Log volume:** adds up.
+- **Fleet list:** rows join on deployment id. The `host` chart is this collector's own host. Host sandboxes from every member are listed, each with its `host`.
+
+A member that is not live, runs no app-obs, errors, or takes longer than `APP_OBS_SHARD_TIMEOUT_SECS` (default 5) is left out. The answer then carries `"partial": true` and `"missing": ["us4 (timed out)", …]`, and the dashboard shows it as a banner. A complete answer carries neither field. A member answering `404` has nothing for that query. The answer is `404` only when no member has anything.
+
+The security record, alerts and `/api/platform-status` are still this collector's own.
+
 There is no SQL passthrough. Every query is built by the server, so partition pruning and row caps always apply. Queries run in a bounded pool (`APP_OBS_QUERY_CONCURRENCY`) with a deadline (`APP_OBS_QUERY_TIMEOUT_SECS`); a query that arrives while the pool is full gets `503`, and one that runs past its deadline gets `504`.
 
 ## Per-namespace plugin
@@ -174,6 +199,8 @@ app-obs is one collector per region, shared by every tenant. Tenants reach it th
 3. Anyone who can read that namespace opens `/namespaces/<ns>/plugin-console/obs` on app-lb, which frames this dashboard, narrowed to the namespace, under app-lb's navigation. The page itself is `/namespaces/<ns>/plugins/obs/ui`. The hosted MCP server's telemetry tools use the same API.
 
 app-lb checks the caller's namespace access and forwards to app-obs's `/ns/<ns>/…` routes with the service token. The tenant's own credential never reaches app-obs.
+
+In a forwarding fleet, a namespace request for a pinned deployment's `/api/deployments/<id>/logs` follows the deployment to its home member, even when the namespace console is on another member. The original namespace path and caller credential reach that member, which checks access again before querying its collector. This does not turn namespace tokens into fleet-wide credentials or aggregate a spread deployment's history across collectors. Gateway observation bindings alone do not enable fleet forwarding.
 
 ### What gets collected
 
@@ -253,6 +280,8 @@ Configuration is environment-only; there is no config file and no CLI flags.
 | `APP_OBS_REQUIRE_INSTALL` | `1` | Collect a tenant namespace only once the obs plugin is installed in it on app-lb. `0` collects every namespace. See [What gets collected](#what-gets-collected) |
 | `HEYVM_URL` | unset | heyvm daemon to tail native logs from, e.g. `http://127.0.0.1:34099`. Unset disables native tailing unless `APP_OBS_RELAY_LOGS=1` |
 | `HEYVM_TOKEN` | unset | Bearer token for the daemon, when it runs with `JWT_SECRET` |
+| `APP_OBS_SCOPE` | `fleet` | `fleet` collects every fleet member's VMs, relaying the others' through app-lb. `host` collects only this host's VMs, unmanaged sandboxes and app-lb figures, for one app-obs per member. Any other value logs a warning and uses `fleet`. See [Native tail from the heyvm daemon](#native-tail-from-the-heyvm-daemon) |
+| `APP_OBS_SHARD_TIMEOUT_SECS` | `5` | With `APP_OBS_SCOPE=host`, how long a fleet-wide query waits for another member's part before answering without it, as partial. See [Fleet-wide answers from per-host collectors](#fleet-wide-answers-from-per-host-collectors) |
 | `APP_OBS_POLL_SECS` | `10` | Metrics poll interval |
 | `APP_OBS_RETAIN_DAYS` | `30` | Days of partitions to keep |
 | `APP_OBS_FLUSH_ROWS` | `10000` | Flush a partition at this many buffered rows |

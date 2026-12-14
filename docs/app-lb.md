@@ -389,8 +389,13 @@ Consecutive failed boots back off the next create exponentially, from 30 seconds
 | `port` | the deployment's port | Probe a different guest port. |
 | `timeout_secs` | `2` | Per-probe timeout. |
 | `expected_header` | | `{"name", "value"}`. Requires a 2xx response and exactly one matching header. Without it, any status below 500 counts as healthy. |
+| `replace_after_secs` | `60` | Recover a replica that has remained unhealthy this long. `0` disables automatic recovery. Disposable replicas are replaced; retained replicas without a workspace use the in-place recovery described below. |
 
 A VM joins the pool only after the daemon reports it running, it has a guest IP, and it passes this probe. Static upstreams are re-probed every autoscaler tick, so a recovered upstream rejoins routing.
+
+For `retain` or `suspend` without `vm.workspace`, app-lb never destroys the unhealthy VM to make a replacement. If its managed foreground `start_command` has exited, app-lb relaunches the daemon's saved command and bounded log writer inside the same running guest. The VM ID, root filesystem and data disks remain intact. Traffic resumes only after the health probe passes. Retries are at least 60 seconds apart.
+
+This requires the daemon's saved bounded-log launcher. A still-running command or writer, an unavailable launcher, an adopted VM, or a draining/stopped deployment is not restarted. These cases remain unhealthy for operator investigation; a failed recovery never falls back to deleting the VM. Run the application in the foreground of `start_command`, rather than detaching it with `&`, so the launcher tracks its lifetime.
 
 ### `build`
 

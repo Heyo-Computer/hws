@@ -119,6 +119,11 @@ pub enum Route {
     Metrics,
 }
 
+/// Whether the query string sets `key` to exactly `value`.
+fn query_has(query: Option<&str>, key: &str, value: &str) -> bool {
+    query.is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == key && v == value))
+}
+
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let query_vm = || {
@@ -132,6 +137,11 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
     match segs.as_slice() {
         ["deployments"] if method == Method::GET => Route::List,
         ["deployments"] if method == Method::POST => Route::Register,
+        // `scope=host` asks for this host's own answer, as a fleet hop gets
+        // it: a per-host collector (app-obs with `APP_OBS_SCOPE=host`) keeps
+        // this member's share of the history, and the merged answer keeps
+        // only the first member's figures for a spread deployment.
+        ["metrics"] if method == Method::GET && query_has(query, "scope", "host") => Route::Local,
         ["metrics"] if method == Method::GET => Route::Metrics,
         ["deployments", id] => Route::Deployment { id: id.to_string(), vm: None, owner: None, body_vm: false },
         ["deployments", id, rest @ ..] => {
@@ -147,6 +157,18 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
             Route::Deployment { id: id.to_string(), vm, owner, body_vm }
         }
         ["jobs", job, ..] | ["transfers", job, ..] => Route::Owned(owner_of(job).map(str::to_string)),
+        // One member's own app-obs, read through its app-lb: the member named
+        // in the path answers, so a per-host collector can ask its peers for
+        // their share of a fleet-wide query without any of them listening
+        // beyond loopback. Answered there, never fanned out or forwarded on.
+        ["fleet", "obs", host, _, ..] if method == Method::GET => Route::Owned(Some(host.to_string())),
+        // Deployment logs belong to the deployment's host, not to the host
+        // serving the namespace console. Forward the original namespace path
+        // and credential so the receiving host still checks both scopes.
+        ["namespaces", _, "plugins", "obs", "api", "deployments", id, "logs"]
+            if method == Method::GET => Route::Deployment {
+                id: id.to_string(), vm: query_vm(), owner: None, body_vm: false,
+            },
         ["api", "plugins", id, ..] => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id] if method != Method::GET => Route::Plugin(id.to_string()),
         ["namespaces", _, "plugins", id, _, ..] => Route::Plugin(id.to_string()),
@@ -333,6 +355,11 @@ impl FleetAdmin {
             Ok(home) => Ok(elsewhere(&home)),
             Err(e) => Err(error(StatusCode::SERVICE_UNAVAILABLE, "fleet_home_unreachable", e)),
         }
+    }
+
+    /// This member's name in the fleet (`APP_LB_FLEET_HOST`).
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     fn plugin_target(&self, id: &str) -> Option<String> {
