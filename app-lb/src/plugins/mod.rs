@@ -1279,6 +1279,48 @@ mod tests {
         assert!(PluginRecord { enabled: true, ..Default::default() }.runs_on(Some("us4")));
     }
 
+    #[tokio::test]
+    async fn namespace_logs_read_the_local_collector_with_every_host_enabled() {
+        let dir = TempDir::new();
+        let collector = Router::new().fallback(|request: Request| async move {
+            axum::Json(serde_json::json!({"path": request.uri().to_string(), "rows": ["eu1-log"]}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let secrets = Arc::new(crate::secrets::SecretStore::new(dir.0.join("secrets.json"), None));
+        let owner = PluginHost::new(vec![obs::ObsPlugin::new(secrets.clone())], PluginStore::new(&dir.0))
+            .with_host(Some("us3".into()));
+        owner.set("obs", true, Some(serde_json::json!({"url": url}))).await.unwrap();
+        owner.install("obs", "team-a", serde_json::json!({}), None).await.unwrap();
+        let peer = PluginHost::new(vec![obs::ObsPlugin::new(secrets)], PluginStore::new(&dir.0))
+            .with_host(Some("eu1".into()));
+        peer.store.load();
+        assert!(peer.start_enabled().await.is_empty());
+        let request = || Request::get("/api/deployments/web/logs?window=7d&limit=5")
+            .body(axum::body::Body::empty()).unwrap();
+        assert_eq!(peer.dispatch_namespace("obs", "team-a", request()).await.status(), StatusCode::CONFLICT);
+        owner.set("obs", true, Some(serde_json::json!({"url": url, "every_host": true}))).await.unwrap();
+        peer.reconcile().await;
+        let response = peer.dispatch_namespace("obs", "team-a", request()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({
+            "path": "/ns/team-a/api/deployments/web/logs?window=7d&limit=5", "rows": ["eu1-log"]
+        }));
+        assert_eq!(peer.dispatch_namespace("obs", "team-b", request()).await.status(), StatusCode::CONFLICT);
+        for (method, path) in [("GET", "/api/deployments/%2e%2e/logs"),
+                               ("GET", "/../team-b/api/deployments/web/logs")] {
+            let req = Request::builder().method(method).uri(path).body(axum::body::Body::empty()).unwrap();
+            assert_ne!(peer.dispatch_namespace("obs", "team-a", req).await.status(), StatusCode::OK);
+        }
+        owner.set("obs", false, None).await.unwrap();
+        peer.store.load();
+        assert_eq!(peer.dispatch_namespace("obs", "team-a", request()).await.status(), StatusCode::CONFLICT);
+        server.abort();
+    }
+
     /// A change made on another fleet host is applied by the home host when
     /// the feed reloads it; a host that is not home says where it runs
     /// rather than that it is disabled.

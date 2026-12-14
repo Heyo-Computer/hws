@@ -728,6 +728,7 @@ impl Dispatcher {
                 }
             }
         }
+        self.store.recover_disk_admission(run_id).await?;
         if self.store.has_unresolved_execution(run_id).await? {
             return Err(DispatchError::Workflow(
                 "this run still owns unresolved execution; reconcile its workers before re-running it".into()
@@ -1760,6 +1761,15 @@ impl Dispatcher {
         // A dropped outer future retains ownership: it did not reach this point.
         if let Err(error) = &result {
             if error.is_tunnel_failure() { self.runners.evict(&runner).await; }
+            if let DispatchError::DiskAdmissionRefused(_) = error {
+                // A returned admission refusal cannot have issued create. Keep
+                // its evidence for the authenticated rerun reconciliation;
+                // unlike an uncertain remote outcome this is a visible failure.
+                let detail = format!("Execution outcome requires reconciliation; automatic retry withheld: {error} [attempt={attempt}]");
+                self.store.set_job_status_for_boot(&msg.job_id, JobStatus::Failure,
+                    Some(&detail), attempt, self.executor.boot_id()).await?;
+                return Ok(JobStatus::Failure);
+            }
             if let Some(status) = self.store.finish_job_preparation(&msg.job_id, attempt,
                 self.executor.boot_id(), &error.to_string(), preparation_quiescent).await? {
                 return Ok(status);
@@ -4645,7 +4655,7 @@ impl Dispatcher {
         let mut free = self.runners.free_disk_bytes(runner).await?;
         while free < required {
             let Some(vm) = self.pool.take_oldest_idle(runner).await? else {
-                return Err(DispatchError::DiskPressure(format!(
+                return Err(DispatchError::DiskAdmissionRefused(format!(
                     "{runner} has {free} free disk bytes and no idle caches left; this job requires {required}"
                 )));
             };
@@ -5263,6 +5273,7 @@ pub enum DispatchError {
     MaintenancePaused,
     CapacityPaused,
     ControllerUnavailable(String),
+    DiskAdmissionRefused(String),
     DiskPressure(String),
     Native(String),
     /// A namespace submit the tenant policy refuses. See [`crate::tenancy`].
@@ -5541,7 +5552,7 @@ impl std::fmt::Display for DispatchError {
                  that was running — the command in the guest finishes or hits its own \
                  timeout, since the daemon cannot abort it — and nothing after it ran."
             ),
-            Self::DiskPressure(message) => write!(f, "{message}"),
+            Self::DiskPressure(message) | Self::DiskAdmissionRefused(message) => write!(f, "{message}"),
             Self::VmNotSweepable(id) => write!(
                 f,
                 "{id} cannot be destroyed from here. It is either unknown, on a host \
@@ -8402,6 +8413,48 @@ jobs:
             d.pool.forget(&foreign).await.unwrap();
             server.abort();
         }
+        unsafe { std::env::remove_var("CI_TEST_DAEMON"); }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CI_TEST_DATABASE_URL and CI_TEST_NATS_URL"]
+    async fn disk_admission_refusal_fails_without_creating_a_vm_and_can_be_recovered() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let unexpected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = unexpected.clone();
+        let app = Router::new().route("/storage", get(|| async { Json(json!({"free_bytes": 0})) }))
+            .fallback(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        unsafe { std::env::set_var("CI_TEST_DAEMON", format!("http://{}", listener.local_addr().unwrap())); }
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let workspace = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(workspace.path()).await;
+        let workflow = crate::workflow::Workflow::parse("disk.yml",
+            "jobs:\n  build:\n    vm: {driver: firecracker, image: existing}\n    steps: [{run: echo test}]\n").unwrap();
+        let plan = crate::plan::Plan::build(&workflow).unwrap();
+        let run = crate::vm::new_id();
+        d.store.create_run(&run, &crate::store::RunRequest::default(), &plan).await.unwrap();
+        let job = d.store.jobs_of(&run).await.unwrap().remove(0);
+        let msg = JobMessage { run_id: run.clone(), job_id: job.id.clone(), job_key: job.job_key.clone() };
+        assert_eq!(d.run_claimed(&msg, 1, plan.jobs[0].clone(), "hd-local".into(), None).await.unwrap(), JobStatus::Failure);
+        d.store.roll_up_run(&run).await.unwrap();
+        let failed = d.store.get_job(&job.id).await.unwrap().unwrap();
+        assert_eq!(failed.status, "failure");
+        assert!(failed.error.as_deref().unwrap().ends_with("[attempt=1]"));
+        assert!(failed.sandbox_id.is_none());
+        assert_eq!(unexpected.load(Ordering::SeqCst), 0, "no VM or command request");
+        assert_eq!(d.store.recover_disk_admission(&run).await.unwrap(), 1);
+        assert!(!d.store.has_unresolved_execution(&run).await.unwrap());
+        assert_eq!(d.store.recover_disk_admission(&run).await.unwrap(), 0);
+        assert_eq!(d.store.get_job(&job.id).await.unwrap().unwrap().error, failed.error);
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_event_outbox WHERE run_id=$1 AND event_type='ci.job.disk_admission_recovered.v1'")
+            .bind(&run).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(events, 1, "recovery is audited exactly once");
+        d.bus.js_delete_streams().await.unwrap();
+        server.abort();
         unsafe { std::env::remove_var("CI_TEST_DAEMON"); }
     }
 
