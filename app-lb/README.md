@@ -2482,6 +2482,40 @@ allocation history, matching receipts, runtime observation and its other
 existing reconciliation gates. Do not run older app-lb binaries against this
 state directory: they do not honor these allocation reservations.
 
+### Company network policies (experimental)
+
+`vm.company_policy` restricts direct, same-host guest traffic by company and
+explicit TCP/UDP ingress permissions. It requires an account-owned deployment,
+a namespace supplied through the authenticated deployment door, pinned placement,
+Firecracker/KVM, and `vm.correlated_creates: true`. The runtime must advertise
+`companyPolicyV1` and have enforcing nftables guest isolation enabled.
+
+For a database VM, add this to its `vm` template:
+
+```json
+"company_policy": {"company":"alpha","role":"database","ingress":[{"from_role":"api","protocol":"tcp","destination_port":5432}]}
+```
+
+The API VM needs a reverse ingress rule from role `database` with
+`source_port: 5432`. These are stateless permissions, not connection tracking.
+An empty ingress list denies all direct guest-to-guest traffic to that VM.
+Omitting `company_policy` preserves legacy behavior. Rules never cross account,
+namespace or company boundaries, and a destination does not inherit another
+deployment's grants merely because both use the same role.
+
+Policy changes change the immutable VM template. The durable autoscaler path
+uses a versioned runtime creation route and never falls back on an old daemon.
+Legacy and rollout-candidate creates reject company policies; those paths do
+not yet persist correlated allocation receipts. This draft is not a production
+rollout feature and has not been deployed.
+
+nftables remains the enforcing safety fence. An optional runtime eBPF observer
+adds sampled `network-policy` events to each VM's existing console logs;
+observer failure does not remove the fence. Packets already dropped by nftables
+may not appear in these logs. This does not provide cross-host private networks,
+AWS VPC connectivity, Internet egress control or protection of public proxy URLs.
+Keep deployment authentication and source allowlists for those public URLs.
+
 ### Seeding `/workspace` from an archive
 
 A pool of any size can start every replica from the same snapshot with

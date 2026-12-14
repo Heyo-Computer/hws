@@ -331,6 +331,9 @@ fn create_request(
             if let Some(namespace) = &owner.namespace {
                 extra.insert("namespace".into(), serde_json::Value::from(namespace.clone()));
             }
+            if let Some(policy) = &spec.company_policy {
+                extra.insert("company_policy".into(), serde_json::json!(policy));
+            }
             extra
         },
         ..DaemonCreateRequest::default()
@@ -769,6 +772,9 @@ impl VmManager {
         secret_env: HashMap<String, String>,
         stateful: bool,
     ) -> Result<Sandbox, VmError> {
+        if spec.company_policy.is_some() {
+            return Err(VmError::Runtime("company policy requires the durable autoscaler allocation path; legacy and rollout-candidate creation are not supported".into()));
+        }
         let req = self.prepare_create(spec, name, workspace, owner, secret_env, stateful).await?;
         // Readiness is tracked across reconcile ticks, not by this request.
         let created = self.daemon.create(&req).await?;
@@ -794,6 +800,17 @@ impl VmManager {
             return Err(VmError::WrongRuntime {
                 driver: spec.driver.to_string(),
             });
+        }
+
+        if spec.company_policy.is_some() {
+            if !spec.correlated_creates {
+                return Err(VmError::Runtime("company policy requires correlated creates".into()));
+            }
+            let capabilities: serde_json::Value = self.client.request(
+                reqwest::Method::GET, "/capabilities", None::<&serde_json::Value>, heyo_sdk::RequestOptions::default()).await?;
+            if capabilities["companyPolicyV1"] != true {
+                return Err(VmError::Runtime("daemon cannot enforce company policy; upgrade the runtime and enable guest isolation before creating replicas".into()));
+            }
         }
 
         // The proxied port must be open, plus whatever else the spec asks for.
@@ -1697,6 +1714,7 @@ mod tests {
 
     fn spec_with(mounts: Vec<MountSpec>) -> VmSpec {
         VmSpec {
+            company_policy: None,
             correlated_creates: false,
             image_artifact: None,
             env_from: vec![],
@@ -1769,6 +1787,19 @@ mod tests {
         // exactly the path you reach for when something is already wrong.
         assert_eq!(manager.client.api_key(), Some("service-token"));
         assert_eq!(manager.transport(), "http://host.internal:3000");
+    }
+
+    #[tokio::test]
+    async fn company_policy_refuses_legacy_create_before_contacting_daemon() {
+        let manager = VmManager::new(Some("http://127.0.0.1:1".into()), None, test_mounts()).unwrap();
+        let mut spec = template();
+        spec.correlated_creates = true;
+        spec.company_policy = Some(serde_json::from_value(json!({"company":"alpha","role":"api"})).unwrap());
+        let result = manager.create(&spec, "test".into(), None, &VmOwner::default(), HashMap::new(), false).await;
+        assert!(matches!(result, Err(VmError::Runtime(message)) if message.contains("durable autoscaler allocation path")));
+        let body = serde_json::to_value(create_request(&spec, "test".into(), vec![], None, vec![], &VmOwner::default())).unwrap();
+        assert_eq!(body["company_policy"]["company"], "alpha");
+        assert_eq!(body["company_policy"]["role"], "api");
     }
 
     #[test]

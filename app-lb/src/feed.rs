@@ -321,6 +321,7 @@ mod tests {
             id: id.into(),
             routes: vec![],
             vm: Some(crate::config::VmSpec {
+                company_policy: None,
                 correlated_creates: false,
                 image_artifact: None,
                 env_from: vec![],
