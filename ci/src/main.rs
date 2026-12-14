@@ -106,6 +106,24 @@ async fn main() {
             }
             return;
         }
+        if args[0] == "--recover-disk-admission" && args.len() == 2 {
+            let result: anyhow::Result<u64> = async {
+                let database = std::env::var("CI_DATABASE_URL")?;
+                let logs = std::env::var("CI_LOG_DIR").unwrap_or_else(|_| "logs".into());
+                // This database-only operation needs one transaction, not a
+                // controller pool or credentials for remote execution.
+                let store = Store::connect_with_pool(&database, logs.into(), std::time::Duration::from_secs(30), 1).await?;
+                store.recover_disk_admission(&args[1]).await.map_err(Into::into)
+            }.await;
+            match result {
+                Ok(count) => println!("Recovered {count} proven disk-admission refusals; job history preserved."),
+                Err(error) => {
+                    eprintln!("Disk-admission recovery refused: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if args[0] == "--reconcile-vm-cleanup" && args.len() == 2 {
             let result: anyhow::Result<()> = async {
                 let config = Arc::new(Config::from_env()?);

@@ -2788,6 +2788,22 @@ live-verification recovery requirements still apply. Correct the managed mapping
 and submit a new release separately after retirement; recovery never reruns an
 installer or starts a deployment.
 
+Disk admission can also fail after image preparation but before a sandbox is
+created. A conclusive no-space refusal now fails the job instead of leaving it
+running indefinitely. Authenticated **Re-run failed jobs** reconciles that exact
+refusal before retrying. For a controller that cannot yet run the new recovery
+code, an operator can run `ci --recover-disk-admission RUN_ID` with the target
+controller's `CI_DATABASE_URL` and `CI_LOG_DIR`, then use its normal retry API.
+This command does not start a controller, VM, build, or deployment.
+
+Recovery requires a terminal run/job, matching executor and attempt, the exact
+persisted admission refusal, and no sandbox, checkout, VM log, or pool ownership.
+New diagnostics bind the attempt; historical diagnostics are accepted only for
+attempt one. Claims clear earlier diagnostics. Timeouts, failed cache evictions,
+uncertain image submissions, and ambiguous execution remain fenced. Recovery
+preserves failed history and writes one `ci.job.disk_admission_recovered.v1` event;
+repeated recovery does not write another event.
+
 The coordinator polls `/deployments/{launcher}/jobs` and selects the persisted
 job ID, preserving namespace-scoped access. It does not require fleet-wide
 `/jobs/{id}` access. Missing or duplicate job IDs and mismatched deployment or
