@@ -1676,6 +1676,7 @@ mod repo_workflow {
             let plan = crate::plan::Plan::build(&wf).unwrap();
             let mut checked = 0;
             for job in &plan.jobs {
+                assert!(!job.target.local, "{file}: namespace builds cannot use the controller's reserved host");
                 for step in &job.steps {
                     if step.run.as_deref().is_some_and(|s| s.contains("sh /workspace/.ci/rust-cache.sh")) {
                         for (key, value) in expected {

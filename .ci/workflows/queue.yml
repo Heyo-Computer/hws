@@ -42,12 +42,8 @@ on:
 
 jobs:
   release:
-    # Pinned to the orchestrator's own host, like `app-lb.yml` and
-    # `app-obs.yml`: the warm VM, its cache disk and the image catalog all live
-    # on one machine, so every placement elsewhere is a cold build. `default`
-    # rather than a spelled-out `<network>/<node>`, so the pin survives the host
-    # being renamed.
-    uses: default
+    # Let the configured namespace select an eligible managed runner.
+    # Compiler outputs are shared through S3, not a pinned VM's disk.
     vm:
       driver: firecracker
       build:
