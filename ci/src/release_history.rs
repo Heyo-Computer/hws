@@ -423,10 +423,14 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
             "SELECT c.id,c.manifest,c.manifest_sha256 FROM ci_release_bundle c
             JOIN ci_release_build b ON b.id=c.build_id WHERE b.status='ready'
             AND c.repository=$1 AND c.manifest->>'revision'=$2 AND c.manifest->>'retained'='true'
-            AND c.manifest->>'version'='2' ORDER BY c.created_at,c.id",
+            AND (c.manifest->>'version'='2' OR (c.manifest->>'version'='3'
+                AND c.id=$3 AND c.manifest->'branch'->>'environment'=$4
+                AND c.manifest->'branch'=b.policy->'branch')) ORDER BY c.created_at,c.id",
         )
         .bind(env.get::<&str, _>("repository"))
         .bind(&revision)
+        .bind(if promotion { bundle.as_deref() } else { None })
+        .bind(env.get::<&str, _>("name"))
         .fetch_all(&mut *tx)
         .await?;
         let candidates: Vec<_> = candidates
@@ -1143,6 +1147,38 @@ mod tests {
                     .fetch_one(store.pool()).await.unwrap();
                 assert!(held);
             }
+        }
+
+        // Only the explicitly admitted staging promotion may settle against a
+        // branch candidate. Matching bytes in ordinary history cannot adopt it.
+        let mut branch_manifest = manifest.clone();
+        branch_manifest["version"] = json!(3);
+        branch_manifest["revision"] = json!("4".repeat(40));
+        branch_manifest["branch"] = json!({"git_ref":"refs/heads/feature","environment":"stage"});
+        branch_manifest["components"]["cloud"]["sha256"] = json!("3".repeat(64));
+        sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status) VALUES('branch-release','repo','branch-release',$1,'refs/heads/feature',$2,'admin','ready')")
+            .bind("4".repeat(40)).bind(json!({"branch":branch_manifest["branch"]}))
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES('branch-release','repo','branch-release',$1,$2,'admin','branch-release')")
+            .bind(&branch_manifest).bind(hex::encode(Sha256::digest(serde_json::to_vec(&branch_manifest).unwrap())))
+            .execute(store.pool()).await.unwrap();
+        for (run, source, selected) in [("branch-ordinary", "ordinary", None),
+            ("branch-promoted", "promotion", Some("branch-release"))] {
+            seed(&store, run, &"4".repeat(40), &"3".repeat(64)).await;
+            sqlx::query("UPDATE ci_service_deployment SET updated_at=now()+interval '15 minutes' WHERE run_id=$1")
+                .bind(run).execute(store.pool()).await.unwrap();
+            let mut tx = store.pool().begin().await.unwrap();
+            enroll(&mut tx, run, "repo", &[cloud()], source, selected, false).await.unwrap();
+            if selected.is_some() {
+                sqlx::query("UPDATE ci_release_service_environment SET active_run=$1 WHERE name='stage' AND service='cloud'")
+                    .bind(run).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            settle(&store).await.unwrap();
+            let record: (String, Option<String>) = sqlx::query_as(
+                "SELECT status,bundle_id FROM ci_release_service_deployment WHERE run_id=$1")
+                .bind(run).fetch_one(store.pool()).await.unwrap();
+            assert_eq!(record, ("success".into(), selected.map(str::to_owned)));
         }
 
         store.pool().close().await;

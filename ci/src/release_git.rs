@@ -992,6 +992,14 @@ mod tests {
         assert_eq!(latest.base_revision, new);
         assert_eq!(latest.workflows["build.yml"], "new definition\n");
         assert!(build_source(repo.path().to_str().unwrap(), "refs/heads/main", Some(&unmerged), &paths, "", 1000).await.is_err());
+        let branch = build_source(repo.path().to_str().unwrap(), "refs/heads/unmerged", Some(&unmerged), &paths, "", 1000).await.unwrap();
+        assert_eq!(branch.base_revision, unmerged);
+        assert_eq!(branch.workflows["build.yml"], "unmerged definition\n");
+        assert!(branch.patch().unwrap().is_empty());
+        assert!(build_source(repo.path().to_str().unwrap(), "refs/heads/unmerged", Some(&new), &paths, "", 1000).await.is_err());
+        for invalid in ["unmerged", "refs/heads/unmerged:refs/heads/main", "refs/heads/../main"] {
+            assert!(build_source(repo.path().to_str().unwrap(), invalid, Some(&unmerged), &paths, "", 1000).await.is_err());
+        }
         assert!(build_source(repo.path().to_str().unwrap(), "refs/heads/main", None, &paths, "", 3).await.is_err());
         assert_eq!(run(repo.path(), &["rev-parse", "HEAD"]), new, "reading must never publish or modify the branch");
     }

@@ -29,6 +29,26 @@ pub struct Policy {
     /// Frozen at admission, never trusted from operator configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_identity: Option<String>,
+    /// Separate build credentials for explicitly authorized branch testing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_builds: Option<BranchBuilds>,
+    /// Admission-owned provenance, retained even after the branch merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Branch>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchBuilds {
+    pub workflow_id: String,
+    pub environments: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Branch {
+    pub git_ref: String,
+    pub environment: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,10 +56,14 @@ pub struct Policy {
 pub struct Request {
     pub repository: String,
     pub name: String,
-    /// Full merged SHA. None freezes the configured branch tip at admission.
+    /// Full SHA on the selected branch. None freezes its tip at admission.
     pub revision: Option<String>,
     /// May be omitted only for a repository configured with one service.
     pub service: Option<String>,
+    /// Explicit opt-in to a staging-only branch candidate; never a publication.
+    pub branch: Option<Branch>,
+    /// Reuse a successful run from an operator-configured receipt source.
+    pub import: Option<crate::release_import::Request>,
 }
 
 fn select(policy: &Policy, service: Option<&str>) -> Result<Policy> {
@@ -56,6 +80,19 @@ fn select(policy: &Policy, service: Option<&str>) -> Result<Policy> {
     selected.components = BTreeMap::from([(service.to_string(), selection.clone())]);
     selected.input_identity = None;
     Ok(selected)
+}
+
+fn select_branch(policy: &mut Policy, branch: Option<&Branch>) -> Result<()> {
+    let Some(branch) = branch else { return Ok(()); };
+    let allowed = policy.branch_builds.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("branch builds are not configured for this repository"))?;
+    ensure!(allowed.environments.contains(&branch.environment),
+        "branch destination is not authorized by the build policy");
+    ensure!(branch.git_ref.starts_with("refs/heads/"), "branch builds require a full branch ref");
+    policy.workflow_id = allowed.workflow_id.clone();
+    policy.git_ref = branch.git_ref.clone();
+    policy.branch = Some(branch.clone());
+    Ok(())
 }
 
 fn check_service(value: &Value, policy: &Policy) -> Result<()> {
@@ -89,9 +126,16 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
     let mut seen = Vec::new();
     for (repository, policy) in &policies {
         ensure!(
-            policy.input_identity.is_none(),
-            "input_identity is admission-owned evidence"
+            policy.input_identity.is_none() && policy.branch.is_none(),
+            "input_identity and branch are admission-owned evidence"
         );
+        if let Some(branch) = &policy.branch_builds {
+            ensure!(valid_name(&branch.workflow_id)
+                && !policies.values().any(|p| p.workflow_id == branch.workflow_id),
+                "branch builds require a separate workflow credential scope");
+            ensure!(!branch.environments.is_empty() && branch.environments.iter().all(|e| valid_name(e)),
+                "branch builds require explicit destination environments");
+        }
         ensure!(
             !seen
                 .iter()
@@ -248,6 +292,23 @@ pub async fn admit(d: &Dispatcher, request: Request, actor: &str) -> Result<Valu
         .find(|(repo, _)| crate::repos::same_repo(repo, &request.repository))
         .ok_or_else(|| anyhow::anyhow!("repository has no operator release build policy"))?;
     let mut policy = select(policy, request.service.as_deref())?;
+    select_branch(&mut policy, request.branch.as_ref())?;
+    if let Some(branch) = &policy.branch {
+        let environments = crate::release_environment::policies(d.config.release_environments.as_deref())?;
+        let environment = environments.get(&branch.environment)
+            .ok_or_else(|| anyhow::anyhow!("unknown branch testing environment"))?;
+        let (_, environment) = crate::release_environment::select(
+            environment, policy.components.keys().next().map(String::as_str))?;
+        ensure!(environment.allow_branch_builds,
+            "environment does not accept branch testing");
+        ensure!(crate::repos::same_repo(repository, &environment.repository),
+            "release repository does not own the branch testing environment");
+    }
+    if let Some(import) = &request.import {
+        ensure!(policy.branch.is_some(), "manual import requires an explicit branch testing destination");
+        return crate::release_import::admit(d, repository, &request.name,
+            request.revision.as_deref(), import, &policy).await;
+    }
     if let Some(value) = existing(
         &d.store,
         repository,
@@ -292,7 +353,11 @@ pub async fn admit(d: &Dispatcher, request: Request, actor: &str) -> Result<Valu
     policy.input_identity = Some(identity);
     // Only retained catalog candidates with exactly the frozen selected policy
     // and verified input identity can be reused. Old builds lack this evidence.
-    let reused = reusable(&d.store, repository, &policy).await?;
+    // Branch tests must identify the requested commit, even when scoped inputs
+    // happen to match another commit. Never reuse a merged candidate here.
+    let reused = if policy.branch.is_none() {
+        reusable(&d.store, repository, &policy).await?
+    } else { None };
     if let Some(mut value) = reused {
         value["reused"] = json!(true);
         value["requested_revision"] = json!(source.base_revision);
@@ -388,6 +453,10 @@ async fn persist(
                 ..Default::default()
             };
             Store::create_run_in(&mut tx, &run, &request, plan).await?;
+            if policy.branch.is_some() {
+                sqlx::query("UPDATE ci_run SET validation_only=true WHERE id=$1")
+                    .bind(&run).execute(&mut *tx).await?;
+            }
             Store::record_source_in(&mut tx, &run, &bytes).await?;
             sqlx::query(
                 "INSERT INTO ci_release_build_run(build_id,workflow_path,run_id) VALUES($1,$2,$3)",
@@ -440,6 +509,7 @@ pub(crate) async fn publish_submission(
             workflow_id: run.workflow_id.clone(), git_ref: git_ref.clone(),
             components: BTreeMap::from([(service.clone(), selection.clone())]),
             network: None, daily_utc_minute: None, input_identity: None,
+            branch_builds: None, branch: None,
         };
         let mut tx = store.pool().begin().await?;
         sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,created_at)
@@ -522,6 +592,7 @@ pub(crate) async fn retain_submission(
             components: BTreeMap::from([(service.clone(), Selection {
                 workflow: workflow.into(), artifact: artifact.into(), job: producer.get("job_key"),
             })]), network: None, daily_utc_minute: None, input_identity: None,
+            branch_builds: None, branch: None,
         };
         let mut tx = store.pool().begin().await?;
         sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,source_deployment_id,created_at)
@@ -653,10 +724,13 @@ async fn collect(store: &Store, build: &Value) -> Result<Option<Value>> {
             },
         );
     }
-    Ok(Some(
-        json!({"version":2,"repository":build["repository"],"revision":build["revision"],
-        "build_id":id,"retained":true,"components":components}),
-    ))
+    let mut manifest = json!({"version":if policy.branch.is_some() { 3 } else { 2 },
+        "repository":build["repository"],"revision":build["revision"],
+        "build_id":id,"retained":true,"components":components});
+    if let Some(branch) = &policy.branch {
+        manifest["branch"] = json!(branch);
+    }
+    Ok(Some(manifest))
 }
 
 async fn finalize(
@@ -813,6 +887,8 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
                     name: service_daily_name(service, &name),
                     revision: None,
                     service: Some(service.clone()),
+                    branch: None,
+                    import: None,
                 },
                 "daily-scheduler",
             )
@@ -860,6 +936,30 @@ mod tests {
         assert!(request.service.is_none());
     }
 
+    #[test]
+    fn branch_builds_require_separate_credentials_and_explicit_destinations() {
+        let branch = Branch { git_ref: "refs/heads/feature".into(), environment: "stage".into() };
+        let mut configured = policy();
+        assert!(select_branch(&mut configured.clone(), Some(&branch)).is_err());
+        configured.branch_builds = Some(BranchBuilds {
+            workflow_id: "branch-tests".into(), environments: vec!["stage".into()],
+        });
+        let parse = |p: &Policy| policies(Some(&serde_yaml::to_string(&BTreeMap::from([("repo", p)])).unwrap()));
+        assert!(parse(&configured).is_ok());
+        let mut selected = select(&configured, Some("api")).unwrap();
+        let merged = selected.clone();
+        select_branch(&mut selected, Some(&branch)).unwrap();
+        assert_eq!(selected.workflow_id, "branch-tests");
+        assert_eq!(selected.git_ref, "refs/heads/feature");
+        assert_eq!(selected.branch, Some(branch.clone()));
+        assert!(check_service(&json!({"policy":selected}), &merged).is_err());
+        assert!(parse(&selected).is_err(), "operators cannot forge admission evidence");
+        let production = Branch { environment: "production".into(), ..branch };
+        assert!(select_branch(&mut merged.clone(), Some(&production)).is_err());
+        configured.branch_builds.as_mut().unwrap().workflow_id = configured.workflow_id.clone();
+        assert!(parse(&configured).is_err());
+    }
+
     fn policy() -> Policy {
         Policy {
             workflow_id: "platform".into(),
@@ -867,6 +967,8 @@ mod tests {
             network: None,
             daily_utc_minute: Some(90),
             input_identity: None,
+            branch_builds: None,
+            branch: None,
             components: BTreeMap::from([
                 (
                     "api".into(),
@@ -1009,6 +1111,50 @@ mod tests {
                 ..stored.clone()
             })
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
+    async fn branch_build_retains_provenance_without_publication_authority() {
+        let (store, _dir) = database().await;
+        let mut configured = policy();
+        configured.branch_builds = Some(BranchBuilds {
+            workflow_id: "branch-tests".into(), environments: vec!["stage".into()],
+        });
+        let mut selected = select(&configured, Some("api")).unwrap();
+        let merged = selected.clone();
+        let branch = Branch { git_ref: "refs/heads/feature".into(), environment: "stage".into() };
+        select_branch(&mut selected, Some(&branch)).unwrap();
+        let source = source();
+        let plans = plans(&selected, &source).unwrap();
+        let build = persist(&store, "repo", "branch-test", &selected, &source, &plans, "admin", "Feature")
+            .await.unwrap();
+        assert!(persist(&store, "repo", "branch-test", &merged, &source, &plans, "admin", "Feature")
+            .await.is_err(), "a name cannot relabel branch bytes as merged");
+        let run: String = sqlx::query_scalar("SELECT run_id FROM ci_release_build_run WHERE build_id=$1")
+            .bind(build["id"].as_str()).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(store.get_run(&run).await.unwrap().unwrap().workflow_id, "branch-tests");
+        assert!(crate::submission::authorize_publication(&store, &run).await.is_err());
+        assert!(collect(&store, &build).await.unwrap().is_none());
+        sqlx::query("UPDATE ci_run SET status='success' WHERE id=$1")
+            .bind(&run).execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_job SET status='success' WHERE run_id=$1")
+            .bind(&run).execute(store.pool()).await.unwrap();
+        assert!(collect(&store, &build).await.is_err(), "success without an artifact must fail");
+        sqlx::query("INSERT INTO ci_artifact(id,run_id,job_id,name,sink,digest,size_bytes,uri) VALUES($1,$1,$2,'binary','artifacts',$3,73,'build-tag')")
+            .bind(&run).bind(crate::store::job_id(&run, "build")).bind("d".repeat(64))
+            .execute(store.pool()).await.unwrap();
+        let manifest = collect(&store, &build).await.unwrap().unwrap();
+        assert_eq!(manifest["version"], 3);
+        assert_eq!(manifest["branch"], json!(branch));
+        assert_eq!(manifest["revision"], source.base_revision);
+        finalize(&store, &Retention { fail: false }, &build, manifest).await.unwrap();
+        let catalog = crate::release_catalog::list(&store, None).await.unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0]["manifest"]["components"]["api"]["sha256"], "d".repeat(64));
+        assert_eq!(catalog[0]["manifest"]["branch"], json!(branch));
+        assert!(crate::submission::authorize_publication(&store, &run).await.is_err(),
+            "successful branch builds still cannot publish");
     }
 
     #[tokio::test]

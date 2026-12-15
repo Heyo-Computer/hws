@@ -43,6 +43,10 @@ pub struct Policy {
     pub serialization_group: Option<String>,
     #[serde(default)]
     pub mode: Mode,
+    /// Explicit non-production opt-in. Branch candidates remain bound to this
+    /// exact environment and are never selected by automatic promotion.
+    #[serde(default)]
+    pub allow_branch_builds: bool,
     pub network: Option<String>,
     /// Migration switch: old policies remain readable, new admissions fail closed.
     #[serde(default)]
@@ -103,7 +107,7 @@ fn ignore_supplied_receipts<'de, D: serde::Deserializer<'de>>(deserializer: D)
     Ok(BTreeMap::new())
 }
 
-fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
+pub(crate) fn select(policy: &Policy, service: Option<&str>) -> Result<(String, Policy)> {
     if policy.services.is_empty() {
         // Legacy workflows are safe only if every deployment consumes the same
         // artifact. The manifest supplies its actual component name at admission.
@@ -399,13 +403,13 @@ fn verification_ready(policy: &Policy, plan: &Plan) -> Result<()> {
 }
 
 async fn bundle(store: &Store, id: &str) -> Result<Value> {
-    let row = sqlx::query("SELECT c.manifest,c.manifest_sha256,c.repository,b.git_ref,b.status FROM ci_release_bundle c
+    let row = sqlx::query("SELECT c.manifest,c.manifest_sha256,c.repository,b.git_ref,b.status,b.policy FROM ci_release_bundle c
         JOIN ci_release_build b ON b.id=c.build_id WHERE c.id=$1").bind(id).fetch_optional(store.pool()).await?
         .ok_or_else(|| anyhow::anyhow!("release is not a retained build bundle"))?;
     let manifest: Value = row.get("manifest");
     ensure!(
         row.get::<&str, _>("status") == "ready"
-            && manifest["version"] == 2
+            && matches!(manifest["version"].as_u64(), Some(2 | 3))
             && manifest["retained"] == true,
         "release build is not ready and retained"
     );
@@ -418,13 +422,33 @@ async fn bundle(store: &Store, id: &str) -> Result<Value> {
         manifest["repository"].as_str() == Some(row.get::<&str, _>("repository")),
         "release repository mismatch"
     );
+    let policy: Value = row.get("policy");
+    ensure!(manifest["branch"] == policy["branch"], "release branch provenance mismatch");
+    ensure!((manifest["version"] == 3) == !manifest["branch"].is_null(),
+        "branch releases require version 3 provenance");
+    if !manifest["branch"].is_null() {
+        let branch: crate::release_build::Branch = serde_json::from_value(manifest["branch"].clone())?;
+        ensure!(branch.git_ref == row.get::<String, _>("git_ref"), "release branch ref mismatch");
+    }
     Ok(json!({"manifest":manifest,"git_ref":row.get::<String,_>("git_ref")}))
+}
+
+fn authorize_branch(manifest: &Value, environment: &str, policy: &Policy, automatic: bool) -> Result<()> {
+    if manifest["branch"].is_null() {
+        ensure!(manifest["version"] != 3, "branch provenance is missing");
+        return Ok(());
+    }
+    let branch: crate::release_build::Branch = serde_json::from_value(manifest["branch"].clone())?;
+    ensure!(manifest["version"] == 3 && policy.allow_branch_builds
+        && branch.environment == environment && !automatic,
+        "branch candidate is restricted to manual promotion in its authorized testing environment");
+    Ok(())
 }
 
 /// An admitted promotion is its own provenance, never a fabricated Git receipt.
 pub async fn bundle_for_run(store: &Store, run_id: &str) -> Result<Option<Value>> {
     let promotion =
-        sqlx::query("SELECT bundle_id,service FROM ci_release_service_promotion WHERE run_id=$1")
+        sqlx::query("SELECT bundle_id,service,environment,policy FROM ci_release_service_promotion WHERE run_id=$1")
             .bind(run_id)
             .fetch_optional(store.pool())
             .await?;
@@ -442,6 +466,10 @@ pub async fn bundle_for_run(store: &Store, run_id: &str) -> Result<Option<Value>
     };
     let id: String = promotion.get("bundle_id");
     let value = bundle(store, &id).await?;
+    if !value["manifest"]["branch"].is_null() {
+        let policy: Policy = serde_json::from_value(promotion.get("policy"))?;
+        authorize_branch(&value["manifest"], promotion.get("environment"), &policy, false)?;
+    }
     let service: &str = promotion.get("service");
     candidate_service(&value["manifest"], Some(service))?;
     let run = store
@@ -535,6 +563,7 @@ pub async fn admit(
     policy.mode = effective_mode(&d.store, &request.environment, &selected, policy.mode).await?;
     ensure!(!automatic || policy.mode == Mode::Automatic, "environment requires manual promotion");
     let bundle = bundle(&d.store, &request.bundle_id).await?;
+    authorize_branch(&bundle["manifest"], &request.environment, &policy, automatic)?;
     request.service = Some(candidate_service(
         &bundle["manifest"],
         (!selected.is_empty()).then_some(selected.as_str()),
@@ -649,6 +678,7 @@ async fn persist(
     actor: &str,
     automatic: bool,
 ) -> Result<Value> {
+    authorize_branch(&bundle["manifest"], &request.environment, policy, automatic)?;
     ensure!(
         request.service.is_some(),
         "service is required; refusing an unscoped legacy retry"
@@ -945,6 +975,7 @@ pub async fn list(d: &Dispatcher) -> Result<Value> {
         .try_collect()
         .await?;
         environments.push(json!({"name":name,"mode":policy.mode,"repository":policy.repository,"requires":policy.requires,
+            "allow_branch_builds":policy.allow_branch_builds,
             "services":services}));
     }
     Ok(json!({"environments":environments}))
@@ -1512,6 +1543,7 @@ mod tests {
             prerequisite_receipts: BTreeMap::new(),
             serialization_group: None,
             mode: Mode::Manual,
+            allow_branch_builds: false,
             network: None,
             require_verification: false,
             verification: BTreeMap::new(),
@@ -1779,6 +1811,58 @@ mod tests {
             Some("new"),
             "a slow old build must not displace a newer build"
         );
+        // A successful branch deployment is not production eligibility. Keep
+        // its immutable provenance through manual admission and execution.
+        {
+            let mut preview = super::bundle(&store, "old").await.unwrap()["manifest"].clone();
+            preview["version"] = json!(3);
+            preview["build_id"] = json!("preview");
+            preview["branch"] = json!({"git_ref":"refs/heads/feature","environment":"stage-preview"});
+            sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status) VALUES('preview','repo','preview',$1,'refs/heads/feature',$2,'admin','ready')")
+                .bind("a".repeat(40)).bind(json!({"branch":preview["branch"]}))
+                .execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES('preview','repo','preview',$1,$2,'admin','preview')")
+                .bind(&preview).bind(hex::encode(Sha256::digest(serde_json::to_vec(&preview).unwrap())))
+                .execute(store.pool()).await.unwrap();
+            assert_eq!(latest_ready(&store, "repo", "api").await.unwrap().as_deref(), Some("new"),
+                "a newer branch candidate must not displace an automatic merged candidate");
+            let preview = super::bundle(&store, "preview").await.unwrap();
+            let mut target = policy.clone();
+            target.allow_branch_builds = true;
+            let plan = super::plan("stage-preview", &target).unwrap();
+            let source = serde_json::to_vec(&crate::trigger::GitPatchSource {
+                base_revision: "a".repeat(40), target_tree: "b".repeat(40),
+                patch_base64: String::new(), workflows: BTreeMap::new(),
+                changes: crate::paths::Changes::unknown("branch test"),
+            }).unwrap();
+            let mut request = Request { environment: "stage-preview".into(), service: Some("api".into()),
+                bundle_id: "preview".into(), request_id: "branch-test".into(), recover: false };
+            assert!(persist(&store, &request, &policy, &preview, &plan, &source, "admin", false).await.is_err());
+            assert!(persist(&store, &request, &target, &preview, &plan, &source, "auto", true).await.is_err());
+            let admitted = persist(&store, &request, &target, &preview, &plan, &source, "admin", false).await.unwrap();
+            let run = admitted["run_id"].as_str().unwrap();
+            let execution = bundle_for_run(&store, run).await.unwrap().unwrap();
+            assert_eq!(execution["manifest"]["branch"], preview["manifest"]["branch"]);
+            assert_eq!(execution["manifest"]["revision"], "a".repeat(40));
+            let retry = persist(&store, &request, &target, &preview, &plan, &source, "admin", false).await.unwrap();
+            assert_eq!(retry["run_id"], admitted["run_id"]);
+            sqlx::query("UPDATE ci_release_service_promotion SET completed_at=now() WHERE run_id=$1")
+                .bind(run).execute(store.pool()).await.unwrap();
+            sqlx::query("UPDATE ci_run SET status='success' WHERE id=$1")
+                .bind(run).execute(store.pool()).await.unwrap();
+            target.requires = vec!["stage-preview".into()];
+            request.environment = "production".into();
+            for recover in [false, true] {
+                request.recover = recover;
+                assert!(persist(&store, &request, &target, &preview, &plan, &source, "admin", false)
+                    .await.unwrap_err().to_string().contains("restricted"),
+                    "even an opted-in destination and prior staging success cannot retarget branch artifacts");
+            }
+            // Corrupting the marker without changing its immutable digest fails closed.
+            sqlx::query("UPDATE ci_release_bundle SET manifest=jsonb_set(manifest,'{branch,environment}','\"production\"') WHERE id='preview'")
+                .execute(store.pool()).await.unwrap();
+            assert!(super::bundle(&store, "preview").await.is_err());
+        }
         let mut bundle = super::bundle(&store, "old").await.unwrap();
         let mut request = Request {
             environment: "stage".into(),

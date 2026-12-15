@@ -2223,6 +2223,80 @@ build under a new name. `GET /release-builds` returns recent builds, errors and
 the existing CI run IDs. Both routes require dashboard admin identity and origin
 checks, just like `/releases`; they must remain behind app-lb authentication.
 
+#### Testing a branch before merge
+
+Admins can build and deploy an unmerged branch through the same retained-artifact
+and managed promotion APIs. This is opt-in for trusted maintainer branches, not
+an execution service for untrusted fork PRs. It does not merge the branch, relax
+`git submit` validation, or make its artifacts eligible for production.
+
+In the repository's `CI_RELEASE_BUILDS` entry, add:
+
+```yaml
+branch_builds:
+  workflow_id: public-branch-tests
+  environments: [stage]
+```
+
+Provision that **separate build credential scope** with only the checkout and
+build credentials branch code may use. Do not copy production deployment keys
+or production cache-write credentials into it. Build commands and workflow
+definitions come from the selected branch, so they can read all credentials in
+this scope. Keep their runner network and persistent caches isolated according
+to the installation's trust policy. The existing configured `network` and
+component selections still apply.
+
+Also set `allow_branch_builds: true` on the testing environment's
+`CI_RELEASE_ENVIRONMENTS` policy. Leave this absent or false on production.
+The build policy's destination list and the environment opt-in must both allow
+the request. Existing rollout targets, drain, verification, serialization,
+recovery, and rollback controls still apply; branch testing adds no host-command
+deployment path.
+
+Send `POST /release-builds`:
+
+```json
+{
+  "repository": "https://github.com/Heyo-Computer/hws.git",
+  "service": "ci",
+  "name": "ci-feature-test-1",
+  "revision": "<full commit SHA>",
+  "branch": {"git_ref": "refs/heads/my-feature", "environment": "stage"}
+}
+```
+
+The SHA must be reachable from that branch in the configured repository. Omit
+`revision` to freeze the fetched branch tip. Retries with the same name retain
+the original commit and destination, even if the branch moves; use a new name
+for a new test. Branch builds do not reuse a candidate from another revision.
+Only complete successful builds with retained artifacts become candidates.
+
+To reuse a completed namespace CI build **without rebuilding**, add
+`"import": {"source": "runtime", "run_id": "<successful run ID>"}` to the same
+request. `source` names an existing operator-owned `CI_RELEASE_IMPORTS` entry,
+never an arbitrary URL. Provision that source's read-only token in the separate
+branch-build credential scope. CI verifies the authenticated execution receipt,
+repository, namespace, workflow, producer, exact branch commit and executed tree,
+then verifies and retains the artifact bytes in its configured store. A public
+download URL or digest alone is insufficient. Omitting `revision` here selects
+the source run's commit, not the current branch tip. Repeating the request returns
+the same candidate; changing its run, source, policy or supplied revision requires
+a new name. Automatic imports keep their existing merged-code requirement.
+
+When ready, use the existing `POST /release-promotions` request with that
+candidate's `bundle_id`, `service`, `environment: "stage"`, and a unique
+`request_id`. Branch candidates require explicit manual promotion. They never
+displace merged candidates in automatic selection, and their version-3 manifest
+permanently binds the original branch, commit, artifact digests and destination.
+Older controllers reject version 3 rather than interpreting it as merged code;
+upgrade every executing CI controller before enabling the policy.
+
+A successful staging receipt does **not** lift the destination restriction,
+including during recovery or after the branch later merges. Production needs
+an independently admitted merged-code candidate and its normal verification.
+Without the `branch` request field, the existing merged-ancestor build contract
+is unchanged. No database migration is required.
+
 The daily scheduler uses one date-and-service-specific build name per repository
 after its UTC cutoff. Multiple CI instances use the same unique database row;
 there is no global CI execution lock. After downtime it admits today's build

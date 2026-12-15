@@ -1,5 +1,6 @@
 //! Operator-authorized, read-only import of namespace CI release artifacts.
-//! The source CI proves execution; Git proves the executed tree was merged.
+//! The source CI proves execution; Git proves membership in the selected ref.
+//! Automatic imports require merged source; explicit branch imports stay scoped.
 //! The destination artifact store proves and retains the bytes before publication.
 use crate::{artifacts::StoredArtifact, dispatch::Dispatcher};
 use anyhow::{Result, ensure};
@@ -21,6 +22,66 @@ pub struct Policy {
     pub job: String,
     pub artifact: String,
     pub services: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub source: String,
+    pub run_id: String,
+}
+
+/// Explicit branch import uses the same trusted receipts and byte verification
+/// as automatic merged imports. The caller has already authorized the branch
+/// destination and selected its separate build credential scope.
+pub(crate) async fn admit(
+    d: &Dispatcher, repository: &str, name: &str, revision: Option<&str>,
+    request: &Request, build: &crate::release_build::Policy,
+) -> Result<Value> {
+    ensure!(build.branch.is_some() && build.components.len() == 1,
+        "branch import requires one authorized service and destination");
+    ensure!(identifier(&request.run_id), "invalid source run ID");
+    let imports = policies(d.config.release_imports.as_deref())?;
+    let p = imports.get(&request.source)
+        .ok_or_else(|| anyhow::anyhow!("unknown operator import source"))?;
+    let service = build.components.keys().next().unwrap();
+    ensure!(p.repository == repository && p.services.contains(service),
+        "import source does not authorize this repository and service");
+    let id = format!("branch-import-{:x}", Sha256::digest(serde_json::to_vec(&json!([repository,name]))?));
+    let saved: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(b) FROM ci_release_build b WHERE repository=$1 AND name=$2")
+        .bind(repository).bind(name).fetch_optional(d.store.pool()).await?;
+    if let Some(saved) = saved {
+        ensure!(saved["id"] == id && saved["policy"] == serde_json::to_value(build)?
+            && revision.is_none_or(|sha| saved["revision"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(sha))),
+            "build name already identifies another immutable import");
+        let row = sqlx::query("SELECT source,receipt FROM ci_release_import WHERE build_id=$1")
+            .bind(&id).fetch_one(d.store.pool()).await?;
+        ensure!(row.get::<&str,_>("source") == p.api_url, "import source changed");
+        selected(p, &request.run_id, &row.get::<Value,_>("receipt"))?;
+        return Ok(saved);
+    }
+    let secrets = d.secrets.resolve(&crate::secrets::Secrets::prefix(&build.workflow_id, "default")).await?;
+    let token = secrets.secrets.get(&p.token_secret)
+        .ok_or_else(|| anyhow::anyhow!("import read credential is missing"))?;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30)).build()?;
+    let receipt = read(&client, format!("{}/runs/{}/release-artifact",
+        p.api_url.trim_end_matches('/'), request.run_id), token).await?;
+    selected(p, &request.run_id, &receipt)?;
+    ensure!(revision.is_none_or(|sha| receipt["revision"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(sha))),
+        "requested revision differs from the source run");
+    let git_token = secrets.secrets.get("CI_GIT_AUTH_TOKEN")
+        .or_else(|| secrets.secrets.get("GITHUB_TOKEN")).map(String::as_str).unwrap_or("");
+    let executed_revision = receipt["revision"].as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing source revision"))?;
+    let source = crate::release_git::build_source(repository, &build.git_ref,
+        Some(executed_revision), &[p.workflow.clone()], git_token, d.config.max_source_bytes)
+        .await.map_err(anyhow::Error::msg)?;
+    publish(&d.store, d.artifacts.as_ref(), p, service, &id, &request.run_id,
+        &receipt, build, &source, Some(name)).await?;
+    Ok(sqlx::query_scalar("SELECT to_jsonb(b) FROM ci_release_build b WHERE id=$1")
+        .bind(&id).fetch_one(d.store.pool()).await?)
 }
 
 pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
@@ -327,11 +388,12 @@ async fn import(
         receipt,
         build,
         &source,
+        None,
     )
     .await
 }
 
-/// Publish only after Git has independently resolved the merged source.
+/// Publish only after Git has independently resolved the selected source.
 async fn publish(
     store: &crate::store::Store,
     sink: &dyn crate::artifacts::ArtifactSink,
@@ -342,22 +404,23 @@ async fn publish(
     receipt: &Value,
     build: &crate::release_build::Policy,
     source: &crate::trigger::GitPatchSource,
+    name: Option<&str>,
 ) -> Result<()> {
     let artifact = selected(p, run, receipt)?;
     ensure!(
         receipt["revision"] == source.base_revision,
-        "merged revision differs from receipt"
+        "selected revision differs from receipt"
     );
     let revision = &source.base_revision;
     let executed: crate::trigger::GitPatchSource =
         serde_json::from_value(receipt["source"].clone())?;
     ensure!(
         source.target_tree == executed.target_tree,
-        "executed tree differs from merged source"
+        "executed tree differs from selected source"
     );
     ensure!(
         source.workflows.get(&p.workflow) == executed.workflows.get(&p.workflow),
-        "executed workflow differs from merged definition"
+        "executed workflow differs from selected definition"
     );
     let stored = StoredArtifact {
         sink: "artifacts",
@@ -377,8 +440,12 @@ async fn publish(
         "workflow":build.components[service].workflow,"name":build.components[service].artifact,
         "sink":"artifacts","uri":retained.uri,"sha256":retained.digest,"size_bytes":retained.size_bytes,
         "import_source":p.api_url,"source_workflow":p.workflow,"source_job":p.job,"source_artifact":p.artifact});
-    let manifest = json!({"version":2,"repository":p.repository,"revision":revision,
+    let mut manifest = json!({"version":if build.branch.is_some() { 3 } else { 2 },
+        "repository":p.repository,"revision":revision,
         "build_id":id,"retained":true,"components":{service:component}});
+    if let Some(branch) = &build.branch {
+        manifest["branch"] = json!(branch);
+    }
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(&manifest)?));
     let created: chrono::DateTime<chrono::Utc> =
         serde_json::from_value(receipt["created_at"].clone())?;
@@ -386,12 +453,12 @@ async fn publish(
     selected_policy.components.retain(|name, _| name == service);
     let mut tx = store.pool().begin().await?;
     sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status,created_at)
-        VALUES($1,$2,$1,$3,$4,$5,'trusted-namespace-import','ready',$6) ON CONFLICT(id) DO NOTHING")
+        VALUES($1,$2,$7,$3,$4,$5,'trusted-namespace-import','ready',$6) ON CONFLICT(id) DO NOTHING")
         .bind(id).bind(&p.repository).bind(revision).bind(&build.git_ref).bind(serde_json::to_value(selected_policy)?)
-        .bind(created).execute(&mut *tx).await?;
+        .bind(created).bind(name.unwrap_or(id)).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,build_id,manifest,manifest_sha256,created_by)
-        VALUES($1,$2,$1,$1,$3,$4,'trusted-namespace-import') ON CONFLICT(id) DO NOTHING")
-        .bind(id).bind(&p.repository).bind(&manifest).bind(&digest).execute(&mut *tx).await?;
+        VALUES($1,$2,$5,$1,$3,$4,'trusted-namespace-import') ON CONFLICT(id) DO NOTHING")
+        .bind(id).bind(&p.repository).bind(&manifest).bind(&digest).bind(name.unwrap_or(id)).execute(&mut *tx).await?;
     let saved: String =
         sqlx::query_scalar("SELECT manifest_sha256 FROM ci_release_bundle WHERE id=$1")
             .bind(id)
@@ -639,7 +706,8 @@ mod tests {
                 "run-001",
                 &exported,
                 &build,
-                &source
+                &source,
+                None,
             )
             .await
             .is_err()
@@ -663,7 +731,8 @@ mod tests {
                 "run-001",
                 &exported,
                 &build,
-                &wrong
+                &wrong,
+                None,
             )
             .await
             .is_err()
@@ -678,7 +747,8 @@ mod tests {
                 "run-001",
                 &exported,
                 &build,
-                &source
+                &source,
+                None,
             ),
             publish(
                 &store,
@@ -689,7 +759,8 @@ mod tests {
                 "run-001",
                 &exported,
                 &build,
-                &source
+                &source,
+                None,
             )
         );
         a.unwrap();
@@ -739,11 +810,36 @@ mod tests {
                 "run-001",
                 &changed,
                 &build,
-                &source
+                &source,
+                None,
             )
             .await
             .is_err()
         );
+        let mut branch = build.clone();
+        branch.workflow_id = "branch-tests".into();
+        branch.git_ref = "refs/heads/feature".into();
+        branch.branch = Some(crate::release_build::Branch {
+            git_ref: branch.git_ref.clone(), environment: "stage".into(),
+        });
+        let runs_before: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_run")
+            .fetch_one(store.pool()).await.unwrap();
+        for _ in 0..2 {
+            publish(&store, &Retention(true), &p, "heyvm", "branch-import", "run-001",
+                &exported, &branch, &source, Some("feature-test")).await.unwrap();
+        }
+        let imported: Value = sqlx::query_scalar("SELECT to_jsonb(b) FROM ci_release_bundle b WHERE id='branch-import'")
+            .fetch_one(store.pool()).await.unwrap();
+        assert_eq!(imported["name"], "feature-test");
+        assert_eq!(imported["manifest"]["version"], 3);
+        assert_eq!(imported["manifest"]["branch"], json!(branch.branch));
+        assert_eq!(imported["manifest"]["components"]["heyvm"]["sha256"], "a".repeat(64));
+        let runs_after: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_run")
+            .fetch_one(store.pool()).await.unwrap();
+        assert_eq!(runs_after, runs_before, "import must not schedule another build");
+        assert!(publish(&store, &Retention(true), &p, "heyvm", "branch-import", "run-001",
+            &exported, &build, &source, Some("feature-test")).await.is_err(),
+            "the imported candidate cannot be relabeled as merged");
         sqlx::query("UPDATE ci_job SET status='failure' WHERE id='job-1'")
             .execute(store.pool())
             .await
