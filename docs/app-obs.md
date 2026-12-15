@@ -176,7 +176,7 @@ With `APP_OBS_SCOPE=host`, each collector holds only its own host's share. The f
 2. It asks every other live member for that member's part through app-lb's `GET /fleet/obs/<member>/<path>`, with the same query plus `shard=local`. The relay forwards one hop to the member, which answers from its own store and never asks further.
 3. It merges the parts.
 
-It learns the members from app-lb's `GET /fleet-hosts` every `APP_OBS_POLL_SECS`, with the credentials it polls with (`APP_LB_USER`, `APP_LB_PASSWORD`), which must be fleet-wide.
+It learns the members from app-lb's `GET /fleet-hosts` every `APP_OBS_POLL_SECS`, with the credential it polls with (`APP_LB_TOKEN`, or `APP_LB_USER` and `APP_LB_PASSWORD`), which must be fleet-wide.
 
 How parts are merged:
 
@@ -377,6 +377,41 @@ Change the host, client id, and allowed domains first, and store the Google clie
 `APP_OBS_API_TOKEN` is for machine-to-machine access over a direct route (for example a control plane reading `/api/platform-status`). Browsers can't attach a bearer header on navigation, so keep using app-lb's sign-in for the interactive dashboard.
 
 The ingest and syslog listeners are deliberately **not** fronted by app-lb. Guests reach them directly on the tap network.
+
+### One managed collector per host
+
+Instead of a host process, each fleet member can run its collector as a managed deployment pinned to it. [`app-obs/examples/app-obs-managed-host.json`](../app-obs/examples/app-obs-managed-host.json) is the spec, with `HOST` standing for the member's fleet name:
+
+- `placement` pins `app-obs-HOST` to that member, as one replica with no warm pool.
+- The collector runs with `APP_OBS_SCOPE=host` and `APP_OBS_RELAY_LOGS=1`. It polls its own member's app-lb at `APP_LB_URL` with `APP_LB_TOKEN`, an app-token minted for that collector alone (`admin` scope, deployments `["*"]`, no namespace) and kept in the secret `app-obs-HOST`. It reads guest logs through app-lb's relay, so it needs no daemon access.
+- Its data is the workspace (`APP_OBS_DATA_DIR=/workspace/data`). app-lb snapshots it when the VM retires and seeds the replacement from it, so history survives a release.
+- The release is a read-only mount at `/opt/app-obs-release` of the `app-obs` CI artifact, started by its `start.sh`. Nothing else in the spec changes between releases.
+- It has no route. Nothing outside the host reaches it except through app-lb.
+
+Then point the obs plugin at the collectors by deployment rather than URL:
+
+```json
+{"deployment": "app-obs-{host}", "every_host": true, "api_token": {"secret": "app-obs", "key": "api_token"}}
+```
+
+Each member reads `app-obs-<itself>`, so namespace reads and `GET /fleet/obs/<member>/…` both reach the collector pinned to that member.
+
+A release replaces each member's collector in turn with `ci/rollout-stateful-service`, a stateful target per member:
+
+```yaml
+stateful_targets:
+  app-obs-us4:
+    url: https://admin.us5.heyo.work
+    deployment: app-obs-us4
+    namespace: default
+    mount_path: /opt/app-obs-release
+    revision_env: APP_OBS_REVISION
+    start_command: /opt/app-obs-release/start.sh
+    working_directory: /opt/app-obs-release
+    health_url: https://admin.us5.heyo.work/fleet/obs/us4/healthz
+```
+
+The health URL is on the admin origin, so CI calls it with its app-lb token. app-lb relays it to that member's collector and passes back `x-heyo-revision`, which must equal the release. The replacement is stop, replace, start, so a member's collector is briefly down during its release. Other members' queries mark it `missing` for that time, and guest log lines written while it is down may not be collected.
 
 ## Common operations
 

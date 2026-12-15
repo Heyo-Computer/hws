@@ -56,12 +56,34 @@ pub struct NamespaceActor {
     pub admin: bool,
 }
 
+/// The build an upstream reports, relayed by [`NsProxy::operator_get_from`].
+const REVISION_HEADER: &str = "x-heyo-revision";
+
 /// Where the fleet service is and how to authenticate to it.
 #[derive(Debug, Clone)]
 pub struct Upstream {
     pub url: String,
     pub api_token: Option<SecretRef>,
+    /// Instead of `url`: a deployment on this host, resolved to one of its
+    /// healthy local replicas on every request. For a service that runs as a
+    /// managed deployment, whose address changes each time its VM is
+    /// replaced. Needs [`NsProxy::set_backend_resolver`].
+    pub deployment: Option<String>,
 }
+
+impl Upstream {
+    /// Where the upstream is, for a log line or an error.
+    pub fn describe(&self) -> String {
+        match &self.deployment {
+            Some(id) => format!("deployment {id}"),
+            None => self.url.clone(),
+        }
+    }
+}
+
+/// Turns a deployment id into the base URL of one of its healthy replicas on
+/// this host, or `None` when there is none.
+pub type BackendResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Check a configured upstream URL.
 pub fn check_url(url: &str) -> Result<(), String> {
@@ -116,6 +138,9 @@ pub struct NsProxy {
     upstream: RwLock<Option<Arc<Upstream>>>,
     health: RwLock<Health>,
     poller: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// How an [`Upstream::deployment`] is reached. Unset, a deployment
+    /// upstream cannot be reached at all.
+    backends: std::sync::OnceLock<BackendResolver>,
 }
 
 impl NsProxy {
@@ -158,7 +183,34 @@ impl NsProxy {
             upstream: RwLock::new(None),
             health: RwLock::new(Health::default()),
             poller: Mutex::new(None),
+            backends: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Let this proxy reach upstreams named by [`Upstream::deployment`].
+    /// Set once, at startup; a second call is ignored.
+    pub fn set_backend_resolver(&self, resolver: BackendResolver) {
+        let _ = self.backends.set(resolver);
+    }
+
+    /// The upstream's base URL, without a trailing `/`: `url`, or a healthy
+    /// local replica of `deployment`.
+    fn base_url(&self, up: &Upstream) -> Result<String, String> {
+        let Some(id) = &up.deployment else {
+            return Ok(up.url.trim_end_matches('/').to_string());
+        };
+        let resolve = self
+            .backends
+            .get()
+            .ok_or_else(|| format!("{} cannot reach deployment {id}: no resolver", self.label))?;
+        resolve(id)
+            .map(|url| url.trim_end_matches('/').to_string())
+            .ok_or_else(|| {
+                format!(
+                    "{} deployment {id} has no healthy replica on this host",
+                    self.label
+                )
+            })
     }
 
     pub fn upstream(&self) -> Option<Arc<Upstream>> {
@@ -213,7 +265,7 @@ impl NsProxy {
             }) => {
                 tracing::warn!(
                     service = self.label,
-                    url = %upstream.url,
+                    upstream = %upstream.describe(),
                     error = %message,
                     "plugin upstream not answering yet; polling until it does"
                 );
@@ -222,7 +274,11 @@ impl NsProxy {
             Err(PollError {
                 message,
                 transient: false,
-            }) => Err(format!("{} at {}: {message}", self.label, upstream.url)),
+            }) => Err(format!(
+                "{} at {}: {message}",
+                self.label,
+                upstream.describe()
+            )),
         }
     }
 
@@ -234,7 +290,7 @@ impl NsProxy {
         method: reqwest::Method,
         path_and_query: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let url = format!("{}{path_and_query}", up.url.trim_end_matches('/'));
+        let url = format!("{}{path_and_query}", self.base_url(up)?);
         let mut req = self.http.request(method, url);
         if let Some(r) = &up.api_token {
             let token = self
@@ -251,6 +307,15 @@ impl NsProxy {
     async fn poll(&self, up: &Upstream) -> Result<(), PollError> {
         let polled_at = crate::deployment::now_secs();
         let result = async {
+            // A deployment between replicas (booting, or replaced by a
+            // rollout) has none for a while: wait for one, as for an
+            // upstream that is not answering yet.
+            if up.deployment.is_some() {
+                self.base_url(up).map_err(|message| PollError {
+                    message,
+                    transient: true,
+                })?;
+            }
             let resp = self
                 .request(up, reqwest::Method::GET, "/healthz")
                 .map_err(PollError::config)?
@@ -332,6 +397,17 @@ impl NsProxy {
         }
         let status =
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        // The one upstream header relayed: which build answered, so a release
+        // can check a collector it replaced through this read.
+        let revision = match resp
+            .headers()
+            .get_all(REVISION_HEADER)
+            .iter()
+            .collect::<Vec<_>>()[..]
+        {
+            [one] => HeaderValue::from_bytes(one.as_bytes()).ok(),
+            _ => None,
+        };
         match tokio::time::timeout(REQUEST_TIMEOUT, resp.bytes()).await {
             Ok(Ok(body)) => {
                 let mut out = Response::new(Body::from(body));
@@ -340,6 +416,9 @@ impl NsProxy {
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
                 );
+                if let Some(revision) = revision {
+                    out.headers_mut().insert(REVISION_HEADER, revision);
+                }
                 out
             }
             Ok(Err(e)) => fail(
@@ -665,6 +744,7 @@ mod tests {
             Some(Upstream {
                 url,
                 api_token: Some(svc_ref()),
+                deployment: None,
             }),
             Duration::from_secs(3600),
         )
@@ -838,6 +918,7 @@ mod tests {
             Some(Upstream {
                 url: "http://127.0.0.1:1".into(),
                 api_token: None,
+                deployment: None,
             }),
             Duration::from_secs(3600),
         )
@@ -867,6 +948,7 @@ mod tests {
                 Some(Upstream {
                     url,
                     api_token: Some(svc_ref()),
+                    deployment: None,
                 }),
                 Duration::from_secs(3600),
             )
@@ -885,6 +967,7 @@ mod tests {
                 Some(Upstream {
                     url,
                     api_token: Some(svc_ref()),
+                    deployment: None,
                 }),
                 Duration::from_secs(3600),
             )

@@ -130,6 +130,7 @@ impl Plugin for RemotePlugin {
                 Some(Upstream {
                     url: cfg.url,
                     api_token: Some(cfg.api_token),
+                    deployment: None,
                 }),
                 Duration::from_secs(cfg.poll_secs),
             )

@@ -9834,7 +9834,9 @@ async fn fleet_obs_shard(
 
 /// The app-obs path `rest` names, if it is one of the reads
 /// [`fleet_obs_shard`] relays: the fleet list, one deployment, its logs, and
-/// the security record, each fleet-wide or under `ns/<ns>/`. Every segment
+/// the security record, each fleet-wide or under `ns/<ns>/`; and fleet-wide only,
+/// `healthz`, whose `x-heyo-revision` is how a release verifies one member's
+/// collector. Every segment
 /// is a plain name, so nothing can climb out of app-obs's API.
 fn obs_shard_path(rest: &str) -> Option<String> {
     let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
@@ -9857,7 +9859,7 @@ fn obs_shard_path(rest: &str) -> Option<String> {
             | ["api", "deployments", _]
             | ["api", "deployments", _, "logs" | "errors"]
             | ["api", "security", "events" | "summary"]
-    ) || (segs.first() != Some(&"ns") && api == ["api", "platform-status"]);
+    ) || (segs.first() != Some(&"ns") && matches!(api, ["api", "platform-status"] | ["healthz"]));
     allowed.then(|| format!("/{}", segs.join("/")))
 }
 
@@ -15277,7 +15279,9 @@ mod tests {
             /// its name, the path and query it was asked, and the credential
             /// it was shown, so a test can see who answered and as whom.
             async fn fake_obs(name: &'static str) -> String {
-                let app = axum::Router::new().fallback(move |req: axum::extract::Request| async move {
+                let app = axum::Router::new()
+                    .route("/healthz", axum::routing::get(move || async move { ([("x-heyo-revision", format!("rev-{name}"))], "ok") }))
+                    .fallback(move |req: axum::extract::Request| async move {
                     let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
                     Json(json!({"member": name, "path": req.uri().path(), "query": req.uri().query(), "auth": auth}))
                 });
@@ -15328,10 +15332,17 @@ mod tests {
                 assert_eq!(body["member"], "us4");
                 assert_eq!(body["path"], "/ns/team-a/api/fleet");
 
+                // A member's collector health, with its revision: what a
+                // release checks after replacing that member's collector.
+                let (status, h, _) = send(&p.a_url, "GET", "/fleet/obs/us5/healthz", &auth, None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(served_by(&h), Some("us5"));
+                assert_eq!(h.get_all("x-heyo-revision").iter().collect::<Vec<_>>(), ["rev-us5"]);
+
                 // Outside the allowlist, or climbing out of it: refused on the
                 // member that would have answered.
                 for path in ["/fleet/obs/us5/api/alerts", "/fleet/obs/us5/dashboard", "/fleet/obs/us5/api/deployments/%2e%2e/alerts",
-                    "/fleet/obs/us5/ns/team-a/api/platform-status", "/fleet/obs/us4/healthz"] {
+                    "/fleet/obs/us5/ns/team-a/api/platform-status", "/fleet/obs/us4/ns/team-a/healthz"] {
                     let (status, _, body) = send(&p.a_url, "GET", path, &auth, None).await;
                     assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
                 }

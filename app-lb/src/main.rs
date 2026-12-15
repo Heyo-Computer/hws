@@ -810,7 +810,11 @@ fn main() {
         vec![
             plugins::pgfc::PgFcPlugin::new(secrets.clone()),
             plugins::vapi::VapiPlugin::new(secrets.clone()),
-            plugins::obs::ObsPlugin::new(secrets.clone()),
+            plugins::obs::ObsPlugin::with_deployments(
+                secrets.clone(),
+                fleet_stores.as_ref().map(|fs| fs.host.clone()),
+                plugins::obs::local_backends(registry.clone()),
+            ),
             plugins::ci::CiPlugin::new(secrets.clone()),
             github_runners_plugin.clone(),
             plugins::remote::RemotePlugin::new(secrets.clone()),

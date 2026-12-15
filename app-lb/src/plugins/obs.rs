@@ -43,8 +43,16 @@ const DEFAULT_POLL_SECS: u64 = 30;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObsConfig {
-    /// app-obs's API listener, e.g. `http://127.0.0.1:9600`.
+    /// app-obs's API listener, e.g. `http://127.0.0.1:9600`. Exactly one of
+    /// this and `deployment`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// app-obs as a managed deployment on this host, reached at one of its
+    /// healthy replicas, e.g. `app-obs-{host}`. `{host}` is replaced by this
+    /// member's fleet name, so with `every_host` each member reads its own
+    /// collector, pinned there. Exactly one of this and `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
     /// app-obs's `APP_OBS_API_TOKEN`, as a reference into the secret store:
     /// `{"secret": "app-obs", "key": "api_token"}`. Omit only when app-obs
     /// runs without one, which leaves its fleet-wide routes open to anyone
@@ -77,17 +85,49 @@ fn default_auto_install() -> bool {
 
 fn parse_config(config: &Value) -> Result<ObsConfig, String> {
     let cfg: ObsConfig = serde_json::from_value(config.clone()).map_err(|e| e.to_string())?;
-    check_url(&cfg.url)?;
+    match (&cfg.deployment, cfg.url.is_empty()) {
+        (None, true) => return Err("set url or deployment".into()),
+        (Some(_), false) => return Err("set url or deployment, not both".into()),
+        (None, false) => check_url(&cfg.url)?,
+        (Some(template), true) => check_deployment(template)?,
+    }
     if !(5..=3600).contains(&cfg.poll_secs) {
         return Err("poll_secs must be between 5 and 3600".into());
     }
     if let Some(r) = &cfg.api_token {
         r.validate().map_err(|e| format!("api_token: {e}"))?;
     }
-    if cfg.every_host && !is_loopback(&cfg.url) {
-        return Err("every_host needs url on loopback (e.g. http://127.0.0.1:9600), so each host reaches its own app-obs".into());
+    if cfg.every_host {
+        let own = match &cfg.deployment {
+            Some(template) => template.contains(HOST),
+            None => is_loopback(&cfg.url),
+        };
+        if !own {
+            return Err(
+                "every_host needs url on loopback (e.g. http://127.0.0.1:9600) or a deployment \
+                 naming {host} (e.g. app-obs-{host}), so each host reaches its own app-obs"
+                    .into(),
+            );
+        }
     }
     Ok(cfg)
+}
+
+/// The placeholder in `deployment` for this member's fleet name.
+const HOST: &str = "{host}";
+
+/// A deployment id, perhaps with `{host}` in it.
+fn check_deployment(template: &str) -> Result<(), String> {
+    let id = template.replace(HOST, "h");
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("deployment must be a deployment id (letters, digits, `-`, `_`), optionally with {host}".into());
+    }
+    Ok(())
 }
 
 /// Whether `url` names this host itself: a loopback address or `localhost`.
@@ -103,17 +143,68 @@ fn is_loopback(url: &str) -> bool {
     }
 }
 
+/// Reach a deployment at one of its replicas on this host that is healthy,
+/// not draining and plain HTTP. A pinned deployment's replicas are only on its
+/// home, so elsewhere this finds none.
+pub fn local_backends(
+    registry: Arc<crate::registry::Registry>,
+) -> super::ns_proxy::BackendResolver {
+    Arc::new(move |id: &str| {
+        let deployment = registry.get(id)?;
+        let backends = deployment.backends();
+        backends
+            .iter()
+            .find(|b| b.is_healthy() && !b.is_draining() && !b.tls)
+            .map(|b| format!("http://{}", b.address))
+    })
+}
+
 // ---- the plugin -----------------------------------------------------------
 
 pub struct ObsPlugin {
     proxy: Arc<NsProxy>,
+    /// This member's fleet name, for `{host}` in a `deployment`.
+    host: Option<String>,
 }
 
 impl ObsPlugin {
+    /// Without deployment addressing: tests, which never configure it.
+    #[cfg(test)]
     pub fn new(secrets: Arc<SecretStore>) -> Arc<Self> {
         Arc::new(Self {
             // app-obs has one page and records no actors.
             proxy: NsProxy::new("app-obs", "obs", secrets, false, false),
+            host: None,
+        })
+    }
+
+    /// [`ObsPlugin::new`] that can also reach app-obs as a managed
+    /// deployment (`deployment` in the configuration), through `backends`.
+    pub fn with_deployments(
+        secrets: Arc<SecretStore>,
+        host: Option<String>,
+        backends: super::ns_proxy::BackendResolver,
+    ) -> Arc<Self> {
+        let proxy = NsProxy::new("app-obs", "obs", secrets, false, false);
+        proxy.set_backend_resolver(backends);
+        Arc::new(Self { proxy, host })
+    }
+
+    /// Where `cfg` says app-obs is, with `{host}` filled in.
+    fn upstream(&self, cfg: ObsConfig) -> Result<Upstream, String> {
+        let deployment = match cfg.deployment {
+            Some(template) if template.contains(HOST) => {
+                let host = self.host.as_deref().ok_or(
+                    "deployment names {host}, but this app-lb has no fleet host name (APP_LB_FLEET_HOST)",
+                )?;
+                Some(template.replace(HOST, host))
+            }
+            other => other,
+        };
+        Ok(Upstream {
+            url: cfg.url,
+            api_token: cfg.api_token,
+            deployment,
         })
     }
 }
@@ -129,9 +220,9 @@ impl Plugin for ObsPlugin {
                  collection and to read its own telemetry with a namespace token.",
             config_schema: json!({
                 "type": "object",
-                "required": ["url"],
                 "properties": {
-                    "url": {"type": "string", "description": "app-obs's API listener, e.g. http://127.0.0.1:9600"},
+                    "url": {"type": "string", "description": "app-obs's API listener, e.g. http://127.0.0.1:9600. Exactly one of url and deployment."},
+                    "deployment": {"type": "string", "description": "app-obs as a managed deployment on this host, e.g. app-obs-{host}; {host} is this member's fleet name. Reached at one of its healthy replicas. Exactly one of url and deployment."},
                     "api_token": {
                         "type": "object",
                         "description": "A secret reference to APP_OBS_API_TOKEN: {\"secret\": \"app-obs\", \"key\": \"api_token\"}.",
@@ -140,7 +231,7 @@ impl Plugin for ObsPlugin {
                     },
                     "poll_secs": {"type": "integer", "minimum": 5, "maximum": 3600, "default": DEFAULT_POLL_SECS},
                     "auto_install": {"type": "boolean", "default": true, "description": "Install into every namespace automatically (new ones as they appear, existing ones when switched on); a namespace that uninstalls is left alone."},
-                    "every_host": {"type": "boolean", "default": false, "description": "Serve the plugin on every fleet host from its own app-obs at url (a loopback address), instead of forwarding to the plugin's home host. For per-host app-obs collectors (APP_OBS_SCOPE=host); switch on only once every host runs one."}
+                    "every_host": {"type": "boolean", "default": false, "description": "Serve the plugin on every fleet host from its own app-obs (url on loopback, or a deployment naming {host}), instead of forwarding to the plugin's home host. For per-host app-obs collectors (APP_OBS_SCOPE=host); switch on only once every host runs one."}
                 }
             }),
         }
@@ -156,15 +247,8 @@ impl Plugin for ObsPlugin {
         };
         let cfg = parse_config(&config)?;
         let every = Duration::from_secs(cfg.poll_secs);
-        self.proxy
-            .configure(
-                Some(Upstream {
-                    url: cfg.url,
-                    api_token: cfg.api_token,
-                }),
-                every,
-            )
-            .await
+        let upstream = self.upstream(cfg)?;
+        self.proxy.configure(Some(upstream), every).await
     }
 
     async fn status(&self) -> Value {
@@ -174,6 +258,7 @@ impl Plugin for ObsPlugin {
         let health = self.proxy.health();
         json!({
             "url": up.url,
+            "deployment": up.deployment,
             "authenticated": up.api_token.is_some(),
             "up": health.up,
             "error": health.error,
@@ -182,14 +267,12 @@ impl Plugin for ObsPlugin {
     }
 
     /// Every fleet member runs its own app-obs at the configured `url`, which
-    /// is a loopback address and so names each member's own. This reads it
-    /// whether or not the plugin runs here.
+    /// is a loopback address, or `deployment`, which names `{host}`: either
+    /// way each member's own. This reads it whether or not the plugin runs
+    /// here.
     async fn shard_get(&self, config: &Value, path_and_query: &str) -> Option<Response> {
-        let up = match parse_config(config) {
-            Ok(cfg) => Upstream {
-                url: cfg.url,
-                api_token: cfg.api_token,
-            },
+        let up = match parse_config(config).and_then(|cfg| self.upstream(cfg)) {
+            Ok(up) => up,
             Err(e) => {
                 return Some(crate::plugins::ns_proxy::fail(
                     axum::http::StatusCode::CONFLICT,
@@ -372,6 +455,97 @@ mod tests {
 
     fn configured(url: &str) -> Value {
         json!({"url": url, "api_token": {"secret": "app-obs", "key": "api_token"}})
+    }
+
+    #[test]
+    fn exactly_one_of_url_and_deployment_and_every_host_needs_host_in_it() {
+        let plugin = ObsPlugin::new(secrets_with("t"));
+        let ok = |c: Value| plugin.validate(&c).map_err(|e| format!("{c}: {e}"));
+        ok(json!({"deployment": "app-obs-{host}", "every_host": true})).unwrap();
+        ok(json!({"deployment": "app-obs"})).unwrap();
+        for bad in [
+            json!({}),
+            json!({"url": "http://127.0.0.1:9600", "deployment": "app-obs"}),
+            json!({"deployment": "app-obs", "every_host": true}),
+            json!({"deployment": "../x"}),
+            json!({"deployment": ""}),
+        ] {
+            assert!(plugin.validate(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The collector is a deployment pinned to each member: every request,
+    /// the health poll included, goes to a healthy replica of this member's
+    /// one, found afresh each time, so a replica a rollout replaces is
+    /// followed without a re-apply.
+    #[tokio::test]
+    async fn a_deployment_collector_is_found_per_request_on_this_host() {
+        let url = fake_obs("svc").await;
+        let replica: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let resolver: crate::plugins::ns_proxy::BackendResolver = {
+            let (replica, asked) = (replica.clone(), asked.clone());
+            Arc::new(move |id: &str| {
+                asked.lock().unwrap().push(id.to_string());
+                replica.lock().unwrap().clone()
+            })
+        };
+        let plugin = ObsPlugin::with_deployments(secrets_with("svc"), Some("us4".into()), resolver);
+        let config = json!({"deployment": "app-obs-{host}", "every_host": true,
+            "api_token": {"secret": "app-obs", "key": "api_token"}});
+
+        // No replica yet, as while it boots: the plugin applies and waits,
+        // and a read is a gateway error rather than a broken configuration.
+        plugin.apply(Some(config.clone())).await.unwrap();
+        assert_eq!(plugin.status().await["deployment"], "app-obs-us4");
+        assert_eq!(plugin.status().await["up"], false);
+        let resp = plugin
+            .shard_get(&config, "/api/fleet?shard=local")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+        *replica.lock().unwrap() = Some(url);
+        let resp = plugin
+            .shard_get(&config, "/api/fleet?shard=local")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["path"], "/api/fleet");
+        assert!(asked.lock().unwrap().iter().all(|id| id == "app-obs-us4"));
+
+        // Without a fleet host name, {host} cannot be filled in.
+        let bare = ObsPlugin::with_deployments(secrets_with("svc"), None, Arc::new(|_: &str| None));
+        let e = bare.apply(Some(config)).await.unwrap_err();
+        assert!(e.contains("APP_LB_FLEET_HOST"), "{e}");
+    }
+
+    /// The per-host collector template in the docs is a spec this app-lb
+    /// accepts, and the plugin configuration that reaches it is too.
+    #[test]
+    fn the_managed_collector_template_is_a_valid_pinned_singleton() {
+        let raw = include_str!("../../../app-obs/examples/app-obs-managed-host.json")
+            .replace("REPLACE-workspace-store", "https://art.us2.heyo.work")
+            .replace("REPLACE-artifact-store", "https://art.us2.heyo.work")
+            .replace("REPLACE-app-obs-artifact", "ci-app-obs-release-app-obs")
+            .replace("REPLACE-revision", &"a".repeat(40))
+            .replace("HOST", "us4");
+        let spec: crate::config::DeploymentSpec = serde_json::from_str(&raw).unwrap();
+        spec.validate().unwrap();
+        assert_eq!(spec.id, "app-obs-us4");
+        let placement = spec.placement.as_ref().unwrap();
+        assert!(placement.includes("us4") && !placement.includes("us5"));
+        let plugin = ObsPlugin::new(secrets_with("t"));
+        plugin
+            .validate(&json!({"deployment": "app-obs-{host}", "every_host": true,
+                "api_token": {"secret": "app-obs", "key": "api_token"}}))
+            .unwrap();
     }
 
     #[test]
