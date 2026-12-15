@@ -57,6 +57,10 @@
 #                      (HEYO_API_KEY or `heyvm login`); `heyvm --api` needs
 #                      none but binds 0.0.0.0 without auth, so the unit drops
 #                      port 34099 on every interface but loopback first.
+#   --no-tls           plain HTTP only, for a host with no domain yet: no
+#                      --domain or --acme-email, no :443 listener and no ACME,
+#                      and the admin route answers at --public-ip itself.
+#                      Re-run configure with --domain/--acme-email to switch.
 
 set -eu
 
@@ -71,6 +75,7 @@ BINARIES=heyo
 HUB_URL="${HUB_URL:-https://hub.heyo.work}"
 HEYVM_RELEASES_URL="${HEYVM_RELEASES_URL:-https://heyo-cli-releases.s3.amazonaws.com/heyvm}"
 VM_API=heyvmd
+NO_TLS=0
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 step() { printf '    %s\n' "$*" >&2; }
@@ -168,11 +173,12 @@ while [ $# -gt 0 ]; do
         --public-ip)     shift; PUBLIC_IP="${1:-}" ;;
         --acme-email)    shift; ACME_EMAIL="${1:-}" ;;
         --acme-staging)  ACME_STAGING=1 ;;
+        --no-tls)        NO_TLS=1 ;;
         --releases-url)  shift; RELEASES_URL="${1:-}" ;;
         --stage)         shift; STAGE="${1:-}" ;;
         --binaries)      shift; BINARIES="${1:-}" ;;
         --vm-api)        shift; VM_API="${1:-}" ;;
-        -h|--help)       sed -n '2,59p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' >&2; exit 0 ;;
+        -h|--help)       sed -n '2,63p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' >&2; exit 0 ;;
         *)               die "unknown argument: $1" ;;
     esac
     shift
@@ -189,9 +195,13 @@ command -v apt-get >/dev/null 2>&1 || die "this bootstrap supports Debian/Ubuntu
 # packages and binaries on disk.
 if [ "$STAGE" != install ]; then
 case "$HOST_ID" in ''|*[!a-z0-9-]*) die "--id must be a short lowercase name (us4)" ;; esac
-case "$DOMAIN" in ''|*[!a-z0-9.-]*) die "--domain must be a hostname (us4.heyo.computer)" ;; esac
 case "$PUBLIC_IP" in ''|*[!0-9.:a-f]*) die "--public-ip must be the host's public address" ;; esac
-[ -n "$ACME_EMAIL" ] || die "--acme-email is required (Let's Encrypt account contact)"
+if [ "$NO_TLS" = 1 ]; then
+    [ -z "$DOMAIN$ACME_EMAIL" ] || die "--no-tls takes no --domain or --acme-email"
+else
+    case "$DOMAIN" in ''|*[!a-z0-9.-]*) die "--domain must be a hostname (us4.heyo.computer)" ;; esac
+    [ -n "$ACME_EMAIL" ] || die "--acme-email is required (Let's Encrypt account contact)"
+fi
 
 [ -e /dev/kvm ] || die "/dev/kvm is missing — enable virtualization on this host"
 [ -s /etc/app-lb/env ] || die "/etc/app-lb/env is missing; write APP_LB_DASHBOARD_PASSWORD there (0600) first"
@@ -315,6 +325,16 @@ EOF
 acme_directory=""
 [ "$ACME_STAGING" = 1 ] && acme_directory=',
     APP_LB_ACME_DIRECTORY="https://acme-staging-v02.api.letsencrypt.org/directory"'
+# With --no-tls there is no ACME contact, no :443 listener and no base domain:
+# app-lb then binds :80 only and serves routes there (config.rs tls_enabled).
+tls_env='
+    APP_LB_PROXY_TLS_ADDR="0.0.0.0:443",'
+acme_env="
+    APP_LB_ACME_EMAIL=\"$ACME_EMAIL\",
+    APP_LB_ACME_DIR=\"/var/lib/app-lb/acme\","
+base_env=",
+    APP_LB_DEPLOY_BASE_DOMAIN=\"$DOMAIN\"$acme_directory"
+if [ "$NO_TLS" = 1 ]; then tls_env=""; acme_env=""; base_env=""; fi
 
 write_unit app-lb <<EOF
 ; Written by bootstrap-host.sh. Secrets come from /etc/app-lb/env (0600).
@@ -329,19 +349,15 @@ environment=
     APP_LB_NAME="$HOST_ID",
     APP_LB_STATE_PATH="/var/lib/app-lb/app-lb-state.json",
     APP_LB_DAEMON_URL="http://127.0.0.1:34099",
-    APP_LB_PROXY_ADDR="0.0.0.0:80",
-    APP_LB_PROXY_TLS_ADDR="0.0.0.0:443",
+    APP_LB_PROXY_ADDR="0.0.0.0:80",$tls_env
     APP_LB_ADMIN_ADDR="127.0.0.1:9090",
     APP_LB_DASHBOARD_USER="$DASHBOARD_USER",
     APP_LB_ADMIN_AUTH="1",
-    APP_LB_PUBLIC_IPS="$PUBLIC_IP",
-    APP_LB_ACME_EMAIL="$ACME_EMAIL",
-    APP_LB_ACME_DIR="/var/lib/app-lb/acme",
+    APP_LB_PUBLIC_IPS="$PUBLIC_IP",$acme_env
     APP_LB_IMAGES_DIR="/var/lib/heyvm/images/firecracker",
     MVM_DATA_DIR="/var/lib/heyvm",
     APP_LB_HEYVM_HOME="/var/lib/heyvm",
-    APP_LB_ART_BIN="/usr/local/bin/art",
-    APP_LB_DEPLOY_BASE_DOMAIN="$DOMAIN"$acme_directory
+    APP_LB_ART_BIN="/usr/local/bin/art"$base_env
 autostart=true
 autorestart=unexpected
 startsecs=5
@@ -390,12 +406,16 @@ wait_for app-lb http://127.0.0.1:9090/healthz app-lb/app-lb.err.log
 # Route admin.<domain> to the loopback admin listener, the same static
 # deployment us2 runs as `app-lb-admin`. ACME issues its certificate once DNS
 # points here. The CRUD API behind it stays gated by the dashboard password.
-info "admin route admin.$DOMAIN"
+# With --no-tls the route is the host's own address, over plain HTTP; a later
+# configure with a domain re-applies it with admin.<domain> in its place.
+if [ "$NO_TLS" = 1 ]; then admin_host="$PUBLIC_IP"; admin_url="http://$PUBLIC_IP/"
+else admin_host="admin.$DOMAIN"; admin_url="https://admin.$DOMAIN"; fi
+info "admin route $admin_host"
 password="$(sed -n 's/^APP_LB_DASHBOARD_PASSWORD=//p' /etc/app-lb/env | head -1 | sed 's/^"\(.*\)"$/\1/')"
 cat > /tmp/app-lb-admin.json <<EOF
 {
   "id": "app-lb-admin",
-  "routes": [ { "host": "admin.$DOMAIN" } ],
+  "routes": [ { "host": "$admin_host" } ],
   "upstreams": [ "127.0.0.1:9090" ],
   "health": { "path": "/healthz", "timeout_secs": 2 }
 }
@@ -406,7 +426,12 @@ heyctl --context local apply -f /tmp/app-lb-admin.json >/dev/null
 rm -f /tmp/app-lb-admin.json
 step "applied app-lb-admin"
 
-info "host $HOST_ID ready: https://admin.$DOMAIN (once DNS points at $PUBLIC_IP)"
+if [ "$NO_TLS" = 1 ]; then
+    warn "no domain: the dashboard is plain HTTP, so its password crosses the network unencrypted. Set a domain (heyo-set-domain on the EC2 image) to switch to HTTPS."
+    info "host $HOST_ID ready: $admin_url"
+else
+    info "host $HOST_ID ready: $admin_url (once DNS points at $PUBLIC_IP)"
+fi
 }
 
 main "$@"
