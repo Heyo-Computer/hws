@@ -2299,6 +2299,21 @@ retaining independent versions and deployment history. Targets and placements
 use the existing mappings described below; regions are targets within an
 environment. This is not an atomic multi-repository release.
 
+New retained promotions whose job contains only `ci/rollout-host-app-lb` or
+`ci/rollout-service` execute directly in the controller. They do not prepare a
+runner image, allocate a VM or check out Git. Admission returns without waiting
+for rollout; the existing run and step timestamps report progress. Jobs retain
+their dependency order, frozen credentials, artifact provenance and readiness
+checks. A per-job database lock prevents concurrent execution, and interrupted
+jobs reconcile the same durable rollout ID after restart. Existing VM-backed
+jobs keep their original cleanup protocol.
+
+Native runtime maintenance still uses its mapped coordinator and VM-release
+protocol. Archive publication is also excluded from controller recovery because
+its upstream API has no idempotency key. These jobs skip redundant Git checkout
+when they consume only retained artifacts, but still incur runner preparation.
+Shell steps, mixed jobs and unknown actions keep the normal VM execution path.
+
 An operator may set `secret_namespace` on an environment or service to resolve
 promotion credentials through that namespace's existing app-lb CI plugin.
 The service value overrides the environment default. CI freezes this scope with

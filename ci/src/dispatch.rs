@@ -161,6 +161,7 @@ impl QueueVerdict {
     }
 }
 
+#[derive(Clone)]
 pub struct Dispatcher {
     pub executor: Arc<crate::executor::ExecutorInstance>,
     pub config: Arc<Config>,
@@ -1066,7 +1067,8 @@ impl Dispatcher {
         }
 
         for job in &jobs {
-            if job.status != "pending" {
+            if job.status != "pending"
+                && !(job.status == "running" && job.plan["controller_execution"] == true) {
                 continue;
             }
             let plan: JobPlan = match serde_json::from_value(job.plan.clone()) {
@@ -1144,6 +1146,12 @@ impl Dispatcher {
                 let message = JobMessage { run_id: run_id.into(), job_id: job.id.clone(), job_key: job.job_key.clone() };
                 changed |= crate::release_verification::run_job(self, &message, &plan).await
                     .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+                continue;
+            }
+
+            if plan.controller_execution {
+                let message = JobMessage { run_id: run_id.into(), job_id: job.id.clone(), job_key: job.job_key.clone() };
+                self.schedule_controller_job(message, plan);
                 continue;
             }
 
@@ -1680,7 +1688,7 @@ impl Dispatcher {
         let infra_failure = !plan.target.is_existing_vm()
             && prepared_vm.as_ref().err().is_some_and(DispatchError::is_infrastructure_before_steps);
         let outcome = match prepared_vm {
-            Ok(()) => self.run_steps(msg, &plan, &vm, attempt).await,
+            Ok(()) => self.run_steps(msg, &plan, Some(&vm), attempt).await,
             Err(e) => Err(e),
         };
         // Durable maintenance owns strict VM stop/release and final job status.
@@ -2837,6 +2845,103 @@ impl Dispatcher {
         }
     }
 
+    fn schedule_controller_job(&self, msg: JobMessage, plan: JobPlan) {
+        let dispatcher = self.clone();
+        // Box the scheduler continuation: completing a job schedules its
+        // dependants, without holding the admission HTTP request open.
+        let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+            match dispatcher.run_controller_job(&msg, &plan).await {
+                Ok(true) => {
+                    if let Err(error) = dispatcher.advance_run(&msg.run_id).await {
+                        tracing::warn!(run=%msg.run_id, %error, "promotion scheduling deferred to recovery");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(run=%msg.run_id, %error, "controller promotion deferred to recovery"),
+            }
+        });
+        tokio::spawn(task);
+    }
+
+    /// Retained HTTP rollouts already execute in this process. Own the job
+    /// directly instead of preparing a guest that none of its actions uses.
+    async fn run_controller_job(&self, msg: &JobMessage, plan: &JobPlan) -> Result<bool, DispatchError> {
+        let _effect = self.executor.effect_permit().await.map_err(DispatchError::ControllerUnavailable)?;
+        let mut owner = self.store.pool().begin().await
+            .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 735))")
+            .bind(&msg.job_id).fetch_one(&mut *owner).await
+            .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        if !locked { return Ok(false); }
+        let boot = self.executor.boot_id();
+        let mut tx = self.store.pool().begin().await
+            .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        let admitted: Option<bool> = sqlx::query_scalar(
+            "SELECT NOT draining AND NOT retired FROM ci_executor_boot WHERE boot_id=$1 FOR UPDATE")
+            .bind(boot).fetch_optional(&mut *tx).await
+            .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        if admitted != Some(true) { return Ok(false); }
+        // A legacy executor may have queued this job before upgrading. Never
+        // reinterpret a VM claim as controller work, even when no VM booted yet.
+        let attempt: Option<i32> = sqlx::query_scalar(
+            "UPDATE ci_job SET status='running',executor_boot=$2,attempt=attempt+1,
+             started_at=COALESCE(started_at,now()) WHERE id=$1
+             AND status IN ('pending','running') AND plan->>'controller_execution'='true'
+             AND runner_hd_id IS NULL AND sandbox_id IS NULL
+             AND NOT EXISTS(SELECT 1 FROM ci_host_work WHERE job_id=$1)
+             AND NOT EXISTS(SELECT 1 FROM ci_vm_cleanup WHERE job_id=$1)
+             AND NOT EXISTS(SELECT 1 FROM ci_vm_pool WHERE claimed_by_job=$1)
+             RETURNING attempt")
+            .bind(&msg.job_id).bind(boot).fetch_optional(&mut *tx).await
+            .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        let Some(attempt) = attempt else { return Ok(false); };
+        Store::add_event(&mut tx, &msg.run_id, Some(&msg.job_id), Some(&msg.job_key), None,
+            "ci.job.status.v1", "running", None).await?;
+        tx.commit().await.map_err(|e| DispatchError::StepFailed(e.to_string()))?;
+        let started = Instant::now();
+        let work = async {
+            if !plan.controller_execution || !controller_promotion(plan) || plan.release_policy.is_none() {
+                return Err(DispatchError::BadPlan("controller execution requires a frozen, replay-safe promotion".into()));
+            }
+            let bundle = crate::release_environment::bundle_for_run(&self.store, &msg.run_id).await
+                .map_err(|e| DispatchError::StepFailed(e.to_string()))?
+                .ok_or_else(|| DispatchError::BadPlan("controller execution requires a retained promotion bundle".into()))?;
+            let source = self.store.source_descriptor(&msg.run_id).await?;
+            if !source.patch_base64.is_empty() || bundle["manifest"]["revision"].as_str() != Some(source.base_revision.as_str()) {
+                return Err(DispatchError::BadPlan("promotion source differs from retained revision".into()));
+            }
+            self.run_steps(msg, plan, None, attempt).await
+        };
+        // Keep the advisory-lock connection alive. On loss, stop this local
+        // execution; a replacement reconciles the same durable remote intent.
+        let ownership = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                match tokio::time::timeout(Duration::from_secs(10), sqlx::query("SELECT 1").execute(&mut *owner)).await {
+                    Ok(Ok(_)) => {}
+                    _ => return DispatchError::ControllerUnavailable("promotion ownership connection lost".into()),
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            result = work => result,
+            error = ownership => return Err(error),
+        };
+        let status = match &outcome {
+            Ok(outputs) => {
+                self.store.set_job_outputs_for_boot(&msg.job_id, outputs, attempt, boot).await?;
+                JobStatus::Success
+            }
+            Err(DispatchError::Cancelled(_)) => JobStatus::Cancelled,
+            Err(_) => JobStatus::Failure,
+        };
+        let error = outcome.as_ref().err().map(ToString::to_string);
+        self.store.set_job_status_for_boot(&msg.job_id, status, error.as_deref(), attempt, boot).await?;
+        tracing::info!(run=%msg.run_id, job=%msg.job_key, elapsed_ms=started.elapsed().as_millis(),
+            "controller promotion finished without runner image, VM or checkout");
+        Ok(true)
+    }
+
     /// Run every step, stopping at the first failure that is not tolerated.
     ///
     /// Returns the job's outputs on success.
@@ -2844,7 +2949,7 @@ impl Dispatcher {
         &self,
         msg: &JobMessage,
         plan: &JobPlan,
-        vm: &Vm,
+        vm: Option<&Vm>,
         attempt: i32,
     ) -> Result<Value, DispatchError> {
         let needs = self.store.needs_context(&msg.run_id).await?;
@@ -2938,6 +3043,10 @@ impl Dispatcher {
                     .store
                     .log_path(&msg.run_id, &plan.key, idx as i32, &sid);
                 self.store.start_step(&sid, &sid).await?;
+                if vm.is_none() {
+                    self.store.append_log(&sid, &log_path,
+                        "[ci] controller execution: no runner image, VM or Git checkout\n").await?;
+                }
                 // The submit-time policy already refused these; this is the
                 // second door, for a plan that reached the queue another way.
                 let outcome = if !namespace.is_empty() && !crate::tenancy::action_allowed(action)
@@ -2981,6 +3090,7 @@ impl Dispatcher {
                 continue;
             };
 
+            let vm = vm.ok_or_else(|| DispatchError::BadPlan("controller promotion cannot execute shell commands".into()))?;
             self.store.start_step(&sid, &sid).await?;
             let log_path = self
                 .store
@@ -3119,7 +3229,7 @@ impl Dispatcher {
         &self,
         msg: &JobMessage,
         plan: &JobPlan,
-        vm: &Vm,
+        vm: Option<&Vm>,
         action: &str,
         step: &Step,
         ctx: &Context,
@@ -3200,6 +3310,7 @@ impl Dispatcher {
                     })))
             }
             "ci/checkout-release" => {
+                let vm = vm.ok_or_else(|| DispatchError::BadPlan("checkout requires a VM".into()))?;
                 let release = crate::release::get(&self.store, &msg.run_id).await
                     .map_err(DispatchError::StepFailed)?.filter(|r| r.status == "published")
                     .ok_or_else(|| DispatchError::StepFailed("release checkout requires a confirmed published release".into()))?;
@@ -3239,6 +3350,7 @@ impl Dispatcher {
                         .map_err(DispatchError::Artifact)?;
                     (release_sha, archive)
                 } else {
+                    let vm = vm.ok_or_else(|| DispatchError::BadPlan("archive publication from source requires a VM".into()))?;
                     let sha: Option<String> = sqlx::query_scalar("SELECT release_sha FROM ci_job WHERE id=$1")
                         .bind(&msg.job_id).fetch_one(self.store.pool()).await
                         .map_err(|e| DispatchError::StepFailed(e.to_string()))?;
@@ -3278,6 +3390,7 @@ impl Dispatcher {
                     .await.map(|note| (note, serde_json::json!({}))).map_err(DispatchError::StepFailed)
             }
             "ci/publish-rootfs" => {
+                let vm = vm.ok_or_else(|| DispatchError::BadPlan("rootfs publication requires a VM".into()))?;
                 let path = required("path")?;
                 let image = required("image")?;
                 if std::path::Path::new(&path).is_absolute() || std::path::Path::new(&path).components()
@@ -3424,6 +3537,7 @@ impl Dispatcher {
                     .map(|note|(note,json!({}))).map_err(|e|DispatchError::StepFailed(e.to_string()))
             }
             "ci/upload-artifact" => {
+                let vm = vm.ok_or_else(|| DispatchError::BadPlan("artifact upload requires a VM".into()))?;
                 let name = with("name").ok_or_else(|| {
                     DispatchError::Artifact("ci/upload-artifact needs `with.name`".into())
                 })?;
@@ -3648,6 +3762,7 @@ impl Dispatcher {
                 ), serde_json::json!({})))
             }
             "ci/download-artifact" => {
+                let vm = vm.ok_or_else(|| DispatchError::BadPlan("artifact download requires a VM".into()))?;
                 let name = required("name")?;
                 let transfer = download_transfer(with("transfer").as_deref())?;
                 // Metadata only needs no destination; a transfer still requires one.
@@ -3738,6 +3853,16 @@ fn artifact_only_promotion(plan: &JobPlan) -> bool {
             | "ci/rollout-host-app-lb" | "ci/rollout-service"
         ))
     })
+}
+
+/// Only actions with durable, correlated HTTP receipts can recover without
+/// a guest. Archive publication has no idempotency key; native maintenance
+/// still requires its separately mapped coordinator and VM-release protocol.
+pub(crate) fn controller_promotion(plan: &JobPlan) -> bool {
+    plan.steps.len() == 1 && plan.native_labels.is_empty() && !plan.target.is_existing_vm()
+        && !plan.continue_on_error && !plan.steps[0].continue_on_error
+        && plan.steps[0].run.is_none()
+        && matches!(plan.steps[0].uses.as_deref(), Some("ci/rollout-host-app-lb" | "ci/rollout-service"))
 }
 
 fn production_repo_url(url: &str) -> bool {
@@ -5661,6 +5786,7 @@ jobs:
 "#).unwrap();
         let mut job = crate::plan::Plan::build(&workflow).unwrap().jobs.remove(0);
         assert!(artifact_only_promotion(&job));
+        assert!(!controller_promotion(&job), "archive/maintenance cannot replay as HTTP-only work");
         for action in ["ci/rollout-host-heyvm", "ci/rollout-host-heyvmd",
             "ci/rollout-host-app-lb", "ci/rollout-service"] {
             job.steps[1].uses = Some(action.into());
@@ -5675,6 +5801,18 @@ jobs:
         assert!(!artifact_only_promotion(&job));
         job.steps.clear();
         assert!(!artifact_only_promotion(&job));
+        assert!(!controller_promotion(&job));
+        let workflow = crate::workflow::Workflow::parse("promotion.yml",
+            "jobs:\n  deploy:\n    steps: [{uses: ci/rollout-service}]\n").unwrap();
+        let mut job = crate::plan::Plan::build(&workflow).unwrap().jobs.remove(0);
+        assert!(controller_promotion(&job));
+        job.steps[0].uses = Some("ci/rollout-host-app-lb".into());
+        assert!(controller_promotion(&job));
+        job.steps[0].run = Some("true".into());
+        assert!(!controller_promotion(&job));
+        job.steps[0].run = None;
+        job.steps[0].uses = Some("future/action".into());
+        assert!(!controller_promotion(&job));
     }
 
     fn output(exit_code: i32, text: &str) -> crate::vm::ExecOutput {
@@ -7258,6 +7396,111 @@ mod tests {
             objects: Arc::new(crate::objects::Workflows::new(&config)),
             tenants: Arc::new(crate::tenants::Tenants::new(&config)),
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone; no VM execution"]
+    async fn controller_promotions_recover_without_vm_work_and_preserve_admission() {
+        let base = std::env::var("CI_TEST_DATABASE_URL").unwrap();
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let schema = format!("controller_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.unwrap();
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.query_pairs_mut().append_pair("options", &format!("-c search_path={schema}"));
+        unsafe { std::env::set_var("CI_TEST_DATABASE_URL", url.as_str()); }
+        let root = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(root.path()).await;
+        unsafe { std::env::set_var("CI_TEST_DATABASE_URL", base); }
+        let mut plan = crate::plan::Plan::build(&crate::workflow::Workflow::parse("promotion.yml",
+            "jobs:\n  deploy:\n    steps: [{uses: ci/rollout-host-app-lb}]\n").unwrap()).unwrap();
+        assert!(controller_promotion(&plan.jobs[0]));
+        let source = crate::trigger::GitPatchSource {
+            base_revision: "a".repeat(40), target_tree: "b".repeat(40), patch_base64: String::new(),
+            workflows: Default::default(), changes: Default::default(),
+        };
+        plan.jobs[0].controller_execution = true;
+        plan.jobs[0].release_policy = Some(serde_json::from_value(json!({
+            "digest":"fixture", "maintenance":{}, "hosts":{}, "token_expressions":[]
+        })).unwrap());
+        let manifest = json!({"version":2,"retained":true,"repository":"https://repo.test/source.git",
+            "revision":source.base_revision,"components":{"app-lb":{}}});
+        sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status)
+            VALUES('build','https://repo.test/source.git','build',$1,'main','{}','test','ready')")
+            .bind(&source.base_revision).execute(d.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id)
+            VALUES('bundle','https://repo.test/source.git','bundle',$1,$2,'test','build')")
+            .bind(&manifest).bind(hex::encode(sha2::Sha256::digest(serde_json::to_vec(&manifest).unwrap())))
+            .execute(d.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_service_environment(name,service,repository) VALUES('stage','app-lb','https://repo.test/source.git')")
+            .execute(d.store.pool()).await.unwrap();
+        for case in ["fresh", "interrupted", "busy", "draining", "cancelled", "forged", "legacy"] {
+            d.store.create_run(case, &crate::store::RunRequest {
+                repo_url:"https://repo.test/source.git".into(), sha:source.base_revision.clone(), ..Default::default()
+            }, &plan).await.unwrap();
+            sqlx::query("INSERT INTO ci_run_source(run_id,descriptor) VALUES($1,$2)")
+                .bind(case).bind(serde_json::to_vec(&source).unwrap()).execute(d.store.pool()).await.unwrap();
+            if case != "forged" {
+                sqlx::query("INSERT INTO ci_release_service_promotion(run_id,environment,service,request_id,bundle_id,automatic,policy)
+                    VALUES($1,'stage','app-lb',$1,'bundle',false,'{}')")
+                    .bind(case).execute(d.store.pool()).await.unwrap();
+            }
+            let job = d.store.jobs_of(case).await.unwrap().remove(0);
+            let sid = crate::store::step_id(&job.id, 0);
+            d.store.create_step(&sid, &job.id, 0, "Rollout", Some("ci/rollout-host-app-lb")).await.unwrap();
+            // A verified remote receipt survives loss of the executor before
+            // it finishes the job. Reconciliation must not republish it.
+            sqlx::query("INSERT INTO ci_service_deployment(id,step_id,run_id,job_id,service_id,request_hash,status,sha,git_ref)
+                VALUES($1,$2,$1,$3,'app-lb','hash','passed',$4,'main')")
+                .bind(case).bind(&sid).bind(&job.id).bind(&source.base_revision).execute(d.store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_release_carried_deployment(job_id,step_index,deployment_id) VALUES($1,0,$2)")
+                .bind(&job.id).bind(case).execute(d.store.pool()).await.unwrap();
+            let message = JobMessage {run_id:case.into(), job_id:job.id.clone(), job_key:job.job_key.clone()};
+            let mut lock = d.store.pool().begin().await.unwrap();
+            if case == "busy" {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,735))")
+                    .bind(&job.id).execute(&mut *lock).await.unwrap();
+            }
+            if case == "interrupted" {
+                sqlx::query("SELECT id FROM ci_step WHERE id=$1 FOR UPDATE")
+                    .bind(&sid).execute(&mut *lock).await.unwrap();
+                let task_dispatcher = d.clone();
+                let task_message = message.clone();
+                let task_plan = plan.jobs[0].clone();
+                let task = tokio::spawn(async move { task_dispatcher.run_controller_job(&task_message, &task_plan).await });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while d.store.get_job(&job.id).await.unwrap().unwrap().status != "running" {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.unwrap();
+                assert!(!d.run_controller_job(&message, &plan.jobs[0]).await.unwrap(), "live owner cannot be stolen");
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                lock.rollback().await.unwrap();
+                lock = d.store.pool().begin().await.unwrap();
+                assert!(d.store.runs_with_pending_jobs(100).await.unwrap().contains(&case.to_string()));
+            }
+            if case == "legacy" {
+                sqlx::query("UPDATE ci_job SET status='running',runner_hd_id='legacy-runner' WHERE id=$1")
+                    .bind(&job.id).execute(d.store.pool()).await.unwrap();
+            }
+            let maintenance = uuid::Uuid::new_v4();
+            if case == "draining" { d.executor.pause(maintenance).await.unwrap(); }
+            if case == "cancelled" { d.store.cancel_run(case).await.unwrap(); }
+            let ran = d.run_controller_job(&message, &plan.jobs[0]).await.unwrap();
+            let expected = match case {
+                "fresh" | "interrupted" => "success", "forged" => "failure",
+                "cancelled" => "cancelled", "legacy" => "running", _ => "pending",
+            };
+            let result = d.store.get_job(&job.id).await.unwrap().unwrap();
+            assert_eq!(result.status, expected, "{case}: {:?}", result.error);
+            assert_eq!(ran, matches!(case, "fresh" | "interrupted" | "forged"), "{case}");
+            assert!(result.sandbox_id.is_none(), "{case}: no VM may be created");
+            assert!(!d.store.has_host_work(&job.id).await.unwrap(), "{case}");
+            lock.rollback().await.unwrap();
+            if case == "draining" { d.executor.resume(maintenance).await.unwrap(); }
+        }
+        d.store.pool().close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
     }
 
     #[tokio::test]

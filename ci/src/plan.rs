@@ -64,6 +64,9 @@ pub struct JobPlan {
     /// Frozen operator policy and resolved target identities, absent on legacy jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_policy: Option<crate::release_policy::Snapshot>,
+    /// Set only by retained-promotion admission. Older VM jobs keep their lifecycle.
+    #[serde(default)]
+    pub controller_execution: bool,
 }
 
 impl JobPlan {
@@ -137,6 +140,7 @@ impl Plan {
                     max_parallel: strategy.and_then(|s| s.max_parallel),
                     fail_fast: strategy.map(|s| s.fail_fast).unwrap_or(true),
                     release_policy: None,
+                    controller_execution: false,
                 };
                 substitute_matrix(&mut cell);
                 crate::host_maintenance::validate_plan(&cell).map_err(|e| PlanError::Workflow(e.to_string()))?;

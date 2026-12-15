@@ -1874,7 +1874,7 @@ impl Store {
             "SELECT DISTINCT r.id FROM ci_run r
                JOIN ci_job j ON j.run_id = r.id
               WHERE r.status NOT IN ('success','failure','cancelled')
-                AND j.status = 'pending'
+                AND (j.status = 'pending' OR (j.status = 'running' AND j.plan->>'controller_execution'='true'))
                 AND (NOT EXISTS (
                     SELECT 1 FROM ci_submission_validation m JOIN ci_run v ON v.id=m.validation_run_id
                     WHERE m.release_run_id=r.id AND v.status IN ('queued','running')

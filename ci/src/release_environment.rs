@@ -618,6 +618,9 @@ pub async fn admit(
     };
     plan = crate::release_policy::prepare_plan(d, &policy.repository, &target_policy, plan).await?;
     d.assign_network(&mut plan, policy.network.as_deref(), &mut Vec::new())?;
+    for job in &mut plan.jobs {
+        job.controller_execution = crate::dispatch::controller_promotion(job);
+    }
     let source: Vec<u8> = sqlx::query_scalar(
         "SELECT s.descriptor FROM ci_release_build_run m JOIN ci_run_source s ON s.run_id=m.run_id
         WHERE m.build_id=$1
