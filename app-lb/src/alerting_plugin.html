@@ -52,6 +52,8 @@
   .sev-warning { color: var(--warning, #b7791f); }
   .sev-info { color: var(--text-2); }
   .tag { font-size: 11px; padding: 0 5px; border: 1px solid var(--border); margin-left: 4px; }
+  textarea.config { width: 100%; min-height: 320px; font-family: var(--font-mono, monospace); font-size: 12px;
+    padding: 8px; border: 1px solid var(--border); background: var(--bg-dark); color: var(--text); resize: vertical; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -60,7 +62,7 @@
   <h1>Alerting</h1>
   <p class="lede">Alerts for namespace <strong class="mono" id="ns"></strong>. Rules, receivers and
     checks are the plugin's install configuration; this page shows what they found, and lets a namespace
-    admin acknowledge, silence and test.</p>
+    admin edit that configuration, acknowledge, silence and test.</p>
   <div class="flash" id="flash"></div>
   <p class="note" id="tier"></p>
   <p class="note" id="summary"></p>
@@ -106,6 +108,21 @@
   <div class="card">
     <h2>Deliveries</h2>
     <div class="scroll" id="deliveries"><div class="empty">Loading…</div></div>
+  </div>
+
+  <div class="card" id="config-card" hidden>
+    <h2>Configuration</h2>
+    <p class="note">This namespace's receivers, rules and checks, as JSON. Saving replaces the whole
+      configuration; app-lb checks it and refuses it with the reason if anything is wrong. Keep signing keys
+      in a namespace secret and name it from a receiver's <code>secret</code>, never in a URL or header.</p>
+    <textarea class="config" id="config" spellcheck="false" autocomplete="off"
+      aria-label="Alerting configuration (JSON)"></textarea>
+    <div class="row">
+      <button class="act" type="button" id="c-save">Save</button>
+      <button class="act" type="button" id="c-reload">Discard changes</button>
+      <button class="act" type="button" id="c-example">Start from an example</button>
+      <span class="note" id="c-state"></span>
+    </div>
   </div>
 </div>
 
@@ -253,7 +270,8 @@ async function loadStatus() {
   const d = r.data;
   document.getElementById("summary").innerHTML = esc(d.firing) + " firing, " + esc(d.pending) + " pending, " +
     esc((d.rules || []).length) + " rules, " + esc(d.checks) + " checks. Last evaluated " + esc(when(d.last_tick)) + "." +
-    (d.state_error ? ' <span class="down">State unreadable: ' + esc(d.state_error) + "</span>" : "");
+    (d.state_error ? ' <span class="down">State unreadable: ' + esc(d.state_error) + "</span>" : "") +
+    (admin && !(d.rules || []).length ? " Nothing is watched yet: add rules under Configuration below." : "");
   const rc = d.receivers || [];
   box.innerHTML = !rc.length ? '<div class="empty">No receivers configured: alerts show here only.</div>' :
     table(["Receiver", "Format", "Endpoint", "Signed", ""], rc.map(x =>
@@ -298,14 +316,78 @@ document.getElementById("s-create").addEventListener("click", async ev => {
   loadSilences(); loadAlerts();
 });
 
+// The install configuration lives on the namespace's plugin record, one
+// level above this page's own api/ routes. It is read once and after a save,
+// never on the 15-second refresh, so an edit in progress is not overwritten.
+const INSTALL = "/namespaces/" + encodeURIComponent(NS) + "/plugins/alerting";
+const EXAMPLE = {
+  receivers: [
+    { id: "ops", url: "https://hooks.example.com/heyo/alerts", secret: { secret: "alert-hook", key: "signing_key" } },
+  ],
+  rules: [
+    { id: "down", deployment: "*", condition: { type: "no_healthy_replicas" }, for_secs: 60,
+      severity: "critical", receivers: ["ops"] },
+    { id: "boots", deployment: "*", condition: { type: "boot_timeouts", n: 2, window_secs: 900 },
+      severity: "warning", receivers: ["ops"] },
+  ],
+  checks: [],
+};
+let configLoaded = "";
+
+function configState(text) { document.getElementById("c-state").textContent = text; }
+
+async function loadConfig() {
+  const r = await api("GET", INSTALL);
+  const box = document.getElementById("config");
+  if (!r.ok) { flash("bad", failure(r, "Loading the configuration")); return; }
+  configLoaded = JSON.stringify(r.data.config || {}, null, 2);
+  box.value = configLoaded;
+  configState(r.data.installed_by ? "Installed by " + r.data.installed_by + "." : "");
+}
+
+document.getElementById("config").addEventListener("input", () =>
+  configState(document.getElementById("config").value === configLoaded ? "" : "Unsaved changes."));
+
+document.getElementById("c-reload").addEventListener("click", () => {
+  const box = document.getElementById("config");
+  if (box.value !== configLoaded && !confirm("Discard your changes?")) return;
+  loadConfig();
+});
+
+document.getElementById("c-example").addEventListener("click", () => {
+  const box = document.getElementById("config");
+  if (box.value.trim() && box.value !== "{}" && !confirm("Replace the editor's contents with the example? Nothing is saved until you press Save.")) return;
+  box.value = JSON.stringify(EXAMPLE, null, 2);
+  configState("Unsaved changes.");
+});
+
+document.getElementById("c-save").addEventListener("click", async ev => {
+  let config;
+  try { config = JSON.parse(document.getElementById("config").value || "{}"); }
+  catch (e) { return flash("bad", "The configuration is not valid JSON: " + e.message); }
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    return flash("bad", "The configuration must be a JSON object with receivers, rules and checks.");
+  ev.target.disabled = true;
+  const r = await api("PUT", INSTALL, { config });
+  ev.target.disabled = false;
+  if (!r.ok) return flash("bad", failure(r, "Saving the configuration"));
+  flash("ok", "Configuration saved.");
+  await loadConfig();
+  refresh();
+});
+
 function refresh() { loadStatus(); loadAlerts(); loadSilences(); loadChecks(); loadDeliveries(); }
 
 (async () => {
   const who = await api("GET", "/whoami");
   admin = tierOf(who.ok ? who.data : null) === "admin";
   document.getElementById("silence-form").hidden = !admin;
+  // Receiver URLs can be credentials in themselves (a Slack incoming
+  // webhook), so the editor is an admin's only.
+  document.getElementById("config-card").hidden = !admin;
   document.getElementById("tier").textContent = admin ? ""
-    : "Read-only: a namespace admin acknowledges, silences and sends tests.";
+    : "Read-only: a namespace admin edits the configuration, acknowledges, silences and sends tests.";
+  if (admin) loadConfig();
   refresh();
   setInterval(refresh, 15000);
 })();

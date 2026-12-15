@@ -3929,6 +3929,13 @@ heyctl plugins install alerting -n team-a -f examples/plugins/alerting.json
 heyctl alerts list -n team-a
 ```
 
+A namespace admin can also write the configuration by hand on the plugin's
+page in the console: its **Configuration** card loads the install as JSON and
+saves it back whole with `PUT /namespaces/<ns>/plugins/alerting {config}`,
+which checks it the same way and refuses it with the reason. Only an admin
+sees the editor, because a receiver URL (a Slack incoming webhook) can itself
+be a credential.
+
 The operator's configuration takes `allow_insecure` and `allow_private`
 (see `APP_LB_ALERTING_ALLOW_INSECURE` / `APP_LB_ALERTING_ALLOW_PRIVATE`, which
 they outrank) and `tick_secs`, how often rules are evaluated (default 15).

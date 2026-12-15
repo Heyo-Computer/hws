@@ -14949,6 +14949,37 @@ mod tests {
             }, now_secs()).unwrap().1;
             let (status, _) = call("GET", &format!("{base}/silences"), &other, "").await;
             assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{status}");
+
+            // The page's configuration editor: it reads the install and puts it
+            // back whole through the namespace plugin record. A namespace
+            // admin's save replaces the rules the plugin evaluates; a bad one is
+            // refused with the reason and leaves the saved one in place; a view
+            // grant and another namespace cannot save at all.
+            let install = "/namespaces/team-a/plugins/alerting";
+            let edited = r#"{"config": {
+                "receivers": [{"id": "ops", "url": "https://hooks.example.com/x"}],
+                "rules": [{"id": "down", "deployment": "*", "condition": {"type": "no_healthy_replicas"},
+                           "severity": "critical", "receivers": ["ops"]}]
+            }}"#;
+            let (status, v) = call("PUT", install, &admin, edited).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let (status, v) = call("GET", install, &admin, "").await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["config"]["rules"][0]["id"], "down", "{v}");
+            let (status, v) = call("GET", &format!("{base}/status"), &admin, "").await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["rules"].as_array().map(Vec::len), Some(1), "the saved rule is not evaluated: {v}");
+            let unknown_receiver = r#"{"config": {"rules": [{"id": "down", "deployment": "*",
+                "condition": {"type": "no_healthy_replicas"}, "receivers": ["nowhere"]}]}}"#;
+            let (status, v) = call("PUT", install, &admin, unknown_receiver).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+            assert!(v["error"].as_str().is_some_and(|e| e.contains("nowhere")), "the refusal names the cause: {v}");
+            let (_, v) = call("GET", install, &admin, "").await;
+            assert_eq!(v["config"]["receivers"][0]["id"], "ops", "a refused save changed the install: {v}");
+            for who in [&viewer, &other] {
+                let (status, v) = call("PUT", install, who, edited).await;
+                assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{status} {v}");
+            }
             f.state.plugins.set("alerting", false, None).await.unwrap();
         }
 
@@ -16569,6 +16600,7 @@ mod tests {
             for (name, html) in [
                 ("secrets plugin", crate::plugins::secrets::PAGE_HTML),
                 ("postgres plugin", crate::plugins::postgres::PAGE_HTML),
+                ("alerting plugin", crate::plugins::alerting::PAGE_HTML),
             ] {
                 assert!(html.contains("{{HTML_ATTRS}}"), "{name} lost the theme attributes");
                 assert!(html.contains(r#"href="/__ui/heyo.css""#), "{name} does not load the shared sheet");
