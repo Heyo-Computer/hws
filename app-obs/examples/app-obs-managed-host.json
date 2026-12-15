@@ -1,0 +1,46 @@
+{
+  "id": "app-obs-HOST",
+  "namespace": "default",
+  "placement": { "mode": "pinned", "home": "HOST" },
+  "routes": [],
+  "scaling": { "min_replicas": 1, "max_replicas": 1, "warm_pool": 0 },
+  "health": { "path": "/healthz", "timeout_secs": 5 },
+  "vm": {
+    "driver": "firecracker",
+    "image": "ubuntu:24.04",
+    "port": 9600,
+    "size_class": "small",
+    "disk_size_gb": 20,
+    "workspace": {
+      "store": "REPLACE-workspace-store",
+      "ref": "workspace-app-obs-HOST",
+      "auth": { "secret": "art", "key": "token" }
+    },
+    "mounts": [
+      {
+        "path": "/opt/app-obs-release",
+        "store": "REPLACE-artifact-store",
+        "ref": "REPLACE-app-obs-artifact",
+        "auth": { "secret": "art", "key": "token" },
+        "strip_components": 1
+      }
+    ],
+    "start_command": "/opt/app-obs-release/start.sh",
+    "working_directory": "/opt/app-obs-release",
+    "env_vars": {
+      "APP_OBS_SCOPE": "host",
+      "APP_OBS_RELAY_LOGS": "1",
+      "APP_LB_URL": "https://admin.HOST.heyo.work",
+      "APP_OBS_DATA_DIR": "/workspace/data",
+      "APP_OBS_API_ADDR": "0.0.0.0:9600",
+      "APP_OBS_INGEST_ADDR": "127.0.0.1:9500",
+      "APP_OBS_SYSLOG_ADDR": "127.0.0.1:9514",
+      "APP_OBS_SOURCE": "app-obs-HOST",
+      "APP_OBS_REVISION": "REPLACE-revision"
+    },
+    "env_from": [
+      { "secret": "app-obs-HOST", "key": "applb_token", "as": "APP_LB_TOKEN" },
+      { "secret": "app-obs", "key": "api_token", "as": "APP_OBS_API_TOKEN" }
+    ]
+  }
+}
