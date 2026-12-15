@@ -33,7 +33,8 @@ pub struct Request {
 
 /// Explicit branch import uses the same trusted receipts and byte verification
 /// as automatic merged imports. The caller has already authorized the branch
-/// destination and selected its separate build credential scope.
+/// destination and selected its separate build credential scope. Import checks
+/// run only in the controller and never execute the selected branch's code.
 pub(crate) async fn admit(
     d: &Dispatcher, repository: &str, name: &str, revision: Option<&str>,
     request: &Request, build: &crate::release_build::Policy,
@@ -61,7 +62,13 @@ pub(crate) async fn admit(
         selected(p, &request.run_id, &row.get::<Value,_>("receipt"))?;
         return Ok(saved);
     }
-    let secrets = d.secrets.resolve(&crate::secrets::Secrets::prefix(&build.workflow_id, "default")).await?;
+    // Use the operator's original scope, as automatic imports do. The selected
+    // branch scope is for guest execution, not controller-only receipt and Git
+    // verification. Never copy these credentials into the saved branch policy.
+    let configured = crate::release_build::policies(d.config.release_builds.as_deref())?;
+    let controller = configured.get(repository)
+        .ok_or_else(|| anyhow::anyhow!("import repository has no release build policy"))?;
+    let secrets = d.secrets.resolve(&crate::secrets::Secrets::prefix(&controller.workflow_id, "default")).await?;
     let token = secrets.secrets.get(&p.token_secret)
         .ok_or_else(|| anyhow::anyhow!("import read credential is missing"))?;
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())

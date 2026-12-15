@@ -2284,8 +2284,10 @@ Only complete successful builds with retained artifacts become candidates.
 To reuse a completed namespace CI build **without rebuilding**, add
 `"import": {"source": "runtime", "run_id": "<successful run ID>"}` to the same
 request. `source` names an existing operator-owned `CI_RELEASE_IMPORTS` entry,
-never an arbitrary URL. Provision that source's read-only token in the separate
-branch-build credential scope. CI verifies the authenticated execution receipt,
+never an arbitrary URL. Imports use the repository's existing operator credential
+scope for receipt access and Git verification, just like automatic imports.
+Those credentials stay in the controller: importing executes no branch code and
+does not populate the separate branch-build credential scope. CI verifies the authenticated execution receipt,
 repository, namespace, workflow, producer, exact branch commit and executed tree,
 then verifies and retains the artifact bytes in its configured store. A public
 download URL or digest alone is insufficient. Omitting `revision` here selects

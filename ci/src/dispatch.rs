@@ -7716,6 +7716,58 @@ jobs:
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
+    async fn branch_import_uses_controller_credentials_without_populating_guest_scope() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        let app = Router::new()
+            .route("/v1/secrets", get(|Query(query): Query<HashMap<String, String>>| async move {
+                Json(if query.get("prefix").map(String::as_str) == Some("ci/operator/default") {
+                    json!({"secrets":[{"path":"ci/operator/default/READ_TOKEN","activeVersion":1,"tags":[]}]})
+                } else { json!({"secrets":[]}) })
+            }))
+            .route("/v1/secrets/read", post(|| async {
+                Json(json!({"valueBase64":"cmVhZC10b2tlbg=="}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        // A closed port stops admission at receipt verification, before Git or
+        // artifact access. No external service or branch code executes.
+        let receipt = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receipt_url = format!("https://{}", receipt.local_addr().unwrap());
+        drop(receipt);
+        let workspace = tempfile::tempdir().unwrap();
+        let mut d = Arc::try_unwrap(test_dispatcher(workspace.path()).await).ok().unwrap();
+        let mut config = Config::from_env().unwrap();
+        config.heyosecret_url = Some(base);
+        config.heyosecret_token = Some("controller-only".into());
+        let repository = "https://github.com/example/private.git";
+        config.release_builds = Some(json!({repository:{
+            "workflow_id":"operator","git_ref":"refs/heads/main","network":"stage",
+            "components":{"runtime":{"workflow":"build.yml","job":"build","artifact":"runtime"}}
+        }}).to_string());
+        config.release_imports = Some(json!({"preview":{
+            "api_url":receipt_url,"token_secret":"READ_TOKEN","namespace":"team",
+            "repository":repository,"workflow":"build.yml","job":"build","artifact":"runtime","services":["runtime"]
+        }}).to_string());
+        d.secrets = crate::secrets::Secrets::new(&config);
+        d.config = Arc::new(config);
+        let mut build = crate::release_build::policies(d.config.release_builds.as_deref()).unwrap().remove(repository).unwrap();
+        build.workflow_id = "branch-guests".into();
+        build.git_ref = "refs/heads/feature".into();
+        build.branch = Some(crate::release_build::Branch { git_ref: build.git_ref.clone(), environment: "stage".into() });
+        let error = crate::release_import::admit(&d, repository, "branch-test", None,
+            &crate::release_import::Request { source: "preview".into(), run_id: "run-1".into() }, &build).await.unwrap_err();
+        assert!(error.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()),
+            "controller credentials must allow receipt verification with an empty guest scope: {error}");
+        let guest = d.secrets.resolve(&crate::secrets::Secrets::prefix(&build.workflow_id, "default")).await.unwrap();
+        assert!(guest.secrets.is_empty(), "import must not populate the branch guest scope");
+        assert_eq!(build.workflow_id, "branch-guests");
+        server.abort();
+        d.bus.js_delete_streams().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
     async fn branch_build_upload_never_sends_store_credentials_to_guest() {
         use axum::{Json, Router, extract::{Path, State}, routing::{get, post}};
         let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
