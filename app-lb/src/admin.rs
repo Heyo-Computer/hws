@@ -15271,7 +15271,12 @@ mod tests {
                 }
                 for (f, me) in [(&mut a, "us4"), (&mut b, "us5")] {
                     f.state.plugins = Arc::new(crate::plugins::PluginHost::new(
-                        vec![crate::plugins::obs::ObsPlugin::new(f.state.secrets.clone())],
+                        vec![
+                            crate::plugins::obs::ObsPlugin::new(f.state.secrets.clone()),
+                            crate::plugins::alerting::AlertingPlugin::new(
+                                f.registry.clone(), f.state.secrets.clone(), f.root.join("alerting-state"),
+                            ),
+                        ],
                         crate::plugins::PluginStore::new(f.root.join("fleet-plugins")),
                     ).with_host(Some(me.into())));
                     let pg = crate::fleet_pg::PgStore::open_in("postgres://u@127.0.0.1:9/x", me, std::time::Duration::from_secs(1), "fleet").unwrap();
@@ -15705,6 +15710,47 @@ mod tests {
                 // Old, unscoped ids are this host's.
                 let (_, h, _) = send(&p.a_url, "GET", "/jobs/job-0001", &[], None).await;
                 assert_eq!(served_by(&h), None);
+            }
+
+            /// A namespace's alerting configuration is saved from whichever
+            /// fleet host the console or a client reached: the install, its
+            /// refusal and the page's reads all go to the plugin's home, which
+            /// is the only host that validates, records and evaluates it.
+            #[tokio::test]
+            async fn a_namespace_plugin_install_saved_on_any_host_lands_on_its_home() {
+                let p = pair(true, |_| {}).await;
+                let record = crate::plugins::PluginRecord {
+                    enabled: true, config: json!({}), home: Some("us5".into()), ..Default::default()
+                };
+                for f in [&p.a, &p.b] {
+                    f.state.plugins.store().put("alerting", record.clone()).unwrap();
+                }
+                let install = "/namespaces/team-a/plugins/alerting";
+                let config = json!({"config": {"rules": [
+                    {"id": "down", "deployment": "*", "condition": {"type": "no_healthy_replicas"}}
+                ]}});
+                let (status, h, body) = send(&p.a_url, "PUT", install, &[], Some(config)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(served_by(&h), Some("us5"), "a save on us4 must reach the plugin's home");
+                let saved = p.b.state.plugins.store().get("alerting").unwrap();
+                assert_eq!(saved.installs["team-a"].config["rules"][0]["id"], "down", "us5 did not record it");
+
+                let (status, h, body) = send(&p.a_url, "GET", &format!("{install}/api/status"), &[], None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(served_by(&h), Some("us5"));
+                assert_eq!(body["rules"].as_array().map(Vec::len), Some(1), "us5 is not evaluating the saved rule: {body}");
+
+                let bad = json!({"config": {"rules": [{"id": "down", "deployment": "*",
+                    "condition": {"type": "no_healthy_replicas"}, "receivers": ["nowhere"]}]}});
+                let (status, h, body) = send(&p.a_url, "PUT", install, &[], Some(bad)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(served_by(&h), Some("us5"));
+                assert!(body["error"].as_str().is_some_and(|e| e.contains("nowhere")), "the reason is lost over the hop: {body}");
+
+                let (status, h, body) = send(&p.a_url, "DELETE", install, &[], None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(served_by(&h), Some("us5"));
+                assert!(!p.b.state.plugins.store().get("alerting").unwrap().installs.contains_key("team-a"));
             }
 
             #[tokio::test]

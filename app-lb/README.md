@@ -3932,7 +3932,9 @@ heyctl alerts list -n team-a
 A namespace admin can also write the configuration by hand on the plugin's
 page in the console: its **Configuration** card loads the install as JSON and
 saves it back whole with `PUT /namespaces/<ns>/plugins/alerting {config}`,
-which checks it the same way and refuses it with the reason. Only an admin
+which checks it the same way and refuses it with the reason. In a fleet the
+save works from any host: with `APP_LB_FLEET_FORWARD=1` the install, its
+refusal and the page's reads are forwarded to the plugin's home. Only an admin
 sees the editor, because a receiver URL (a Slack incoming webhook) can itself
 be a credential.
 
