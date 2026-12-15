@@ -714,6 +714,11 @@ impl Layout {
     pub fn alerting_state_path(&self) -> PathBuf {
         self.plugin_dir().join("state").join("alerting.json")
     }
+    /// app-obs's alert rules (fleet mode only), and their send records in
+    /// `fired/` below.
+    pub fn obs_alerts_dir(&self) -> PathBuf {
+        self.plugin_dir().join("state").join("obs-alerts")
+    }
     pub fn acme_certs_dir(&self) -> PathBuf {
         self.acme_dir.join("certs")
     }

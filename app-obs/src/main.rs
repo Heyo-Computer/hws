@@ -227,7 +227,12 @@ async fn run(cfg: Config) {
     // The checker reads the same engine the API does. Cloned here because
     // `engine` moves into `ApiState` below.
     let checker_engine = engine.clone();
-    tokio::spawn(alerts::checker(checker_engine, alerts.clone()));
+    // A per-host collector's rules are fleet state, evaluated once for the
+    // whole fleet (`alerts::fleet_evaluator`); otherwise this collector's own.
+    let host_scope = cfg.scope == config::Scope::Host;
+    if !host_scope {
+        tokio::spawn(alerts::checker(checker_engine.clone(), alerts.clone()));
+    }
 
     // A collector that holds only its own host's share answers fleet-wide
     // queries by asking the other members for theirs (see `shards`).
@@ -241,6 +246,22 @@ async fn run(cfg: Config) {
         ));
         tokio::spawn(shards.clone().run(cfg.poll_interval));
         shards
+    });
+    let fleet_rules = shards.as_ref().map(|shards| {
+        let rules = Arc::new(alerts::FleetRules::new(shards.clone()));
+        tokio::spawn(alerts::keep_fleet_rules(
+            rules.clone(),
+            alerts.clone(),
+            std::path::PathBuf::from(&alerts_file),
+        ));
+        tokio::spawn(alerts::fleet_evaluator(
+            checker_engine.clone(),
+            shards.clone(),
+            rules.clone(),
+            alerts.clone(),
+            cfg.flush_interval,
+        ));
+        rules
     });
     let api_state = ApiState {
         engine,
@@ -256,6 +277,7 @@ async fn run(cfg: Config) {
         alerts_file: alerts_file.clone(),
         directory,
         shards,
+        fleet_rules,
     };
     let api_addr = cfg.api_addr.clone();
     tokio::spawn(async move {

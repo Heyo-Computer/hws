@@ -9,6 +9,10 @@
 //!
 //! Only the `Errors` metric is evaluated today; `AlertMetric` is an enum so the
 //! set can grow without changing the wire shape of a stored rule.
+//!
+//! **Per-host collectors** (`APP_OBS_SCOPE=host`) keep the rules as fleet state
+//! instead, in app-lb's `/fleet/obs-alerts`, and evaluate them once for the
+//! whole fleet; see [`FleetRules`] and [`fleet_evaluator`].
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -126,6 +130,10 @@ struct WebhookPayload {
     timestamp: i64,
     deployment: String,
     errors: f64,
+    /// Start of the minute the errors were counted in, epoch ms. Only from
+    /// the fleet evaluator, which counts whole minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minute: Option<i64>,
 }
 
 /// Estimate total errors over a window by summing the per-bucket rates.
@@ -211,7 +219,7 @@ pub async fn checker(engine: Arc<Engine>, alerts: Arc<tokio::sync::RwLock<Vec<Al
             match alert.metric {
                 AlertMetric::Errors => {
                     if errors > alert.threshold {
-                        fire_webhook(alert, errors).await;
+                        fire_webhook(alert, errors, None).await;
                     }
                 }
             }
@@ -223,11 +231,12 @@ pub async fn checker(engine: Arc<Engine>, alerts: Arc<tokio::sync::RwLock<Vec<Al
 /// swallowed: the checker does not retry, because the next tick will fire again
 /// if the condition persists, and a retry storm against a slow receiver is worse
 /// than a single missed ping.
-async fn fire_webhook(alert: &Alert, errors: f64) {
+async fn fire_webhook(alert: &Alert, errors: f64, minute: Option<i64>) {
     let payload = WebhookPayload {
         timestamp: Utc::now().timestamp_millis(),
         deployment: alert.deployment.clone(),
         errors,
+        minute,
     };
     tracing::info!(
         alert_id = %alert.id,
@@ -269,6 +278,378 @@ async fn fire_webhook(alert: &Alert, errors: f64) {
     }
 }
 
+// ---- fleet-wide rules and evaluation (`APP_OBS_SCOPE=host`) ----------------
+
+const MINUTE_MS: i64 = 60_000;
+
+/// Errors a deployment saw in the minute starting at `minute` (epoch ms), from
+/// this collector's own store: `None` when it holds nothing for that minute.
+///
+/// An error rate is the difference between two samples of a counter, so the
+/// query starts a minute earlier, giving the minute asked about a sample to
+/// be differenced against, and only that minute's bucket is read.
+pub async fn errors_in_minute(
+    engine: &Engine,
+    deployment: &str,
+    minute: i64,
+) -> Result<Option<f64>, crate::query::QueryError> {
+    let (Some(from), Some(to)) = (
+        chrono::DateTime::from_timestamp_millis(minute.saturating_sub(MINUTE_MS)),
+        chrono::DateTime::from_timestamp_millis(minute.saturating_add(MINUTE_MS - 1)),
+    ) else {
+        // No store holds anything that far out.
+        return Ok(None);
+    };
+    let buckets = engine
+        .metrics(
+            Window { from, to },
+            (MINUTE_MS / 1000) as u32,
+            Some(deployment),
+            None,
+        )
+        .await?;
+    Ok(buckets
+        .get(deployment)
+        .and_then(|b| b.iter().find(|b| b.t == minute))
+        .and_then(|b| b.errors_per_sec)
+        .map(|rate| rate.max(0.0) * (MINUTE_MS / 1000) as f64))
+}
+
+/// The latest whole minute whose samples every collector has flushed: its
+/// last sample arrives by its end, and lands in a queryable partition at
+/// most one flush interval (and a little slack) later.
+pub fn due_minute(now_ms: i64, flush: std::time::Duration) -> i64 {
+    let settled = now_ms - MINUTE_MS - flush.as_millis() as i64 - 15_000;
+    settled.div_euclid(MINUTE_MS) * MINUTE_MS
+}
+
+/// One member's answer to `GET /api/deployments/{id}/errors?minute=`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MinuteErrors {
+    pub errors: Option<f64>,
+}
+
+/// The alert rules as fleet state, through this host's app-lb.
+pub struct FleetRules {
+    shards: Arc<crate::shards::Shards>,
+}
+
+impl FleetRules {
+    pub fn new(shards: Arc<crate::shards::Shards>) -> Self {
+        Self { shards }
+    }
+
+    /// Every rule in the fleet store.
+    pub async fn list(&self) -> Result<Vec<Alert>, String> {
+        let response = self
+            .shards
+            .applb(reqwest::Method::GET, "/fleet/obs-alerts")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "app-lb answered HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let values: Vec<serde_json::Value> = response.json().await.map_err(|e| e.to_string())?;
+        Ok(values
+            .into_iter()
+            .filter_map(|v| match serde_json::from_value::<Alert>(v) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    tracing::warn!(error = %e, "a fleet alert rule this collector cannot read is left out");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// Store `alert`. With `create_only`, `Ok(false)` when one with its id is
+    /// there already, which is left as it is.
+    pub async fn put(&self, alert: &Alert, create_only: bool) -> Result<bool, String> {
+        let mut request = self
+            .shards
+            .applb(
+                reqwest::Method::PUT,
+                &format!("/fleet/obs-alerts/{}", alert.id),
+            )
+            .json(alert);
+        if create_only {
+            request = request.header(reqwest::header::IF_NONE_MATCH, "*");
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        match response.status().as_u16() {
+            200..=299 => Ok(true),
+            409 if create_only => Ok(false),
+            code => Err(format!("app-lb answered HTTP {code}")),
+        }
+    }
+
+    pub async fn delete(&self, id: &str) -> Result<(), String> {
+        let response = self
+            .shards
+            .applb(reqwest::Method::DELETE, &format!("/fleet/obs-alerts/{id}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "app-lb answered HTTP {}",
+                response.status().as_u16()
+            ))
+        }
+    }
+
+    /// Take (`epoch: None`) or renew the evaluator's lease. `Some((epoch,
+    /// ttl))` while this collector holds it.
+    async fn lease(
+        &self,
+        epoch: Option<u64>,
+    ) -> Result<Option<(u64, std::time::Duration)>, String> {
+        #[derive(Deserialize)]
+        struct Held {
+            epoch: u64,
+            ttl_ms: u64,
+        }
+        let response = self
+            .shards
+            .applb(reqwest::Method::POST, "/fleet/obs-alerts-lease")
+            .json(&serde_json::json!({ "epoch": epoch }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match response.status().as_u16() {
+            200 => {
+                let held: Held = response.json().await.map_err(|e| e.to_string())?;
+                Ok(Some((
+                    held.epoch,
+                    std::time::Duration::from_millis(held.ttl_ms),
+                )))
+            }
+            409 => Ok(None),
+            code => Err(format!("app-lb answered HTTP {code}")),
+        }
+    }
+
+    /// Claim the notification for rule `id` and `minute`. `true` means send
+    /// it; `false` means another evaluator did, or the rule is gone.
+    async fn claim(&self, id: &str, minute: i64) -> Result<bool, String> {
+        let response = self
+            .shards
+            .applb(
+                reqwest::Method::POST,
+                &format!("/fleet/obs-alerts/{id}/fired"),
+            )
+            .json(&serde_json::json!({ "minute": minute }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match response.status().as_u16() {
+            200..=299 => Ok(true),
+            404 | 409 => Ok(false),
+            code => Err(format!("app-lb answered HTTP {code}")),
+        }
+    }
+}
+
+/// How often the fleet's rules are re-read into the shared list, and a
+/// pending import of the old file retried.
+const RULES_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Keep `cache` (the rules the API lists and the evaluator reads) in step
+/// with the fleet store, after importing the rules this collector kept in its
+/// own file before it was a per-host collector.
+///
+/// The import creates only: a rule already in the fleet store, changed since
+/// or imported by another member, is left alone. Once every rule is in, the
+/// file is renamed `<file>.imported`, so it is neither imported again nor
+/// mistaken for the live list.
+pub async fn keep_fleet_rules(
+    rules: Arc<FleetRules>,
+    cache: Arc<tokio::sync::RwLock<Vec<Alert>>>,
+    file: std::path::PathBuf,
+) {
+    let mut tick = tokio::time::interval(RULES_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut import = load(&file).unwrap_or_default();
+    loop {
+        tick.tick().await;
+        if !import.is_empty() {
+            let mut left = Vec::new();
+            for alert in import {
+                match rules.put(&alert, true).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(alert_id = %alert.id, error = %e, "could not import an alert rule into the fleet store; retrying");
+                        left.push(alert);
+                    }
+                }
+            }
+            import = left;
+            if import.is_empty() {
+                let done = file.with_extension("json.imported");
+                match std::fs::rename(&file, &done) {
+                    Ok(()) => {
+                        tracing::info!(from = %file.display(), to = %done.display(), "alert rules imported into the fleet store")
+                    }
+                    Err(e) => {
+                        tracing::warn!(file = %file.display(), error = %e, "alert rules imported, but the old file was not renamed")
+                    }
+                }
+            }
+        }
+        match rules.list().await {
+            Ok(list) => *cache.write().await = list,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the fleet's alert rules; keeping the last list")
+            }
+        }
+    }
+}
+
+/// Evaluate the fleet's alert rules on whichever member holds the lease.
+///
+/// Every five seconds this collector asks for (or renews) the lease. While it
+/// holds it, it evaluates each whole minute once [`due_minute`] says every
+/// member has flushed it: errors are counted from its own store and from
+/// every other member's ([`MinuteErrors`], through the fleet relay), and a
+/// rule over its threshold is claimed for that minute before its webhook is
+/// sent. The claim is what makes a send happen once: a holder that lost the
+/// lease without knowing, or a new holder re-evaluating the minute the old
+/// one already did, finds it claimed. A member that does not answer is
+/// counted as no errors, so a partial count can miss an alert but never
+/// raise a false one.
+pub async fn fleet_evaluator(
+    engine: Arc<Engine>,
+    shards: Arc<crate::shards::Shards>,
+    rules: Arc<FleetRules>,
+    cache: Arc<tokio::sync::RwLock<Vec<Alert>>>,
+    flush: std::time::Duration,
+) {
+    const TICK: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut held: Option<(u64, tokio::time::Instant)> = None;
+    let mut done: Option<i64> = None;
+    loop {
+        tick.tick().await;
+        let sent = tokio::time::Instant::now();
+        match rules.lease(held.map(|(e, _)| e)).await {
+            Ok(Some((epoch, ttl))) => {
+                if held.map(|(e, _)| e) != Some(epoch) {
+                    tracing::info!(
+                        epoch,
+                        "this collector now evaluates the fleet's alert rules"
+                    );
+                }
+                // Stop acting a little before the store would let it go.
+                held = Some((epoch, sent + ttl.saturating_sub(TICK)));
+            }
+            Ok(None) => {
+                if held.take().is_some() {
+                    tracing::info!("another collector evaluates the fleet's alert rules now");
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "alert lease not renewed"),
+        }
+        let holding = |held: &Option<(u64, tokio::time::Instant)>| {
+            held.is_some_and(|(_, deadline)| tokio::time::Instant::now() < deadline)
+        };
+        if !holding(&held) {
+            held = None;
+            continue;
+        }
+        let minute = due_minute(Utc::now().timestamp_millis(), flush);
+        if done.is_some_and(|d| d >= minute) {
+            continue;
+        }
+        let snapshot = cache.read().await.clone();
+        let deadline = held.map(|(_, d)| d);
+        let still_holding = || deadline.is_some_and(|d| tokio::time::Instant::now() < d);
+        evaluate_minute(&engine, &shards, &rules, &snapshot, minute, still_holding).await;
+        done = Some(minute);
+    }
+}
+
+/// Evaluate `rules` for one whole `minute`, claiming and sending each that is
+/// over its threshold while `holding` says this collector still holds the
+/// lease. How many notifications this call sent.
+pub async fn evaluate_minute(
+    engine: &Engine,
+    shards: &crate::shards::Shards,
+    fleet: &FleetRules,
+    rules: &[Alert],
+    minute: i64,
+    holding: impl Fn() -> bool,
+) -> usize {
+    let mut deployments: Vec<&str> = rules.iter().map(|a| a.deployment.as_str()).collect();
+    deployments.sort();
+    deployments.dedup();
+    let mut sent = 0;
+    for deployment in deployments {
+        let Some(errors) = fleet_errors(engine, shards, deployment, minute).await else {
+            continue;
+        };
+        for alert in rules.iter().filter(|a| a.deployment == deployment) {
+            let over = match alert.metric {
+                AlertMetric::Errors => errors > alert.threshold,
+            };
+            if !over || !holding() {
+                continue;
+            }
+            match fleet.claim(&alert.id, minute).await {
+                Ok(true) => {
+                    fire_webhook(alert, errors, Some(minute)).await;
+                    sent += 1;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(alert_id = %alert.id, error = %e, "could not claim an alert's minute; not sending")
+                }
+            }
+        }
+    }
+    sent
+}
+
+/// A deployment's errors in `minute` across the fleet: this store's count and
+/// every member's that answered. `None` when no member had a count at all.
+async fn fleet_errors(
+    engine: &Engine,
+    shards: &crate::shards::Shards,
+    deployment: &str,
+    minute: i64,
+) -> Option<f64> {
+    let mut counts = Vec::new();
+    match errors_in_minute(engine, deployment, minute).await {
+        Ok(Some(n)) => counts.push(n),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(%deployment, error = %e, "alert evaluation: could not count this host's errors")
+        }
+    }
+    let gathered = shards
+        .gather::<MinuteErrors>(
+            &format!("/api/deployments/{deployment}/errors"),
+            Some(&format!("minute={minute}")),
+        )
+        .await;
+    if !gathered.missing.is_empty() {
+        tracing::debug!(%deployment, missing = ?gathered.missing, "alert evaluation without some members' counts");
+    }
+    counts.extend(
+        gathered
+            .parts
+            .into_iter()
+            .filter_map(|(_, part)| part.errors),
+    );
+    (!counts.is_empty()).then(|| counts.iter().sum())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +661,17 @@ mod tests {
             errors_per_sec,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_minute_is_due_once_every_collector_has_flushed_it() {
+        let flush = std::time::Duration::from_secs(60);
+        // At 12:05:00 with a 60s flush: 12:02 ended at 12:03, was flushed by
+        // 12:04, plus slack; 12:03 is not settled until 12:05:15.
+        let at = |h: i64, m: i64, s: i64| ((h * 60 + m) * 60 + s) * 1000;
+        assert_eq!(due_minute(at(12, 5, 0), flush), at(12, 2, 0));
+        assert_eq!(due_minute(at(12, 5, 14), flush), at(12, 2, 0));
+        assert_eq!(due_minute(at(12, 5, 15), flush), at(12, 3, 0));
     }
 
     #[test]
