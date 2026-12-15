@@ -1,0 +1,21 @@
+{
+  "name": "heyo-app-lb-host-20261209-222947",
+  "images": {
+    "ap-northeast-1": "ami-0c45efffbfcd0271e",
+    "ap-northeast-2": "ami-03567bb386fb19e62",
+    "ap-south-1": "ami-078b7c31118a41121",
+    "ap-southeast-1": "ami-0665d90ce89f4cdb3",
+    "ap-southeast-2": "ami-0ed22230b76ff2c60",
+    "ca-central-1": "ami-0e2924258ad6f7d6a",
+    "eu-central-1": "ami-0743437fd76faf80c",
+    "eu-north-1": "ami-08a43292f56ce8eb8",
+    "eu-west-1": "ami-01ae0c9800672f22b",
+    "eu-west-2": "ami-02753348d9871aa98",
+    "eu-west-3": "ami-0c90442e0326152d8",
+    "sa-east-1": "ami-01b08c16121da68ac",
+    "us-east-1": "ami-0b92ad7338c7037b6",
+    "us-east-2": "ami-0c8241d524e149ded",
+    "us-west-1": "ami-05247c2ac5726c997",
+    "us-west-2": "ami-079a2c7667a853178"
+  }
+}
