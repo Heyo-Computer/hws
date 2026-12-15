@@ -2721,8 +2721,7 @@ impl Dispatcher {
         }
         // Promotion executes the persisted operator plan, not a YAML file in
         // Git. Authorize that distinction from the retained bundle record,
-        // never from a caller-supplied workflow name or source label. Checkout
-        // still verifies the exact original revision and complete source tree.
+        // never from a caller-supplied workflow name or source label.
         let promotion = crate::release_environment::bundle_for_run(&self.store, &msg.run_id)
             .await.map_err(|e| DispatchError::Checkout(e.to_string()))?;
         let workflow_hash = if let Some(bundle) = promotion {
@@ -2731,6 +2730,16 @@ impl Dispatcher {
                 || !descriptor.patch_base64.is_empty()
             {
                 return Err(DispatchError::Checkout("promotion requires its frozen operator plan and exact retained source".into()));
+            }
+            // These actions consume retained artifacts through controller APIs;
+            // none reads the guest checkout. Keep the VM lifecycle unchanged,
+            // but avoid fetching Git and resolving checkout credentials on
+            // every host. Unknown actions retain the normal checkout path.
+            if artifact_only_promotion(plan) {
+                self.store.append_log(&sid, &log_path,
+                    "[ci] retained promotion provenance verified; artifact-only job needs no Git checkout\n").await?;
+                self.store.finish_step(&sid, StepStatus::Success, Some(0), None).await?;
+                return Ok(());
             }
             None
         } else {
@@ -3717,6 +3726,18 @@ impl Dispatcher {
         env.insert("CI_JOB_KEY".to_string(), plan.key.clone());
         env
     }
+}
+
+// Only consulted after bundle_for_run has authenticated retained promotion
+// provenance. Do not infer promotion authority from these action names alone.
+fn artifact_only_promotion(plan: &JobPlan) -> bool {
+    !plan.steps.is_empty() && plan.steps.iter().all(|step| {
+        step.run.is_none() && matches!(step.uses.as_deref(), Some(
+            "ci/promote-service-archive" | "ci/host-heyvm-maintenance"
+            | "ci/rollout-host-heyvm" | "ci/rollout-host-heyvmd"
+            | "ci/rollout-host-app-lb" | "ci/rollout-service"
+        ))
+    })
 }
 
 fn production_repo_url(url: &str) -> bool {
@@ -5628,6 +5649,33 @@ impl std::error::Error for DispatchError {}
 #[cfg(test)]
 mod guest_push_tests {
     use super::*;
+
+    #[test]
+    fn artifact_promotions_skip_source_but_mixed_jobs_keep_it() {
+        let workflow = crate::workflow::Workflow::parse("promotion.yml", r#"
+jobs:
+  deploy:
+    steps:
+      - uses: ci/promote-service-archive
+      - uses: ci/host-heyvm-maintenance
+"#).unwrap();
+        let mut job = crate::plan::Plan::build(&workflow).unwrap().jobs.remove(0);
+        assert!(artifact_only_promotion(&job));
+        for action in ["ci/rollout-host-heyvm", "ci/rollout-host-heyvmd",
+            "ci/rollout-host-app-lb", "ci/rollout-service"] {
+            job.steps[1].uses = Some(action.into());
+            assert!(artifact_only_promotion(&job), "{action}");
+        }
+        for action in ["ci/publish-service-archive", "ci/upload-artifact", "ci/checkout-release", "future/action"] {
+            job.steps[1].uses = Some(action.into());
+            assert!(!artifact_only_promotion(&job), "{action}");
+        }
+        job.steps[1].uses = Some("ci/rollout-host-heyvm".into());
+        job.steps[1].run = Some("cat source.txt".into());
+        assert!(!artifact_only_promotion(&job));
+        job.steps.clear();
+        assert!(!artifact_only_promotion(&job));
+    }
 
     fn output(exit_code: i32, text: &str) -> crate::vm::ExecOutput {
         crate::vm::ExecOutput {

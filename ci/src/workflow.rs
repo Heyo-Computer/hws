@@ -1627,7 +1627,7 @@ mod repo_workflow {
         let expected = &reference.jobs[0].1.steps.iter()
             .find(|s| s.name.as_deref() == Some("Build")).unwrap().env;
         for (file, phases) in [
-            ("ci", 2), ("app-lb", 3), ("app-obs", 1), ("art", 1),
+            ("ci", 2), ("app-lb", 3), ("app-obs", 2), ("art", 1),
             ("heyosecret", 2), ("orchestrator", 1),
             ("pg-fc", 1), ("queue", 1),
         ] {
@@ -1707,19 +1707,17 @@ mod repo_workflow {
         }
     }
 
-    /// `app-lb.yml` is two jobs so a failed-only re-run carries a passed one
-    /// over. `release` must keep its name (the artifact tag is
-    /// `ci-app-lb-<run>-release-app-lb`) and must wait for `protocol`, and the
-    /// two must share one VM definition so they share a warm pool.
+    /// Build and validation run independently; publication still requires both.
+    /// Keep the release job name because it identifies the retained artifact.
     #[test]
-    fn app_lb_release_waits_for_the_protocol_job_and_shares_its_vm() {
+    fn app_lb_build_and_combined_validation_run_independently() {
         let text = include_str!("../../.ci/workflows/app-lb.yml");
         let wf = Workflow::parse("app-lb.yml", text).unwrap();
         let plan = crate::plan::Plan::build(&wf).unwrap();
-        let ids: Vec<_> = plan.jobs.iter().map(|j| j.base_id.as_str()).collect();
-        assert_eq!(ids, ["protocol", "release"], "dependency order");
-        assert_eq!(plan.jobs[1].needs, ["protocol"]);
-        assert!(plan.jobs[0].needs.is_empty());
+        let mut ids: Vec<_> = plan.jobs.iter().map(|j| j.base_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["protocol", "release"]);
+        assert!(plan.jobs.iter().all(|job| job.needs.is_empty()));
         let job = |name: &str| &wf.jobs.iter().find(|(n, _)| n == name).expect(name).1;
         assert_eq!(
             format!("{:?}", job("protocol").vm),
@@ -1731,6 +1729,7 @@ mod repo_workflow {
         };
         assert_eq!(names("protocol")[0], "Guard the cache disk");
         assert!(names("protocol").iter().any(|n| n == "Verify proxy protocol compatibility"));
+        assert!(names("protocol").iter().any(|n| n == "Verify real gateway drain and stale-authority rejection"));
         assert!(!names("release").iter().any(|n| n.contains("protocol")));
         assert!(!text.contains("apt-get install"), "tools are baked into the image");
     }
