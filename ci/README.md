@@ -2233,6 +2233,7 @@ an execution service for untrusted fork PRs. It does not merge the branch, relax
 In the repository's `CI_RELEASE_BUILDS` entry, add:
 
 ```yaml
+network: stage-builds
 branch_builds:
   workflow_id: public-branch-tests
   environments: [stage]
@@ -2242,9 +2243,16 @@ Provision that **separate build credential scope** with only the checkout and
 build credentials branch code may use. Do not copy production deployment keys
 or production cache-write credentials into it. Build commands and workflow
 definitions come from the selected branch, so they can read all credentials in
-this scope. Keep their runner network and persistent caches isolated according
-to the installation's trust policy. The existing configured `network` and
-component selections still apply.
+this scope. The operator-selected `network` is required and enforced for branch
+builds. Jobs use fresh managed VMs; existing service VMs, local placement, native
+runners and other networks are rejected. Keep external build caches isolated
+according to the installation's trust policy. Component selections still apply.
+
+Branch artifacts are downloaded from the build VM and uploaded by the controller,
+so the shared artifact-store credential never enters branch-controlled processes.
+This can be slower than direct guest uploads; importing an existing verified
+namespace build avoids rebuilding or downloading from its VM again. Ordinary
+merged builds keep their existing upload path.
 
 Also set `allow_branch_builds: true` on the testing environment's
 `CI_RELEASE_ENVIRONMENTS` policy. Leave this absent or false on production.
@@ -2268,7 +2276,9 @@ Send `POST /release-builds`:
 The SHA must be reachable from that branch in the configured repository. Omit
 `revision` to freeze the fetched branch tip. Retries with the same name retain
 the original commit and destination, even if the branch moves; use a new name
-for a new test. Branch builds do not reuse a candidate from another revision.
+for a new test. To retry a failed branch build, use `/release-builds` with a new
+name; the generic run-rerun route is refused because it resolves ordinary fleet
+credentials and placement. Branch builds do not reuse a candidate from another revision.
 Only complete successful builds with retained artifacts become candidates.
 
 To reuse a completed namespace CI build **without rebuilding**, add

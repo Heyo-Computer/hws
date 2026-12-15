@@ -67,6 +67,9 @@ pub struct JobPlan {
     /// Set only by retained-promotion admission. Older VM jobs keep their lifecycle.
     #[serde(default)]
     pub controller_execution: bool,
+    /// Admission-owned: branch guests must never receive artifact-store credentials.
+    #[serde(default)]
+    pub controller_artifact_upload: bool,
 }
 
 impl JobPlan {
@@ -141,6 +144,7 @@ impl Plan {
                     fail_fast: strategy.map(|s| s.fail_fast).unwrap_or(true),
                     release_policy: None,
                     controller_execution: false,
+                    controller_artifact_upload: false,
                 };
                 substitute_matrix(&mut cell);
                 crate::host_maintenance::validate_plan(&cell).map_err(|e| PlanError::Workflow(e.to_string()))?;

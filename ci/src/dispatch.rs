@@ -705,6 +705,18 @@ impl Dispatcher {
             .get_run(run_id)
             .await?
             .ok_or_else(|| DispatchError::Workflow(format!("no run {run_id}")))?;
+        // Generic reruns reconstruct workflows using repository registration,
+        // losing branch admission's credential and placement restrictions.
+        let branch_build: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ci_release_build_run r JOIN ci_release_build b ON b.id=r.build_id
+             WHERE r.run_id=$1 AND b.policy->'branch' IS NOT NULL AND b.policy->'branch'<>'null'::jsonb)",
+        ).bind(run_id).fetch_one(self.store.pool()).await
+            .map_err(|e| DispatchError::Workflow(format!("inspect branch build provenance: {e}")))?;
+        if branch_build {
+            return Err(DispatchError::Workflow(
+                "retry branch builds through /release-builds with a new name; generic reruns cannot preserve their admission scope".into(),
+            ));
+        }
         if !matches!(run.status.as_str(), "success" | "failure" | "cancelled") {
             return Err(DispatchError::Workflow(format!(
                 "run {run_id} is still {}; cancel it, or wait for it to finish, before \
@@ -3657,7 +3669,12 @@ impl Dispatcher {
                 // because an artifact that arrives late beats one that does not
                 // arrive; but a blob the guest says it pushed and the store
                 // says it has not got is an error, not a reason to try again.
-                let pushed = match self.artifacts.guest_push() {
+                // Branch code controls this VM, including its executables and
+                // background processes. Keep the store credential in CI even
+                // when the sink offers direct guest uploads. This flag comes
+                // from persisted admission, never a workflow's `with` fields.
+                let guest_push = if plan.controller_artifact_upload { None } else { self.artifacts.guest_push() };
+                let pushed = match guest_push {
                     Some(push) => {
                         let timeout = ARTIFACT_GUEST_PUSH_TIMEOUT
                             .min(budget.saturating_sub(started.elapsed()));
@@ -7695,6 +7712,78 @@ jobs:
         crate::managed_update::reconcile(&d).await.unwrap(); assert_eq!(posts.load(Ordering::SeqCst),2);
         server.abort();
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
+    async fn branch_build_upload_never_sends_store_credentials_to_guest() {
+        use axum::{Json, Router, extract::{Path, State}, routing::{get, post}};
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let app = Router::new()
+            .route("/sandboxes/{id}/exec-operations", post(|State(requests): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                requests.lock().unwrap().push(body);
+                Json(json!({"status":"queued"}))
+            }))
+            .route("/sandboxes/{id}/exec-operations/{operation}", get(|State(requests): State<Arc<std::sync::Mutex<Vec<Value>>>>, Path((_, operation)): Path<(String, String)>| async move {
+                let requests = requests.lock().unwrap();
+                let request = requests.iter().rev().find(|r| r["operationId"] == operation).unwrap();
+                let pack = request["command"].as_str().unwrap().contains("tar -czf");
+                // Stop at the transfer boundary: capture every environment the
+                // controller sends without uploading anything to a real store.
+                Json(json!({"status":"completed","result":{"exit_code":if pack {0} else {1},"output":if pack {"1"} else {"transfer stopped by test"}}}))
+            })).with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let workspace = tempfile::tempdir().unwrap();
+        let mut d = Arc::try_unwrap(test_dispatcher(workspace.path()).await).ok().unwrap();
+        d.artifacts = Arc::new(crate::artifacts::ArtifactsSink::new(crate::config::ArtifactsConfig {
+            url: "http://127.0.0.1:1".into(), token: Some("test-store-secret".into()), guest_url: None,
+        }));
+        let vm = d.vms.open(heyo_sdk::HeyoClientOptions { base_url: Some(base), api_key: None, timeout: None }, "test-guest".into()).await.unwrap();
+        for controller_only in [false, true] {
+            requests.lock().unwrap().clear();
+            let workflow = crate::workflow::Workflow::parse("build.yml", "jobs:\n  build:\n    steps: [{uses: ci/upload-artifact, with: {name: test, path: dist}}]\n").unwrap();
+            let mut plan = crate::plan::Plan::build(&workflow).unwrap();
+            plan.jobs[0].controller_artifact_upload = controller_only;
+            let run = crate::vm::new_id();
+            d.store.create_run(&run, &crate::store::RunRequest::default(), &plan).await.unwrap();
+            let job = d.store.jobs_of(&run).await.unwrap().remove(0);
+            let sid = crate::store::step_id(&job.id, 0);
+            d.store.create_step(&sid, &job.id, 0, "upload", None).await.unwrap();
+            let msg = JobMessage { run_id: run.clone(), job_id: job.id, job_key: job.job_key };
+            let log = d.store.log_path(&run, "build", 0, &sid);
+            let result = d.run_action(&msg, &plan.jobs[0], Some(&vm), "ci/upload-artifact", &plan.jobs[0].steps[0],
+                &Context::new(), &sid, &log, &crate::secrets::Masker::new(std::iter::empty())).await;
+            assert!(result.is_err(), "the fake guest must stop the transfer");
+            let requests = requests.lock().unwrap();
+            assert!(requests.len() >= 2, "must reach the transfer, not fail before it");
+            let exposed = requests.iter().any(|r| r["env"]["CI_ARTIFACT_TOKEN"] == "test-store-secret");
+            assert_eq!(exposed, !controller_only, "branch guests must not see the store secret; ordinary uploads are the control");
+        }
+        server.abort();
+        d.bus.js_delete_streams().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
+    async fn branch_build_rerun_cannot_reenter_fleet_submission() {
+        let workspace = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(workspace.path()).await;
+        let workflow = crate::workflow::Workflow::parse("build.yml", "jobs:\n  build:\n    steps: [{run: echo test}]\n").unwrap();
+        let plan = crate::plan::Plan::build(&workflow).unwrap();
+        let run = crate::vm::new_id();
+        d.store.create_run(&run, &crate::store::RunRequest::default(), &plan).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by) VALUES($1,'repo',$1,'sha','refs/heads/test',$2,'admin')")
+            .bind(&run).bind(json!({"branch":{"git_ref":"refs/heads/test","environment":"stage"}}))
+            .execute(d.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_build_run(build_id,workflow_path,run_id) VALUES($1,'build.yml',$1)")
+            .bind(&run).execute(d.store.pool()).await.unwrap();
+        for failed_only in [false, true] {
+            let error = d.rerun(&run, failed_only, None).await.err().expect("branch rerun must be refused").to_string();
+            assert!(error.contains("retry branch builds through /release-builds"), "{error}");
+        }
+        d.bus.js_delete_streams().await.unwrap();
     }
 
     #[tokio::test]

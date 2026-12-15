@@ -194,6 +194,17 @@ fn plans(policy: &Policy, source: &GitPatchSource) -> Result<Vec<Plan>> {
         );
         let mut plan = Plan::build(&workflow)?;
         for job in &mut plan.jobs {
+            if policy.branch.is_some() {
+                let network = policy.network.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("branch builds require an operator-selected build network"))?;
+                ensure!(job.native_labels.is_empty() && !job.target.local && job.target.vm.is_none(),
+                    "branch builds require fresh managed VMs, not local, native or existing-VM targets");
+                ensure!(job.target.network.as_deref().is_none_or(|n| n == network),
+                    "branch workflow placement is outside the configured build network");
+                job.target.network = Some(network.to_owned());
+                job.vm.reuse = false;
+                job.controller_artifact_upload = true;
+            }
             ensure!(
                 !job.continue_on_error,
                 "release build jobs must not tolerate failure"
@@ -1028,6 +1039,38 @@ mod tests {
     }
 
     #[test]
+    fn branch_build_placement_cannot_escape_operator_network() {
+        let mut policy = policy();
+        policy.branch = Some(Branch { git_ref: "refs/heads/test".into(), environment: "stage".into() });
+        assert!(plans(&policy, &source()).is_err(), "a branch needs an explicit build network");
+        policy.network = Some("stage-builds".into());
+        for placement in ["", "    uses: stage-builds\n", "    uses: stage-builds/worker-a\n"] {
+            let mut input = source();
+            for yaml in input.workflows.values_mut() {
+                *yaml = yaml.replace("  build:\n", &format!("  build:\n{placement}"));
+            }
+            for plan in plans(&policy, &input).unwrap() {
+                let job = &plan.jobs[0];
+                assert_eq!(job.target.network.as_deref(), Some("stage-builds"));
+                assert!(!job.vm.reuse);
+                assert!(job.controller_artifact_upload);
+                let restored: crate::plan::JobPlan = serde_json::from_value(serde_json::to_value(job).unwrap()).unwrap();
+                assert!(restored.controller_artifact_upload, "replay must retain credential isolation");
+            }
+        }
+        for placement in ["uses: production", "uses: default", "uses: stage-builds/worker-a/service-vm", "runs-on: [macos]"] {
+            let mut input = source();
+            for yaml in input.workflows.values_mut() {
+                *yaml = yaml.replace("  build:\n", &format!("  build:\n    {placement}\n"));
+            }
+            assert!(plans(&policy, &input).is_err(), "accepted {placement}");
+        }
+        policy.branch = None;
+        assert!(!plans(&policy, &source()).unwrap()[0].jobs[0].controller_artifact_upload,
+            "ordinary builds keep their existing upload transport");
+    }
+
+    #[test]
     fn release_daily_cutoff_is_utc_and_opt_in() {
         let mut policy = policy();
         let before: DateTime<Utc> = "2026-10-05T01:29:59Z".parse().unwrap();
@@ -1118,6 +1161,7 @@ mod tests {
     async fn branch_build_retains_provenance_without_publication_authority() {
         let (store, _dir) = database().await;
         let mut configured = policy();
+        configured.network = Some("stage-builds".into());
         configured.branch_builds = Some(BranchBuilds {
             workflow_id: "branch-tests".into(), environments: vec!["stage".into()],
         });
