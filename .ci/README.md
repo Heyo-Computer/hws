@@ -53,8 +53,20 @@ logs, redirect only the command inside the wrapper, not the wrapper itself, so
 cache timing and full statistics stay visible even when Cargo output is tailed.
 Include `.ci/rust-cache.sh` in workflow path filters when adding a workflow.
 
-Caching defaults to **off**. Configure these operator variables in the existing
-`ci/heyo-public/default/` HeyoSecret scope (tag variables `public`):
+Caching defaults to **off**. Configure it in the scope that owns the run:
+
+- Fleet runs (no namespace) read `ci/heyo-public/default/` in HeyoSecret.
+  Tag the variables below `public`; leave the credential pair untagged.
+- Namespace runs, including `heyo-ci` submissions, read their own app-lb secrets.
+  Put all seven settings in `ci.heyo-public` in that namespace (or
+  `ci.heyo-public.default` for an environment-specific override), preserving
+  existing entries such as checkout credentials. These runs have no `vars`
+  scope and cannot read the fleet's HeyoSecret configuration.
+
+Workflow steps accept `vars.CI_RUST_CACHE_*` first, then the corresponding
+`secrets.CI_RUST_CACHE_*`. This does not grant access to another scope. An explicit
+`off` stays off; missing settings still leave caching disabled. Configuring only
+the fleet scope will not enable caching for namespace submissions.
 
 | Variable | Meaning |
 | --- | --- |

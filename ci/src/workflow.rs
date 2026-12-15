@@ -1626,6 +1626,45 @@ mod repo_workflow {
         let reference = Workflow::parse("ci.yml", &std::fs::read_to_string(dir.join("ci.yml")).unwrap()).unwrap();
         let expected = &reference.jobs[0].1.steps.iter()
             .find(|s| s.name.as_deref() == Some("Build")).unwrap().env;
+        // Namespace runs expose only secrets, never fleet vars. Exercise the
+        // actual workflow expressions with both scopes and with caching absent.
+        let settings = serde_json::json!({
+            "CI_RUST_CACHE_MODE": "read-write",
+            "CI_RUST_CACHE_BUCKET": "tenant-compiler-cache",
+            "CI_RUST_CACHE_ENDPOINT": "https://cache.example.test",
+            "CI_RUST_CACHE_REGION": "us-east-1",
+            "CI_RUST_CACHE_PREFIX": "tenant/trusted/",
+            "CI_RUST_CACHE_ACCESS_KEY_ID": "tenant-id",
+            "CI_RUST_CACHE_SECRET_ACCESS_KEY": "tenant-key"
+        });
+        let fields = [
+            ("CI_RUST_CACHE_MODE", "read-write"),
+            ("SCCACHE_BUCKET", "tenant-compiler-cache"),
+            ("SCCACHE_ENDPOINT", "https://cache.example.test"),
+            ("SCCACHE_REGION", "us-east-1"),
+            ("SCCACHE_S3_KEY_PREFIX", "tenant/trusted/"),
+            ("CI_RUST_CACHE_ACCESS_KEY_ID", "tenant-id"),
+            ("CI_RUST_CACHE_SECRET_ACCESS_KEY", "tenant-key"),
+        ];
+        for scope in ["vars", "secrets"] {
+            let mut runtime = crate::expr::Context::new();
+            runtime.set(scope, settings.clone());
+            runtime.set("secrets", if scope == "secrets" { settings.clone() } else {
+                serde_json::json!({"CI_RUST_CACHE_ACCESS_KEY_ID": "tenant-id",
+                    "CI_RUST_CACHE_SECRET_ACCESS_KEY": "tenant-key", "CI_RUST_CACHE_MODE": "off"})
+            });
+            for (key, value) in fields {
+                assert_eq!(runtime.substitute(&expected[key]), value, "{scope}: {key}");
+            }
+        }
+        let mut disabled = crate::expr::Context::new();
+        disabled.set("vars", serde_json::json!({"CI_RUST_CACHE_MODE": "off"}));
+        disabled.set("secrets", settings);
+        assert_eq!(disabled.substitute(&expected["CI_RUST_CACHE_MODE"]), "off");
+        let absent = crate::expr::Context::new();
+        for (key, _) in fields {
+            assert_eq!(absent.substitute(&expected[key]), "", "{key}");
+        }
         for (file, phases) in [
             ("ci", 2), ("app-lb", 3), ("app-obs", 2), ("art", 1),
             ("heyosecret", 2), ("orchestrator", 1),
