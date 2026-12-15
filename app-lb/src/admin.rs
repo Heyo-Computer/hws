@@ -5358,6 +5358,9 @@ async fn register(
     // Bind secret references to the spec's namespace before anything reads
     // them; see `DeploymentSpec::normalize`.
     spec.normalize();
+    // Policy admission must validate the authoritative owner, not a missing
+    // or caller-supplied account that namespace attribution replaces later.
+    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     // Validation is the gate that keeps unroutable VMs (e.g. libvirt, which has
     // no guest_ip) from ever being booted.
     if let Err(e) = spec.validate() {
@@ -5417,7 +5420,6 @@ async fn register(
             return err(StatusCode::FORBIDDEN, out_of_scope(&id)).into_response();
         }
     }
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     // Replacing a deployment abandons its old pool; tear it down explicitly so
     // the VMs don't linger until their TTL.
     //
@@ -5535,6 +5537,7 @@ async fn update(
     assume_host(&mut spec, state.deploy_base_domain.as_deref());
     assume_site_root(&mut spec, state.jobs.sites_dir());
     spec.normalize();
+    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -5571,7 +5574,6 @@ async fn update(
         .into_response();
     }
 
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
     let change = state.registry.change_guard().await;
     // Resolve the effective VM template before deciding whether to roll it or
     // returning its validator. Omitting a known image reference is not a VM edit.
@@ -13276,6 +13278,31 @@ mod tests {
                 let (status, _) = send(&f, "PUT", "/namespaces/team-a/owner", &auth,
                     json!({"owner_account": "acc-other"}).to_string()).await;
                 assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+
+            #[tokio::test]
+            async fn namespace_policy_admission_uses_authoritative_owner() {
+                use serde_json::{Value, json};
+                let f = gated().await;
+                let (status, body) = send(&f, "PUT", "/namespaces/team-a/owner", &operator(),
+                    json!({"owner_account": "acc-team-a"}).to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let auth = format!("Bearer {}", token(&f, "team-a"));
+                for account in [Value::Null, json!("forged-account")] {
+                    let spec = json!({"id":"protected", "namespace":"team-a", "account_id":account,
+                        "routes":[{"host":"protected.example"}], "placement":{"mode":"pinned","home":"test"},
+                        "vm":{"driver":"firecracker","port":80,"correlated_creates":true,
+                            "company_policy":{"company":"alpha","role":"api"}},
+                        "scaling":{"min_replicas":0,"max_replicas":1}});
+                    for (method, path) in [("POST", "/deployments"), ("PUT", "/deployments/protected")] {
+                        let (status, body) = send(&f, method, path, &auth, spec.to_string()).await;
+                        assert!(status.is_success(), "{method}: {status} {body}");
+                        let (_, body) = send(&f, "GET", "/deployments/protected", &auth, String::new()).await;
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(body["spec"]["account_id"], "acc-team-a");
+                        assert_eq!(body["spec"]["vm"]["company_policy"]["company"], "alpha");
+                    }
+                }
             }
 
             #[tokio::test]

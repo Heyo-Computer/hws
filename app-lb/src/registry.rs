@@ -1572,6 +1572,7 @@ mod tests {
             id: id.into(),
             routes,
             vm: Some(VmSpec {
+                company_policy: None,
                 correlated_creates: false,
                 image_artifact: None,
                 env_from: vec![],

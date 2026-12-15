@@ -181,3 +181,23 @@ async fn failures_do_not_redirect_retry_fallback_or_send_when_preconditions_fail
     assert_eq!(count.load(Ordering::SeqCst), 0);
     handle.abort();
 }
+
+#[tokio::test]
+async fn company_policy_never_falls_back_to_unversioned_creation() {
+    for archive in [false, true] {
+        let mut request = DaemonCreateRequest { name: "company".into(), ..Default::default() };
+        request.extra.insert("company_policy".into(), json!({"company":"alpha","role":"api","ingress":[]}));
+        if archive { request.s3_archive_key = Some("workspace.tar".into()); }
+        for status in ["202 Accepted", "404 Not Found"] {
+            let mut prepared = prepare(&request, "http://placeholder", "account/namespace").unwrap();
+            let expected = format!("POST /company-policy-v1/sandbox-creations/{} HTTP/1.1", prepared.intent.operation_id);
+            let body = serde_json::to_vec(&receipt(&prepared.intent)).unwrap();
+            let (url, count, handle) = server(status, body, None, Some(expected)).await;
+            prepared.intent.transport = url.clone();
+            let result = submit(&client(url.clone(), Some("test-key")), &url, &prepared).await;
+            assert_eq!(result.is_ok(), status == "202 Accepted");
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            handle.abort();
+        }
+    }
+}

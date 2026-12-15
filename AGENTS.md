@@ -22,6 +22,8 @@
 
 ## Pull Request Completion
 
+- Write every PR description for reviewers and authors from its first draft: explain the problem, approaches considered and their tradeoffs, the chosen design, and the new or changed regression tests. Describe the current change, not the history of the work.
+- Keep intermediate tests, pass counts, command output, debugging attempts, and chronological progress out of PR descriptions. Put execution evidence in the thread or linked review artifacts. Include unresolved correctness limitations and dependencies concisely when they affect the review or merge decision.
 - When the user asks to create or update a PR, completion requires both an open PR and **`git submit` readiness**, not GitHub Actions or PR-check status.
 - After every authorized branch push, create or update the open PR targeting the intended trunk and report its URL. A merged or closed PR from an earlier use of the branch does not count.
 - Before reporting a PR change ready, ensure the intended changes are committed, the worktree is clean, the branch contains the latest trunk, its net diff applies cleanly to that trunk exactly as `git submit` requires, `HEAD` matches the remote branch, and the PR's head SHA matches `HEAD`.

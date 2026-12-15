@@ -93,7 +93,14 @@ async fn request(client: &HeyoClient, transport: &str, intent: &Intent, body: Op
     #[cfg(unix)]
     if let Some(socket) = client.socket_path() { builder = builder.unix_socket(socket.to_path_buf()); }
     let http = builder.build().map_err(|_| "cannot build creation transport")?;
-    let url = format!("{}/sandbox-creations/{}", client.base_url().trim_end_matches('/'), intent.operation_id);
+    // An older runtime ignores unknown JSON fields. A versioned POST route
+    // prevents it from allocating an unprotected guest, even if it replaced
+    // the daemon between capability discovery and submission. Recovery is a
+    // read of the same durable receipt and cannot allocate a VM.
+    let prefix = if body.is_some_and(|b| !b["request"]["company_policy"].is_null()) {
+        "/company-policy-v1"
+    } else { "" };
+    let url = format!("{}{prefix}/sandbox-creations/{}", client.base_url().trim_end_matches('/'), intent.operation_id);
     let req = match body { Some(body) => http.post(&url).json(body), None => http.get(&url) };
     let mut response = req.bearer_auth(key).send().await.map_err(|_| "creation outcome unknown")?;
     if response.status() != reqwest::StatusCode::OK
