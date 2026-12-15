@@ -1627,9 +1627,9 @@ mod repo_workflow {
         let expected = &reference.jobs[0].1.steps.iter()
             .find(|s| s.name.as_deref() == Some("Build")).unwrap().env;
         for (file, phases) in [
-            ("ci", 2), ("app-lb", 2), ("app-obs", 1), ("art", 1),
+            ("ci", 2), ("app-lb", 3), ("app-obs", 1), ("art", 1),
             ("heyosecret", 2), ("orchestrator", 1),
-            ("pg-fc", 1), ("queue", 1), ("regional-drain-validation", 2),
+            ("pg-fc", 1), ("queue", 1),
         ] {
             let path = dir.join(format!("{file}.yml"));
             let wf = Workflow::parse(&path.display().to_string(), &std::fs::read_to_string(&path).unwrap()).unwrap();

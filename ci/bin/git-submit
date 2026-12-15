@@ -151,6 +151,18 @@ printf '%s\n' "$git_objects" > "$pack/objects/info/alternates"
 git --git-dir="$pack" fetch --quiet --progress --no-tags "$repo_url" '+refs/heads/*:refs/remotes/submit/*' \
   || die "origin branches could not be fetched; fix repository access before submitting"
 
+# Publication cannot advance a trunk that is not in the submitted history.
+# Check the freshly fetched tip before allocating any CI jobs. Explicit --only
+# validation may still inspect an older revision without publishing it.
+if [ -n "$default_branch" ]; then
+  release_base="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$default_branch^{commit}")" \
+    || die "cannot resolve the current default branch $default_branch"
+  if [ "${#only[@]}" -eq 0 ]; then
+    git --git-dir="$pack" merge-base --is-ancestor "$release_base" "$target_commit" \
+      || die "submitted revision does not contain current origin/$default_branch ($release_base); merge or rebase onto it and publish the updated branch before submitting. No CI jobs were started."
+  fi
+fi
+
 if [ "$submit_empty" -eq 0 ]; then
   for main in ${default_branch:+"$default_branch"} main master; do
     main_ref="refs/remotes/submit/$main"

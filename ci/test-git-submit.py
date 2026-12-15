@@ -300,6 +300,30 @@ class GitSubmitTest(unittest.TestCase):
         self.assertEqual(payload["source"]["format"], "git-patch")
         self.assertEqual(descriptor["targetTree"], self.git("rev-parse", f"{self.pr_sha}^{{tree}}").stdout.strip())
 
+    def test_stale_submission_is_rejected_before_post_but_validation_is_allowed(self):
+        tree = self.git("rev-parse", f"{self.main_sha}^{{tree}}").stdout.strip()
+        advanced = subprocess.run(
+            ["git", "--git-dir", str(self.origin), "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid", "commit-tree", tree,
+             "-p", self.main_sha, "-m", "concurrent trunk update"],
+            check=True, text=True, capture_output=True).stdout.strip()
+        subprocess.run(["git", "--git-dir", str(self.origin), "update-ref",
+                        "refs/heads/main", advanced], check=True)
+        env = {"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}
+        for selector in [(), ("pr59",), ("--ref", self.feature_sha)]:
+            with self.subTest(selector=selector):
+                result = self.run_client(*selector, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No CI jobs were started", result.stderr)
+                self.assertIn(advanced, result.stderr)
+                self.assertEqual(SubmitHandler.requests, [])
+        self.run_client("--only", "build", env=env)
+        self.assertEqual(len(SubmitHandler.requests), 1)
+        self.git("fetch", "-q", "origin", "main")
+        self.git("merge", "--no-edit", "FETCH_HEAD")
+        self.run_client(env=env)
+        self.assertEqual(len(SubmitHandler.requests), 2)
+
     def test_pr_selector_fetches_a_remote_head_missing_locally(self):
         # Advance only the remote PR, leaving a stale PR commit in the checkout.
         tree = self.git("rev-parse", f"{self.pr_sha}^{{tree}}").stdout.strip()

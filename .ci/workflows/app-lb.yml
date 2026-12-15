@@ -42,16 +42,13 @@ on:
       - '.ci/rust-cache.sh'
       - '.ci/image/apps/**'
       - '.ci/workflows/regional-release.yml'
+      - 'orchestrator/src/handlers/regional*.rs'
 
 jobs:
   release:
-    # The protocol check is its own job so that "Re-run failed jobs" means
-    # something here. Re-runs are per job: while this was one job, a failure in
-    # any step — the protocol check included — re-ran the whole 75-minute
-    # release build. Split, a passed `protocol` is carried over and a passed
-    # build is not repeated to retry the check. It runs first because it is the
-    # quicker of the two and gates the upload just as it did as a step.
-    needs: [protocol]
+    # Compile the release alongside validation. Publication still requires the
+    # whole workflow to succeed; an uploaded artifact alone is not a release.
+    # Separate jobs let failed-only retries retain a successful build or test.
     # Let CI choose an eligible Firecracker host by available capacity rather
     # than pinning builds to the controller's host. Driver filtering excludes
     # native-only machines; a warm cache must not override disk headroom.
@@ -204,7 +201,6 @@ jobs:
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           cargo fetch --locked
           df -P / "$CARGO_TARGET_DIR"
-          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin app-lb || exit $?
           sh /workspace/.ci/rust-cache.sh cargo test --locked --bin app-lb-fleet-import || exit $?
           if ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --workspace --bins; then
             echo "=== build failed; guest kernel log tail ==="
@@ -328,28 +324,48 @@ jobs:
 
   # Real proxy traffic, TLS included, against a debug build — rather than only
   # proving the release binary links. Same VM settings as `release` (the alias
-  # below), so the two share one warm pool and one cache disk: the fingerprint
+  # below), so the two share one warm pool: the fingerprint
   # covers the `vm:` block, not the job's name. `python3` and the `openssl` CLI
   # the smoke test needs are baked into the image.
   protocol:
     vm: *apps_vm
     env:
       CARGO_TERM_COLOR: never
-    timeout-minutes: 30
+    timeout-minutes: 150
     steps:
       - *guard_cache_disk
 
+      - name: Start isolated PostgreSQL
+        timeout-minutes: 10
+        run: |
+          set -eu
+          pg_ctlcluster 16 main status >/dev/null 2>&1 || pg_ctlcluster -o '-c listen_addresses=127.0.0.1' 16 main start
+          runuser -u postgres -- psql -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'disposable-test-password'"
+
       # Keep the disposable CA feature out of the shipped release binary.
-      - name: Build protocol test binary
+      # Unit, protocol and drain tests share this job's debug compilation.
+      - name: Test app-lb and build protocol test binary
         working-directory: /workspace
         env: *rust_cache_env
         run: |
           set -eu
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
-          sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --features reqwest/rustls-tls-native-roots
-        timeout-minutes: 15
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --bin app-lb
+          sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --bin app-lb --features reqwest/rustls-tls-native-roots
+        timeout-minutes: 60
 
       - name: Verify proxy protocol compatibility
         working-directory: /workspace
         run: APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb" python3 -u -B app-lb/testdata/gateway_smoke.py
         timeout-minutes: 3
+
+      - name: Verify real gateway drain and stale-authority rejection
+        working-directory: /workspace/orchestrator
+        timeout-minutes: 75
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
+          export APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb"
+          export ORCHESTRATOR_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/postgres
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin orchestrator handlers::regional_integration_tests::two_real_gateways_drain_through_authenticated_durable_barriers -- --ignored --exact

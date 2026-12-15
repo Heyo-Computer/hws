@@ -461,6 +461,13 @@ git submit --dirty      # include uncommitted tracked changes
 git submit --only apps  # run one workflow file, skip the rest
 ```
 
+Before a full submission, the client checks that the selected revision contains
+the freshly fetched default-branch tip. A stale branch or PR reference fails
+locally without starting CI jobs; merge or rebase onto the current trunk and
+publish the updated branch first. Explicit `--only` validation can still test an
+older revision without publishing it. This check does not lock trunk: publication
+still refuses if another submission advances it during validation.
+
 The client follows accepted runs by default, printing workflow, job, and step
 transitions with elapsed times. It waits for the submission's release run as well
 as validation, so passing a build does not imply a successful merge or deployment.
