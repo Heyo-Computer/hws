@@ -76,6 +76,16 @@ pub struct PreviousRetirement {
     pub deleted: bool,
 }
 
+/// Operator-forced promotion evidence. The source granted nothing: the barrier
+/// is the standby's own replay position, so unstreamed source WAL is lost.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForcedPromotion {
+    pub at_unix: u64,
+    pub replay_lsn: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalRecord {
@@ -102,12 +112,20 @@ pub struct PhysicalRecord {
     pub standby_lsn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_retirement: Option<PreviousRetirement>,
+    /// Present only when promoted without a source grant. Older binaries
+    /// cannot read a journal containing it; rollback must retain support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced: Option<ForcedPromotion>,
     pub last_error: Option<String>,
 }
 
 impl PhysicalRecord {
     pub fn candidate_name(generation: &str) -> String {
         format!("repl-seed-{generation}")
+    }
+
+    pub fn is_forced(&self) -> bool {
+        self.forced.is_some()
     }
 
     pub fn handoff_started(&self) -> bool {
@@ -153,6 +171,16 @@ pub struct PhysicalSourceRecord {
     pub last_error: Option<String>,
 }
 
+impl PhysicalSourceRecord {
+    /// A peer proved it force-promoted a standby of this exact source VM.
+    pub fn superseded(&self) -> bool {
+        self.fence.as_ref().is_some_and(|f| f.phase == SUPERSEDED)
+    }
+}
+
+/// Terminal source fence: never unfenced, re-armed, or granted.
+pub const SUPERSEDED: &str = "superseded";
+
 pub struct PhysicalSourceStore {
     path: PathBuf,
     journal: Mutex<Journal<PhysicalSourceRecord>>,
@@ -171,6 +199,19 @@ impl PhysicalSourceStore {
 
     pub fn get(&self, database: &str) -> Option<PhysicalSourceRecord> {
         self.journal.lock().unwrap().current.get(database).cloned()
+    }
+
+    pub fn list(&self) -> Vec<PhysicalSourceRecord> {
+        let mut records: Vec<_> = self
+            .journal
+            .lock()
+            .unwrap()
+            .current
+            .values()
+            .cloned()
+            .collect();
+        records.sort_by(|a, b| a.database.cmp(&b.database));
+        records
     }
 
     /// Rekey every current and historical source record together, retaining
@@ -204,6 +245,7 @@ impl PhysicalSourceStore {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical source operation")?;
         if current.generation != generation { bail!("stale physical handoff authorization"); }
+        if current.superseded() { bail!("physical source was superseded by a forced promotion"); }
         if current.fence.as_ref().is_some_and(|f| f.phase == "unfencing") {
             bail!("finish the in-progress unfence before authorizing handoff");
         }
@@ -262,10 +304,16 @@ impl PhysicalSourceStore {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical source")?;
         if current.generation != generation { bail!("stale physical source fence update"); }
+        if current.superseded() {
+            if phase == SUPERSEDED {
+                return Ok(());
+            }
+            bail!("physical source was superseded by a forced promotion; its fence is permanent");
+        }
         if phase == "unfencing" && current.handoff_candidate.is_some() {
             bail!("authorized physical handoff must finish; source cannot be unfenced");
         }
-        if let Some(grant) = &current.handoff {
+        if let Some(grant) = &current.handoff && phase != SUPERSEDED {
             if phase != "ready" || barrier != Some(&grant.barrier_lsn) { bail!("irrevocable source barrier cannot change"); }
         }
         let mut next = journal.clone();
@@ -279,6 +327,7 @@ impl PhysicalSourceStore {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical source")?;
         if current.generation != generation { bail!("stale physical source fence clear"); }
+        if current.superseded() { bail!("physical source was superseded by a forced promotion; its fence is permanent"); }
         if current.handoff.is_some() || current.handoff_candidate.is_some() { bail!("authorized source fence cannot be cleared"); }
         if current.fence.as_ref().is_some_and(|f| f.phase != "unfencing") {
             bail!("invalidate the physical barrier before clearing its fence");
@@ -397,6 +446,7 @@ impl PhysicalSourceStore {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical source operation")?;
         if current.generation != generation || current.peer != grant.peer { bail!("stale or mismatched physical handoff grant"); }
+        if current.superseded() { bail!("physical source was superseded by a forced promotion"); }
         if current.handoff_candidate.as_ref().is_some_and(|id| id != &grant.candidate_id) {
             bail!("grant differs from authorized candidate");
         }
@@ -635,6 +685,9 @@ impl PhysicalStore {
         if current.previous_retirement.as_ref().is_some_and(|r| !r.deleted) {
             bail!("finish previous replica retirement before handoff");
         }
+        if current.is_forced() {
+            bail!("physical candidate was force-promoted; a planned handoff cannot resume it");
+        }
         if current.handoff_started() {
             if current.handoff_barrier.as_deref() == Some(barrier) { return Ok(current.clone()); }
             bail!("physical handoff barrier changed");
@@ -644,6 +697,71 @@ impl PhysicalStore {
         updated.handoff_barrier = Some(barrier.to_owned());
         updated.standby_lsn = None;
         updated.phase = PhysicalPhase::Prepared;
+        validate_record(&updated)?;
+        let mut next = journal.clone();
+        next.current.insert(database.to_owned(), updated.clone());
+        persist_journal(&self.path, &next)?;
+        *journal = next;
+        Ok(updated)
+    }
+
+    /// Persist an operator-forced promotion of a bound standby before any guest
+    /// effect. No source grant exists: the caller proved the source unreachable
+    /// and `replay_lsn` is the standby's own replay position. Skips `Prepared`,
+    /// which requires a source-fenced tenant database.
+    pub fn begin_forced_promotion(
+        &self,
+        database: &str,
+        generation: &str,
+        replay_lsn: &str,
+        reason: &str,
+    ) -> Result<PhysicalRecord> {
+        validate_lsn(replay_lsn)?;
+        validate_reason(reason)?;
+        let mut journal = self.journal.lock().unwrap();
+        let current = journal
+            .current
+            .get(database)
+            .context("no physical candidate")?;
+        if current.generation != generation {
+            bail!("stale forced promotion generation");
+        }
+        if current
+            .previous_retirement
+            .as_ref()
+            .is_some_and(|r| !r.deleted)
+        {
+            bail!("finish previous replica retirement before forced promotion");
+        }
+        if let Some(forced) = &current.forced {
+            if forced.replay_lsn == replay_lsn
+                && current.handoff_barrier.as_deref() == Some(replay_lsn)
+            {
+                return Ok(current.clone());
+            }
+            bail!("forced promotion barrier changed");
+        }
+        if current.handoff_started() {
+            bail!("a planned physical handoff already started; resume it instead");
+        }
+        if current.phase != PhysicalPhase::Standby {
+            bail!("forced promotion requires a bound physical standby");
+        }
+        let at_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1)
+            .max(1);
+        let mut updated = current.clone();
+        updated.handoff_barrier = Some(replay_lsn.to_owned());
+        updated.standby_lsn = None;
+        updated.forced = Some(ForcedPromotion {
+            at_unix,
+            replay_lsn: replay_lsn.to_owned(),
+            reason: reason.to_owned(),
+        });
+        updated.phase = PhysicalPhase::Promoting;
+        updated.last_error = None;
         validate_record(&updated)?;
         let mut next = journal.clone();
         next.current.insert(database.to_owned(), updated.clone());
@@ -748,6 +866,17 @@ fn validate_record(record: &PhysicalRecord) -> Result<()> {
     } else if record.handoff_barrier.is_some() {
         bail!("preparation cannot contain a handoff barrier");
     }
+    if let Some(forced) = &record.forced {
+        validate_lsn(&forced.replay_lsn)?;
+        validate_reason(&forced.reason)?;
+        if forced.at_unix == 0
+            || !record.handoff_started()
+            || record.phase == PhysicalPhase::Prepared
+            || record.handoff_barrier.as_deref() != Some(forced.replay_lsn.as_str())
+        {
+            bail!("forced promotion metadata does not match the promotion phase and barrier");
+        }
+    }
     if matches!(record.phase, PhysicalPhase::StandbyBinding | PhysicalPhase::Standby) {
         validate_lsn(record.standby_lsn.as_deref().context("standby phase requires a durable source LSN")?)?;
     } else if record.standby_lsn.is_some() { bail!("non-standby phase cannot contain a standby LSN"); }
@@ -816,7 +945,17 @@ fn validate_login(login: &super::wire::Login) -> Result<()> {
 }
 
 fn validate_fence(fence: &PhysicalFence) -> Result<()> {
-    if !matches!(fence.phase.as_str(), "intent" | "closing_admission" | "draining_startups" | "draining" | "barrier" | "ready" | "unfencing") {
+    if !matches!(
+        fence.phase.as_str(),
+        "intent"
+            | "closing_admission"
+            | "draining_startups"
+            | "draining"
+            | "barrier"
+            | "ready"
+            | "unfencing"
+            | SUPERSEDED
+    ) {
         bail!("invalid physical source fence phase");
     }
     if fence.phase == "ready" {
@@ -853,6 +992,13 @@ fn validate_token(label: &str, value: &str, max: usize) -> Result<()> {
     if value.is_empty() || value.len() > max || !value.as_bytes()[0].is_ascii_alphanumeric()
         || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
         bail!("{label} contains unsafe characters");
+    }
+    Ok(())
+}
+
+fn validate_reason(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value.len() > 500 || value.chars().any(|c| c.is_control()) {
+        bail!("forced promotion reason must be a nonempty printable message of at most 500 bytes");
     }
     Ok(())
 }
@@ -999,7 +1145,26 @@ mod tests {
         std::env::temp_dir().join(format!("pgfc-physical-{label}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()))
     }
     fn record(database: &str, generation: &str) -> PhysicalRecord {
-        PhysicalRecord { database: database.into(), generation: generation.into(), predecessor: None, candidate_name: PhysicalRecord::candidate_name(generation), repl: None, candidate_id: None, previous_vm_id: Some("logical-vm-1".into()), source_node: "eu2".into(), source_vm_id: "source-vm-1".into(), system_identifier: "7431234567890123456".into(), pg_major: 18, slot: "physical_acme".into(), phase: PhysicalPhase::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None }
+        PhysicalRecord {
+            database: database.into(),
+            generation: generation.into(),
+            predecessor: None,
+            candidate_name: PhysicalRecord::candidate_name(generation),
+            repl: None,
+            candidate_id: None,
+            previous_vm_id: Some("logical-vm-1".into()),
+            source_node: "eu2".into(),
+            source_vm_id: "source-vm-1".into(),
+            system_identifier: "7431234567890123456".into(),
+            pg_major: 18,
+            slot: "physical_acme".into(),
+            phase: PhysicalPhase::Intent,
+            handoff_barrier: None,
+            standby_lsn: None,
+            previous_retirement: None,
+            forced: None,
+            last_error: None,
+        }
     }
     fn source(database: &str, generation: &str) -> PhysicalSourceRecord {
         PhysicalSourceRecord { database: database.into(), generation: generation.into(), predecessor: None, source_vm_id: "source-vm-1".into(),
@@ -1385,6 +1550,302 @@ mod tests {
         assert!(us_source.owns_vm("u0") && us_source.owns_vm("u1"));
         assert!(eu_candidate.owns_vm("e0") && eu_candidate.owns_vm("e1"));
         for p in [us_source_path, us_candidate_path, eu_source_path, eu_candidate_path] { let _ = std::fs::remove_file(p); }
+    }
+
+    fn standby(store: &PhysicalStore, generation: &str, candidate: &str) {
+        store.create(record("acme", generation)).unwrap();
+        for (from, to, id) in [
+            (PhysicalPhase::Intent, PhysicalPhase::Creating, None),
+            (
+                PhysicalPhase::Creating,
+                PhysicalPhase::Candidate,
+                Some(candidate.into()),
+            ),
+            (PhysicalPhase::Candidate, PhysicalPhase::Seeding, None),
+            (PhysicalPhase::Seeding, PhysicalPhase::Verified, None),
+        ] {
+            store.advance("acme", generation, from, to, id).unwrap();
+        }
+    }
+
+    #[test]
+    fn forced_promotion_starts_only_from_bound_standby_and_is_idempotent() {
+        let p = path("forced");
+        let store = PhysicalStore::load(p.clone()).unwrap();
+        standby(&store, "g1", "candidate-1");
+        // Verified is not yet bound: forcing it would promote an unserved VM.
+        assert!(
+            store
+                .begin_forced_promotion("acme", "g1", "0/AB", "us5 lost")
+                .is_err()
+        );
+        store.begin_standby_binding("acme", "g1", "0/A0").unwrap();
+        assert!(
+            store
+                .begin_forced_promotion("acme", "g1", "0/AB", "us5 lost")
+                .is_err()
+        );
+        store
+            .advance(
+                "acme",
+                "g1",
+                PhysicalPhase::StandbyBinding,
+                PhysicalPhase::Standby,
+                None,
+            )
+            .unwrap();
+        for (generation, lsn, reason) in [
+            ("stale", "0/AB", "us5 lost"),
+            ("g1", "G/1", "us5 lost"),
+            ("g1", "0/AB", ""),
+            ("g1", "0/AB", "line\nbreak"),
+        ] {
+            assert!(
+                store
+                    .begin_forced_promotion("acme", generation, lsn, reason)
+                    .is_err()
+            );
+        }
+        assert_eq!(store.get("acme").unwrap().phase, PhysicalPhase::Standby);
+        let forced = store
+            .begin_forced_promotion("acme", "g1", "0/AB", "us5 lost")
+            .unwrap();
+        assert_eq!(forced.phase, PhysicalPhase::Promoting);
+        assert_eq!(forced.handoff_barrier.as_deref(), Some("0/AB"));
+        assert!(forced.standby_lsn.is_none());
+        let meta = forced.forced.clone().unwrap();
+        assert_eq!(
+            (meta.replay_lsn.as_str(), meta.reason.as_str()),
+            ("0/AB", "us5 lost")
+        );
+        assert!(meta.at_unix > 0);
+        // Retries resume the durable barrier at every later phase, across restart.
+        for (from, to) in [
+            (PhysicalPhase::Promoting, PhysicalPhase::Promoted),
+            (PhysicalPhase::Promoted, PhysicalPhase::Binding),
+            (PhysicalPhase::Binding, PhysicalPhase::Activated),
+        ] {
+            let restarted = PhysicalStore::load(p.clone()).unwrap();
+            assert_eq!(
+                restarted
+                    .begin_forced_promotion("acme", "g1", "0/AB", "retry")
+                    .unwrap(),
+                restarted.get("acme").unwrap()
+            );
+            assert!(
+                restarted
+                    .begin_forced_promotion("acme", "g1", "0/AC", "us5 lost")
+                    .is_err()
+            );
+            assert!(
+                restarted
+                    .begin_forced_promotion("acme", "stale", "0/AB", "us5 lost")
+                    .is_err()
+            );
+            restarted.advance("acme", "g1", from, to, None).unwrap();
+        }
+        let done = PhysicalStore::load(p.clone()).unwrap().get("acme").unwrap();
+        assert_eq!(done.phase, PhysicalPhase::Activated);
+        assert_eq!(done.forced, Some(meta));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn forced_promotion_never_mixes_with_planned_handoff() {
+        let p = path("forced-planned");
+        let store = PhysicalStore::load(p.clone()).unwrap();
+        standby(&store, "g1", "candidate-1");
+        store.begin_standby_binding("acme", "g1", "0/A0").unwrap();
+        store
+            .advance(
+                "acme",
+                "g1",
+                PhysicalPhase::StandbyBinding,
+                PhysicalPhase::Standby,
+                None,
+            )
+            .unwrap();
+        store
+            .begin_forced_promotion("acme", "g1", "0/AB", "us5 lost")
+            .unwrap();
+        // Not even the identical barrier lets a source grant adopt it.
+        assert!(store.begin_handoff("acme", "g1", "0/AB").is_err());
+        assert!(store.begin_handoff("acme", "g1", "0/AC").is_err());
+        assert!(store.get("acme").unwrap().forced.is_some());
+
+        let p2 = path("planned-forced");
+        let planned = PhysicalStore::load(p2.clone()).unwrap();
+        standby(&planned, "g1", "candidate-1");
+        planned.begin_standby_binding("acme", "g1", "0/A0").unwrap();
+        planned
+            .advance(
+                "acme",
+                "g1",
+                PhysicalPhase::StandbyBinding,
+                PhysicalPhase::Standby,
+                None,
+            )
+            .unwrap();
+        planned.begin_handoff("acme", "g1", "0/AB").unwrap();
+        assert!(
+            planned
+                .begin_forced_promotion("acme", "g1", "0/AB", "us5 lost")
+                .is_err()
+        );
+        assert!(planned.get("acme").unwrap().forced.is_none());
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(p2);
+    }
+
+    #[test]
+    fn forced_metadata_round_trips_and_old_journals_load() {
+        let mut old = record("acme", "g1");
+        let value = serde_json::to_value(&old).unwrap();
+        assert!(
+            value.get("forced").is_none(),
+            "unforced records keep the old journal shape"
+        );
+        let p = path("forced-legacy");
+        std::fs::write(
+            &p,
+            serde_json::to_vec(
+                &serde_json::json!({"version": 1, "current": [value], "history": []}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            PhysicalStore::load(p.clone())
+                .unwrap()
+                .get("acme")
+                .unwrap()
+                .forced,
+            None
+        );
+        old.candidate_id = Some("candidate-1".into());
+        old.phase = PhysicalPhase::Activated;
+        old.handoff_barrier = Some("0/AB".into());
+        old.forced = Some(ForcedPromotion {
+            at_unix: 1_800_000_000,
+            replay_lsn: "0/AB".into(),
+            reason: "us5 lost".into(),
+        });
+        std::fs::write(&p, serde_json::to_vec(&vec![old.clone()]).unwrap()).unwrap();
+        assert_eq!(
+            PhysicalStore::load(p.clone()).unwrap().get("acme").unwrap(),
+            old
+        );
+        let json = super::super::wire::PhysicalRecordJson::from(&old);
+        assert_eq!(json.forced, old.forced);
+        let peer: super::super::wire::PhysicalRecordJson = serde_json::from_value(serde_json::json!({
+            "database": "acme", "generation": "g1", "phase": "standby", "candidate_id": null, "previous_vm_id": null,
+            "source_vm_id": "source-vm-1", "last_error": null })).unwrap();
+        assert!(peer.forced.is_none(), "an older peer's status still parses");
+        for bad in [
+            ForcedPromotion {
+                replay_lsn: "0/AC".into(),
+                ..old.forced.clone().unwrap()
+            },
+            ForcedPromotion {
+                at_unix: 0,
+                ..old.forced.clone().unwrap()
+            },
+        ] {
+            let mut corrupt = old.clone();
+            corrupt.forced = Some(bad);
+            std::fs::write(&p, serde_json::to_vec(&vec![corrupt]).unwrap()).unwrap();
+            assert!(PhysicalStore::load(p.clone()).is_err());
+        }
+        let mut prepared = old.clone();
+        prepared.phase = PhysicalPhase::Prepared;
+        std::fs::write(&p, serde_json::to_vec(&vec![prepared]).unwrap()).unwrap();
+        assert!(
+            PhysicalStore::load(p.clone()).is_err(),
+            "a forced record cannot claim a source-fenced prepare"
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn superseded_source_fence_is_permanent_and_blocks_handoff() {
+        let p = path("superseded");
+        let store = PhysicalSourceStore::load(p.clone()).unwrap();
+        store.create(source("acme", "g1")).unwrap();
+        assert!(store.set_fence("acme", "stale", SUPERSEDED, None).is_err());
+        assert!(
+            store
+                .set_fence("acme", "g1", SUPERSEDED, Some("0/1"))
+                .is_err()
+        );
+        store.set_fence("acme", "g1", SUPERSEDED, None).unwrap();
+        let store = PhysicalSourceStore::load(p.clone()).unwrap();
+        assert!(store.get("acme").unwrap().superseded());
+        store.set_fence("acme", "g1", SUPERSEDED, None).unwrap();
+        for phase in ["unfencing", "intent", "ready"] {
+            assert!(
+                store
+                    .set_fence(
+                        "acme",
+                        "g1",
+                        phase,
+                        if phase == "ready" { Some("0/2") } else { None }
+                    )
+                    .is_err()
+            );
+        }
+        assert!(store.clear_fence("acme", "g1").is_err());
+        assert!(
+            store
+                .authorize_handoff("acme", "g1", "candidate-1")
+                .is_err()
+        );
+        assert!(
+            store
+                .grant_handoff(
+                    "acme",
+                    "g1",
+                    PhysicalHandoffGrant {
+                        candidate_id: "candidate-1".into(),
+                        peer: "eu1".into(),
+                        barrier_lsn: "0/2".into()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            PhysicalSourceStore::load(p.clone())
+                .unwrap()
+                .get("acme")
+                .unwrap()
+                .superseded()
+        );
+
+        // A source whose planned handoff was authorized (but never granted)
+        // before it vanished can still be superseded, and never resumes.
+        let p2 = path("superseded-authorized");
+        let store = PhysicalSourceStore::load(p2.clone()).unwrap();
+        store.create(source("acme", "g1")).unwrap();
+        store
+            .authorize_handoff("acme", "g1", "candidate-1")
+            .unwrap();
+        store.set_fence("acme", "g1", "intent", None).unwrap();
+        store.set_fence("acme", "g1", SUPERSEDED, None).unwrap();
+        assert!(store.set_fence("acme", "g1", "ready", Some("0/2")).is_err());
+        assert!(
+            store
+                .grant_handoff(
+                    "acme",
+                    "g1",
+                    PhysicalHandoffGrant {
+                        candidate_id: "candidate-1".into(),
+                        peer: "eu1".into(),
+                        barrier_lsn: "0/2".into()
+                    }
+                )
+                .is_err()
+        );
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(p2);
     }
 
     #[test]

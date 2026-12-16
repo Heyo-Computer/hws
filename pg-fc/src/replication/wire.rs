@@ -112,6 +112,28 @@ pub struct PhysicalStandbyBindRequest {
     pub source_lsn: String,
 }
 
+/// Operator request to promote a bound standby whose source is unreachable.
+/// Identity fields come from GET `/api/replication/<db>/physical` here.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalForcePromoteRequest {
+    pub generation: String,
+    pub source_node: String,
+    pub source_vm_id: String,
+    pub system_identifier: String,
+    pub pg_major: u32,
+    pub reason: String,
+}
+
+/// Operator override of a returning source's startup gate: asserts the peer
+/// is permanently gone and never force-promoted this source's standby.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalSourceConfirmRequest {
+    pub generation: String,
+    pub source_vm_id: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct PhysicalHandoffRequest {
     pub database: String,
@@ -172,6 +194,9 @@ pub struct PhysicalRecordJson {
     pub pg_major: u32,
     #[serde(default)]
     pub previous_retirement: Option<super::physical_store::PreviousRetirement>,
+    /// Lets a returning source recognize that it was superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced: Option<super::physical_store::ForcedPromotion>,
     pub last_error: Option<String>,
 }
 
@@ -181,6 +206,7 @@ impl From<&crate::replication::PhysicalRecord> for PhysicalRecordJson {
         candidate_id: r.candidate_id.clone(), previous_vm_id: r.previous_vm_id.clone(), source_vm_id: r.source_vm_id.clone(), last_error: r.last_error.clone(),
         source_node: r.source_node.clone(), system_identifier: r.system_identifier.clone(), pg_major: r.pg_major,
         previous_retirement: r.previous_retirement.clone(),
+        forced: r.forced.clone(),
     }}
 }
 
@@ -456,7 +482,7 @@ mod tests {
             candidate_name: "repl-seed-g1".into(), candidate_id: Some("candidate-e1".into()),
             previous_vm_id: Some("old-e0".into()), source_node: "us3".into(), source_vm_id: "source-u0".into(),
             system_identifier: "7431234567890123456".into(), pg_major: 18, slot: "physical_acme".into(),
-            phase: crate::replication::PhysicalPhase::Verified, handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None,
+            phase: crate::replication::PhysicalPhase::Verified, handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None,
             repl: Some(Login { role: "repl_acme".into(), password: "not-for-status".into() }),
         };
         let mut value = serde_json::to_value(PhysicalRecordJson::from(&record)).unwrap();

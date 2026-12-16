@@ -1342,6 +1342,66 @@ disk state instead of continuing with stale in-memory authorization.
 Cleanup, external secret DSNs, and regional/application routing remain outside
 the controller operation.
 
+#### Forced promotion (source lost)
+
+Use this only when the source pg-fc host is down and will not return soon, and
+the destination holds a bound physical standby (phase `standby`, created by
+`physical-standby-bind`). A planned handoff is impossible then: it needs the
+live source to fence itself and issue a grant. POST on the **destination**:
+
+```text
+/api/replication/<database>/physical-force-promote
+{"generation":"<g>","source_node":"<node>","source_vm_id":"<vm>",
+ "system_identifier":"<id>","pg_major":18,"reason":"<why, for the journal>"}
+```
+
+Copy the identity fields from GET `/api/replication/<database>/physical` on the
+destination. The controller refuses with `409` whenever the source controller
+answers its peer API at all, even with an error status; use
+`physical-handoff` then. It proceeds only on a connection failure or timeout
+within the peer timeout. It reads the standby's `pg_last_wal_replay_lsn()`
+(the standby must still be in recovery), journals a `forced` record with that
+barrier and phase `promoting` before any guest effect, and logs an error event.
+The guest's `pg-fc-physical force-promote` promotes, verifies identity, closes
+the tenant database (the source never replicated a fence), and reconciles the
+admin credential. The controller then commits the binding, opens admission, and
+journals `activated`, as in a planned handoff. Retry the identical request after
+interruption; the recovery worker also resumes it without a source grant. A
+forced record can never be resumed by a planned handoff, or the reverse.
+
+Replication is asynchronous. **Commits the source acknowledged but had not
+streamed to the standby are lost.** The promoted server starts a new timeline
+at the replay position. The old source's data directory diverges from that
+point, and no path rewinds or reattaches it. To return to two regions, seed a
+fresh standby from the new writer.
+
+A returning source cannot tell on its own whether it was replaced. At startup,
+the pooler marks every still-bound, unfinished source with a configured peer as
+**unconfirmed**. This state is held in memory only, and ordinary admission
+stays closed while it lasts. A watcher asks the peer for its physical record
+immediately and then every 15 seconds:
+
+- If the peer reports a forced promotion of this exact source VM, the source
+  durably records the fence phase `superseded`. It closes the tenant database
+  in its guest, best effort, and journals an error. `unfence`, handoff
+  authorization, grants, and confirmation all refuse a superseded source,
+  permanently.
+- If the peer answers with an unforced record, the gate clears.
+- If the peer is unreachable or returns an error, nothing changes.
+
+The watcher also checks sources that are already confirmed, so a source that
+was only partitioned is superseded as soon as it can see its peer.
+
+If both hosts restart while the peer stays down, the gate fails closed. When
+you know the peer is permanently gone and never promoted this database, POST
+`/api/replication/<database>/physical-source-confirm`
+`{"generation":"<g>","source_vm_id":"<bound vm>"}` on the source. That clears
+the gate and journals an error event. Confirming a source whose peer *did*
+promote creates two writers.
+
+Forced promotion is operator-driven, not automatic failover. Before you call
+it, make sure the old source cannot serve clients that bypass its pooler.
+
 #### Stable region-local SQL endpoints
 
 For dedicated tenants participating in physical handoff, the regional pooler

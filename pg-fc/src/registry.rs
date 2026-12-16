@@ -627,6 +627,10 @@ pub struct SchemaRegistry {
     replication: Arc<crate::replication::ReplStore>,
     physical: Arc<crate::replication::PhysicalStore>,
     physical_sources: Arc<crate::replication::PhysicalSourceStore>,
+    // In memory only, computed at construction: a restarted source whose peer
+    // may have force-promoted its standby admits nothing until the source
+    // watcher hears the peer deny it or an operator confirms.
+    physical_unconfirmed: StdMutex<HashSet<String>>,
     // Loaded before any recovery workers are started.  An incomplete record is
     // therefore an admission fence from the first observable instant of boot.
     database_maintenance: Arc<crate::database_maintenance::Store>,
@@ -669,6 +673,12 @@ impl SchemaRegistry {
         let physical_sources = Arc::new(crate::replication::PhysicalSourceStore::load(
             cfg.replication_file.with_extension("physical-sources.json"),
         )?);
+        let physical_unconfirmed =
+            StdMutex::new(crate::replication::physical::startup_unconfirmed(
+                &physical_sources.list(),
+                |db| store.record(db).map(|r| r.sandbox_id),
+                |peer| peers.get(peer).is_some(),
+            ));
         let database_maintenance = Arc::new(crate::database_maintenance::Store::load(
             cfg.replication_file
                 .with_extension("database-maintenance.json"),
@@ -693,6 +703,7 @@ impl SchemaRegistry {
             replication,
             physical,
             physical_sources,
+            physical_unconfirmed,
             database_maintenance,
             replication_ops: StdMutex::new(HashMap::new()),
             binding_ops: StdMutex::new(HashMap::new()),
@@ -741,6 +752,10 @@ impl SchemaRegistry {
     }
 
     pub fn physical_admission_ready(&self, database: &str) -> bool {
+        // A restarted source stays closed until its peer denies supersession.
+        if self.physical_source_unconfirmed(database) {
+            return false;
+        }
         let bound = self.bound_vm_id(database);
         if bound.is_none() && (self.physical.get(database).is_some() || self.physical_sources.get(database).is_some()) { return false; }
         !bound.as_deref().is_some_and(|id| self.physical_sources.has_grant_for_source_vm(database, id))
@@ -754,6 +769,16 @@ impl SchemaRegistry {
                     r.phase == crate::replication::PhysicalPhase::Activated && r.candidate_id == bound
                 } else { r.previous_vm_id == bound }
             })
+    }
+
+    pub fn physical_source_unconfirmed(&self, database: &str) -> bool {
+        self.physical_unconfirmed.lock().unwrap().contains(database)
+    }
+
+    /// Clear the startup gate; true when it was set. Supersession is checked
+    /// by callers and is independently permanent via the source fence.
+    pub fn confirm_physical_source(&self, database: &str) -> bool {
+        self.physical_unconfirmed.lock().unwrap().remove(database)
     }
 
     pub fn physical_source_fenced(&self, database: &str) -> bool {

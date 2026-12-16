@@ -8,15 +8,20 @@
 //! advance only through `verified`: it never changes the ordinary database
 //! binding, promotes either VM, or tears down logical replication.
 //! A separate recovery worker resumes only explicitly authorized handoffs.
+//!
+//! Forced promotion (`physical-force-promote`) is the operator path for a lost
+//! source: it never reads a grant, refuses while the source answers at all,
+//! and promotes at the standby's own replay position. A returning source is
+//! held closed until its peer proves it was not superseded.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use anyhow::{Context, Result, bail};
-use tracing::warn;
+use tracing::{error, info, warn};
 
 use crate::registry::SchemaRegistry;
-use super::{PhysicalHandoffGrant, PhysicalPhase, PhysicalRecord, PhysicalSourceRecord, Role, State, peer::PeerClient, wire};
+use super::{PhysicalHandoffGrant, PhysicalPhase, PhysicalRecord, PhysicalSourceRecord, Role, State, peer::{PeerClient, PeerProbe}, wire};
 
 const SETTINGS: [&str; 5] = ["max_connections", "max_prepared_transactions", "max_locks_per_transaction", "max_wal_senders", "max_worker_processes"];
 
@@ -147,7 +152,7 @@ pub async fn accept_candidate(reg: &Arc<SchemaRegistry>, req: wire::PhysicalRepl
     if reg.physical().get(&req.database).is_some_and(|r| r.generation == req.generation) {
         reg.physical().set_repl(&req.database, &req.generation, req.repl.clone())?;
     }
-    let intent = PhysicalRecord { database: req.database.clone(), generation: req.generation.clone(), predecessor: req.predecessor.clone(), candidate_name: PhysicalRecord::candidate_name(&req.generation), repl: Some(req.repl.clone()), candidate_id: None, previous_vm_id: Some(previous.clone()), source_node: req.source_node.clone(), source_vm_id: req.source_vm_id.clone(), system_identifier: req.system_identifier.clone(), pg_major: req.pg_major, slot: req.slot.clone(), phase: PhysicalPhase::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None };
+    let intent = PhysicalRecord { database: req.database.clone(), generation: req.generation.clone(), predecessor: req.predecessor.clone(), candidate_name: PhysicalRecord::candidate_name(&req.generation), repl: Some(req.repl.clone()), candidate_id: None, previous_vm_id: Some(previous.clone()), source_node: req.source_node.clone(), source_vm_id: req.source_vm_id.clone(), system_identifier: req.system_identifier.clone(), pg_major: req.pg_major, slot: req.slot.clone(), phase: PhysicalPhase::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None };
     let rec = if let Some(prior) = &req.reseed_from {
         if req.predecessor.as_deref() != Some(prior) { bail!("physical reseed ancestry mismatch"); }
         let old = reg.physical().get(&req.database).context("physical reseed requires prior candidate ownership")?;
@@ -275,6 +280,7 @@ pub async fn handoff_source(reg: &Arc<SchemaRegistry>, req: wire::PhysicalHandof
         || reg.bound_vm_id(&req.database).as_deref() != Some(&source.source_vm_id)
         || source.system_identifier != req.system_identifier || source.pg_major != req.pg_major
         || reg.replication_cfg().context("replication disabled")?.node_name != req.source_node { bail!("handoff request does not match durable source ownership"); }
+    if source.superseded() { bail!("physical source was superseded by a forced promotion; it can never hand off"); }
     let peer = reg.peers().get(&source.peer).context("physical source peer is missing")?;
     let client = PeerClient::new(peer, reg.replication_cfg().context("replication disabled")?.peer_timeout)?;
     let info = client.node_info().await?;
@@ -342,6 +348,19 @@ pub fn spawn_handoff_recovery(reg: Arc<SchemaRegistry>) {
                 }));
             }
             for rec in reg.physical().list().into_iter().filter(|r| r.handoff_started() && r.phase != PhysicalPhase::Activated) {
+                // A forced record has no source grant to read; resume it only
+                // through its own durable barrier.
+                if rec.is_forced() {
+                    if workers.contains_key(&rec.database) {
+                        continue;
+                    }
+                    let database = rec.database.clone();
+                    let registry = reg.clone();
+                    workers.insert(database.clone(), tokio::spawn(async move {
+                        if let Err(error) = resume_forced_promotion(&registry, &database).await { warn!(%database, %error, "forced physical promotion recovery will retry"); }
+                    }));
+                    continue;
+                }
                 requests.push((false, wire::PhysicalHandoffRequest {
                     database: rec.database, generation: rec.generation, candidate_id: rec.candidate_id.unwrap(),
                     source_vm_id: rec.source_vm_id, system_identifier: rec.system_identifier, pg_major: rec.pg_major,
@@ -351,7 +370,8 @@ pub fn spawn_handoff_recovery(reg: Arc<SchemaRegistry>) {
             for rec in reg.physical_sources().pending_handoffs() {
                 // An old source can remain current in its source journal after
                 // a fresh incoming activation. It no longer has work to drive.
-                if reg.bound_vm_id(&rec.database).as_deref() != Some(&rec.source_vm_id) { continue; }
+                // A superseded source's peer already promoted without it.
+                if reg.bound_vm_id(&rec.database).as_deref() != Some(&rec.source_vm_id) || rec.superseded() { continue; }
                 requests.push((true, wire::PhysicalHandoffRequest {
                     database: rec.database, generation: rec.generation, candidate_id: rec.handoff_candidate.unwrap(),
                     source_vm_id: rec.source_vm_id, system_identifier: rec.system_identifier, pg_major: rec.pg_major,
@@ -413,6 +433,9 @@ pub async fn accept_handoff(reg: &Arc<SchemaRegistry>, req: wire::PhysicalHandof
         || rec.source_vm_id != req.source_vm_id || rec.system_identifier != req.system_identifier || rec.pg_major != req.pg_major {
         bail!("stale or identity-mismatched physical handoff request");
     }
+    if rec.is_forced() {
+        bail!("physical candidate was force-promoted; resume it with physical-force-promote");
+    }
     if rec.repl.is_none() {
         let logical = reg.replication().get(&req.database).context("physical candidate lost replication credential")?;
         if logical.role != Role::Replica || logical.peer != rec.source_node { bail!("legacy candidate credential ancestry mismatch"); }
@@ -432,40 +455,396 @@ pub async fn accept_handoff(reg: &Arc<SchemaRegistry>, req: wire::PhysicalHandof
     } else if !rec.handoff_started() || rec.handoff_barrier.as_deref() != Some(&req.barrier_lsn) {
         bail!("physical candidate is not ready or its durable barrier differs");
     }
+    drive_promotion(reg, rec, &candidate, &previous).await
+}
+
+/// Drive a durable promotion from `Prepared` (planned only) or `Promoting`
+/// through `Activated`. The caller holds `replication_operation` and has
+/// already persisted the barrier; every step below is idempotent on retry.
+async fn drive_promotion(
+    reg: &Arc<SchemaRegistry>,
+    mut rec: PhysicalRecord,
+    candidate: &str,
+    previous: &str,
+) -> Result<wire::PhysicalRecordJson> {
+    let (database, generation) = (rec.database.clone(), rec.generation.clone());
+    let barrier = rec
+        .handoff_barrier
+        .clone()
+        .context("physical promotion lacks a durable barrier")?;
     if rec.phase == PhysicalPhase::Activated {
-        if reg.bound_vm_id(&req.database).as_deref() != Some(&candidate) { bail!("activated handoff binding changed"); }
+        if reg.bound_vm_id(&database).as_deref() != Some(candidate) {
+            bail!("activated handoff binding changed");
+        }
         return Ok((&rec).into());
     }
-    let mut env = promotion_env(&rec, &req.barrier_lsn);
+    let mut env = promotion_env(&rec, &barrier);
     if rec.phase == PhysicalPhase::Prepared {
-        run_guest(reg, &rec.candidate_name, &candidate, "prepare-promotion", env.clone()).await?;
-        rec = reg.physical().advance(&req.database, &req.generation, PhysicalPhase::Prepared, PhysicalPhase::Promoting, None)?;
+        if rec.is_forced() {
+            bail!("forced promotion cannot pass through the source-fenced prepared phase");
+        }
+        run_guest(
+            reg,
+            &rec.candidate_name,
+            candidate,
+            "prepare-promotion",
+            env.clone(),
+        )
+        .await?;
+        rec = reg.physical().advance(
+            &database,
+            &generation,
+            PhysicalPhase::Prepared,
+            PhysicalPhase::Promoting,
+            None,
+        )?;
     }
     if rec.phase == PhysicalPhase::Promoting {
         env.insert("PG_FC_ADMIN_ROLE".into(), reg.cfg().pg_user.clone());
         env.insert("PG_FC_ADMIN_PASSWORD".into(), reg.cfg().pg_password.clone().context("physical promotion requires configured admin password")?);
-        run_guest(reg, &rec.candidate_name, &candidate, "promote", env).await?;
-        rec = reg.physical().advance(&req.database, &req.generation, PhysicalPhase::Promoting, PhysicalPhase::Promoted, None)?;
+        // The forced guest command fences the tenant database itself after
+        // promotion: no source WAL ever carried that fence to this standby.
+        let action = if rec.is_forced() {
+            "force-promote"
+        } else {
+            "promote"
+        };
+        run_guest(reg, &rec.candidate_name, candidate, action, env).await?;
+        rec = reg.physical().advance(
+            &database,
+            &generation,
+            PhysicalPhase::Promoting,
+            PhysicalPhase::Promoted,
+            None,
+        )?;
     }
-    if rec.phase == PhysicalPhase::Promoted { rec = reg.physical().advance(&req.database, &req.generation, PhysicalPhase::Promoted, PhysicalPhase::Binding, None)?; }
+    if rec.phase == PhysicalPhase::Promoted {
+        rec = reg.physical().advance(
+            &database,
+            &generation,
+            PhysicalPhase::Promoted,
+            PhysicalPhase::Binding,
+            None,
+        )?;
+    }
     if rec.phase == PhysicalPhase::Binding {
-        reg.commit_physical_binding(&req.database, &previous, &candidate).await?;
+        // Expected-old is `previous`; a bound standby already names the
+        // candidate, which the CAS accepts as an exact retry.
+        reg.commit_physical_binding(&database, previous, candidate).await?;
         // The old logical VM remains owned by PhysicalRecord; only stale local
         // logical routing metadata is retired.
-        if let Some(fence) = reg.replication().get(&req.database).and_then(|r| r.fence) {
+        if let Some(fence) = reg.replication().get(&database).and_then(|r| r.fence) {
             if fence.vm_id != previous { bail!("logical fence does not belong to the retired VM"); }
             // This changes bookkeeping only, after the replacement binding is
             // durable. Never issue ALTER DATABASE against the retired writer.
-            reg.replication().clear_fence(&req.database)?;
+            reg.replication().clear_fence(&database)?;
         }
-        reg.replication().remove(&req.database)?;
-        let mut open_env = promotion_env(&rec, &req.barrier_lsn);
+        reg.replication().remove(&database)?;
+        let mut open_env = promotion_env(&rec, &barrier);
         open_env.insert("PG_FC_ADMIN_ROLE".into(), reg.cfg().pg_user.clone());
         open_env.insert("PG_FC_ADMIN_PASSWORD".into(), reg.cfg().pg_password.clone().context("physical admission requires configured admin password")?);
-        run_guest(reg, &rec.candidate_name, &candidate, "open-admission", open_env).await?;
-        rec = reg.physical().advance(&req.database, &req.generation, PhysicalPhase::Binding, PhysicalPhase::Activated, None)?;
+        run_guest(reg, &rec.candidate_name, candidate, "open-admission", open_env).await?;
+        rec = reg.physical().advance(&database, &generation, PhysicalPhase::Binding, PhysicalPhase::Activated, None)?;
     }
     Ok((&rec).into())
+}
+
+/// Any answer from the source controller means it can still fence itself and
+/// issue a grant: forcing would then risk two writers. Only transport failure
+/// or timeout permits an operator-forced promotion.
+pub fn forced_promotion_allowed(probe: &PeerProbe) -> Result<()> {
+    match probe {
+        PeerProbe::Answered(status) => bail!(
+            "source peer is reachable (HTTP {status}); use physical-handoff so the source fences itself"
+        ),
+        PeerProbe::Unreachable(_) => Ok(()),
+    }
+}
+
+/// Operator-forced promotion of a bound standby whose source host is lost.
+pub async fn force_promote(
+    reg: &Arc<SchemaRegistry>,
+    database: &str,
+    req: wire::PhysicalForcePromoteRequest,
+) -> Result<wire::PhysicalRecordJson> {
+    let _operation = reg.replication_operation(database).await?;
+    let rec = reg
+        .physical()
+        .get(database)
+        .context("no physical standby for forced promotion")?;
+    let candidate = rec
+        .candidate_id
+        .clone()
+        .context("physical standby has no durable VM identity")?;
+    let previous = rec
+        .previous_vm_id
+        .clone()
+        .context("physical standby lost previous VM ownership")?;
+    if rec.generation != req.generation
+        || rec.source_node != req.source_node
+        || rec.source_vm_id != req.source_vm_id
+        || rec.system_identifier != req.system_identifier
+        || rec.pg_major != req.pg_major
+    {
+        bail!("forced promotion request does not match the durable physical standby identity");
+    }
+    if rec.is_forced() {
+        return drive_promotion(reg, rec, &candidate, &previous).await;
+    }
+    if rec.phase != PhysicalPhase::Standby
+        || reg.bound_vm_id(database).as_deref() != Some(&candidate)
+    {
+        bail!(
+            "forced promotion requires a bound physical standby (phase standby, binding = candidate)"
+        );
+    }
+    let rcfg = reg.replication_cfg().context("replication disabled")?;
+    let peer = reg
+        .peers()
+        .get(&rec.source_node)
+        .context("physical source peer is missing")?;
+    forced_promotion_allowed(&PeerClient::new(peer, rcfg.peer_timeout)?.probe().await?)?;
+    let replay = {
+        let guard = reg.checkout_physical_exact(database, &candidate).await?;
+        if guard.entry().sandbox_id() != candidate {
+            bail!("standby exact-ID checkout changed identity");
+        }
+        let db = guard
+            .entry()
+            .pool
+            .get()
+            .await
+            .context("connecting to the physical standby")?;
+        let row = db.query_one("SELECT pg_is_in_recovery(), (pg_control_system()).system_identifier::text, pg_last_wal_replay_lsn()::text", &[]).await?;
+        if !row.get::<_, bool>(0) || row.get::<_, String>(1) != rec.system_identifier {
+            bail!("standby is not in recovery with the expected system identifier");
+        }
+        row.get::<_, Option<String>>(2)
+            .context("standby has not replayed any WAL")?
+    };
+    let message = format!(
+        "forced physical promotion of {database} generation {} at replay {replay} without source {}/{}: {}",
+        rec.generation, rec.source_node, rec.source_vm_id, req.reason
+    );
+    error!("{message}");
+    crate::events::journal_error("physical", message);
+    // Durable before any guest effect; retries and recovery resume this barrier.
+    let rec =
+        reg.physical()
+            .begin_forced_promotion(database, &req.generation, &replay, &req.reason)?;
+    drive_promotion(reg, rec, &candidate, &previous).await
+}
+
+async fn resume_forced_promotion(
+    reg: &Arc<SchemaRegistry>,
+    database: &str,
+) -> Result<wire::PhysicalRecordJson> {
+    let _operation = reg.replication_operation(database).await?;
+    let rec = reg
+        .physical()
+        .get(database)
+        .filter(PhysicalRecord::is_forced)
+        .context("forced promotion record disappeared")?;
+    let candidate = rec
+        .candidate_id
+        .clone()
+        .context("forced promotion has no candidate VM")?;
+    let previous = rec
+        .previous_vm_id
+        .clone()
+        .context("forced promotion lost previous VM ownership")?;
+    drive_promotion(reg, rec, &candidate, &previous).await
+}
+
+/// What a peer's physical record proves about one local source.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SourceVerdict {
+    Superseded,
+    NotSuperseded,
+}
+
+/// A peer that force-promoted a standby of this exact source VM supersedes it,
+/// whatever generation it reports. Anything else is not proof of supersession.
+pub fn classify_source(
+    peer: &wire::PhysicalRecordJson,
+    source: &PhysicalSourceRecord,
+) -> SourceVerdict {
+    let promoting = matches!(
+        peer.phase.as_str(),
+        "promoting" | "promoted" | "binding" | "activated"
+    );
+    if peer.forced.is_some()
+        && promoting
+        && peer.database == source.database
+        && peer.source_vm_id == source.source_vm_id
+    {
+        SourceVerdict::Superseded
+    } else {
+        SourceVerdict::NotSuperseded
+    }
+}
+
+/// Sources gated at startup: still bound, unfinished, and with a peer that
+/// could have force-promoted their standby while this host was away.
+pub fn startup_unconfirmed(
+    sources: &[PhysicalSourceRecord],
+    bound: impl Fn(&str) -> Option<String>,
+    has_peer: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    sources
+        .iter()
+        .filter(|s| {
+            !s.handoff_complete
+                && !s.superseded()
+                && has_peer(&s.peer)
+                && bound(&s.database).as_deref() == Some(s.source_vm_id.as_str())
+        })
+        .map(|s| s.database.clone())
+        .collect()
+}
+
+/// Watch every bound, unfinished source (immediately, then every 15 s). A
+/// superseded source is fenced permanently; an answering peer that did not
+/// supersede it clears the startup gate; an unreachable peer changes nothing.
+pub fn spawn_source_watch(reg: Arc<SchemaRegistry>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            watch_sources_once(&reg).await;
+        }
+    });
+}
+
+pub(crate) async fn watch_sources_once(reg: &Arc<SchemaRegistry>) {
+    let timeout = reg
+        .replication_cfg()
+        .map(|c| c.peer_timeout)
+        .unwrap_or(Duration::from_secs(10));
+    for source in reg.physical_sources().list() {
+        if source.handoff_complete
+            || source.superseded()
+            || reg.bound_vm_id(&source.database).as_deref() != Some(source.source_vm_id.as_str())
+        {
+            continue;
+        }
+        let Some(peer) = reg.peers().get(&source.peer) else {
+            continue;
+        };
+        let answer = match PeerClient::new(peer, timeout) {
+            Ok(client) => client.physical_status(&source.database).await,
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(record) if classify_source(&record, &source) == SourceVerdict::Superseded => {
+                if let Err(e) = supersede_source(reg, &source, &record).await {
+                    warn!(database = %source.database, error = %format!("{e:#}"), "could not record physical source supersession; will retry");
+                }
+            }
+            Ok(_) => {
+                if reg.confirm_physical_source(&source.database) {
+                    info!(database = %source.database, "physical source peer confirmed no forced promotion; admission gate cleared");
+                }
+            }
+            Err(e) if reg.physical_source_unconfirmed(&source.database) => {
+                warn!(database = %source.database, error = %format!("{e:#}"), "physical source peer unavailable; admission stays closed until it answers or an operator confirms");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Durably and permanently fence a source its peer replaced, then best-effort
+/// close the old guest's tenant database and end its tenant sessions.
+async fn supersede_source(
+    reg: &Arc<SchemaRegistry>,
+    source: &PhysicalSourceRecord,
+    peer: &wire::PhysicalRecordJson,
+) -> Result<()> {
+    // Never blocked by database maintenance: this only ever closes admission.
+    let _operation = reg.raw_replication_operation(&source.database).await;
+    let current = reg
+        .physical_sources()
+        .get(&source.database)
+        .context("physical source disappeared")?;
+    if current.generation != source.generation || current.source_vm_id != source.source_vm_id {
+        return Ok(());
+    }
+    reg.physical_sources().set_fence(
+        &source.database,
+        &source.generation,
+        super::physical_store::SUPERSEDED,
+        None,
+    )?;
+    let message = format!(
+        "physical source {} VM {} was superseded by forced promotion of generation {} on {} (candidate {}); admission permanently closed",
+        source.database,
+        source.source_vm_id,
+        peer.generation,
+        source.peer,
+        peer.candidate_id.as_deref().unwrap_or("unknown")
+    );
+    error!("{message}");
+    crate::events::journal_error("physical", message);
+    let closed = async {
+        let (_guard, maintenance) = reg.maintenance_client(&source.database).await?;
+        maintenance
+            .batch_execute("SET synchronous_commit = on")
+            .await?;
+        maintenance
+            .batch_execute(&super::sql::set_allow_connections(&source.database, false))
+            .await?;
+        maintenance
+            .execute(
+                super::sql::TERMINATE_APP_SESSIONS_SQL,
+                &[&source.database, &source.slot],
+            )
+            .await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = closed {
+        warn!(database = %source.database, error = %format!("{e:#}"), "superseded source guest could not be closed; the pooler still refuses admission");
+    }
+    Ok(())
+}
+
+/// Operator override: the peer is gone for good and never promoted. Refused
+/// for a superseded source; clears only the in-memory startup gate.
+pub async fn confirm_source(
+    reg: &Arc<SchemaRegistry>,
+    database: &str,
+    req: wire::PhysicalSourceConfirmRequest,
+) -> Result<bool> {
+    let _operation = reg.raw_replication_operation(database).await;
+    let source = reg
+        .physical_sources()
+        .get(database)
+        .context("no physical source operation")?;
+    if source.generation != req.generation
+        || source.source_vm_id != req.source_vm_id
+        || reg.bound_vm_id(database).as_deref() != Some(source.source_vm_id.as_str())
+    {
+        bail!("source confirmation does not match the bound physical source");
+    }
+    if source.superseded() {
+        bail!("physical source was superseded by a forced promotion; it can never be confirmed");
+    }
+    let cleared = reg.confirm_physical_source(database);
+    let message = format!(
+        "operator confirmed physical source {database} VM {} without its peer {}; startup gate {}",
+        source.source_vm_id,
+        source.peer,
+        if cleared {
+            "cleared"
+        } else {
+            "was already clear"
+        }
+    );
+    error!("{message}");
+    crate::events::journal_error("physical", message);
+    Ok(cleared)
 }
 
 fn promotion_env(rec: &PhysicalRecord, barrier: &str) -> HashMap<String, String> {
@@ -478,9 +857,13 @@ fn promotion_env(rec: &PhysicalRecord, barrier: &str) -> HashMap<String, String>
 
 async fn run_guest(reg: &SchemaRegistry, name: &str, id: &str, action: &str, env: HashMap<String, String>) -> Result<()> {
     let sandbox = crate::vm::connect_physical_candidate(reg.cfg(), name, id).await?;
-    let command = if action == "open-admission" {
-        OPEN_ADMISSION
-    } else { if action == "promote" { "/usr/local/bin/pg-fc-physical promote" } else { "/usr/local/bin/pg-fc-physical prepare-promotion" } };
+    let command = match action {
+        "open-admission" => OPEN_ADMISSION,
+        "promote" => "/usr/local/bin/pg-fc-physical promote",
+        "force-promote" => "/usr/local/bin/pg-fc-physical force-promote",
+        "prepare-promotion" => "/usr/local/bin/pg-fc-physical prepare-promotion",
+        _ => bail!("unknown physical guest action {action}"),
+    };
     let out = crate::vm::physical_exec(reg.cfg(), &sandbox, command, env, "physical handoff guest transition").await?;
     if out.exit_code != 0 { bail!("guest physical handoff {action} failed (exit {})", out.exit_code); }
     Ok(())
@@ -576,6 +959,158 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_promotion_is_refused_whenever_the_source_answers() {
+        for status in [200, 401, 404, 500, 502] {
+            let error = forced_promotion_allowed(&PeerProbe::Answered(status))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("source peer is reachable") && error.contains("physical-handoff"),
+                "{error}"
+            );
+        }
+        forced_promotion_allowed(&PeerProbe::Unreachable("connection refused".into())).unwrap();
+    }
+
+    fn source_record() -> PhysicalSourceRecord {
+        PhysicalSourceRecord {
+            database: "fleet".into(),
+            generation: "g1".into(),
+            predecessor: None,
+            source_vm_id: "us5-vm".into(),
+            repl: None,
+            fence: None,
+            system_identifier: "123".into(),
+            pg_major: 18,
+            slot: "pgfc_phys_g1".into(),
+            source_lsn: "0/1".into(),
+            peer: "us4".into(),
+            handoff_candidate: None,
+            handoff_complete: false,
+            handoff: None,
+            last_error: None,
+        }
+    }
+
+    fn peer_record(phase: &str, forced: bool) -> wire::PhysicalRecordJson {
+        wire::PhysicalRecordJson {
+            database: "fleet".into(),
+            generation: "g1".into(),
+            phase: phase.into(),
+            candidate_id: Some("us4-vm".into()),
+            previous_vm_id: Some("us4-old".into()),
+            source_vm_id: "us5-vm".into(),
+            source_node: "us5".into(),
+            system_identifier: "123".into(),
+            pg_major: 18,
+            previous_retirement: None,
+            forced: forced.then(|| super::super::physical_store::ForcedPromotion {
+                at_unix: 1,
+                replay_lsn: "0/AB".into(),
+                reason: "lost".into(),
+            }),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn only_a_forced_promotion_of_this_exact_source_vm_supersedes_it() {
+        let source = source_record();
+        for phase in ["promoting", "promoted", "binding", "activated"] {
+            assert_eq!(
+                classify_source(&peer_record(phase, true), &source),
+                SourceVerdict::Superseded,
+                "{phase}"
+            );
+            assert_eq!(
+                classify_source(&peer_record(phase, false), &source),
+                SourceVerdict::NotSuperseded,
+                "planned {phase}"
+            );
+        }
+        // A different generation still names this VM: fail toward supersession.
+        let mut other_generation = peer_record("activated", true);
+        other_generation.generation = "g9".into();
+        assert_eq!(
+            classify_source(&other_generation, &source),
+            SourceVerdict::Superseded
+        );
+        for phase in ["verified", "standby", "standbybinding"] {
+            assert_eq!(
+                classify_source(&peer_record(phase, false), &source),
+                SourceVerdict::NotSuperseded
+            );
+        }
+        let mut other_vm = peer_record("activated", true);
+        other_vm.source_vm_id = "us5-older".into();
+        assert_eq!(
+            classify_source(&other_vm, &source),
+            SourceVerdict::NotSuperseded
+        );
+        let mut other_db = peer_record("activated", true);
+        other_db.database = "other".into();
+        assert_eq!(
+            classify_source(&other_db, &source),
+            SourceVerdict::NotSuperseded
+        );
+    }
+
+    #[test]
+    fn startup_gate_covers_only_bound_unfinished_sources_with_a_peer() {
+        let base = source_record();
+        let mut complete = source_record();
+        complete.database = "complete".into();
+        complete.source_vm_id = "c".into();
+        complete.handoff_candidate = Some("x".into());
+        complete.handoff_complete = true;
+        complete.handoff = Some(PhysicalHandoffGrant {
+            candidate_id: "x".into(),
+            peer: "us4".into(),
+            barrier_lsn: "0/1".into(),
+        });
+        let mut moved = source_record();
+        moved.database = "moved".into();
+        moved.source_vm_id = "m".into();
+        let mut orphan = source_record();
+        orphan.database = "orphan".into();
+        orphan.source_vm_id = "o".into();
+        orphan.peer = "gone".into();
+        let mut superseded = source_record();
+        superseded.database = "superseded".into();
+        superseded.source_vm_id = "s".into();
+        superseded.fence = Some(super::super::physical_store::PhysicalFence {
+            phase: "superseded".into(),
+            barrier_lsn: None,
+        });
+        let mut authorized = source_record();
+        authorized.database = "authorized".into();
+        authorized.source_vm_id = "a".into();
+        authorized.handoff_candidate = Some("x".into());
+        let sources = [base, complete, moved, orphan, superseded, authorized];
+        let gated = startup_unconfirmed(
+            &sources,
+            |db| {
+                Some(
+                    match db {
+                        "fleet" => "us5-vm",
+                        "complete" => "c",
+                        "moved" => "elsewhere",
+                        "orphan" => "o",
+                        "superseded" => "s",
+                        "authorized" => "a",
+                        _ => unreachable!(),
+                    }
+                    .into(),
+                )
+            },
+            |peer| peer == "us4",
+        );
+        let mut gated: Vec<_> = gated.into_iter().collect();
+        gated.sort();
+        assert_eq!(gated, ["authorized", "fleet"]);
+    }
 
     #[tokio::test]
     async fn runtime_wait_requires_a_true_probe_after_startup() {

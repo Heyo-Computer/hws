@@ -780,6 +780,13 @@ pub(super) async fn fence_postgres(
 
 pub async fn unfence(reg: &Arc<SchemaRegistry>, database: &str) -> Result<()> {
     let _operation = reg.replication_operation(database).await?;
+    if reg.physical_sources().get(database).is_some_and(|r| {
+        r.superseded() && reg.bound_vm_id(database).as_deref() == Some(&r.source_vm_id)
+    }) {
+        bail!(
+            "physical source was superseded by a forced promotion; source admission can never be reopened"
+        );
+    }
     if reg.physical_sources().get(database).is_some_and(|r| r.handoff_candidate.is_some()
         && reg.bound_vm_id(database).as_deref() == Some(&r.source_vm_id)) {
         bail!("physical handoff is authorized and will resume; source cannot be unfenced");

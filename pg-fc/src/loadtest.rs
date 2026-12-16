@@ -1077,7 +1077,7 @@ async fn physical_handoff_restart_admission_and_source_grant_are_fail_closed() {
         candidate_name: PhysicalRecord::candidate_name("g1"), repl: None, candidate_id: None,
         previous_vm_id: Some("sb-old".into()), source_node: "us3".into(), source_vm_id: "sb-source".into(),
         system_identifier: "123456".into(), pg_major: 18, slot: "physical_acme".into(),
-        phase: P::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None }).unwrap();
+        phase: P::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None }).unwrap();
     for (from, to, id) in [(P::Intent, P::Creating, None), (P::Creating, P::Candidate, Some("sb-candidate".into())),
         (P::Candidate, P::Seeding, None), (P::Seeding, P::Verified, None)] {
         assert!(reg.physical_admission_ready("acme"), "preparation must preserve the old serving database");
@@ -1157,7 +1157,7 @@ async fn writer_tunnel_preserves_postgres_auth_and_session() {
         candidate_name: "repl-seed-writer-test".into(), repl: None, candidate_id: None,
         previous_vm_id: Some("sb-previous".into()), source_node: "source".into(), source_vm_id: "sb-source".into(),
         system_identifier: system.clone(), pg_major: 18, slot: "writer_slot".into(), phase: P::Intent,
-        handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None,
+        handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None,
     }).unwrap();
     for (from, to, id) in [(P::Intent, P::Creating, None), (P::Creating, P::Candidate, Some(vm.into())), (P::Candidate, P::Seeding, None), (P::Seeding, P::Verified, None)] {
         reg.physical().advance(&database, "writer-test", from, to, id).unwrap();
@@ -1253,7 +1253,7 @@ async fn physical_three_transfers_preserve_revocation_and_replication_credential
         let intent = PhysicalRecord { database: "acme".into(), generation: generation.clone(), predecessor,
             candidate_name: PhysicalRecord::candidate_name(&generation), repl: Some(login.clone()), candidate_id: None,
             previous_vm_id: Some(previous_vm.clone()), source_node: ["us3", "eu1"][source_idx].into(), source_vm_id: source_vm.clone(),
-            system_identifier: "123456".into(), pg_major: 18, slot: source.slot.clone(), phase: P::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, last_error: None };
+            system_identifier: "123456".into(), pg_major: 18, slot: source.slot.clone(), phase: P::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None };
         if round == 0 { target_reg.physical().create(intent).unwrap(); }
         else { target_reg.physical().create_successor(intent, &target_reg.physical_sources().get("acme").unwrap(), &previous_vm).unwrap(); }
         for (from, to, id) in [(P::Intent, P::Creating, None), (P::Creating, P::Candidate, Some(candidate.into())), (P::Candidate, P::Seeding, None), (P::Seeding, P::Verified, None)] {
@@ -1349,4 +1349,328 @@ async fn physical_candidate_unknown_create_never_duplicates() {
     assert_eq!(sb.sandbox_id(), "sb-candidate");
     assert_eq!(owned.lock().unwrap().as_deref(), Some("sb-candidate"));
     assert_eq!(daemon().metrics.calls.lock().unwrap().get("POST /sandbox-deploy").copied().unwrap_or(0), 0);
+}
+
+/// Forced promotion end to end against fake peer controllers: a live source
+/// refuses it, an unreachable one journals nothing before the replay read, a
+/// bound standby's binding CAS is an exact retry, and a returning source stays
+/// closed until its peer denies supersession, or forever once superseded.
+#[tokio::test]
+async fn forced_promotion_refuses_live_source_and_returning_source_fails_closed() {
+    use crate::replication::{
+        PhysicalPhase as P, PhysicalRecord, PhysicalSourceRecord, physical, wire,
+    };
+    use crate::writer_routing::{Route, route};
+    let _exclusive = exclusive().await;
+    let base = config_for(0, 0);
+    let dir = base.state_file.parent().unwrap().join("forced-promotion");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let peer_status: Arc<StdMutex<Option<serde_json::Value>>> = Arc::new(StdMutex::new(None));
+    let status = peer_status.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/replication/peer/node",
+            get(|| async { axum::Json(json!({"node": "peer", "replication_enabled": true})) }),
+        )
+        .route(
+            "/api/replication/{database}/physical",
+            get(move || {
+                let status = status.lock().unwrap().clone();
+                async move {
+                    match status {
+                        Some(v) => axum::Json(v).into_response(),
+                        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dead = {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", closed.local_addr().unwrap())
+    };
+    let config = |region: &str, rows: &str, peers: &[(&str, &str)]| {
+        let mut cfg = base.clone();
+        cfg.state_file = dir.join(format!("{region}.tsv"));
+        cfg.replication_file = dir.join(format!("{region}-replication.tsv"));
+        cfg.peers_file = dir.join(format!("{region}-peers.tsv"));
+        cfg.replication = Some(crate::config::ReplicationConfig {
+            node_name: region.into(),
+            advertise_host: None,
+            advertise_port: 6432,
+            sslmode: "require".into(),
+            allow_insecure: false,
+            peer_timeout: Duration::from_secs(1),
+            setup_deadline: Duration::from_secs(1),
+            monitor_interval: None,
+            slot_stale: Duration::from_secs(60),
+            lag_warn_bytes: 1024,
+            fix_sequences: true,
+        });
+        let store = crate::peers::PeerStore::load(cfg.peers_file.clone());
+        for (name, url) in peers {
+            store
+                .create(name, url, "admin", "test-password", "127.0.0.1", 6432)
+                .unwrap();
+        }
+        std::fs::write(&cfg.state_file, rows).unwrap();
+        cfg
+    };
+
+    // Destination (us4): two bound standbys, one with a live and one with a dead source.
+    let us4 = config(
+        "us4",
+        "acme\tu4-old\t0\tlive\nbeta\tb4-old\t0\tlive\n",
+        &[("us5", &live), ("us5dead", &dead)],
+    );
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(us4.clone()).unwrap());
+    for (db, source_node, old, new) in [
+        ("acme", "us5", "u4-old", "u4-new"),
+        ("beta", "us5dead", "b4-old", "b4-new"),
+    ] {
+        let generation = format!("{db}-g1");
+        reg.physical()
+            .create(PhysicalRecord {
+                database: db.into(),
+                generation: generation.clone(),
+                predecessor: None,
+                candidate_name: PhysicalRecord::candidate_name(&generation),
+                repl: None,
+                candidate_id: None,
+                previous_vm_id: Some(old.into()),
+                source_node: source_node.into(),
+                source_vm_id: "u5".into(),
+                system_identifier: "123456".into(),
+                pg_major: 18,
+                slot: "physical_acme".into(),
+                phase: P::Intent,
+                handoff_barrier: None,
+                standby_lsn: None,
+                previous_retirement: None,
+                forced: None,
+                last_error: None,
+            })
+            .unwrap();
+        for (from, to, id) in [
+            (P::Intent, P::Creating, None),
+            (P::Creating, P::Candidate, Some(new.to_string())),
+            (P::Candidate, P::Seeding, None),
+            (P::Seeding, P::Verified, None),
+        ] {
+            reg.physical()
+                .advance(db, &generation, from, to, id)
+                .unwrap();
+        }
+        reg.physical()
+            .begin_standby_binding(db, &generation, "0/A0")
+            .unwrap();
+        reg.commit_physical_binding(db, old, new).await.unwrap();
+        reg.physical()
+            .advance(db, &generation, P::StandbyBinding, P::Standby, None)
+            .unwrap();
+    }
+    let request = |db: &str, source_node: &str| wire::PhysicalForcePromoteRequest {
+        generation: format!("{db}-g1"),
+        source_node: source_node.into(),
+        source_vm_id: "u5".into(),
+        system_identifier: "123456".into(),
+        pg_major: 18,
+        reason: "us5 lost".into(),
+    };
+    let mut wrong = request("acme", "us5");
+    wrong.system_identifier = "999".into();
+    assert!(
+        physical::force_promote(&reg, "acme", wrong)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not match")
+    );
+    let refused = physical::force_promote(&reg, "acme", request("acme", "us5"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("source peer is reachable"), "{refused}");
+    // The dead source passes the liveness gate; the stub has no guest to read
+    // replay from, so nothing may have been journaled.
+    let unreadable = physical::force_promote(&reg, "beta", request("beta", "us5dead"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        [
+            "reachable",
+            "does not match",
+            "bound physical standby",
+            "peer is missing"
+        ]
+        .iter()
+        .all(|m| !unreadable.contains(m)),
+        "{unreadable}"
+    );
+    for db in ["acme", "beta"] {
+        let rec = reg.physical().get(db).unwrap();
+        assert_eq!(
+            (rec.phase, rec.forced.is_none()),
+            (P::Standby, true),
+            "{db}"
+        );
+    }
+    // Drive the durable record as the guest-backed driver would.
+    reg.physical()
+        .begin_forced_promotion("acme", "acme-g1", "0/AB", "us5 lost")
+        .unwrap();
+    for (from, to) in [(P::Promoting, P::Promoted), (P::Promoted, P::Binding)] {
+        let restarted = Arc::new(crate::registry::SchemaRegistry::new(us4.clone()).unwrap());
+        assert!(!restarted.physical_admission_ready("acme"));
+        assert!(
+            restarted
+                .checkout("acme")
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("incomplete")
+        );
+        restarted
+            .physical()
+            .advance("acme", "acme-g1", from, to, None)
+            .unwrap();
+    }
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(us4.clone()).unwrap());
+    // A bound standby already names the candidate: the CAS is an exact retry.
+    reg.commit_physical_binding("acme", "u4-old", "u4-new")
+        .await
+        .unwrap();
+    assert_eq!(reg.bound_vm_id("acme").as_deref(), Some("u4-new"));
+    assert!(!reg.physical_admission_ready("acme"));
+    let handoff = wire::PhysicalHandoffRequest {
+        database: "acme".into(),
+        generation: "acme-g1".into(),
+        candidate_id: "u4-new".into(),
+        source_vm_id: "u5".into(),
+        system_identifier: "123456".into(),
+        pg_major: 18,
+        barrier_lsn: "0/AB".into(),
+        source_node: "us5".into(),
+    };
+    assert!(
+        physical::accept_handoff(&reg, handoff)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("force-promoted")
+    );
+    reg.physical()
+        .advance("acme", "acme-g1", P::Binding, P::Activated, None)
+        .unwrap();
+    assert!(reg.physical_admission_ready("acme"));
+    assert!(matches!(route(&reg, "acme").unwrap(), Route::Local));
+    let peer_view = wire::PhysicalRecordJson::from(&reg.physical().get("acme").unwrap());
+    drop(reg);
+
+    // Source (us5) returns. Its peer is the fake controller.
+    let us5 = config("us5", "acme\tu5\t0\tlive\n", &[("us4", &live)]);
+    let source = PhysicalSourceRecord {
+        database: "acme".into(),
+        generation: "acme-g1".into(),
+        predecessor: None,
+        source_vm_id: "u5".into(),
+        repl: None,
+        fence: None,
+        system_identifier: "123456".into(),
+        pg_major: 18,
+        slot: "physical_acme".into(),
+        source_lsn: "0/1".into(),
+        peer: "us4".into(),
+        handoff_candidate: None,
+        handoff_complete: false,
+        handoff: None,
+        last_error: None,
+    };
+    crate::replication::PhysicalSourceStore::load(
+        us5.replication_file.with_extension("physical-sources.json"),
+    )
+    .unwrap()
+    .create(source)
+    .unwrap();
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(us5.clone()).unwrap());
+    assert!(reg.physical_source_unconfirmed("acme") && !reg.physical_admission_ready("acme"));
+    // An erroring peer is not a denial.
+    physical::watch_sources_once(&reg).await;
+    assert!(reg.physical_source_unconfirmed("acme"));
+    let mut planned = peer_view.clone();
+    planned.phase = "standby".into();
+    planned.forced = None;
+    *peer_status.lock().unwrap() = Some(serde_json::to_value(&planned).unwrap());
+    physical::watch_sources_once(&reg).await;
+    assert!(!reg.physical_source_unconfirmed("acme") && reg.physical_admission_ready("acme"));
+    // Restart without the peer: the gate returns; only exact operator confirmation clears it.
+    *peer_status.lock().unwrap() = None;
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(us5.clone()).unwrap());
+    assert!(!reg.physical_admission_ready("acme"));
+    let confirm = |generation: &str, vm: &str| wire::PhysicalSourceConfirmRequest {
+        generation: generation.into(),
+        source_vm_id: vm.into(),
+    };
+    assert!(
+        physical::confirm_source(&reg, "acme", confirm("stale", "u5"))
+            .await
+            .is_err()
+    );
+    assert!(
+        physical::confirm_source(&reg, "acme", confirm("acme-g1", "u4-new"))
+            .await
+            .is_err()
+    );
+    assert!(
+        physical::confirm_source(&reg, "acme", confirm("acme-g1", "u5"))
+            .await
+            .unwrap()
+    );
+    assert!(reg.physical_admission_ready("acme"));
+    // The peer reports the forced promotion: permanent supersession, even
+    // for a source an operator had already confirmed.
+    *peer_status.lock().unwrap() = Some(serde_json::to_value(&peer_view).unwrap());
+    physical::watch_sources_once(&reg).await;
+    assert!(reg.physical_sources().get("acme").unwrap().superseded());
+    assert!(!reg.physical_admission_ready("acme"));
+    *peer_status.lock().unwrap() = Some(serde_json::to_value(&planned).unwrap());
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(us5.clone()).unwrap());
+    physical::watch_sources_once(&reg).await;
+    assert!(
+        !reg.physical_admission_ready("acme"),
+        "supersession survives restart and later peer answers"
+    );
+    assert!(
+        physical::confirm_source(&reg, "acme", confirm("acme-g1", "u5"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("superseded")
+    );
+    assert!(
+        crate::replication::orchestrate::unfence(&reg, "acme")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("superseded")
+    );
+    assert!(
+        reg.physical_sources()
+            .clear_fence("acme", "acme-g1")
+            .is_err()
+    );
+    assert!(matches!(
+        route(&reg, "acme").unwrap(),
+        Route::Unavailable(_)
+    ));
+    server.abort();
+    drop(reg);
+    std::fs::remove_dir_all(dir).unwrap();
 }
