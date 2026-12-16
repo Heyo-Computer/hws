@@ -1915,7 +1915,22 @@ impl SchemaRegistry {
             };
 
             if let Some(entry) = warm {
-                let Some(guard) = ConnGuard::acquire(entry, self.cfg.admit_timeout).await else {
+                let Some(guard) = ConnGuard::acquire(entry.clone(), self.cfg.admit_timeout).await else {
+                    // Every slot busy is also what a VM that vanished under the
+                    // entry looks like: each splice hangs dialing it until its
+                    // connect bound, and the probe below — which needs a slot —
+                    // never runs. The probe uses the entry's own pool, not a
+                    // client slot, so check here before refusing; a VM that is
+                    // gone is evicted and the retry brings it back up.
+                    if !self.entry_alive(&entry).await {
+                        warn!("schema {schema}: every slot busy and the cached VM is gone; restarting it");
+                        crate::events::journal_error(
+                            "bring-up",
+                            format!("schema {schema}: slots exhausted on a VM that is gone; restarting it"),
+                        );
+                        self.evict(schema, &cell).await;
+                        continue;
+                    }
                     bail!(
                         "schema {schema}: all client connection slots busy after {:?}; \
                          the VM's Postgres is at its connection limit",
