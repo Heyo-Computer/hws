@@ -1721,7 +1721,17 @@ mod repo_workflow {
         assert!(validate.condition.as_deref().unwrap().contains("'app-lb/src/host_bundle.rs'"),
             "the job filter must not skip a shared archive validator change");
         assert!(validate.steps.iter().any(|s| s.run.as_deref().is_some_and(|s|
-            s == "sh /workspace/.ci/rust-cache.sh cargo test --release --locked -- --test-threads=1")));
+            s == "sh /workspace/.ci/rust-cache.sh cargo test --locked -- --test-threads=1")));
+        for step in &validate.steps {
+            if let Some(command) = &step.run {
+                for line in command.lines().filter(|line| line.contains("cargo test ")) {
+                    assert!(!line.contains("--release"), "test phases must share the test profile");
+                }
+            }
+        }
+        assert!(validate.steps.iter().any(|s| s.run.as_deref().is_some_and(|s|
+            s.contains("cargo build --release --locked --bins"))),
+            "shipping binaries must retain release optimization");
 
         // Cache configuration must survive planning until runtime secrets exist.
         let mut runtime = crate::expr::Context::new();
@@ -1771,6 +1781,12 @@ mod repo_workflow {
         assert!(names("protocol").iter().any(|n| n == "Verify proxy protocol compatibility"));
         assert!(names("protocol").iter().any(|n| n == "Verify real gateway drain and stale-authority rejection"));
         assert!(!names("release").iter().any(|n| n.contains("protocol")));
+        let commands = |name: &str| -> String {
+            job(name).steps.iter().filter_map(|s| s.run.as_deref()).collect::<Vec<_>>().join("\n")
+        };
+        assert!(commands("protocol").contains("--bin app-lb --bin app-lb-fleet-import"));
+        assert!(!commands("release").contains("cargo test"), "debug tests share the protocol job's compilation");
+        assert!(commands("release").contains("cargo build --release --locked --workspace --bins"));
         assert!(!text.contains("apt-get install"), "tools are baked into the image");
     }
 

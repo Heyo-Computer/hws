@@ -644,8 +644,45 @@ impl Dispatcher {
         // Reported whether or not anything else ran: with several workflows, the
         // interesting question is usually why the *other* one did not.
         warnings.extend(skipped.into_iter().map(|s| format!("no run started — {s}")));
+        // Coalesce only identical in-flight admissions, never completed results
+        // or explicit reruns. Hash the validated source and frozen plans, not
+        // just the commit: --only, tenant scope and operator policy all matter.
+        let fingerprint = if req.rerun.is_none() && !planned.is_empty() {
+            let source: Value = serde_json::from_slice(&source_bytes)
+                .map_err(|e| DispatchError::Checkout(e.to_string()))?;
+            let plans: Vec<_> = planned.iter().map(|(_, request, plan)|
+                json!([request, plan.workflow_path, plan.workflow_name, plan.env, plan.jobs])).collect();
+            Some(hex::encode(sha2::Sha256::digest(serde_json::to_vec(&json!([
+                source, plans, partial, release_run_id.is_some()
+            ])).map_err(|e| DispatchError::Workflow(e.to_string()))?)))
+        } else { None };
         let mut tx = self.store.pool().begin().await
             .map_err(|e| DispatchError::Workflow(format!("begin submission: {e}")))?;
+        if let Some(key) = &fingerprint {
+            // Transaction-level locking also serializes the first insert when
+            // no row exists yet. A hash collision only serializes unrelated work.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(key).execute(&mut *tx).await
+                .map_err(|e| DispatchError::Workflow(format!("lock submission: {e}")))?;
+            let previous = sqlx::query("SELECT run_ids,release_run_id FROM ci_active_submission a
+                WHERE fingerprint=$1
+                AND (SELECT count(*) FROM ci_run r WHERE r.id=ANY(a.run_ids))=cardinality(a.run_ids)
+                AND EXISTS(SELECT 1 FROM ci_run r WHERE r.id=ANY(a.run_ids)
+                    AND r.status NOT IN ('success','failure','cancelled','skipped'))")
+                .bind(key).fetch_optional(&mut *tx).await
+                .map_err(|e| DispatchError::Workflow(format!("find active submission: {e}")))?;
+            if let Some(previous) = previous {
+                let existing: Vec<String> = previous.get("run_ids");
+                let submission = previous.get("release_run_id");
+                tx.commit().await
+                    .map_err(|e| DispatchError::Workflow(format!("commit reused submission: {e}")))?;
+                // Also recover admission whose controller stopped after commit
+                // but before publishing its first jobs. advance_run is fenced.
+                for id in &existing { self.advance_run(id).await?; }
+                warnings.push("identical submission already active; following its existing runs".into());
+                return Ok(Submitted { run_ids: existing, warnings, submission });
+            }
+        }
         for (id, request, plan) in &planned {
             Store::create_run_in(&mut tx, id, request, plan).await?;
             Store::record_source_in(&mut tx, id, &source_bytes).await?;
@@ -659,6 +696,14 @@ impl Dispatcher {
             let validations = run_ids.iter().filter(|id| *id != release).cloned().collect::<Vec<_>>();
             crate::submission::record(&mut tx, release, &validations).await
                 .map_err(DispatchError::Workflow)?;
+        }
+        if let Some(key) = &fingerprint {
+            sqlx::query("INSERT INTO ci_active_submission(fingerprint,first_run_id,run_ids,release_run_id)
+                VALUES($1,$2,$3,$4) ON CONFLICT(fingerprint) DO UPDATE SET
+                first_run_id=EXCLUDED.first_run_id,run_ids=EXCLUDED.run_ids,release_run_id=EXCLUDED.release_run_id")
+                .bind(key).bind(&run_ids[0]).bind(&run_ids).bind(&release_run_id)
+                .execute(&mut *tx).await
+                .map_err(|e| DispatchError::Workflow(format!("record active submission: {e}")))?;
         }
         tx.commit().await.map_err(|e| DispatchError::Workflow(format!("commit submission: {e}")))?;
         // Nothing becomes schedulable before the complete membership commits.
@@ -4089,13 +4134,9 @@ where
 /// host.
 async fn consume(dispatcher: Arc<Dispatcher>, route: Route) {
     let label = format!("{route:?}");
-    /// How many unpinned jobs one network queue may be running at once — the
-    /// fan-out bound for `Route::Network` below. Small: each slot can be a VM
-    /// create somewhere in the fleet.
-    const NETWORK_CONCURRENCY: usize = 4;
     let slots = Arc::new(tokio::sync::Semaphore::new(match &route {
         Route::Runner(_) => 1,
-        Route::Network(_) => NETWORK_CONCURRENCY,
+        Route::Network(_) => dispatcher.config.network_concurrency as usize,
     }));
     loop {
         let consumer = match dispatcher.bus.consumer_for(&route).await {
@@ -7961,6 +8002,68 @@ jobs:
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
+    async fn active_submissions_coalesce_without_reusing_different_work_or_reruns() {
+        unsafe {
+            std::env::set_var("CI_NATIVE_RUNNER_SECRET", "test-active-submissions");
+            std::env::set_var("CI_NETWORK_CONCURRENCY", "8");
+        }
+        let disk = tempfile::tempdir().unwrap();
+        let other_disk = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(disk.path()).await;
+        assert_eq!(d.config.network_concurrency, 8);
+        unsafe { std::env::remove_var("CI_NETWORK_CONCURRENCY"); }
+        let other = test_dispatcher(other_disk.path()).await;
+        assert_eq!(other.config.network_concurrency, 4);
+        let mut source = json!({
+            "baseRevision": "a".repeat(40), "targetTree": "b".repeat(40), "patchBase64": "AAEC",
+            "workflows": {
+                ".ci/workflows/one.yml": "name: one\njobs:\n  build:\n    runs-on: [macos-intel]\n    steps: [{run: echo one}]\n",
+                ".ci/workflows/two.yml": "name: two\njobs:\n  build:\n    runs-on: [macos-intel]\n    steps: [{run: echo two}]\n"
+            }
+        });
+        let mut req: crate::trigger::SubmitRequest = serde_json::from_value(json!({
+            "repository": {"url": format!("https://example.test/{}.git", crate::vm::new_id()), "name": "coalesce"},
+            "ref": "refs/heads/main", "after": "a".repeat(40),
+            "source": {"format": "git-patch", "contentBase64": ""}
+        })).unwrap();
+        req.source.bytes = Some(serde_json::to_vec(&source).unwrap());
+        let (first, duplicate) = tokio::join!(d.submit(&req, None, None), other.submit(&req, None, None));
+        let first = first.unwrap();
+        let duplicate = duplicate.unwrap();
+        assert_eq!(first.run_ids.len(), 2);
+        assert_eq!(first.run_ids, duplicate.run_ids, "concurrent controllers must return the same complete admission");
+
+        let mut partial = req.clone();
+        partial.only = vec!["one".into()];
+        let selected = d.submit(&partial, None, None).await.unwrap();
+        assert_eq!(selected.run_ids.len(), 1);
+        assert!(!first.run_ids.contains(&selected.run_ids[0]), "partial validation is independent");
+
+        source["targetTree"] = json!("c".repeat(40));
+        let mut changed = req.clone();
+        changed.source.bytes = Some(serde_json::to_vec(&source).unwrap());
+        assert_ne!(first.run_ids, d.submit(&changed, None, None).await.unwrap().run_ids, "same commit does not imply same source");
+        source["targetTree"] = json!("b".repeat(40));
+        source["workflows"][".ci/workflows/one.yml"] = json!("name: one\njobs:\n  build:\n    runs-on: [macos-intel]\n    steps: [{run: echo changed-policy}]\n");
+        changed.source.bytes = Some(serde_json::to_vec(&source).unwrap());
+        assert_ne!(first.run_ids, d.submit(&changed, None, None).await.unwrap().run_ids, "workflow changes must not reuse work");
+
+        // A different authenticated registration cannot inherit the fleet's run.
+        let repo = d.store.register_repo_in("", &req.repository.url, "coalesce", None, None, None).await.unwrap();
+        assert_ne!(first.run_ids, d.submit(&req, None, Some(&repo)).await.unwrap().run_ids);
+        d.store.delete_repo(&repo.id).await.unwrap();
+
+        d.store.cancel_run(&first.run_ids[0]).await.unwrap();
+        assert_eq!(first.run_ids, d.submit(&req, None, None).await.unwrap().run_ids, "one remaining active workflow retains the submission");
+        d.store.cancel_run(&first.run_ids[1]).await.unwrap();
+        let next = d.submit(&req, None, None).await.unwrap();
+        assert_ne!(first.run_ids, next.run_ids, "completed submissions may run again");
+        let rerun = d.rerun(&first.run_ids[0], false, None).await.unwrap();
+        assert!(!next.run_ids.contains(&rerun.run_ids[0]), "an explicit rerun is a fresh execution");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
     async fn namespace_submission_checks_only_selected_workflows() {
         unsafe {
             std::env::set_var("CI_TENANT_ONLY", "true");
@@ -7977,7 +8080,7 @@ jobs:
         d.tenants = Arc::new(crate::tenants::Tenants::fixed(
             crate::tenants::TenantSet {
                 enabled: true,
-                installed_in: vec!["team-a".into()],
+                installed_in: vec!["team-a".into(), "team-b".into()],
                 tenant_network: Some("local".into()),
                 ..Default::default()
             },
@@ -8007,6 +8110,14 @@ jobs:
             assert_eq!(run.namespace, "team-a");
             assert_eq!(run.workflow_path, ".ci/workflows/demo.yml");
         }
+        let accepted = d.submit(&req, None, Some(&repo)).await.unwrap();
+        let repeated = d.submit(&req, None, Some(&repo)).await.unwrap();
+        assert_eq!(accepted.run_ids, repeated.run_ids);
+        let other = d.store.register_repo_in("team-b", &url, "selected", Some(".ci/workflows/*.yml"), None, None).await.unwrap();
+        let isolated = d.submit(&req, None, Some(&other)).await.unwrap();
+        assert_ne!(accepted.run_ids, isolated.run_ids, "namespace scope must not share an admission");
+        assert_eq!(d.store.get_run(&isolated.run_ids[0]).await.unwrap().unwrap().namespace, "team-b");
+        d.store.delete_repo(&other.id).await.unwrap();
         req.only = vec!["fleet".into()];
         let error = d.submit(&req, None, Some(&repo)).await.err().unwrap();
         assert!(matches!(error, DispatchError::Tenancy(_)), "{error}");

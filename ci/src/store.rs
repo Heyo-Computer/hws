@@ -497,7 +497,7 @@ impl RepoToken {
 }
 
 /// What a run is being started for.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct RunRequest {
     pub workflow_id: String,
     /// The registration this submit authenticated as, when it authenticated as

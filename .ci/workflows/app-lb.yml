@@ -201,7 +201,6 @@ jobs:
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           cargo fetch --locked
           df -P / "$CARGO_TARGET_DIR"
-          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin app-lb-fleet-import || exit $?
           if ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --workspace --bins; then
             echo "=== build failed; guest kernel log tail ==="
             dmesg | tail -100 || true
@@ -350,7 +349,7 @@ jobs:
         run: |
           set -eu
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
-          sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --bin app-lb
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --bin app-lb --bin app-lb-fleet-import
           sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --bin app-lb --features reqwest/rustls-tls-native-roots
         timeout-minutes: 60
 

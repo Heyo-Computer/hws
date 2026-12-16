@@ -244,6 +244,10 @@ pub struct Config {
     /// is charset-validated here.
     pub nats_prefix: String,
 
+    /// Unpinned jobs per served network on this controller. Host admission
+    /// still enforces resource capacity; pinned runner queues stay serial.
+    pub network_concurrency: u32,
+
     /// Postgres connection string. Not dialed until the store is built.
     pub database_url: String,
     /// Bound on every statement, so a database that accepts a connection and
@@ -677,6 +681,7 @@ impl Config {
             heyvm,
             nats,
             nats_prefix,
+            network_concurrency: positive_u32("CI_NETWORK_CONCURRENCY", 4)?,
             database_url,
             // 30s is far past any query this makes — the heaviest is the
             // `/vms` inventory join over a table with one row per pooled VM —
@@ -1034,19 +1039,21 @@ mod tests {
         assert!(main.matches("config.db_max_connections").count() >= 4, "server and CLI entry points");
     }
 
-    /// `CI_DB_MAX_CONNECTIONS`: unset keeps 10; zero or junk is a startup error,
-    /// never a silently tiny or unbounded pool.
+    /// Database pools and network queues both require positive bounds.
     #[test]
-    fn the_database_pool_size_is_a_positive_integer_defaulting_to_ten() {
+    fn resource_limits_require_positive_integers_and_preserve_defaults() {
         const VAR: &str = "CI_TEST_ONLY_DB_MAX_CONNECTIONS";
-        unsafe { std::env::remove_var(VAR) };
-        assert_eq!(positive_u32(VAR, 10).unwrap(), 10);
-        unsafe { std::env::set_var(VAR, "4") };
-        assert_eq!(positive_u32(VAR, 10).unwrap(), 4);
-        for bad in ["0", "-1", "ten", ""] {
-            unsafe { std::env::set_var(VAR, bad) };
-            if bad.is_empty() { continue; } // `opt` treats empty as unset
-            assert!(positive_u32(VAR, 10).is_err(), "{bad:?} must be refused");
+        for default in [4, 10] {
+            unsafe { std::env::remove_var(VAR) };
+            assert_eq!(positive_u32(VAR, default).unwrap(), default);
+            unsafe { std::env::set_var(VAR, "8") };
+            assert_eq!(positive_u32(VAR, default).unwrap(), 8);
+            unsafe { std::env::set_var(VAR, "") };
+            assert_eq!(positive_u32(VAR, default).unwrap(), default);
+            for bad in ["0", "-1", "ten"] {
+                unsafe { std::env::set_var(VAR, bad) };
+                assert!(positive_u32(VAR, default).is_err(), "{bad:?} must be refused");
+            }
         }
         unsafe { std::env::remove_var(VAR) };
     }

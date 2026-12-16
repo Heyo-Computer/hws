@@ -169,6 +169,10 @@ jobs:
         - rust-toolchain.toml
     env:
       CARGO_TERM_COLOR: never
+      # Test executables are not shipped. Avoid release optimization and large
+      # debug symbols; all test phases share Cargo's ordinary test profile.
+      # The Build step still produces and smoke-tests the release binary.
+      CARGO_PROFILE_TEST_DEBUG: '0'
     # Headroom over the sum of the steps below. A cold build of 510 packages —
     # iroh, quinn and hickory under heyo-sdk, async-nats, sqlx, axum — is most
     # of an hour; a warm VM reuses /var/cache/ci and relinks in minutes.
@@ -267,7 +271,7 @@ jobs:
       - name: Test CI
         working-directory: /workspace/ci
         env: *rust_cache_env
-        run: sh /workspace/.ci/rust-cache.sh cargo test --release --locked -- --test-threads=1
+        run: sh /workspace/.ci/rust-cache.sh cargo test --locked -- --test-threads=1
         timeout-minutes: 10
 
       - name: Verify CI claims and instance drain with disposable PostgreSQL and NATS
@@ -301,26 +305,29 @@ jobs:
           export CI_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/ci_release_retry
           export CI_TEST_NATS_URL=nats://127.0.0.1:44222
           export CI_NATS_URL="$CI_TEST_NATS_URL"
-          cargo test --release --locked --bin ci release_build::tests:: -- --ignored --test-threads=1
-          cargo test --release --locked --bin ci submission::tests::ordinary_deployment_retains_a_promotable_release_before_completion -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci release_environment::tests::promotion_persistence_is_idempotent_scoped_and_tracks_completion -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci release_history::tests::history_preserves_real_revisions_across_import_deployment_and_retry -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci dispatch::tests::published_release_failed_only_retry_preserves_identity_and_single_flight -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci executor::tests::both_regions_active_and_only_target_drains -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci controller_rollout::tests:: -- --ignored --test-threads=1
-          cargo test --release --locked --bin ci store::tests::boot_claim_is_atomic_with_drain_and_cannot_be_completed_by_another_boot -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci store::tests::command_completion_retries_do_not_duplicate_logs_or_change_outcome -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci store::tests::delivery_failure_cannot_overwrite_a_regional_claim -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci store::tests::regional_claims_and_expiry_cannot_reassign_unresolved_execution -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci store::tests::preparation_failure_releases_instance_without_erasing_runner_work -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci store::tests::preparation_boundary_cannot_release_execution_or_legacy_claims -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci dispatch::tests::failed_preparation_does_not_block_ci_app_drain -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci dispatch::tests::delivery_racing_instance_drain_returns_to_shared_queue -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci bus::tests::an_existing_consumer_is_updated_without_losing_pending_delivery -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci dispatch::tests::durable_vm_cleanup_recovers_without_guessing_ownership -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci pool::tests::maintenance_retries_evictions_without_starting_new_ones -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci dispatch::tests::disk_pressure_rechecks_space_and_stops_at_budget -- --ignored --exact --test-threads=1
-          cargo test --release --locked --bin ci web::tests::managed_frontends_preserve_auth_and_reject_wrong_boot_without_retry -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::active_submissions_coalesce_without_reusing_different_work_or_reruns -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::namespace_submission_checks_only_selected_workflows -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::queued_jobs_are_not_delivered_before_capacity_or_prefetched -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci release_build::tests:: -- --ignored --test-threads=1
+          cargo test --locked --bin ci submission::tests::ordinary_deployment_retains_a_promotable_release_before_completion -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci release_environment::tests::promotion_persistence_is_idempotent_scoped_and_tracks_completion -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci release_history::tests::history_preserves_real_revisions_across_import_deployment_and_retry -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::published_release_failed_only_retry_preserves_identity_and_single_flight -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci executor::tests::both_regions_active_and_only_target_drains -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci controller_rollout::tests:: -- --ignored --test-threads=1
+          cargo test --locked --bin ci store::tests::boot_claim_is_atomic_with_drain_and_cannot_be_completed_by_another_boot -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci store::tests::command_completion_retries_do_not_duplicate_logs_or_change_outcome -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci store::tests::delivery_failure_cannot_overwrite_a_regional_claim -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci store::tests::regional_claims_and_expiry_cannot_reassign_unresolved_execution -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci store::tests::preparation_failure_releases_instance_without_erasing_runner_work -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci store::tests::preparation_boundary_cannot_release_execution_or_legacy_claims -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::failed_preparation_does_not_block_ci_app_drain -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::delivery_racing_instance_drain_returns_to_shared_queue -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci bus::tests::an_existing_consumer_is_updated_without_losing_pending_delivery -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::durable_vm_cleanup_recovers_without_guessing_ownership -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci pool::tests::maintenance_retries_evictions_without_starting_new_ones -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::disk_pressure_rechecks_space_and_stops_at_budget -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci web::tests::managed_frontends_preserve_auth_and_reject_wrong_boot_without_retry -- --ignored --exact --test-threads=1
 
       - name: Test CI boot and deployment templates
         run: |

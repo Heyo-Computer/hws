@@ -933,10 +933,25 @@ step's `timeout-minutes` — starts when a consumer **claims** the job off its
 queue (`started_at`), never when it was submitted (`queued_at`). A runner's own
 queue is consumed one job at a time, so N pinned jobs against one host form a
 line: the first runs, and the rest wait their turn with their budgets untouched.
-The network's shared queue **fans out** (bounded, currently 4): unpinned jobs
+The network's shared queue **fans out** (bounded, default 4): unpinned jobs
 run on different runners concurrently instead of queueing behind whichever one
 is mid-build. The run page shows the two clocks separately, as **Queued** (time
 on the queue) and **Duration** (time since pickup).
+
+`CI_NETWORK_CONCURRENCY` sets the positive number of unpinned jobs each
+controller may consume concurrently per network. Restart the controller to
+apply it. Pinned queues remain single-file, and host resource admission still
+applies. Size this against the CI runner fleet's available CPU and memory,
+not the platform's total host count. Multiple controllers each have this limit;
+it is not a fleet-wide quota.
+
+Concurrent identical submissions follow the same active runs instead of
+starting duplicate builds. Matching includes authenticated registration and
+namespace, actor, source contents, selected workflows and their frozen plans.
+Completed submissions and explicit reruns still start fresh executions.
+The additive `063_active_submissions.sql` migration records this admission
+identity transactionally with the runs; it does not cache successful results
+or relax publication checks.
 
 Consumers reserve a worker slot before requesting one message in a finite,
 blocking JetStream batch. They do not prefetch jobs into a local buffer: that
