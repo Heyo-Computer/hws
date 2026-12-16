@@ -284,6 +284,23 @@ impl VmOwner {
     }
 }
 
+/// heyvmd's opt-out from its memory-admission idle eviction
+/// (`mvm-ctrl/src/host_pressure.rs`, `HEYO_IDLE_EXEMPT`).
+pub(crate) const IDLE_EXEMPT_ENV: &str = "HEYO_IDLE_EXEMPT";
+
+/// Every VM app-lb creates is exempt from heyvmd's idle eviction. app-lb owns
+/// these VMs' lifecycle (scale-to-zero, drain, replacement); heyvmd judges
+/// "idle" by CPU since its own start, so under memory pressure it stopped
+/// serving replicas behind app-lb's back. A full host must refuse the create,
+/// so placement can choose another host, rather than displace a live replica.
+/// An explicit value in the spec is kept.
+fn idle_exempt(env_vars: Option<HashMap<String, String>>) -> HashMap<String, String> {
+    let mut env = env_vars.unwrap_or_default();
+    env.entry(IDLE_EXEMPT_ENV.to_string())
+        .or_insert_with(|| "true".to_string());
+    env
+}
+
 /// The daemon's create body for one replica: the template, the mounts as
 /// trees the daemon holds, the owner, and — when the template names them —
 /// the catalog image source and the workspace archive. Everything the SDK
@@ -310,7 +327,7 @@ fn create_request(
         size_class: spec.size_class.map(|s| serde_json::to_value(s).ok()).flatten().and_then(|v| v.as_str().map(str::to_string)),
         disk_size_gb: spec.disk_size_gb.map(u64::from),
         working_directory: spec.working_directory.clone(),
-        env_vars,
+        env_vars: Some(idle_exempt(env_vars)),
         setup_hooks: spec.setup_hooks.clone(),
         open_ports,
         // Backstop: if this LB dies without reaping, the VM still expires.
@@ -1800,6 +1817,35 @@ mod tests {
         let body = serde_json::to_value(create_request(&spec, "test".into(), vec![], None, vec![], &VmOwner::default())).unwrap();
         assert_eq!(body["company_policy"]["company"], "alpha");
         assert_eq!(body["company_policy"]["role"], "api");
+    }
+
+    /// heyvmd must never evict a replica app-lb is serving, so every create
+    /// carries its idle-eviction opt-out, alongside the spec's own env.
+    #[test]
+    fn every_create_is_exempt_from_the_daemons_idle_eviction() {
+        let body = |env: Option<HashMap<String, String>>| {
+            serde_json::to_value(create_request(
+                &template(),
+                "x".into(),
+                vec![],
+                env,
+                vec![],
+                &VmOwner::default(),
+            ))
+            .unwrap()
+        };
+        assert_eq!(body(None)["env_vars"], json!({"HEYO_IDLE_EXEMPT": "true"}));
+        let env = HashMap::from([("TOKEN".to_string(), "t".to_string())]);
+        assert_eq!(
+            body(Some(env))["env_vars"],
+            json!({"TOKEN": "t", "HEYO_IDLE_EXEMPT": "true"})
+        );
+        let opted_out = HashMap::from([("HEYO_IDLE_EXEMPT".to_string(), "false".to_string())]);
+        assert_eq!(
+            body(Some(opted_out))["env_vars"]["HEYO_IDLE_EXEMPT"],
+            "false",
+            "an explicit spec value wins"
+        );
     }
 
     #[test]

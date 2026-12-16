@@ -70,6 +70,23 @@ pub(crate) fn arm_keepalive(sock: &TcpStream, leg: &str) {
     }
 }
 
+/// How long a splice waits for the VM's Postgres to accept. A live guest on
+/// this host's bridge accepts in well under a millisecond, and a dead
+/// postmaster refuses at once; only a guest IP with no VM behind it hangs.
+/// Unbounded, each such connect held a client slot for the kernel's ~2 minute
+/// SYN retry budget, so a stopped VM (2026-12-16, the fleet store) filled
+/// every slot and queued clients timed out before the liveness probe could run.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn connect_upstream(target: std::net::SocketAddr, timeout: Duration) -> Result<TcpStream> {
+    match tokio::time::timeout(timeout, TcpStream::connect(target)).await {
+        Ok(stream) => stream.with_context(|| format!("connecting to VM Postgres at {target}")),
+        Err(_) => {
+            anyhow::bail!("connecting to VM Postgres at {target}: no answer within {timeout:?}")
+        }
+    }
+}
+
 /// Dial the schema's VM Postgres (guest IP directly, or the tunnel's local end),
 /// replay the buffered StartupMessage, then pipe both directions until *both*
 /// close — `copy_bidirectional` shuts down the opposing write half on the first
@@ -82,9 +99,7 @@ pub async fn splice<C>(mut client: C, entry: &SchemaEntry, startup_raw: &[u8]) -
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut upstream = TcpStream::connect(entry.target)
-        .await
-        .with_context(|| format!("connecting to VM Postgres at {}", entry.target))?;
+    let mut upstream = connect_upstream(entry.target, UPSTREAM_CONNECT_TIMEOUT).await?;
 
     // Disable Nagle on the pooler->VM leg. Postgres and libpq both set
     // TCP_NODELAY on their own sockets precisely because the wire protocol is
@@ -127,6 +142,25 @@ where
 #[cfg(test)]
 mod tests {
     use tokio::net::{TcpListener, TcpStream};
+
+    /// A guest address with nothing behind it must give the slot back within
+    /// the connect bound, not the kernel's SYN retry budget. 192.0.2.1 is
+    /// TEST-NET-1: it either black-holes (the bound fires) or is refused as
+    /// unreachable at once; both are errors well inside the bound.
+    #[tokio::test]
+    async fn a_dead_guest_address_fails_within_the_connect_bound() {
+        let started = std::time::Instant::now();
+        let target = "192.0.2.1:5432".parse().unwrap();
+        let err = super::connect_upstream(target, std::time::Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(format!("{err:#}").contains("192.0.2.1:5432"), "{err:#}");
+    }
 
     /// The splice path disables Nagle on both legs; this pins that the option
     /// actually takes on the `tokio::net::TcpStream` type the proxy uses, so a

@@ -3454,6 +3454,16 @@ pub(crate) async fn daemon_adopts_data_images() -> bool {
     .await
 }
 
+/// The env every pool VM is created with. Only heyvmd reads it:
+/// `HEYO_IDLE_EXEMPT` opts the VM out of the daemon's memory-admission idle
+/// eviction (`mvm-ctrl/src/host_pressure.rs`). The pooler owns VM lifecycle —
+/// its own reaper and archiver track connections — while the daemon judges
+/// "idle" by CPU, so a quiet database (the fleet store, 2026-12-16) was
+/// stopped under pressure and the pooler kept routing to it.
+pub(crate) fn daemon_env() -> HashMap<String, String> {
+    HashMap::from([("HEYO_IDLE_EXEMPT".to_string(), "true".to_string())])
+}
+
 /// Create a VM whose data disk **is** `image` — the daemon renames the file
 /// into the new sandbox and boots on it once.
 ///
@@ -3483,6 +3493,7 @@ pub(crate) async fn create_vm_on_image(
         "open_ports": [VM_PG_PORT],
         // Always 0: the pooler owns VM lifecycle, as in `create_vm`.
         "ttl_seconds": 0,
+        "env_vars": daemon_env(),
         "data_image_path": image.to_string_lossy(),
         "data_image_adopt": "move",
     });
@@ -3806,6 +3817,7 @@ async fn create_vm_within(
                 // poll runs below, outside the bring-up gate, so a slot is held
                 // only while the daemon is actually building and booting.
                 wait_for_ready: Some(Duration::ZERO),
+                env_vars: Some(daemon_env()),
                 ..Default::default()
             },
             HeyoClientOptions {
