@@ -135,6 +135,17 @@ mod tests {
         assert!(endpoint("https://ci.example", "releases", &axum::http::Method::POST).is_err());
     }
 
+    /// Deploying a revision is one promotion request; CI decides whether to
+    /// reuse a candidate or build one. A retried click reuses its request id.
+    #[test]
+    fn the_console_promotes_a_revision_as_one_idempotent_request() {
+        let page = include_str!("releases.html");
+        assert!(page.contains(r#"pattern="[0-9a-fA-F]{40}""#));
+        assert!(page.contains("{environment,service,revision,request_id:pending.get(key)}"));
+        assert!(page.contains("`${environment}:${service}:revision:${revision}`"));
+        assert!(!page.contains("api('release-builds',{environment"), "a revision deploy never posts a build itself");
+    }
+
     #[tokio::test]
     async fn local_credentials_never_reach_release_transport() {
         for caller in [Caller::Ungated, Caller::Operator] {

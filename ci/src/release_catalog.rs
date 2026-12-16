@@ -15,6 +15,19 @@ pub struct Selection {
     pub workflow: String,
     pub artifact: String,
     pub job: String,
+    /// Also name each retained candidate on the store's hub. Absent: the
+    /// candidate stays a retained artifact only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<Hub>,
+}
+
+/// Where a published candidate is named on the hub: `<repository>:<sha7>`
+/// for every candidate, and `<repository>:latest` when a merge publishes it.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hub {
+    /// `owner/name`, e.g. `heyo/app-lb`.
+    pub repository: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -188,10 +201,10 @@ mod tests {
             components: BTreeMap::new() };
         assert!(validate(&request).is_err());
         request.components.insert("cloud".into(), Selection { workflow: ".ci/cloud.yml".into(),
-            artifact: "cloud-linux".into(), job: "build-linux".into() });
+            artifact: "cloud-linux".into(), job: "build-linux".into(), hub: None });
         assert!(validate(&request).is_ok());
         request.components.insert("auth".into(), Selection { workflow: ".ci/auth.yml".into(),
-            artifact: "auth-linux".into(), job: "build-linux".into() });
+            artifact: "auth-linux".into(), job: "build-linux".into(), hub: None });
         assert!(validate(&request).unwrap_err().to_string().contains("exactly one service"));
         request.components.remove("auth");
         request.components.get_mut("cloud").unwrap().job.clear();

@@ -150,6 +150,33 @@ pub struct PublishedRootfs {
     pub size_bytes: u64,
 }
 
+/// What [`ArtifactSink::publish_release`] puts on the store.
+#[derive(Clone, Copy)]
+pub struct ReleasePublication<'a> {
+    /// `owner/name`, e.g. `heyo/app-lb`.
+    pub repository: &'a str,
+    /// Entry name inside the manifest, e.g. `app-lb`.
+    pub name: &'a str,
+    pub digest: &'a str,
+    pub size: u64,
+    /// The full source revision, recorded as `heyo.revision`.
+    pub revision: &'a str,
+    /// The run that built the bytes, recorded as `ci.run`.
+    pub run_id: &'a str,
+    /// Tags to point at the manifest, e.g. `["1a2b3c4", "latest"]`.
+    pub tags: &'a [String],
+}
+
+/// A repository the store will take: `owner/name`, each part a store tag
+/// alphabet word.
+pub fn valid_release_repository(repository: &str) -> bool {
+    let mut parts = repository.split('/');
+    let word = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.len() <= 64
+        && !p.starts_with(['-', '.'])
+        && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')));
+    word(parts.next()) && word(parts.next()) && parts.next().is_none()
+}
+
 #[async_trait]
 pub trait ArtifactSink: Send + Sync {
     /// Store `bytes` the orchestrator has in hand.
@@ -171,6 +198,20 @@ pub trait ArtifactSink: Send + Sync {
         Err(ArtifactError::Misconfigured(format!(
             "the {} sink does not support release artifact retention",
             self.kind()
+        )))
+    }
+
+    /// Publish a retained release artifact under a public repository name: a
+    /// generic manifest naming the blob, tagged `<repository>:<tag>` for each
+    /// of `tags`. Only the artifacts store has repositories and tags.
+    async fn publish_release(
+        &self,
+        release: &ReleasePublication<'_>,
+    ) -> Result<String, ArtifactError> {
+        Err(ArtifactError::Misconfigured(format!(
+            "the {} sink cannot publish {} to a repository",
+            self.kind(),
+            release.repository
         )))
     }
 
@@ -504,6 +545,56 @@ impl ArtifactSink for ArtifactsSink {
             .map_err(|e| ArtifactError::Transport(e.to_string()))?.to_vec();
         validate(stored, &bytes)?;
         Ok(bytes)
+    }
+
+    async fn publish_release(
+        &self,
+        release: &ReleasePublication<'_>,
+    ) -> Result<String, ArtifactError> {
+        if !valid_release_repository(release.repository) {
+            return Err(ArtifactError::InvalidRecord(format!(
+                "release repository {:?} must be owner/name in the store's tag alphabet",
+                release.repository
+            )));
+        }
+        validate_digest(release.digest)?;
+        for tag in release.tags {
+            validate_alias(tag)?;
+        }
+        // The blob must already be the retained bytes: this names them, it
+        // never uploads.
+        self.verify_retained_blob(release.digest, release.size).await?;
+        let manifest = serde_json::json!({
+            "schema": 1, "kind": "generic",
+            "entries": [{"name": release.name, "digest": release.digest, "size": release.size}],
+            "annotations": {"heyo.revision": release.revision, "ci.run": release.run_id},
+        });
+        let response = self
+            .auth(self.http.put(format!("{}/manifests", self.config.url)))
+            .json(&manifest)
+            .send()
+            .await
+            .map_err(|e| ArtifactError::Transport(e.to_string()))?;
+        let body: Value = check(response, "storing a release manifest")
+            .await?
+            .json()
+            .await
+            .map_err(|e| ArtifactError::Transport(e.to_string()))?;
+        let manifest_digest = body.get("digest").and_then(Value::as_str).ok_or_else(|| {
+            ArtifactError::InvalidRecord("store omitted the release manifest digest".into())
+        })?;
+        validate_digest(manifest_digest)?;
+        for tag in release.tags {
+            let response = self
+                .auth(self.http.put(format!("{}/tags/{}:{tag}", self.config.url, release.repository)))
+                .header(reqwest::header::CONTENT_TYPE, "text/plain")
+                .body(manifest_digest.to_string())
+                .send()
+                .await
+                .map_err(|e| ArtifactError::Transport(e.to_string()))?;
+            check(response, "tagging a release").await?;
+        }
+        Ok(manifest_digest.to_string())
     }
 
     async fn retain(
@@ -1534,6 +1625,18 @@ mod tests {
                         },
                     ),
                 )
+                .route(
+                    // A repository tag, `owner/name:tag`, as the hub names them.
+                    "/tags/{owner}/{tag}",
+                    put(
+                        |State(st): State<St>,
+                         axum::extract::Path((o, t)): axum::extract::Path<(String, String)>,
+                         body: String| async move {
+                            st.tags.lock().unwrap().push((format!("{o}/{t}"), body));
+                            reqwest::StatusCode::OK
+                        },
+                    ),
+                )
                 .merge(if public_route { public } else { Router::new() })
                 .with_state(st.clone());
             use axum::response::IntoResponse;
@@ -1569,6 +1672,43 @@ mod tests {
             uri: "ci-original-build-tag".into(),
             public_url: None,
         }
+    }
+
+    /// A release is named on the hub with the same generic manifest the old
+    /// policy job wrote, and only over bytes the store already holds.
+    #[tokio::test]
+    async fn a_release_is_named_on_the_hub_only_over_retained_bytes() {
+        let store = FakeStore::start().await;
+        let tags = vec!["abc1234".to_string(), "latest".to_string()];
+        let release = ReleasePublication {
+            repository: "heyo/app-lb", name: "app-lb", digest: DIGEST, size: 3,
+            revision: &"abc1234".repeat(6)[..40], run_id: "run-1", tags: &tags,
+        };
+        let err = store.sink().publish_release(&release).await.unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+        assert!(store.manifests.lock().unwrap().is_empty() && store.tags.lock().unwrap().is_empty(),
+            "nothing is named before the blob is verified");
+
+        store.blobs.lock().unwrap().insert(DIGEST.into(), 3);
+        assert_eq!(store.sink().publish_release(&release).await.unwrap(), DIGEST);
+        let manifests = store.manifests.lock().unwrap();
+        assert_eq!(manifests[0], serde_json::json!({"schema":1,"kind":"generic",
+            "entries":[{"name":"app-lb","digest":DIGEST,"size":3}],
+            "annotations":{"heyo.revision":&"abc1234".repeat(6)[..40],"ci.run":"run-1"}}));
+        assert_eq!(*store.tags.lock().unwrap(), vec![
+            ("heyo/app-lb:abc1234".to_string(), DIGEST.to_string()),
+            ("heyo/app-lb:latest".to_string(), DIGEST.to_string()),
+        ]);
+        drop(manifests);
+
+        for repository in ["app-lb", "heyo/app-lb/x", "Heyo/app-lb"] {
+            let bad = ReleasePublication { repository, ..release };
+            assert!(store.sink().publish_release(&bad).await.is_err(), "{repository}");
+        }
+        let bad_tags = vec!["no spaces".to_string()];
+        assert!(store.sink().publish_release(&ReleasePublication { tags: &bad_tags, ..release }).await.is_err());
+        let disk = DiskSink { root: PathBuf::from("unused") };
+        assert!(matches!(disk.publish_release(&release).await, Err(ArtifactError::Misconfigured(_))));
     }
 
     #[tokio::test]

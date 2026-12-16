@@ -81,6 +81,7 @@
     </div>
     <aside class="release-sidebar">
       <section class="panel" aria-labelledby="selection-title"><div class="section-head"><h2 id="selection-title">Selected version</h2></div><div class="panel-body"><input id="candidate" type="hidden"><p class="sub">Select a version from the release list. Its details appear here.</p><div id="selection"></div></div></section>
+      <section class="panel" aria-labelledby="revision-title"><div class="section-head"><h2 id="revision-title">Deploy a revision</h2></div><form id="deploy-revision" class="build-form"><label>Merged revision<input name="revision" required pattern="[0-9a-fA-F]{40}" placeholder="Full 40-character SHA on main"></label><button class="btn" type="submit">Deploy revision…</button><p class="sub">Uses the retained candidate for this revision. If there is none, CI builds it first and deploys it when the build succeeds; a failed build deploys nothing.</p></form><div id="requests"></div></section>
       <details class="panel"><summary>Build a candidate for the selected service</summary><form id="build" class="build-form"><label>Repository<input name="repository" readonly required placeholder="Select an environment"></label><label>Candidate name<input name="name" required maxlength="128" placeholder="2026-10-07.1"></label><label>Merged revision (optional)<input name="revision" placeholder="Full SHA; blank uses branch tip"></label><button class="btn" type="submit">Build service candidate</button><p class="sub">Unchanged declared inputs reuse a retained candidate. Other services are not rebuilt.</p></form><div id="builds"></div></details>
     </aside>
   </div>
@@ -210,6 +211,8 @@
     $('build').elements.repository.value = policy(service).repository || '';
     $('build').querySelector('button').disabled = !configured(service);
     $('build').closest('details').open = configured(service) && !choices.length;
+    $('deploy-revision').querySelector('button').disabled = !configured(service) || !!service?.state?.active_run;
+    $('requests').innerHTML = (service?.requests || []).map(q => `<div class="history-item"><div class="section-head" style="padding:0;border:0"><code title="${esc(q.revision)}">${esc(short(q.revision))}</code><span class="tag ${q.status === 'failed' ? 'bad' : ''}">${q.status === 'building' ? (q.build_status === 'ready' ? 'deploying' : 'building') : esc(q.status)}</span></div><span class="sub">${esc(date(q.created_at))} · ${esc(q.actor)}</span>${q.error ? `<p class="bad">${esc(q.error)}</p>` : ''}</div>`).join('');
     $('builds').innerHTML = builds.filter(b => b.repository === policy(service).repository && Object.keys(b.policy?.components || {}).includes(service?.service)).map(b => `<div class="history-item"><strong>${esc(b.name)}</strong><span class="sub">${esc(b.status)} · ${esc(short(b.revision))}</span>${b.error ? `<p class="bad">${esc(b.error)}</p>` : ''}</div>`).join('');
     $('history-title').textContent = service ? `${service.service} deployment history` : 'Deployment history';
     $('history').innerHTML = (service?.history || []).map(p => `<div class="history-item"><div class="section-head" style="padding:0;border:0"><strong>${esc(deploymentLabel(p))}</strong><span class="tag ${p.status === 'success' ? 'good' : ['failure','cancelled'].includes(p.status) ? 'bad' : ''}">${esc(p.status)}</span></div><span class="sub">${esc(date(p.created_at))} · ${esc(origin(p))}</span>${p.revision ? `<span class="sub"><code>${esc(p.revision)}</code></span>` : ''}${(p.deployments || []).map(d => `<p><code>${esc(d.service)}</code> · ${esc(d.status)}<span class="sub"><code>${esc(d.revision)}</code></span></p>`).join('')}<span class="sub">Run ${esc(p.run_id)}</span>${p.error ? `<p class="bad">${esc(p.error)}</p>` : ''}</div>`).join('') || '<p class="empty">No deployment recorded for this service.</p>';
@@ -280,6 +283,20 @@
     $('selection').querySelector('[data-action="deploy"], [data-action="rollback"]').click();
   };
   $('build').onsubmit = event => { event.preventDefault(); if (!configured(selectedService())) return; const data = Object.fromEntries(new FormData(event.target)); data.repository = policy(selectedService()).repository; data.service = selectedService().service; if (!data.revision.trim()) delete data.revision; perform(() => api('release-builds',data)); };
+  $('deploy-revision').onsubmit = event => {
+    event.preventDefault();
+    const e = selectedEnv(), service = selectedService();
+    if (busy || !configured(service)) return;
+    const sha = event.target.elements.revision.value.trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(sha)) return;
+    const existing = candidates(service.service).find(r => String(revision(r) || '').toLowerCase() === sha);
+    confirmation = {environment:e.name,service:service.service,revision:sha};
+    $('confirm-title').textContent = 'Deploy this revision?';
+    $('confirm-body').innerHTML = `<p>Environment: <strong>${esc(e.name)}</strong></p><p>Service: <strong>${esc(service.service)}</strong></p><code>${esc(sha)}</code><p class="sub">${existing ? `Deploys the retained candidate ${esc(existing.name)}.` : 'No retained candidate is listed for this revision: CI builds it first, then deploys it if the build succeeds.'} Only this service's configured targets will change.</p>`;
+    $('confirm').disabled = false;
+    $('confirm').textContent = 'Confirm deployment';
+    $('confirmation').showModal();
+  };
   $('selection').onclick = event => {
     const button = event.target.closest('button[data-action]'); if (!button || button.disabled || busy) return;
     const e = selectedEnv(), service = selectedService(), s = service.state || {}, action = button.dataset.action;
@@ -301,13 +318,14 @@
   $('cancel').onclick = () => $('confirmation').close();
   $('confirm').onclick = () => {
     if (!confirmation || busy) return;
-    const {environment,service,bundle,recover} = confirmation;
+    const {environment,service,bundle,recover,revision} = confirmation;
     $('confirmation').close(); confirmation = null;
     const target = environments.find(e => e.name === environment)?.services?.find(s => s.service === service);
     if (!configured(target)) return;
-    const key = `${environment}:${service}:${bundle}:${recover}`;
+    const key = revision ? `${environment}:${service}:revision:${revision}` : `${environment}:${service}:${bundle}:${recover}`;
     if (!pending.has(key)) pending.set(key,crypto.randomUUID());
-    perform(async () => { await api('release-promotions',{environment,service,bundle_id:bundle,request_id:pending.get(key),recover}); pending.delete(key); });
+    const body = revision ? {environment,service,revision,request_id:pending.get(key)} : {environment,service,bundle_id:bundle,request_id:pending.get(key),recover};
+    perform(async () => { await api('release-promotions',body); pending.delete(key); if (revision) $('deploy-revision').reset(); });
   };
   perform(async () => {});
 })();

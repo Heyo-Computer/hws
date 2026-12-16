@@ -216,10 +216,10 @@ async fn release_verification_receipt(State(state): State<AppState>, headers: He
 }
 
 async fn promote_release(State(state): State<AppState>, headers: HeaderMap,
-    Json(request): Json<crate::release_environment::Request>) -> axum::response::Response {
+    Json(request): Json<crate::release_environment::PromotionRequest>) -> axum::response::Response {
     let who = match may_manage(&state, &headers).await { Ok(who) => who, Err(response) => return response };
     let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
-    match crate::release_environment::admit(&state.dispatcher, request, actor, false).await {
+    match crate::release_environment::promote(&state.dispatcher, request, actor).await {
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
     }

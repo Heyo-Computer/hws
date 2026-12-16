@@ -163,6 +163,11 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
                     && !selection.artifact.trim().is_empty(),
                 "each component needs a name, workflow, producer job and artifact"
             );
+            ensure!(
+                selection.hub.as_ref().is_none_or(|hub|
+                    crate::artifacts::valid_release_repository(&hub.repository)),
+                "component {component}: hub.repository must be owner/name in the store's tag alphabet"
+            );
         }
     }
     Ok(policies)
@@ -539,8 +544,75 @@ pub(crate) async fn publish_submission(
                 .ok_or_else(|| anyhow::anyhow!("candidate producer has not completed"))?;
             finalize(store, sink, &build, manifest).await?;
         }
+        // A merge publishes trunk: this is the one place `latest` moves.
+        publish_hub(store, sink, &id, true).await;
     }
     Ok(())
+}
+
+/// Name a ready, merged-trunk bundle on the hub for each component whose build
+/// selection asks for it: `<repository>:<sha7>`, and `latest` when `latest`.
+///
+/// Best effort, after the bundle is already retained and recorded: the hub
+/// is a public name for the same bytes, not part of what a promotion reads,
+/// so a refused tag is logged and never undoes a merge or a build. Branch
+/// bundles are never published. Returns what was tagged, for tests.
+pub(crate) async fn publish_hub(
+    store: &Store,
+    sink: &dyn crate::artifacts::ArtifactSink,
+    build_id: &str,
+    latest: bool,
+) -> Vec<String> {
+    match try_publish_hub(store, sink, build_id, latest).await {
+        Ok(tagged) => tagged,
+        Err(error) => {
+            tracing::warn!(build = build_id, %error, "hub publication failed; the retained candidate is unaffected");
+            Vec::new()
+        }
+    }
+}
+
+async fn try_publish_hub(
+    store: &Store,
+    sink: &dyn crate::artifacts::ArtifactSink,
+    build_id: &str,
+    latest: bool,
+) -> Result<Vec<String>> {
+    let row = sqlx::query("SELECT c.manifest,b.policy FROM ci_release_bundle c JOIN ci_release_build b ON b.id=c.build_id
+        WHERE c.build_id=$1 AND b.status='ready'")
+        .bind(build_id).fetch_optional(store.pool()).await?;
+    let Some(row) = row else { return Ok(Vec::new()) };
+    let manifest: Value = row.get("manifest");
+    let policy: Policy = serde_json::from_value(row.get("policy"))?;
+    if manifest["version"] != 2 || policy.branch.is_some() {
+        return Ok(Vec::new());
+    }
+    let revision = manifest["revision"].as_str().unwrap_or_default();
+    ensure!(valid_sha(revision), "bundle revision is not a full commit");
+    let mut tagged = Vec::new();
+    for (component, selection) in &policy.components {
+        let Some(hub) = &selection.hub else { continue };
+        let artifact = &manifest["components"][component];
+        let mut tags = vec![revision[..7].to_string()];
+        if latest {
+            tags.push("latest".into());
+        }
+        sink.publish_release(&crate::artifacts::ReleasePublication {
+            repository: &hub.repository,
+            name: &selection.artifact,
+            digest: artifact["sha256"].as_str().unwrap_or_default(),
+            size: artifact["size_bytes"].as_u64().unwrap_or_default(),
+            revision,
+            run_id: artifact["run_id"].as_str().unwrap_or_default(),
+            tags: &tags,
+        }).await?;
+        tagged.extend(tags.iter().map(|tag| format!("{}:{tag}", hub.repository)));
+    }
+    Ok(tagged)
+}
+
+fn valid_sha(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Adopt an ordinary submission's already validated producer before its first
@@ -601,7 +673,7 @@ pub(crate) async fn retain_submission(
         let policy = Policy {
             workflow_id: run.workflow_id.clone(), git_ref: git_ref.clone(),
             components: BTreeMap::from([(service.clone(), Selection {
-                workflow: workflow.into(), artifact: artifact.into(), job: producer.get("job_key"),
+                workflow: workflow.into(), artifact: artifact.into(), job: producer.get("job_key"), hub: None,
             })]), network: None, daily_utc_minute: None, input_identity: None,
             branch_builds: None, branch: None,
         };
@@ -884,6 +956,10 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
                 .bind(error.to_string())
                 .execute(d.store.pool())
                 .await?;
+        } else if let Some(id) = build["id"].as_str() {
+            // A separately requested build names its revision, never `latest`:
+            // it may be older than trunk.
+            publish_hub(&d.store, d.artifacts.as_ref(), id, false).await;
         }
     }
     for (repository, policy) in policies(d.config.release_builds.as_deref())? {
@@ -987,6 +1063,7 @@ mod tests {
                         workflow: "api.yml".into(),
                         job: "build".into(),
                         artifact: "binary".into(),
+                        hub: None,
                     },
                 ),
                 (
@@ -995,6 +1072,7 @@ mod tests {
                         workflow: "worker.yml".into(),
                         job: "build".into(),
                         artifact: "binary".into(),
+                        hub: None,
                     },
                 ),
             ]),
@@ -1154,6 +1232,97 @@ mod tests {
                 ..stored.clone()
             })
         }
+    }
+
+    /// Records what would be named on the hub.
+    #[derive(Default)]
+    struct HubRecorder {
+        published: std::sync::Mutex<Vec<(String, String, u64, Vec<String>)>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::artifacts::ArtifactSink for HubRecorder {
+        fn kind(&self) -> &'static str {
+            "artifacts"
+        }
+        async fn put(
+            &self,
+            _: &crate::artifacts::ArtifactRef,
+            _: Vec<u8>,
+        ) -> Result<crate::artifacts::StoredArtifact, crate::artifacts::ArtifactError> {
+            unreachable!()
+        }
+        async fn get(
+            &self,
+            _: &crate::artifacts::StoredArtifact,
+        ) -> Result<Vec<u8>, crate::artifacts::ArtifactError> {
+            unreachable!()
+        }
+        async fn publish_release(
+            &self,
+            release: &crate::artifacts::ReleasePublication<'_>,
+        ) -> Result<String, crate::artifacts::ArtifactError> {
+            self.published.lock().unwrap().push((
+                release.repository.into(), release.digest.into(), release.size, release.tags.to_vec(),
+            ));
+            Ok("e".repeat(64))
+        }
+    }
+
+    #[test]
+    fn hub_repositories_are_checked_with_the_build_policy() {
+        let mut policy = policy();
+        for (repository, ok) in [("heyo/app-lb", true), ("heyo/app-lb/x", false), ("app-lb", false),
+            ("Heyo/app-lb", false), ("heyo/.hidden", false), ("heyo/a b", false)] {
+            policy.components.get_mut("api").unwrap().hub =
+                Some(crate::release_catalog::Hub { repository: repository.into() });
+            let raw = serde_yaml::to_string(&BTreeMap::from([("repo", policy.clone())])).unwrap();
+            assert_eq!(policies(Some(&raw)).is_ok(), ok, "{repository}");
+        }
+    }
+
+    /// A ready trunk candidate is named `<repo>:<sha7>` on the hub; only the
+    /// merge that published it also moves `latest`. A component without a
+    /// hub, and a branch candidate, are never published.
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
+    async fn ready_candidates_are_named_on_the_hub_and_only_a_merge_moves_latest() {
+        let (store, _dir) = database().await;
+        let revision = "ab".repeat(20);
+        for (id, hub, branch) in [("tagged", true, false), ("plain", false, false), ("branch", true, true)] {
+            let mut policy = policy();
+            policy.components.remove("worker");
+            if hub {
+                policy.components.get_mut("api").unwrap().hub =
+                    Some(crate::release_catalog::Hub { repository: "heyo/api".into() });
+            }
+            let mut manifest = json!({"version":2,"retained":true,"build_id":id,"repository":"repo",
+                "revision":revision,"components":{"api":{"id":"artifact","run_id":"build-run",
+                "workflow":"api.yml","job":"build","name":"binary","sink":"artifacts",
+                "uri":"retained-api","sha256":"d".repeat(64),"size_bytes":73}}});
+            if branch {
+                let provenance = Branch { git_ref: "refs/heads/feature".into(), environment: "stage".into() };
+                policy.branch = Some(provenance.clone());
+                manifest["version"] = json!(3);
+                manifest["branch"] = json!(provenance);
+            }
+            sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status) VALUES($1,'repo',$1,$2,'refs/heads/main',$3,'test','ready')")
+                .bind(id).bind(&revision).bind(serde_json::to_value(&policy).unwrap())
+                .execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES($1,'repo',$1,$2,$3,'test',$1)")
+                .bind(id).bind(&manifest).bind(hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap())))
+                .execute(store.pool()).await.unwrap();
+        }
+        let hub = HubRecorder::default();
+        assert_eq!(publish_hub(&store, &hub, "tagged", false).await, vec!["heyo/api:abababa".to_string()]);
+        assert_eq!(publish_hub(&store, &hub, "tagged", true).await,
+            vec!["heyo/api:abababa".to_string(), "heyo/api:latest".to_string()]);
+        assert!(publish_hub(&store, &hub, "plain", true).await.is_empty(), "no hub configured");
+        assert!(publish_hub(&store, &hub, "branch", true).await.is_empty(), "branch candidates are never public");
+        assert!(publish_hub(&store, &hub, "missing", true).await.is_empty());
+        let published = hub.published.lock().unwrap();
+        assert_eq!(published.len(), 2);
+        assert!(published.iter().all(|(repo, digest, size, _)|
+            repo == "heyo/api" && *digest == "d".repeat(64) && *size == 73));
     }
 
     #[tokio::test]

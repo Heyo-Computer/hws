@@ -1,0 +1,329 @@
+# Production configuration for ci.us2.heyo.work: submissions publish, releases
+# are promotions. Reviewed source for the live controller; installed by hand.
+#
+# Each top-level key is the CI environment variable of the same name. On us2,
+# /usr/local/sbin/ci-with-release-policy exports each value (as YAML) and execs
+# /usr/local/bin/ci; supervisor's `ci` program runs the wrapper. Change this
+# file, install it, and restart `ci` between runs. ci/src/release_environment.rs
+# checks this file against ci's own admission.
+#
+# Submit (git submit) — never deploys:
+#   validation  the repository's own `on: submit` workflows, as always.
+#   merge       ci/merge-release fast-forwards main to the validated source.
+#   publish     every service the submission built becomes a retained
+#               candidate in the artifact store (ci's release catalog); app-lb
+#               is also named heyo/app-lb:<sha7> on the hub, and
+#               heyo/app-lb:latest moves to it. A service the submission did
+#               not build keeps its previous candidate.
+#
+# Release — a promotion to `production`, from the app-lb release console or
+# POST /release-promotions, always by a person:
+#   {environment: production, service, bundle_id}   deploys that candidate.
+#   {environment: production, service, revision}    deploys that main commit:
+#       its candidate if one is retained, otherwise ci builds the service at
+#       that commit first (a release build, the same workflow validation runs),
+#       then promotes the result once it is ready. A failed build fails the
+#       request with the build's error; nothing deploys.
+#   Every promotion ends with its verification probes; a failed one fails the
+#   promotion, and later jobs (app-lb's next host) do not run.
+#
+# No staging prerequisite yet (`requires` is empty): production here does not
+# wait for ci.us3 to have deployed the same bundle. Add `requires: [stage]`
+# with a prerequisite source once ci.us3 publishes receipts for these bundles.
+#
+# Needs, in this controller's HeyoSecret (sec2.us2), names only:
+#   ci-controller/host-app-lb-targets  entries app-lb-us4, app-lb-us5, app-lb-us1
+#   heyo-public workflow secrets       GIT_AUTH_TOKEN, APP_LB_US_FLEET_TOKEN
+#   Heyo-Mono workflow secrets         CI_GIT_AUTH_TOKEN (or GITHUB_TOKEN),
+#                                      APP_LB_PROD_FLEET_TOKEN
+# and CI_ARTIFACT_SINK=artifacts whose token may write heyo/* tags on the hub.
+
+CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED: true
+
+CI_RELEASE_POLICIES:
+  # Must name a workflow file the git-submit client sends (one under
+  # .ci/workflows/); the policy's text below is what runs.
+  https://github.com/Heyo-Computer/heyo-public.git:
+    submission_mode: publish_candidates
+    workflow_path: .ci/workflows/regional-release.yml
+    workflow: |
+      name: public-publication
+      on: release
+      jobs:
+        merge:
+          vm:
+            driver: firecracker
+            build:
+              dockerfile: .ci/image/ci/Dockerfile
+              context: .ci/image/ci
+              size_mb: 6144
+            size_class: small
+            disk_size_gb: 10
+            ttl_seconds: 3600
+          steps:
+            - uses: ci/merge-release
+              with:
+                manifests: '[]'
+                token: ${{ secrets.GIT_AUTH_TOKEN }}
+
+  # heyo's own regional-release.yml is the staging graph (us3/eu1) and pins
+  # runners ci.us2 does not serve; this replaces it here.
+  https://github.com/Heyo-Computer/heyo.git:
+    submission_mode: publish_candidates
+    workflow_path: .ci/workflows/regional-release.yml
+    workflow: |
+      name: heyo-publication
+      on: release
+      jobs:
+        merge:
+          vm:
+            driver: firecracker
+            build:
+              dockerfile: .ci/image/bun/Dockerfile
+              context: .ci/image/bun
+              size_mb: 4096
+            size_class: small
+            disk_size_gb: 10
+            ttl_seconds: 3600
+          steps:
+            - uses: ci/merge-release
+              with:
+                manifests: '[]'
+                token: ${{ secrets.CI_GIT_AUTH_TOKEN || secrets.GITHUB_TOKEN }}
+
+# What a candidate is, per service: the artifact a workflow's job uploads.
+# Submissions publish these after merging; a revision promotion builds them.
+# No daily builds: candidates come from merges and from releases.
+CI_RELEASE_BUILDS:
+  https://github.com/Heyo-Computer/heyo-public.git:
+    workflow_id: heyo-public
+    git_ref: refs/heads/main
+    network: null
+    daily_utc_minute: null
+    components:
+      app-lb:
+        workflow: .ci/workflows/app-lb.yml
+        job: release
+        artifact: app-lb
+        hub:
+          repository: heyo/app-lb
+  https://github.com/Heyo-Computer/heyo.git:
+    workflow_id: Heyo-Mono
+    git_ref: refs/heads/main
+    network: null
+    daily_utc_minute: null
+    components:
+      auth:
+        workflow: .ci/workflows/auth.yml
+        job: build
+        artifact: auth
+      cloud:
+        workflow: .ci/workflows/cloud.yml
+        job: build
+        artifact: cloud
+
+CI_RELEASE_ENVIRONMENTS:
+  production:
+    mode: manual
+    require_verification: true
+    network: null
+    services:
+      # US fleet hosts one at a time; a failure stops the chain.
+      app-lb:
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+        workflow: |
+          on: promotion
+          jobs:
+            us4:
+              vm: &runner
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/ci/Dockerfile
+                  context: .ci/image/ci
+                  size_mb: 6144
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us4
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb
+            us5:
+              needs: [us4]
+              vm: *runner
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us5
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb
+            us1:
+              needs: [us5]
+              vm: *runner
+              timeout-minutes: 30
+              steps:
+                - uses: ci/rollout-host-app-lb
+                  timeout-minutes: 20
+                  with:
+                    target: app-lb-us1
+                    token: ${{ secrets.APP_LB_US_FLEET_TOKEN }}
+                    workflow: .ci/workflows/app-lb.yml
+                    artifact: app-lb
+        verification:
+          us4:
+            probes:
+              - name: revision
+                url: https://admin.us4.heyo.work/healthz
+                status: 200
+                revision_header: x-heyo-revision
+              # The host's own admin API answers for the fleet's
+              # deployment registry, with the rollout's credential.
+              - name: managed-deployment
+                url: https://admin.us4.heyo.work/deployments/heyo-auth
+                token_secret: APP_LB_US_FLEET_TOKEN
+                status: 200
+                json:
+                  /spec/id: heyo-auth
+          us5:
+            probes:
+              - name: revision
+                url: https://admin.us5.heyo.work/healthz
+                status: 200
+                revision_header: x-heyo-revision
+              # The host's own admin API answers for the fleet's
+              # deployment registry, with the rollout's credential.
+              - name: managed-deployment
+                url: https://admin.us5.heyo.work/deployments/heyo-auth
+                token_secret: APP_LB_US_FLEET_TOKEN
+                status: 200
+                json:
+                  /spec/id: heyo-auth
+          us1:
+            probes:
+              - name: revision
+                url: https://admin.us1.heyo.work/healthz
+                status: 200
+                revision_header: x-heyo-revision
+              # The host's own admin API answers for the fleet's
+              # deployment registry, with the rollout's credential.
+              - name: managed-deployment
+                url: https://admin.us1.heyo.work/deployments/heyo-auth
+                token_secret: APP_LB_US_FLEET_TOKEN
+                status: 200
+                json:
+                  /spec/id: heyo-auth
+
+      # One spread deployment across us1/us4/us5. Auth and Cloud share the
+      # production database, so their promotions never overlap.
+      auth:
+        serialization_group: auth-cloud-db
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: Heyo-Mono
+        service_targets:
+          auth-prod-fleet:
+            url: https://admin.us5.heyo.work
+            deployment: heyo-auth
+            namespace: default
+            mount_path: /opt/auth-release
+            revision_env: HEYO_AUTH_DEPLOYMENT_GIT_SHA
+            start_command: /opt/auth-release/start.sh
+            working_directory: /opt/auth-release
+        workflow: |
+          on: promotion
+          jobs:
+            fleet:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 40
+              steps:
+                - uses: ci/rollout-service
+                  timeout-minutes: 30
+                  with:
+                    target: auth-prod-fleet
+                    token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+                    workflow: .ci/workflows/auth.yml
+                    artifact: auth
+        verification:
+          fleet:
+            probes:
+              - name: revision
+                url: https://auth.heyo.computer/health
+                status: 200
+                revision_header: x-heyo-revision
+              - name: signing-keys
+                url: https://auth.heyo.computer/.well-known/jwks.json
+                status: 200
+                json:
+                  /keys/0/kty: RSA
+              - name: production-environment
+                url: https://auth.heyo.computer/health
+                status: 200
+                json:
+                  /success: true
+                  /authEnvironment: production
+
+      cloud:
+        serialization_group: auth-cloud-db
+        repository: https://github.com/Heyo-Computer/heyo.git
+        workflow_id: Heyo-Mono
+        service_targets:
+          cloud-prod-fleet:
+            url: https://admin.us5.heyo.work
+            deployment: heyo-cloud
+            namespace: default
+            mount_path: /opt/cloud-release
+            revision_env: HEYO_CLOUD_DEPLOYMENT_GIT_SHA
+            start_command: /opt/cloud-release/start.sh
+            working_directory: /opt/cloud-release
+        workflow: |
+          on: promotion
+          jobs:
+            fleet:
+              vm:
+                driver: firecracker
+                build:
+                  dockerfile: .ci/image/bun/Dockerfile
+                  context: .ci/image/bun
+                  size_mb: 4096
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 40
+              steps:
+                - uses: ci/rollout-service
+                  timeout-minutes: 30
+                  with:
+                    target: cloud-prod-fleet
+                    token: ${{ secrets.APP_LB_PROD_FLEET_TOKEN }}
+                    workflow: .ci/workflows/cloud.yml
+                    artifact: cloud
+        verification:
+          fleet:
+            probes:
+              - name: revision
+                url: https://cloud.heyo.computer/health
+                status: 200
+                revision_header: x-heyo-revision
+              - name: production-environment
+                url: https://cloud.heyo.computer/health
+                status: 200
+                json:
+                  /status: ok
+                  /service: heyo-cloud
+                  /cloudEnvironment: production

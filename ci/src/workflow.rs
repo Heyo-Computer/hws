@@ -1820,6 +1820,7 @@ mod repo_workflow {
         assert!(crate::release_policy::select(Some(raw), "https://github.com/Heyo-Computer/other.git").unwrap().is_none());
     }
 
+
     #[test]
     fn regional_release_orders_regions_and_selects_exact_validation_artifacts() {
         let text = include_str!("../../.ci/workflows/regional-release.yml");

@@ -5,11 +5,48 @@ automatic staging with verification, then explicit production promotion of
 the same retained bundle with verification. Submission must not deploy to
 production. A successful merge is not proof that staging succeeded.
 
+## ci.us2 production: submit publishes, release promotes
+
+ci.us2 (the US fleet's production controller) runs `us2-production.yml`. Each
+top-level key there is installed as the CI environment variable of the same
+name. Submitting and releasing are separate actions:
+
+- **Submit** (`git submit`, either monorepo) validates with the repository's
+  own workflows, fast-forwards `main`, and then publishes. Every service the
+  submission built becomes a retained candidate in the artifact store. For
+  app-lb, the candidate is also tagged `heyo/app-lb:<sha7>` on the hub, and
+  `heyo/app-lb:latest` moves to it. Submitting never deploys.
+- **Release** is a promotion to `production`, made by a person, from the app-lb
+  release console (`/releases`) or `POST /release-promotions`:
+
+  ```json
+  {"environment": "production", "service": "cloud", "bundle_id": "…",  "request_id": "…"}
+  {"environment": "production", "service": "cloud", "revision": "<40-hex sha>", "request_id": "…"}
+  ```
+
+  A `bundle_id` deploys that retained candidate. A `revision` deploys the
+  candidate built from that `main` commit. If none is retained (for example,
+  the submission that merged it did not touch the service), CI first builds
+  one with the same workflow validation used, then admits the promotion when
+  the build is ready. The request is answered with `status: building` and
+  shown under the service until it is admitted, or until it fails with the
+  build's or the admission's error. Repeating a `request_id` never starts a
+  second build or deployment.
+
+Every production job is followed by its verification suite. app-lb rolls us4,
+then us5, then us1, and verifies each host before it touches the next one.
+Auth and Cloud share a serialization group because they share the production
+database. There is no staging prerequisite on ci.us2 yet (`requires` is empty).
+
+This supersedes the release-marker flow (`.ci/release/promote` plus a marker
+submission) and app-lb's deploy-then-merge chain.
+
 ## Reviewed operator inputs, not an activated deployment
 
 `production-submission.yml` supplies `CI_RELEASE_POLICIES` for both monorepos.
-It replaces the old `us2-production.yml` operator input; update installation
-references when activating, not by creating a second deployment owner.
+It is the staged template for the us3/eu1 controllers; ci.us2's own
+production input is `us2-production.yml` above. Do not create a second
+deployment owner for the same targets.
 Both entries publish candidates;
 neither contains deployment or mutable `latest` publication steps. The public
 app-lb deploy-before-merge chain is now a manual environment promotion.

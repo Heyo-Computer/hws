@@ -723,10 +723,10 @@ jobs:
         // workflow must not borrow an artifact from an unrelated submission.
         let selections = std::collections::BTreeMap::from([
             ("cloud".into(), crate::release_catalog::Selection {
-                workflow: "cloud.yml".into(), job: "check".into(), artifact: "cloud".into(),
+                workflow: "cloud.yml".into(), job: "check".into(), artifact: "cloud".into(), hub: None,
             }),
             ("unchanged".into(), crate::release_catalog::Selection {
-                workflow: "unchanged.yml".into(), job: "check".into(), artifact: "cloud".into(),
+                workflow: "unchanged.yml".into(), job: "check".into(), artifact: "cloud".into(), hub: None,
             }),
         ]);
         assert!(crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections).await.is_err());
@@ -815,7 +815,7 @@ jobs:
         }
         let request = Request { name: "daily-1".into(), publication_run_id: "release".into(),
             components: std::collections::BTreeMap::from([("cloud".into(), Selection {
-                workflow: "cloud.yml".into(), artifact: "cloud".into(), job: "check".into(),
+                workflow: "cloud.yml".into(), artifact: "cloud".into(), job: "check".into(), hub: None,
             })]) };
         assert!(release_catalog::register(&store, request.clone(), "admin").await.is_err());
         sqlx::query("INSERT INTO ci_release(run_id,request_hash,source_sha,base_sha,git_ref,versions,candidate_sha,prepared,status)

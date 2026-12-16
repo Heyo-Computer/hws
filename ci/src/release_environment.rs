@@ -202,6 +202,254 @@ pub struct Request {
     pub recover: bool,
 }
 
+/// What `POST /release-promotions` accepts: a retained bundle to deploy, or a
+/// trunk revision to deploy, built first if no retained candidate has it.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionRequest {
+    pub environment: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    /// A full commit on the build policy's branch.
+    #[serde(default)]
+    pub revision: Option<String>,
+    pub request_id: String,
+    #[serde(default)]
+    pub recover: bool,
+}
+
+/// Admit a manual promotion. A bundle goes straight to [`admit`]. A revision
+/// does too when a ready, retained candidate already has it; otherwise a
+/// release build is admitted and the promotion waits for it, and
+/// reconciliation admits it once the build is ready (see
+/// [`admit_requested`]). Either way the deployment itself is the ordinary
+/// promotion, with every check it always had: nothing is built inside one.
+pub async fn promote(d: &Dispatcher, request: PromotionRequest, actor: &str) -> Result<Value> {
+    match (request.bundle_id, request.revision) {
+        (Some(bundle_id), None) => admit(d, Request {
+            environment: request.environment, service: request.service, bundle_id,
+            request_id: request.request_id, recover: request.recover,
+        }, actor, false).await,
+        (None, Some(revision)) => admit_revision(d, RevisionRequest {
+            environment: request.environment,
+            service: request.service.ok_or_else(|| anyhow::anyhow!(
+                "service is required; environment-wide deployments are no longer supported"))?,
+            revision, request_id: request.request_id, recover: request.recover,
+        }, actor).await,
+        _ => anyhow::bail!("name exactly one of bundle_id or revision"),
+    }
+}
+
+struct RevisionRequest {
+    environment: String,
+    service: String,
+    revision: String,
+    request_id: String,
+    recover: bool,
+}
+
+async fn admit_revision(d: &Dispatcher, request: RevisionRequest, actor: &str) -> Result<Value> {
+    ensure!(
+        d.config.release_service_environments_enabled,
+        "service promotions are disabled until all original executors are retired"
+    );
+    ensure!(!request.recover, "recovery names the bundle it recovers, not a revision");
+    ensure!(
+        !request.request_id.is_empty() && request.request_id.len() <= 128,
+        "promotion request_id requires 1..128 characters"
+    );
+    let revision = request.revision.to_ascii_lowercase();
+    ensure!(
+        revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+        "revision must be a full 40-character commit"
+    );
+    if let Some(saved) = requested(&d.store, &request.environment, &request.service, &request.request_id).await? {
+        ensure!(saved["revision"] == revision.as_str(), "request_id already selects another revision");
+        return Ok(saved);
+    }
+    let configured = policies(d.config.release_environments.as_deref())?;
+    let policy = configured
+        .get(&request.environment)
+        .ok_or_else(|| anyhow::anyhow!("unknown environment"))?;
+    ensure!(
+        service_names(d, policy)?.contains(&request.service),
+        "unknown environment service"
+    );
+    let (_, resolved) = select(policy, Some(&request.service))?;
+    let now = |bundle_id: String| Request {
+        environment: request.environment.clone(), service: Some(request.service.clone()),
+        bundle_id, request_id: request.request_id.clone(), recover: false,
+    };
+    if let Some(bundle_id) = ready_at(&d.store, &resolved.repository, &request.service, &revision).await? {
+        return admit(d, now(bundle_id), actor, false).await;
+    }
+    // Scoped to the request, so a failed build never blocks a later request
+    // for the same revision, and a retried request never builds twice.
+    let key = hex::encode(Sha256::digest(request.request_id.as_bytes()));
+    let build = crate::release_build::admit(d, crate::release_build::Request {
+        repository: resolved.repository.clone(),
+        name: format!("release-{}-{}-{}", request.service, &revision[..12], &key[..8]),
+        revision: Some(revision.clone()),
+        service: Some(request.service.clone()),
+        branch: None,
+        import: None,
+    }, actor).await?;
+    let build_id = build["id"].as_str().ok_or_else(|| anyhow::anyhow!("release build has no id"))?;
+    if build["status"] == "ready" {
+        // Reused: an identical, already retained build.
+        if let Some(bundle_id) = bundle_of(&d.store, build_id).await? {
+            return admit(d, now(bundle_id), actor, false).await;
+        }
+    }
+    sqlx::query("INSERT INTO ci_release_promotion_request(environment,service,request_id,revision,build_id,actor)
+        VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+        .bind(&request.environment).bind(&request.service).bind(&request.request_id)
+        .bind(&revision).bind(build_id).bind(actor)
+        .execute(d.store.pool()).await?;
+    let saved = requested(&d.store, &request.environment, &request.service, &request.request_id).await?
+        .ok_or_else(|| anyhow::anyhow!("promotion request was not recorded"))?;
+    ensure!(saved["revision"] == revision.as_str(), "request_id already selects another revision");
+    Ok(saved)
+}
+
+/// A recorded revision request, as the API reports it.
+async fn requested(store: &Store, environment: &str, service: &str, request_id: &str) -> Result<Option<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(r) || jsonb_build_object('build_status',b.status,'build_error',b.error)
+         FROM ci_release_promotion_request r JOIN ci_release_build b ON b.id=r.build_id
+         WHERE r.environment=$1 AND r.service=$2 AND r.request_id=$3")
+        .bind(environment).bind(service).bind(request_id)
+        .fetch_optional(store.pool()).await?)
+}
+
+/// Revision requests still building, and those that failed in the last day.
+async fn open_requests(store: &Store, environment: &str, service: &str) -> Result<Value> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(r) || jsonb_build_object('build_status',b.status)
+         FROM ci_release_promotion_request r JOIN ci_release_build b ON b.id=r.build_id
+         WHERE r.environment=$1 AND r.service=$2
+         AND (r.status='building' OR (r.status='failed' AND r.updated_at > now() - interval '1 day'))
+         ORDER BY r.created_at DESC LIMIT 20")
+        .bind(environment).bind(service).fetch_all(store.pool()).await?;
+    Ok(json!(rows))
+}
+
+/// The newest ready, retained, trunk candidate of `service` built from exactly
+/// `revision`. Branch candidates never qualify.
+async fn ready_at(store: &Store, repository: &str, service: &str, revision: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM ci_release_bundle c JOIN ci_release_build b ON b.id=c.build_id
+        WHERE c.repository=$1 AND b.status='ready' AND c.manifest->>'retained'='true'
+        AND c.manifest->>'version'='2' AND lower(c.manifest->>'revision')=$3
+        AND jsonb_typeof(c.manifest->'components')='object'
+        AND (SELECT count(*) FROM jsonb_object_keys(CASE WHEN jsonb_typeof(c.manifest->'components')='object' THEN c.manifest->'components' ELSE '{}'::jsonb END))=1
+        AND c.manifest->'components' ? $2
+        AND (NOT c.manifest ? 'service' OR c.manifest->>'service'=$2)
+        ORDER BY b.created_at DESC,b.id DESC LIMIT 1",
+    )
+    .bind(repository)
+    .bind(service)
+    .bind(revision)
+    .fetch_optional(store.pool())
+    .await?)
+}
+
+async fn bundle_of(store: &Store, build_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT id FROM ci_release_bundle WHERE build_id=$1")
+        .bind(build_id).fetch_optional(store.pool()).await?)
+}
+
+/// Admit the promotions that were waiting for their builds. A build that
+/// failed fails its request; a ready one is admitted as an ordinary manual
+/// promotion by the actor who asked. A busy environment waits for the next
+/// pass; any other refusal is final and recorded, so nothing retries forever.
+pub(crate) async fn admit_requested(d: &Dispatcher) -> Result<()> {
+    settle_requests(
+        &d.store,
+        |environment, service| async move { environment_busy(d, &environment, &service).await },
+        |request, actor| async move { admit(d, request, &actor, false).await },
+    )
+    .await
+}
+
+async fn settle_requests<B, BF, A, AF>(store: &Store, busy: B, admit: A) -> Result<()>
+where
+    B: Fn(String, String) -> BF,
+    BF: std::future::Future<Output = Result<bool>>,
+    A: Fn(Request, String) -> AF,
+    AF: std::future::Future<Output = Result<Value>>,
+{
+    let rows = sqlx::query(
+        "SELECT r.environment,r.service,r.request_id,r.build_id,r.actor,b.status AS build_status,b.error AS build_error
+         FROM ci_release_promotion_request r JOIN ci_release_build b ON b.id=r.build_id
+         WHERE r.status='building' ORDER BY r.created_at LIMIT 50")
+        .fetch_all(store.pool()).await?;
+    for row in rows {
+        let environment: String = row.get("environment");
+        let service: String = row.get("service");
+        let request_id: String = row.get("request_id");
+        let settle = |status: &'static str, run: Option<String>, error: Option<String>| {
+            sqlx::query("UPDATE ci_release_promotion_request SET status=$4,run_id=$5,error=$6,updated_at=now()
+                WHERE environment=$1 AND service=$2 AND request_id=$3 AND status='building'")
+                .bind(environment.clone()).bind(service.clone()).bind(request_id.clone())
+                .bind(status).bind(run).bind(error)
+                .execute(store.pool())
+        };
+        match row.get::<&str, _>("build_status") {
+            "building" => continue,
+            "ready" => {}
+            other => {
+                let error = row.get::<Option<String>, _>("build_error")
+                    .unwrap_or_else(|| format!("release build {other}"));
+                settle("failed", None, Some(format!("release build failed: {error}"))).await?;
+                continue;
+            }
+        }
+        let Some(bundle_id) = bundle_of(store, row.get("build_id")).await? else {
+            settle("failed", None, Some("release build is ready but retained no bundle".into())).await?;
+            continue;
+        };
+        if busy(environment.clone(), service.clone()).await? {
+            continue;
+        }
+        match admit(Request {
+            environment: environment.clone(), service: Some(service.clone()), bundle_id,
+            request_id: request_id.clone(), recover: false,
+        }, row.get("actor")).await {
+            Ok(value) => {
+                settle("admitted", value["run_id"].as_str().map(str::to_string), None).await?;
+            }
+            Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => return Err(error),
+            Err(error) => {
+                settle("failed", None, Some(error.to_string())).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a promotion of `service` in `environment` would be refused only
+/// because another deployment is still running there or in its group.
+async fn environment_busy(d: &Dispatcher, environment: &str, service: &str) -> Result<bool> {
+    let configured = policies(d.config.release_environments.as_deref())?;
+    let Some(policy) = configured.get(environment) else { return Ok(false) };
+    let Ok((_, resolved)) = select(policy, Some(service)) else { return Ok(false) };
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release_service_environment
+        WHERE name=$1 AND service=$2 AND active_run IS NOT NULL)")
+        .bind(environment).bind(service).fetch_one(d.store.pool()).await?;
+    if active {
+        return Ok(true);
+    }
+    let Some(group) = &resolved.serialization_group else { return Ok(false) };
+    Ok(sqlx::query_scalar("SELECT EXISTS(
+        SELECT 1 FROM ci_release_service_environment e
+        JOIN ci_release_service_promotion p ON p.run_id=e.active_run
+        WHERE e.name=$1 AND p.policy->>'serialization_group'=$2)")
+        .bind(environment).bind(group).fetch_one(d.store.pool()).await?)
+}
+
 pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
     let policies: BTreeMap<String, Policy> = match raw {
         Some(raw) => serde_yaml::from_str(raw)?,
@@ -950,6 +1198,7 @@ pub async fn list(d: &Dispatcher) -> Result<Value> {
             let submission_policies = &submission_policies;
             async move {
                 let mut view = service_view(&d.store, name, &service).await?;
+                view["requests"] = open_requests(&d.store, name, &service).await?;
                 let configured =
                     policy.services.is_empty() || policy.services.contains_key(&service);
                 view["configured"] = json!(configured);
@@ -1222,6 +1471,7 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
     if !d.config.release_service_environments_enabled {
         return Ok(());
     }
+    admit_requested(d).await?;
     for (environment, policy) in policies(d.config.release_environments.as_deref())? {
         for service in service_names(d, &policy)? {
             let mut resolved = if policy.services.is_empty() {
@@ -1480,6 +1730,83 @@ mod tests {
         }
     }
 
+    /// ci.us2's production configuration: a submission of either repository
+    /// only merges and publishes, and every production deployment is a manual,
+    /// verified promotion of a service the build policy can produce.
+    #[test]
+    fn us2_production_publishes_on_merge_and_releases_by_promotion() {
+        let config: BTreeMap<String, serde_yaml::Value> = serde_yaml::from_str(
+            include_str!("../../.ci/release-policies/us2-production.yml"),
+        ).unwrap();
+        let raw = |name: &str| serde_yaml::to_string(&config[name]).unwrap();
+        assert_eq!(config["CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED"], serde_yaml::Value::Bool(true));
+        let public = "https://github.com/Heyo-Computer/heyo-public.git";
+        let private = "https://github.com/Heyo-Computer/heyo.git";
+        for repository in [public, private] {
+            let submission = crate::release_policy::select(Some(&raw("CI_RELEASE_POLICIES")), repository)
+                .unwrap().unwrap();
+            assert_eq!(submission.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates);
+            let wf = crate::workflow::Workflow::parse(&submission.workflow_path, &submission.workflow).unwrap();
+            let plan = Plan::build(&wf).unwrap();
+            submission.submission_mode.validate(&plan).unwrap();
+            let actions: Vec<_> = plan.jobs.iter().flat_map(|j| &j.steps)
+                .map(|s| s.uses.as_deref().unwrap_or("run")).collect();
+            assert_eq!(actions, ["ci/merge-release"], "{repository}: a submission must never deploy");
+            assert!(submission.service_targets.is_empty() && submission.service_deployments.is_empty());
+        }
+
+        let builds = crate::release_build::policies(Some(&raw("CI_RELEASE_BUILDS"))).unwrap();
+        let components = |repository: &str| builds[repository].components.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(components(public), ["app-lb"]);
+        assert_eq!(components(private), ["auth", "cloud"]);
+        assert!(builds.values().all(|b| b.daily_utc_minute.is_none()));
+        assert_eq!(builds[public].components["app-lb"].hub.as_ref().map(|h| h.repository.as_str()),
+            Some("heyo/app-lb"));
+        assert!(builds[private].components.values().all(|c| c.hub.is_none()));
+
+        let environments = policies(Some(&raw("CI_RELEASE_ENVIRONMENTS"))).unwrap();
+        assert_eq!(environments.keys().collect::<Vec<_>>(), ["production"]);
+        let production = &environments["production"];
+        assert_eq!(production.mode, Mode::Manual);
+        assert!(production.requires.is_empty(), "no stage gate on ci.us2 yet");
+        assert_eq!(production.services.keys().collect::<Vec<_>>(), ["app-lb", "auth", "cloud"]);
+        for service in production.services.keys() {
+            let (_, resolved) = select(production, Some(service)).unwrap();
+            assert_eq!(resolved.mode, Mode::Manual, "{service}");
+            assert!(resolved.require_verification);
+            let deployment = plan("production", &resolved).unwrap();
+            verification_ready(&resolved, &deployment).unwrap();
+            for suite in resolved.verification.values() {
+                suite.validate().unwrap();
+            }
+            let build = builds.iter().find(|(repo, _)| crate::repos::same_repo(repo, &resolved.repository))
+                .unwrap().1;
+            assert_eq!(build.workflow_id, resolved.workflow_id, "{service}: one secret scope");
+            let selection = &build.components[service];
+            let rollouts: Vec<_> = deployment.jobs.iter().flat_map(|j| &j.steps)
+                .filter(|s| s.uses.as_deref().is_some_and(|u| u.starts_with("ci/rollout-"))).collect();
+            assert!(!rollouts.is_empty(), "{service}");
+            for step in rollouts {
+                assert_eq!(step.with["workflow"], selection.workflow, "{service}");
+                assert_eq!(step.with["artifact"], selection.artifact, "{service}");
+            }
+            for target in resolved.service_targets.values() {
+                crate::service_rollout::validate_target(target).unwrap();
+            }
+            assert_eq!(resolved.serialization_group.as_deref(),
+                (service != "app-lb").then_some("auth-cloud-db"));
+        }
+        let (_, app_lb) = select(production, Some("app-lb")).unwrap();
+        let hosts = plan("production", &app_lb).unwrap();
+        // Each host is verified before the next host is touched.
+        let chain: Vec<_> = hosts.jobs.iter().map(|j| (j.base_id.as_str(), j.needs.clone())).collect();
+        assert_eq!(chain.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            ["us4", "verify-us4", "us5", "verify-us5", "us1", "verify-us1"]);
+        for pair in chain.windows(2) {
+            assert!(pair[1].1.iter().any(|need| need == pair[0].0), "{pair:?}");
+        }
+    }
+
     #[test]
     fn example_separates_submission_build_and_environment_policy() {
         let config: BTreeMap<String, serde_yaml::Value> =
@@ -1712,6 +2039,113 @@ mod tests {
         assert_eq!(selected.digest.as_deref(), Some("b".repeat(64).as_str()));
         assert_eq!(selected.uri, "retained-b");
         assert_eq!(selected.size_bytes, 91);
+    }
+
+    #[test]
+    fn a_promotion_names_a_bundle_or_a_revision() {
+        let parse = |body: Value| serde_json::from_value::<PromotionRequest>(body);
+        let by_revision = parse(json!({"environment":"production","service":"app-lb",
+            "revision":"a".repeat(40),"request_id":"r1"})).unwrap();
+        assert!(by_revision.bundle_id.is_none() && by_revision.revision.is_some());
+        assert!(parse(json!({"environment":"production","bundle_id":"b","request_id":"r1"})).is_ok());
+        assert!(parse(json!({"environment":"production","sha":"a","request_id":"r1"})).is_err(),
+            "unknown fields stay refused");
+    }
+
+    /// A revision request waits for its build, then is admitted exactly once
+    /// as an ordinary promotion by the actor who asked. A failed build or a
+    /// refused admission is final and says why; a busy environment waits.
+    #[tokio::test]
+    #[ignore = "requires disposable CI_TEST_DATABASE_URL"]
+    async fn revision_requests_wait_for_their_build_and_are_admitted_once() {
+        let base = std::env::var("CI_TEST_DATABASE_URL").unwrap();
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let schema = format!("revision_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.unwrap();
+        admin.close().await;
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.query_pairs_mut().append_pair("options", &format!("-c search_path={schema}"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(url.as_str(), dir.path().join("logs"), Duration::from_secs(10))
+            .await.unwrap();
+        store.migrate().await.unwrap();
+
+        let revision = "c".repeat(40);
+        let build = |id: &'static str, status: &'static str, error: Option<&'static str>, rev: String, version: u64| {
+            let store = &store;
+            async move {
+                sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status,error) VALUES($1,'repo',$1,$2,'refs/heads/main','{}','test',$3,$4)")
+                    .bind(id).bind(&rev).bind(status).bind(error).execute(store.pool()).await.unwrap();
+                if status == "ready" {
+                    let mut manifest = json!({"version":version,"retained":true,"build_id":id,"repository":"repo","revision":rev,
+                        "components":{"api":{"id":"artifact","run_id":"build","workflow":"api.yml","job":"linux",
+                        "name":"binary","sink":"artifacts","uri":"retained-api","sha256":"d".repeat(64),"size_bytes":73}}});
+                    if version == 3 {
+                        manifest["branch"] = json!({"git_ref":"refs/heads/feature","environment":"stage"});
+                    }
+                    sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES($1,'repo',$1,$2,$3,'test',$1)")
+                        .bind(id).bind(&manifest).bind(hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap())))
+                        .execute(store.pool()).await.unwrap();
+                }
+            }
+        };
+        build("trunk", "ready", None, revision.clone(), 2).await;
+        build("elsewhere", "ready", None, "e".repeat(40), 2).await;
+        build("branch", "ready", None, revision.clone(), 3).await;
+        assert_eq!(ready_at(&store, "repo", "api", &revision).await.unwrap().as_deref(), Some("trunk"));
+        assert_eq!(ready_at(&store, "repo", "api", &"f".repeat(40)).await.unwrap(), None);
+        assert_eq!(ready_at(&store, "repo", "worker", &revision).await.unwrap(), None);
+        assert_eq!(ready_at(&store, "other", "api", &revision).await.unwrap(), None);
+
+        build("compiling", "building", None, revision.clone(), 2).await;
+        build("broken", "failure", Some("cargo build failed"), revision.clone(), 2).await;
+        build("done", "ready", None, revision.clone(), 2).await;
+        for (request, service, build_id) in [("r-building", "api", "compiling"), ("r-failed", "api", "broken"),
+            ("r-ready", "api", "done"), ("r-busy", "busy", "done"), ("r-refused", "refused", "done")] {
+            sqlx::query("INSERT INTO ci_release_promotion_request(environment,service,request_id,revision,build_id,actor)
+                VALUES('production',$1,$2,$3,$4,'someone@example.com')")
+                .bind(service).bind(request).bind(&revision).bind(build_id).execute(store.pool()).await.unwrap();
+        }
+        let calls = std::sync::Mutex::new(Vec::new());
+        let pass = || settle_requests(
+            &store,
+            |_, service| async move { Ok(service == "busy") },
+            |request: Request, actor: String| {
+                let calls = &calls;
+                async move {
+                    calls.lock().unwrap().push((request.request_id.clone(), request.bundle_id.clone(), actor));
+                    if request.request_id == "r-refused" {
+                        anyhow::bail!("release repository does not own this environment");
+                    }
+                    Ok(json!({"run_id": format!("run-{}", request.request_id)}))
+                }
+            },
+        );
+        pass().await.unwrap();
+        pass().await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![
+            ("r-ready".to_string(), "done".to_string(), "someone@example.com".to_string()),
+            ("r-refused".to_string(), "done".to_string(), "someone@example.com".to_string()),
+        ], "each ready request is admitted once, by its requester, with its build's bundle");
+        let state = |service: &'static str, request: &'static str| {
+            let store = &store;
+            async move { requested(store, "production", service, request).await.unwrap().unwrap() }
+        };
+        assert_eq!(state("api", "r-building").await["status"], "building");
+        let failed = state("api", "r-failed").await;
+        assert_eq!(failed["status"], "failed");
+        assert!(failed["error"].as_str().unwrap().contains("cargo build failed"), "{failed}");
+        let admitted = state("api", "r-ready").await;
+        assert_eq!(admitted["status"], "admitted");
+        assert_eq!(admitted["run_id"], "run-r-ready");
+        assert_eq!(admitted["build_status"], "ready");
+        assert_eq!(state("busy", "r-busy").await["status"], "building", "a busy environment waits");
+        let refused = state("refused", "r-refused").await;
+        assert_eq!(refused["status"], "failed");
+        assert!(refused["error"].as_str().unwrap().contains("does not own"), "{refused}");
+        let open = open_requests(&store, "production", "api").await.unwrap();
+        let open: Vec<&str> = open.as_array().unwrap().iter().map(|r| r["request_id"].as_str().unwrap()).collect();
+        assert!(open.contains(&"r-building") && open.contains(&"r-failed") && !open.contains(&"r-ready"), "{open:?}");
     }
 
     #[tokio::test]
