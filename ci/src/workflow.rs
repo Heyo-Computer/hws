@@ -1666,7 +1666,7 @@ mod repo_workflow {
             assert_eq!(absent.substitute(&expected[key]), "", "{key}");
         }
         for (file, phases) in [
-            ("ci", 2), ("app-lb", 3), ("app-obs", 2), ("art", 1),
+            ("ci", 3), ("app-lb", 3), ("app-obs", 2), ("art", 1),
             ("heyosecret", 2), ("orchestrator", 1),
             ("pg-fc", 1), ("queue", 1),
         ] {
@@ -1722,6 +1722,12 @@ mod repo_workflow {
             "the job filter must not skip a shared archive validator change");
         assert!(validate.steps.iter().any(|s| s.run.as_deref().is_some_and(|s|
             s == "sh /workspace/.ci/rust-cache.sh cargo test --locked -- --test-threads=1")));
+        let compile = validate.steps.iter().position(|s| s.name.as_deref() == Some("Build CI tests")).unwrap();
+        let execute = validate.steps.iter().position(|s| s.name.as_deref() == Some("Test CI")).unwrap();
+        assert!(compile < execute, "cold compilation must precede the test execution deadline");
+        assert!(validate.steps[compile].run.as_deref().unwrap().contains("cargo test --locked --no-run"));
+        assert_eq!(validate.steps[compile].timeout_minutes, Some(30));
+        assert_eq!(validate.steps[execute].timeout_minutes, Some(10));
         for step in &validate.steps {
             if let Some(command) = &step.run {
                 for line in command.lines().filter(|line| line.contains("cargo test ")) {
@@ -1737,7 +1743,7 @@ mod repo_workflow {
         let mut runtime = crate::expr::Context::new();
         runtime.set("vars", serde_json::json!({"CI_RUST_CACHE_MODE": "read-write"}));
         runtime.set("secrets", serde_json::json!({"CI_RUST_CACHE_SECRET_ACCESS_KEY": "test-key"}));
-        for name in ["Build", "Test CI"] {
+        for name in ["Build", "Build CI tests", "Test CI"] {
             let step = validate.steps.iter().find(|s| s.name.as_deref() == Some(name)).unwrap();
             assert_eq!(runtime.substitute(&step.env["CI_RUST_CACHE_MODE"]), "read-write");
             assert_eq!(runtime.substitute(&step.env["CI_RUST_CACHE_SECRET_ACCESS_KEY"]), "test-key");

@@ -173,9 +173,8 @@ jobs:
       # debug symbols; all test phases share Cargo's ordinary test profile.
       # The Build step still produces and smoke-tests the release binary.
       CARGO_PROFILE_TEST_DEBUG: '0'
-    # Headroom over the sum of the steps below. A cold build of 510 packages —
-    # iroh, quinn and hickory under heyo-sdk, async-nats, sqlx, axum — is most
-    # of an hour; a warm VM reuses /var/cache/ci and relinks in minutes.
+    # Bound the complete job, including both cold compilation profiles.
+    # The separate step deadlines do not extend this total budget.
     timeout-minutes: 75
     steps:
       # The image's init runs the same guard, but only at boot — a warm VM
@@ -267,6 +266,14 @@ jobs:
             exit 1
           fi
         timeout-minutes: 60
+
+      - name: Build CI tests
+        working-directory: /workspace/ci
+        env: *rust_cache_env
+        # A cold test profile must not consume the test execution deadline.
+        # Cargo reuses these executables in both test phases below.
+        run: sh /workspace/.ci/rust-cache.sh cargo test --locked --no-run
+        timeout-minutes: 30
 
       - name: Test CI
         working-directory: /workspace/ci
