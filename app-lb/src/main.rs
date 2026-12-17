@@ -36,6 +36,7 @@ mod fleet_pg;
 mod fleet_seal;
 mod fleet_split;
 mod secrets_seal;
+mod fleet_store_alert;
 mod fleet_sync;
 #[cfg(test)]
 mod fleet_store_layout_tests;
@@ -1733,6 +1734,16 @@ fn main() {
     ));
     if let Some(fs) = &fleet_stores {
         server.add_service(background_service("fleet-feed", fleet_sync::FleetFeed::new(fs.fleet.clone())));
+        // Pages an operator when this host cannot reach the store, from its
+        // own environment: every in-fleet alerting path depends on the store.
+        if let Some(cfg) = fleet_store_alert::Config::from_env() {
+            let pg = fs.fleet.pg();
+            let host = pg.host().split('/').next().unwrap_or("app-lb").to_string();
+            server.add_service(background_service(
+                "fleet-store-alert",
+                fleet_store_alert::FleetStoreAlert::new(fs.fleet.clone(), host, cfg),
+            ));
+        }
     }
     // Plugins own their tasks; this only starts the enabled ones and stops
     // them on shutdown. Not a dependency of the proxy, like the others.
