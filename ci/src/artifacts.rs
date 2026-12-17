@@ -509,11 +509,21 @@ impl ArtifactSink for ArtifactsSink {
     async fn put(&self, r: &ArtifactRef, bytes: Vec<u8>) -> Result<StoredArtifact, ArtifactError> {
         let base = &self.config.url;
         let size = bytes.len() as u64;
+        let phase = std::time::Instant::now();
         let digest = hex::encode(Sha256::digest(&bytes));
+        tracing::info!(run_id = %r.run_id, artifact = %r.name, %digest, size,
+            phase = "hash", elapsed_ms = phase.elapsed().as_millis() as u64,
+            "artifact store timing");
 
         // A 404 here is the answer "not stored yet", not a failure — the same
         // distinction serverctl's client makes.
-        if self.stat_blob(&digest).await?.is_none() {
+        let phase = std::time::Instant::now();
+        let exists = self.stat_blob(&digest).await;
+        tracing::info!(run_id = %r.run_id, artifact = %r.name, %digest,
+            phase = "head", elapsed_ms = phase.elapsed().as_millis() as u64,
+            success = exists.is_ok(), "artifact store timing");
+        if exists?.is_none() {
+            let phase = std::time::Instant::now();
             let put = self
                 .auth(self.http.put(format!("{base}/blobs/{digest}")))
                 // Explicit, so the store's free-space guard can refuse before
@@ -522,12 +532,21 @@ impl ArtifactSink for ArtifactsSink {
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(bytes)
                 .send()
-                .await
-                .map_err(|e| ArtifactError::Transport(e.to_string()))?;
+                .await;
+            tracing::info!(run_id = %r.run_id, artifact = %r.name, %digest,
+                phase = "put_response", elapsed_ms = phase.elapsed().as_millis() as u64,
+                status = ?put.as_ref().ok().map(|response| response.status().as_u16()),
+                "artifact store timing");
+            let put = put.map_err(|e| ArtifactError::Transport(e.to_string()))?;
             check(put, "uploading a blob").await?;
         }
 
-        self.finish(r, digest, size).await
+        let phase = std::time::Instant::now();
+        let result = self.finish(r, digest.clone(), size).await;
+        tracing::info!(run_id = %r.run_id, artifact = %r.name, %digest,
+            phase = "finalize", elapsed_ms = phase.elapsed().as_millis() as u64,
+            success = result.is_ok(), "artifact store timing");
+        result
     }
 
     async fn get(&self, stored: &StoredArtifact) -> Result<Vec<u8>, ArtifactError> {

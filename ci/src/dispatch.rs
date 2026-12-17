@@ -3668,6 +3668,7 @@ impl Dispatcher {
                         ARTIFACT_PACK_TIMEOUT.min(budget),
                     )
                     .await?;
+                let pack_time = started.elapsed();
                 if !pack.succeeded() {
                     return Err(DispatchError::Artifact(format!(
                         "packing {path:?} exited {}: {}",
@@ -3686,8 +3687,8 @@ impl Dispatcher {
                         sid,
                         log_path,
                         &format!(
-                            "[ci] packed {path:?} into {packed} bytes; reading it out of the \
-                             guest in {} chunks of up to {} bytes, with {:?} of the step's \
+                            "[ci] packed {path:?} into {packed} bytes in {pack_time:?}; exec-channel \
+                             fallback would read {} chunks of up to {} bytes, with {:?} of the step's \
                              budget left\n",
                             packed.div_ceil(crate::vm::DOWNLOAD_CHUNK),
                             crate::vm::DOWNLOAD_CHUNK,
@@ -3719,6 +3720,7 @@ impl Dispatcher {
                 // when the sink offers direct guest uploads. This flag comes
                 // from persisted admission, never a workflow's `with` fields.
                 let guest_push = if plan.controller_artifact_upload { None } else { self.artifacts.guest_push() };
+                let guest_started = Instant::now();
                 let pushed = match guest_push {
                     Some(push) => {
                         let timeout = ARTIFACT_GUEST_PUSH_TIMEOUT
@@ -3764,6 +3766,8 @@ impl Dispatcher {
                     None => None,
                 };
 
+                let guest_time = guest_started.elapsed();
+                let read_started = Instant::now();
                 let read = match pushed {
                     Some(result) => result,
                     None => vm
@@ -3776,8 +3780,10 @@ impl Dispatcher {
                         .map(Fetched::Bytes)
                         .map_err(DispatchError::from),
                 };
+                let read_time = read_started.elapsed();
                 // Cleanup is best effort and never the reported error: what
                 // matters is whether the bytes arrived.
+                let cleanup_started = Instant::now();
                 if let Err(e) = vm
                     .exec(
                         &format!("{sid}.ar"),
@@ -3789,6 +3795,8 @@ impl Dispatcher {
                 {
                     tracing::warn!(step = sid, error = %e, "could not remove the packed artifact");
                 }
+                let cleanup_time = cleanup_started.elapsed();
+                let store_started = Instant::now();
                 let (stored, how) = match read? {
                     Fetched::Stored(stored) => (stored, "pushed from the guest"),
                     Fetched::Bytes(bytes) => {
@@ -3800,6 +3808,7 @@ impl Dispatcher {
                         (stored, "read out of the guest")
                     }
                 };
+                let store_time = store_started.elapsed();
                 let transfer = started.elapsed();
 
                 self.store
@@ -3819,7 +3828,10 @@ impl Dispatcher {
                 };
                 Ok((format!(
                     "[ci] stored artifact {name:?} ({} bytes) in the {} sink as {} — \
-                     {how} in {transfer:.0?}{public}\n",
+                     {how} in {transfer:.0?}{public}\n\
+                     [ci] artifact phases: pack={pack_time:?} \
+                     guest_push_and_finalize={guest_time:?} exec_download={read_time:?} \
+                     cleanup={cleanup_time:?} controller_store={store_time:?}\n",
                     stored.size_bytes, stored.sink, stored.uri
                 ), serde_json::json!({})))
             }

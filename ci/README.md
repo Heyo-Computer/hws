@@ -1727,6 +1727,20 @@ size, and the whole transfer is bounded by the step's `timeout-minutes` — so a
 genuinely enormous artifact fails as the step's timeout, with the chunk count in
 the log, rather than as a daemon-side kill with a thousand lines of base64.
 
+Successful uploads report monotonic phase durations in the authenticated step
+log: `pack`, `guest_push_and_finalize`, `exec_download`, `cleanup`, and
+`controller_store`. A skipped path has only timer/branch overhead. Guest push
+includes hashing, HTTP, and store verification/finalization; controller store
+includes hashing and publication after exec download. These are elapsed times,
+not network throughput. The summary is emitted only after successful storage.
+
+For controller uploads to the artifacts service, CI service logs further split
+`artifact store timing` into `hash`, `head`, `put_response`, and `finalize`,
+correlated by run ID, artifact name, and blob digest. `put_response` includes
+waiting for the store's durability acknowledgment; it does not isolate S3 time.
+HEAD/PUT/finalization logs also record failed responses. No extra requests,
+credentials, or timing artifacts are introduced.
+
 `alias:` is the moving half of an artifact's name. Every upload is tagged
 `ci-<workflow>-<run>-<job>-<name>`, which addresses that one build for as long
 as the store keeps it and is exactly wrong for "serve the newest": a deployment
