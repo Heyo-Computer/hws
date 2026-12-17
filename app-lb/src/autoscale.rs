@@ -5275,7 +5275,9 @@ mod tests {
             let (scaler, registry) = autoscaler_against(&url, s);
             let d = registry.get("demo").unwrap();
             let backend = Arc::new(VmBackend::new("sb-1".into(), addr));
-            backend.unhealthy_secs_ago(59);
+            // Well inside the 60 s grace: the clock is whole seconds, so 59
+            // turns into 60 whenever a second ticks before reconcile reads it.
+            backend.unhealthy_secs_ago(30);
             d.set_backends(vec![backend.clone()]);
             scaler.reconcile().await;
             assert!(!running.load(Ordering::Relaxed), "do not restart a transient failure");
