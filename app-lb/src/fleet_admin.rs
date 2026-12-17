@@ -562,10 +562,17 @@ impl FleetAdmin {
         let bytes = bytes::Bytes::from(serde_json::to_vec(&spec).expect("a parsed spec serializes"));
         parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
         if home == self.host {
-            next.run(rebuilt(parts, bytes)).await
-        } else {
-            self.forward(&home, rebuilt(parts, bytes)).await
+            return next.run(rebuilt(parts, bytes)).await;
         }
+        let placed: Option<crate::config::DeploymentSpec> = serde_json::from_slice(&bytes).ok();
+        let response = self.forward(&home, rebuilt(parts, bytes)).await;
+        if response.status().is_success()
+            && let Some(mut placed) = placed
+        {
+            placed.normalize();
+            self.registry.note_foreign(placed);
+        }
+        response
     }
 
     /// Homes chosen here in the last [`PLACED_WINDOW`], per host.

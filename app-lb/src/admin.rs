@@ -17375,6 +17375,16 @@ mod tests {
                 let placed = p.b.registry.get("placed").expect("registered on us5");
                 assert_eq!(placed.spec.placement.as_ref().and_then(|p| p.home.as_deref()), Some("us5"));
                 assert!(p.a.registry.get("placed").is_none());
+                // The client's next call (its build, say) reaches the new home
+                // at once, without waiting for us4's fleet feed to hear of it.
+                let (status, h, body) =
+                    send(&p.a_url, "GET", "/deployments/placed", &[], None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(
+                    served_by(&h),
+                    Some("us5"),
+                    "us4 answered for a deployment it just placed on us5"
+                );
 
                 let pinned = json!({"id": "pinned", "routes": [], "vm": {"driver": "kvm", "port": 8080},
                     "placement": {"mode": "pinned", "home": "us4"}});
