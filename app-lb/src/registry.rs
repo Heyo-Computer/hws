@@ -264,6 +264,9 @@ pub struct Registry {
     /// local ones, over deployments that hold no backends. Only the fleet hop
     /// (`fleet_hop`) reads it, to forward such a request to its home host.
     foreign_routes: ArcSwap<ForeignRoutes>,
+    /// Serializes writers of [`Self::foreign`]: the fleet feed and
+    /// [`Self::note_foreign`] each read, change and store the whole map.
+    foreign_write: std::sync::Mutex<()>,
     /// Serializes compound admin mutations by deployment identity. Deployment
     /// objects are replaceable, so a mutex stored on one object cannot protect
     /// a drain from racing a spec replacement.
@@ -325,6 +328,7 @@ impl Registry {
             fleet_host: None,
             foreign: ArcSwap::from_pointee(HashMap::new()),
             foreign_routes: ArcSwap::from_pointee((RouteTable::default(), HashMap::new())),
+            foreign_write: std::sync::Mutex::new(()),
             change_lock: tokio::sync::Mutex::new(()),
             retirement_gate: Arc::new(tokio::sync::RwLock::new(())),
             persist_lock: std::sync::Mutex::new(()),
@@ -361,6 +365,11 @@ impl Registry {
     }
 
     fn set_foreign(&self, foreign: HashMap<String, Arc<DeploymentSpec>>) {
+        let _writer = self.foreign_write.lock().unwrap_or_else(|e| e.into_inner());
+        self.store_foreign(foreign);
+    }
+
+    fn store_foreign(&self, foreign: HashMap<String, Arc<DeploymentSpec>>) {
         let deployments: HashMap<Arc<str>, Arc<Deployment>> = foreign
             .values()
             .map(|spec| (Arc::from(spec.id.as_str()), Arc::new(Deployment::new((**spec).clone()))))
@@ -383,6 +392,26 @@ impl Registry {
     #[cfg(test)]
     pub fn set_foreign_for_test(&self, specs: Vec<DeploymentSpec>) {
         self.set_foreign(specs.into_iter().map(|s| (s.id.clone(), Arc::new(s))).collect());
+    }
+
+    /// Read-your-writes for a deployment this host just placed on another
+    /// member. The fleet feed learns of it only at its next poll, and a call
+    /// naming it before then (a client's build right after its register) would
+    /// be answered here as unknown: a 404, or a confined token's 403. Noted
+    /// here, that call is forwarded home like any other. The feed's next read
+    /// replaces the whole view, this entry included.
+    pub fn note_foreign(&self, spec: DeploymentSpec) {
+        if self.get(&spec.id).is_some() {
+            return;
+        }
+        let _writer = self.foreign_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.foreign.load_full();
+        if current.contains_key(&spec.id) {
+            return;
+        }
+        let mut foreign = (*current).clone();
+        foreign.insert(spec.id.clone(), Arc::new(spec));
+        self.store_foreign(foreign);
     }
 
     /// Fleet deployments this host keeps but does not run.
