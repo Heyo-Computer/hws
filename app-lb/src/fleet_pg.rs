@@ -253,6 +253,8 @@ pub struct Snapshot {
     pub records: Vec<(String, String, Vec<u8>, Revision)>,
     /// Whether some host has already seeded this database.
     pub seeded: Option<String>,
+    /// The writer's WAL timeline when the snapshot was read ([`TIMELINE`]).
+    pub timeline: Option<i64>,
     /// The kinds of record the fleet has been seeded with. A kind a newer
     /// app-lb adds is missing here until a host seeds it from its own files
     /// ([`PgStore::seed_kind`]), rather than having those files replaced by
@@ -420,7 +422,13 @@ fn classify(e: tokio_postgres::Error) -> PgFailure {
         // too many connections are the database being away, not a bad query.
         Some(db) => {
             let code = db.code().code();
-            if code.starts_with("08") || code.starts_with("57") || code == "53300" {
+            // 25006: a write reached a read-only server — a standby, or a
+            // demoted primary — so the writer is elsewhere, not the query bad.
+            if code.starts_with("08")
+                || code.starts_with("57")
+                || code == "53300"
+                || code == "25006"
+            {
                 PgFailure::Unavailable(db.to_string())
             } else {
                 PgFailure::Query(db.to_string())
@@ -429,6 +437,32 @@ fn classify(e: tokio_postgres::Error) -> PgFailure {
         None => PgFailure::Unavailable(e.to_string()),
     }
 }
+
+/// Errors on a server that cannot take writes, so a pooled connection to it is
+/// discarded and the next one is opened against the URL's hosts again.
+/// Allowed in a read-only transaction and on a hot standby: it writes nothing.
+const READ_WRITE_CHECK: &str = "DO $$BEGIN IF pg_is_in_recovery() OR current_setting('transaction_read_only')::bool \
+     THEN RAISE EXCEPTION 'the fleet store is read-only here'; END IF; END$$";
+
+/// With one host there is nowhere else to go, so a pooled connection is
+/// reused as is. With several (a primary and its standbys, with
+/// `target_session_attrs=read-write`) a connection opened to the primary can
+/// outlive its role: after a failover the old primary may come back
+/// read-only, and the connection would keep reading its stale state. Each
+/// reuse then checks the server still takes writes, one round trip.
+fn recycling_for(config: &tokio_postgres::Config) -> RecyclingMethod {
+    if config.get_hosts().len() > 1 {
+        RecyclingMethod::Custom(READ_WRITE_CHECK.to_string())
+    } else {
+        RecyclingMethod::Fast
+    }
+}
+
+/// The server's current WAL timeline: 1 from `initdb`, +1 at every promotion.
+/// A change means another node became the writer and may be missing the old
+/// writer's last changes, so revisions can repeat or go backwards.
+const TIMELINE: &str =
+    "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint";
 
 type Job = Box<dyn FnOnce(Pool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -488,7 +522,7 @@ impl PgStore {
             config.clone(),
             tls.clone(),
             ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
+                recycling_method: recycling_for(&config),
             },
         );
         let pool = Pool::builder(manager)
@@ -863,12 +897,18 @@ impl PgStore {
                     .iter()
                     .map(|r| r.get::<_, String>(0)),
             );
+            let timeline = tx
+                .query_one(TIMELINE, &[])
+                .await
+                .map_err(classify)?
+                .get(0);
             tx.commit().await.map_err(classify)?;
             Ok(Snapshot {
                 cursor: cursor as Revision,
                 records,
                 kinds,
                 seeded,
+                timeline: Some(timeline),
             })
         })
     }
@@ -966,6 +1006,15 @@ impl PgStore {
             tx.commit().await.map_err(classify)?;
             Ok(Some(inserted))
         })
+    }
+
+    /// The writer's current WAL timeline ([`TIMELINE`]).
+    pub async fn timeline(&self) -> Result<i64, PgFailure> {
+        self.call(move |pool| async move {
+            let c = pool.get().await.map_err(pool_failure)?;
+            Ok(c.query_one(TIMELINE, &[]).await.map_err(classify)?.get(0))
+        })
+        .await
     }
 
     pub async fn changes_after(
@@ -1551,6 +1600,87 @@ pub(crate) mod tests {
                 }
             }
         };
+    }
+
+    /// The test database's connection settings as libpq keywords, with
+    /// `hosts`/`ports` in front of it and `extra` appended, so a test can
+    /// list a dead or read-only server alongside the real one.
+    fn keyword_url(extra: &str, dead_first: bool) -> Option<String> {
+        let url = std::env::var(TEST_URL_ENV).ok()?;
+        let c: tokio_postgres::Config = url.parse().unwrap();
+        let host = match &c.get_hosts()[0] {
+            tokio_postgres::config::Host::Tcp(h) => h.clone(),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(p) => p.display().to_string(),
+        };
+        let port = c.get_ports().first().copied().unwrap_or(5432);
+        let (hosts, ports) = if dead_first {
+            // Port 1 on loopback refuses at once: a primary that is gone.
+            (format!("127.0.0.1,{host}"), format!("1,{port}"))
+        } else {
+            (host, port.to_string())
+        };
+        let mut kw = format!("host={hosts} port={ports}");
+        if let Some(u) = c.get_user() {
+            kw.push_str(&format!(" user='{u}'"));
+        }
+        if let Some(p) = c.get_password() {
+            kw.push_str(&format!(" password='{}'", String::from_utf8_lossy(p)));
+        }
+        if let Some(d) = c.get_dbname() {
+            kw.push_str(&format!(" dbname='{d}'"));
+        }
+        kw.push_str(&format!(" sslmode=disable {extra}"));
+        Some(kw)
+    }
+
+    #[test]
+    fn several_hosts_check_every_reuse_and_one_host_does_not() {
+        let one: tokio_postgres::Config = "postgres://u@a:5432/fleet".parse().unwrap();
+        assert!(matches!(recycling_for(&one), RecyclingMethod::Fast));
+        let two: tokio_postgres::Config =
+            "postgres://u@a:5432,b:5432/fleet?target_session_attrs=read-write"
+                .parse()
+                .unwrap();
+        assert!(matches!(recycling_for(&two), RecyclingMethod::Custom(_)));
+    }
+
+    /// The URL lists the old primary first; with it gone, the store reaches
+    /// the next host and works.
+    #[test]
+    fn a_dead_first_host_is_passed_over_for_the_next() {
+        let s = store_or_skip!("deadfirst");
+        let Some(url) = keyword_url("target_session_attrs=read-write", true) else {
+            return;
+        };
+        let both = PgStore::open_in(&url, "host-b", Duration::from_secs(5), s.schema()).unwrap();
+        let r = both.put("ns", "a", b"one", Expect::Absent, None).unwrap();
+        assert_eq!(s.get("ns", "a").unwrap(), Some((b"one".to_vec(), r)));
+        assert!(both.snapshot().unwrap().timeline.is_some_and(|t| t >= 1));
+    }
+
+    /// A server that cannot take writes is never the fleet's writer: listed
+    /// with `target_session_attrs=read-write` it is not connected to at all,
+    /// and reached without it, a write is the store being unavailable (so the
+    /// admin API answers 503 and retries) rather than a failed query.
+    #[test]
+    fn a_read_only_server_is_unavailable_not_a_bad_query() {
+        let s = store_or_skip!("readonly");
+        let read_only = "options='-c default_transaction_read_only=on'";
+        let Some(url) = keyword_url(
+            &format!("{read_only} target_session_attrs=read-write"),
+            false,
+        ) else {
+            return;
+        };
+        let skipped = PgStore::open_in(&url, "host-b", Duration::from_secs(5), s.schema()).unwrap();
+        assert!(matches!(skipped.snapshot(), Err(PgFailure::Unavailable(_))));
+        let url = keyword_url(read_only, false).unwrap();
+        let direct = PgStore::open_in(&url, "host-b", Duration::from_secs(5), s.schema()).unwrap();
+        match direct.put("ns", "a", b"one", Expect::Absent, None) {
+            Err(PgFailure::Unavailable(m)) => assert!(m.contains("read-only"), "{m}"),
+            other => panic!("expected the store to be unavailable, got {other:?}"),
+        }
     }
 
     #[test]

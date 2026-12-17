@@ -129,6 +129,11 @@ struct SnapshotMeta {
     synced_at: u64,
     /// kind → key → revision of the record the files hold.
     revisions: BTreeMap<String, BTreeMap<String, Revision>>,
+    /// The writer's WAL timeline the cursor belongs to. A different one means
+    /// a standby was promoted: the cursor and revisions are no longer
+    /// comparable, so the next check replaces the files from a full snapshot.
+    #[serde(default)]
+    timeline: Option<i64>,
 }
 
 // ---- what a failed write tells the admin API ---------------------------------
@@ -970,6 +975,16 @@ impl Fleet {
     }
 
     fn apply_snapshot(&self, snapshot: crate::fleet_pg::Snapshot) -> Result<usize, String> {
+        self.apply_snapshot_changed(snapshot)
+            .map(|(total, _)| total)
+    }
+
+    /// [`Self::apply_snapshot`], also naming each kind whose files changed.
+    fn apply_snapshot_changed(
+        &self,
+        snapshot: crate::fleet_pg::Snapshot,
+    ) -> Result<(usize, BTreeSet<String>), String> {
+        let mut changed = BTreeSet::new();
         let kinds: Vec<(String, Arc<Kind>)> = lock(&self.kinds)
             .iter()
             .map(|(n, k)| (n.clone(), k.clone()))
@@ -995,6 +1010,7 @@ impl Fleet {
                     k.cache
                         .write(&key, &plain)
                         .map_err(|e| format!("{kind}/{key}: {e}"))?;
+                    changed.insert(kind.clone());
                 }
                 revisions
                     .entry(kind.clone())
@@ -1008,6 +1024,7 @@ impl Fleet {
                     k.cache
                         .remove(&key)
                         .map_err(|e| format!("{kind}/{key}: {e}"))?;
+                    changed.insert(kind.clone());
                 }
             }
         }
@@ -1020,7 +1037,58 @@ impl Fleet {
         let mut snap = lock(&self.snapshot);
         snap.revisions = revisions;
         snap.cursor = snapshot.cursor;
-        Ok(total)
+        snap.timeline = snapshot.timeline;
+        Ok((total, changed))
+    }
+
+    /// Compare the writer's timeline with the one this host's snapshot was
+    /// read on, and resync from a full snapshot when they differ.
+    ///
+    /// After a forced promotion the new writer may lack the old one's last
+    /// changes, and its revisions restart from what it had replayed. The feed
+    /// follows `revision > cursor`, so a host whose cursor is past that point
+    /// would skip the new writer's changes, and keep records the new writer
+    /// never received. Only a full snapshot reconciles both.
+    async fn check_timeline(&self) -> Result<bool, PgFailure> {
+        let current = self.pg.timeline().await?;
+        let known = lock(&self.snapshot).timeline;
+        match known {
+            Some(t) if t == current => Ok(false),
+            None => {
+                // A snapshot from a binary that predates the field: adopt the
+                // current timeline as its baseline.
+                lock(&self.snapshot).timeline = Some(current);
+                self.save_meta();
+                Ok(false)
+            }
+            Some(previous) => {
+                tracing::warn!(
+                    previous,
+                    current,
+                    "the fleet store's writer changed timeline (a standby was promoted); resyncing from a full snapshot"
+                );
+                self.resync().await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Replace the local snapshot with the database's, and reload every kind
+    /// whose files changed.
+    async fn resync(&self) -> Result<(), PgFailure> {
+        let pg = self.pg.clone();
+        let snapshot = tokio::task::spawn_blocking(move || pg.snapshot())
+            .await
+            .map_err(|e| PgFailure::Unavailable(format!("the snapshot task failed: {e}")))??;
+        let changed = {
+            let _one_at_a_time = lock(&self.write_lock);
+            self.apply_snapshot_changed(snapshot)
+                .map_err(PgFailure::Query)?
+                .1
+        };
+        self.save_meta();
+        lock(&self.dirty).extend(changed);
+        Ok(())
     }
 
     // -- the feed --
@@ -1518,6 +1586,11 @@ impl BackgroundService for FleetFeed {
                     lease.tick(&pg).await;
                 }
                 fleet.membership().await;
+                if lock(&fleet.blocked).is_none()
+                    && let Err(e) = fleet.check_timeline().await
+                {
+                    tracing::debug!(error = %e, "fleet timeline check failed");
+                }
             }
 
             if lock(&fleet.blocked).is_none()
@@ -1808,6 +1881,38 @@ mod tests {
         b_ns.delete("sam", Expect::Any).unwrap();
         a.poll().await.unwrap();
         assert!(a_ns.get("sam").unwrap().is_none());
+    }
+
+    /// A promoted standby starts a new timeline and may lack the old writer's
+    /// last records. A host that saw those records drops them and takes the
+    /// new writer's state whole, instead of following a cursor that no longer
+    /// means anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_writer_timeline_replaces_the_snapshot() {
+        let pg = pg_or_skip!("timeline", "host-a");
+        let dir = Dir::new("tl");
+        let (a, a_ns, _) = host(pg, &dir);
+        a.start().unwrap();
+        a_ns.put("kept", b"v1", Expect::Any).unwrap();
+        assert!(
+            !a.check_timeline().await.unwrap(),
+            "same writer, nothing to do"
+        );
+
+        // What the lost writer's last change left behind on this host.
+        std::fs::write(dir.0.join("app-lb-namespaces.d/lost.json"), b"gone").unwrap();
+        let ahead = lock(&a.snapshot).cursor + 100;
+        a.set_revision("namespaces", "lost", Some(ahead));
+        let current = lock(&a.snapshot).timeline.unwrap();
+        lock(&a.snapshot).timeline = Some(current - 1);
+
+        assert!(a.check_timeline().await.unwrap());
+        assert!(a_ns.get("lost").unwrap().is_none());
+        assert_eq!(a_ns.get("kept").unwrap().unwrap().0, b"v1");
+        assert!(a.revision("namespaces", "lost").is_none());
+        assert_eq!(lock(&a.snapshot).timeline, Some(current));
+        assert!(lock(&a.dirty).contains("namespaces"));
+        assert!(!a.check_timeline().await.unwrap());
     }
 
     #[test]
