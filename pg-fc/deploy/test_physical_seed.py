@@ -316,6 +316,67 @@ class PhysicalSeedTest(unittest.TestCase):
         self.cexec("touch /workspace/pgdata/standby.signal")
         self.assertEqual(self.cexec("PG_FC_TEST_ALLOW_NONMOUNT=1 PG_FC_TEST_ALLOW_PLAN_OWNER=1 PG_FC_ROOT_MARKER=/tmp/physical-required /mounted/physical.sh boot-check", check=False).returncode, 20)
 
+    def local(self, sql, *, check=True):
+        return self.cexec(f"psql -U postgres -d template1 -Atqc \"{sql}\"", env=("PGHOST=/var/run/postgresql",), check=check)
+
+    def test_forced_promotion_after_source_loss(self):
+        self.mount_script()
+        self.cexec(self.seed_cmd)
+        self.wait_ready(self.candidate)
+        self.sql("INSERT INTO seed_test(v) VALUES ('streamed'); SELECT nextval('extra_seq');")
+        target = self.sql("SELECT pg_current_wal_flush_lsn();").strip()
+        for _ in range(80):
+            if self.local(f"SELECT pg_last_wal_replay_lsn() >= '{target}'::pg_lsn", check=False).stdout.strip() == "t":
+                break
+            time.sleep(.25)
+        # The source host is lost: no fence, no grant, no further WAL.
+        run("docker", "kill", self.source)
+        barrier = self.local("SELECT pg_last_wal_replay_lsn()").stdout.strip()
+        self.assertEqual(self.local("SELECT datallowconn FROM pg_database WHERE datname='tenant_db'").stdout.strip(), "t")
+        # Read and write the 0600 postgres-owned record from inside the guest.
+        record = "/workspace/pg-fc-physical/promotion.json"
+        operation = lambda: json.loads(self.cexec(f"cat {record}").stdout)
+        # The planned path still requires the source's replicated fence.
+        self.assertNotEqual(self.cexec("/mounted/physical.sh prepare-promotion", env=self.promotion_env(barrier), check=False).returncode, 0)
+        # A barrier beyond replay is refused before any durable intent.
+        self.assertNotEqual(self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env("FFFFFFFF/FFFFFFFF"), check=False).returncode, 0)
+        self.assertNotEqual(self.cexec(f"test -e {record}", check=False).returncode, 0)
+        # Crash after the durable intent but before pg_promote.
+        r = self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env(barrier) + ("PG_FC_TEST_FAIL_AT=before-promote",), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(operation()["phase"], "promoting")
+        self.assertEqual(self.local("SELECT pg_is_in_recovery()").stdout.strip(), "t")
+        self.assertEqual(self.cexec("PG_FC_TEST_ALLOW_NONMOUNT=1 PG_FC_TEST_ALLOW_PLAN_OWNER=1 PG_FC_ROOT_MARKER=/tmp/physical-required /mounted/physical.sh boot-check", check=False).returncode, 10)
+        self.assertNotEqual(self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env("0/1"), check=False).returncode, 0)
+        self.assertNotEqual(self.cexec(self.seed_cmd, check=False).returncode, 0)
+        self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env(barrier))
+        self.assertEqual(operation()["phase"], "promoted-but-fenced")
+        self.assertEqual(self.local("SELECT pg_is_in_recovery()").stdout.strip(), "f")
+        self.assertEqual(self.local("SELECT system_identifier FROM pg_control_system()").stdout.strip(), self.system_id)
+        self.assertEqual(self.local("SELECT datallowconn FROM pg_database WHERE datname='tenant_db'").stdout.strip(), "f")
+        state = self.cexec("psql -U postgres -d postgres -Atqc \"SELECT string_agg(v,',' ORDER BY id) FROM seed_test\"",
+                           env=("PGHOST=/var/run/postgresql",)).stdout.strip()
+        self.assertEqual(state, "before,streamed")
+        self.assertNotEqual(self.cexec("psql -X -w -U tenant_role -d tenant_db -Atqc 'SELECT 1'",
+                            env=("PGHOST=" + self.candidate, "PGPASSWORD=tenantsecret"), check=False).returncode, 0)
+        self.assertEqual(self.cexec("psql -X -w -U postgres -d template1 -Atqc 'SELECT 1'",
+                         env=("PGHOST=" + self.candidate, "PGPASSWORD=target admin ' password")).stdout.strip(), "1")
+        # Retries after restart and after a lost final record converge.
+        self.cexec("gosu postgres pg_ctl -D /workspace/pgdata -m fast -w restart")
+        self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env(barrier))
+        lost = operation(); lost["phase"] = "promoting"
+        self.cexec(f"printf '%s' '{json.dumps(lost)}' > {record}; sync")
+        self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env(barrier))
+        self.assertEqual(operation()["phase"], "promoted-but-fenced")
+        self.assertNotEqual(self.cexec("/mounted/physical.sh force-promote", env=self.promotion_env("0/1"), check=False).returncode, 0)
+        # The controller's unchanged admission command opens the forced writer.
+        controller = (SCRIPT.parent / "src/replication/physical.rs").read_text()
+        admission = controller.split('const OPEN_ADMISSION: &str = r#"', 1)[1].split('"#;', 1)[0]
+        self.cexec("ln -sf /mounted/physical.sh /usr/local/bin/pg-fc-physical")
+        self.cexec(admission, env=self.promotion_env(barrier))
+        self.assertEqual(self.cexec("psql -X -w -U tenant_role -d tenant_db -Atqc \"CREATE TABLE after_force(v integer); INSERT INTO after_force VALUES (5); SELECT v FROM after_force\"",
+                         env=("PGHOST=" + self.candidate, "PGPASSWORD=tenantsecret")).stdout.strip(), "5")
+
     def test_corrupt_promotion_metadata_fails_closed(self):
         self.mount_script()
         self.cexec(self.seed_cmd)

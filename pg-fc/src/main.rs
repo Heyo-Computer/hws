@@ -149,6 +149,9 @@ async fn main() -> Result<()> {
     // Continue explicitly authorized physical handoffs after request loss or
     // process restart, including when orchestrator's own database is moving.
     replication::physical::spawn_handoff_recovery(registry.clone());
+    // Hold a restarted source closed until its peer proves it was not
+    // force-promoted, and permanently fence it if it was.
+    replication::physical::spawn_source_watch(registry.clone());
     // Delete VMs whose bring-up handed out an id but never reached a registry
     // binding — the "stuck in provisioning, bound to nothing" leak no other
     // sweep covers. Always on; idle when the pending ledger is empty.

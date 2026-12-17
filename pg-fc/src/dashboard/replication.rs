@@ -33,7 +33,10 @@ use super::views::{self, ReplRow};
 /// message is the fix, which is why it is always passed through verbatim.
 fn api_err(e: &anyhow::Error) -> (StatusCode, Json<ApiError>) {
     let msg = format!("{e:#}");
-    let code = if msg.contains("already replicating") || msg.contains("already exists") {
+    let code = if msg.contains("already replicating")
+        || msg.contains("already exists")
+        || msg.contains("source peer is reachable")
+    {
         StatusCode::CONFLICT
     } else if msg.contains("timed out") || msg.contains("reaching peer") {
         StatusCode::GATEWAY_TIMEOUT
@@ -452,6 +455,30 @@ pub async fn api_physical_handoff(State(st): State<DashState>, Path(db): Path<St
     req.database = db;
     match crate::replication::physical::handoff_source(&st.registry, req).await {
         Ok(record) => Json(record).into_response(), Err(e) => api_err(&e).into_response(),
+    }
+}
+
+pub async fn api_physical_force_promote(
+    State(st): State<DashState>,
+    Path(db): Path<String>,
+    Json(req): Json<wire::PhysicalForcePromoteRequest>,
+) -> Response {
+    match crate::replication::physical::force_promote(&st.registry, &db, req).await {
+        Ok(record) => Json(record).into_response(),
+        Err(e) => api_err(&e).into_response(),
+    }
+}
+
+pub async fn api_physical_source_confirm(
+    State(st): State<DashState>,
+    Path(db): Path<String>,
+    Json(req): Json<wire::PhysicalSourceConfirmRequest>,
+) -> Response {
+    match crate::replication::physical::confirm_source(&st.registry, &db, req).await {
+        Ok(cleared) => {
+            Json(serde_json::json!({ "database": db, "cleared": cleared })).into_response()
+        }
+        Err(e) => api_err(&e).into_response(),
     }
 }
 

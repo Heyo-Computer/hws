@@ -368,6 +368,14 @@ promote() {
     [ "$(psql_local -Atqc 'SELECT pg_is_in_recovery()')" = f ] || fail "PostgreSQL is still in recovery"
     verify_identity "$PGDATA" || fail "cluster identity changed during promotion"
     verify_fence "$promotion_database" || fail "tenant admission opened during promotion"
+    reconcile_admin
+    write_promotion promoted-but-fenced "$promotion_database" "$promotion_barrier"
+    say_status promoted-but-fenced
+}
+
+# The promoted cluster carries the source's catalog; make the controller's
+# configured administrative credential authoritative, as a planned promote does.
+reconcile_admin() {
     : "${PG_FC_ADMIN_ROLE:?PG_FC_ADMIN_ROLE is required}"
     : "${PG_FC_ADMIN_PASSWORD:?PG_FC_ADMIN_PASSWORD is required}"
     printf '%s' "$PG_FC_ADMIN_ROLE" | grep -Eq '^[^[:cntrl:]]{1,63}$' || fail "invalid administrative role"
@@ -383,6 +391,56 @@ SQL
     then
         fail "administrative credential reconciliation failed"
     fi
+}
+
+terminate_tenant_sessions() {
+    psql_local -Atq -v database="$1" >/dev/null <<'SQL'
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+WHERE datname = :'database' AND pid <> pg_backend_pid() AND backend_type = 'client backend';
+SQL
+}
+
+# Operator-forced promotion after the source host is lost. No source fence
+# arrived through WAL, so the barrier is this standby's own replay position
+# and the tenant database is fenced here, after promotion (a standby is
+# read-only). Every step is idempotent; the final state matches promote's.
+force_promote() {
+    persistent_workspace || fail "physical promotion requires persistent workspace"
+    load_plan
+    exec 9>"$LOCK"; flock -n 9 || { echo "physical operation already running" >&2; exit 75; }
+    validate_promotion_env
+    if [ -e "$PROMOTION" ]; then
+        load_promotion
+        [ "$promotion_database" = "$PG_FC_TENANT_DATABASE" ] && [ "$promotion_barrier" = "$PG_FC_BARRIER_LSN" ] || fail "forced promotion request does not match durable intent"
+        [ "$promotion_phase" != prepared ] || fail "a planned promotion is prepared; finish it with promote"
+    else
+        is_active || fail "cluster is not an activated physical standby"
+        verify_replay_barrier "$PG_FC_BARRIER_LSN" || fail "standby has not replayed the forced barrier"
+        write_promotion promoting "$PG_FC_TENANT_DATABASE" "$PG_FC_BARRIER_LSN"
+        promotion_phase=promoting promotion_database=$PG_FC_TENANT_DATABASE promotion_barrier=$PG_FC_BARRIER_LSN
+        [ "${PG_FC_TEST_FAIL_AT:-}" != before-promote ] || fail "injected failure before promotion"
+    fi
+    recovering=$(psql_local -Atqc 'SELECT pg_is_in_recovery()') || fail "cannot inspect promotion state"
+    if [ "$recovering" = t ]; then
+        [ "$promotion_phase" != promoted-but-fenced ] || fail "promoted cluster unexpectedly returned to recovery"
+        verify_replay_barrier "$promotion_barrier" || fail "standby has not replayed the forced barrier"
+        # Read-only sessions must not become writers before the fence below.
+        terminate_tenant_sessions "$promotion_database" || fail "cannot end tenant sessions before promotion"
+        psql_local -Atqc 'SELECT pg_promote(true, 60)' >/dev/null || fail "PostgreSQL promotion failed"
+    elif [ "$recovering" != f ]; then
+        fail "invalid PostgreSQL recovery state"
+    fi
+    [ "$(psql_local -Atqc 'SELECT pg_is_in_recovery()')" = f ] || fail "PostgreSQL is still in recovery"
+    verify_identity "$PGDATA" || fail "cluster identity changed during promotion"
+    if [ "$promotion_phase" = promoting ]; then
+        psql_local -q -v database="$promotion_database" >/dev/null <<'SQL' || fail "could not fence the tenant database"
+SET synchronous_commit = on;
+SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS false', :'database') \gexec
+SQL
+        terminate_tenant_sessions "$promotion_database" || fail "cannot end tenant sessions after fencing"
+    fi
+    verify_fence "$promotion_database" || fail "tenant database does not exist or still allows connections"
+    reconcile_admin
     write_promotion promoted-but-fenced "$promotion_database" "$promotion_barrier"
     say_status promoted-but-fenced
 }
@@ -395,7 +453,8 @@ case "${1:-}" in
     seed) seed ;;
     prepare-promotion) prepare_promotion ;;
     promote) promote ;;
+    force-promote) force_promote ;;
     boot-check) boot_check ;;
     status) status_cmd ;;
-    *) echo "usage: pg-fc-physical {seed|prepare-promotion|promote|boot-check|status}" >&2; exit 64 ;;
+    *) echo "usage: pg-fc-physical {seed|prepare-promotion|promote|force-promote|boot-check|status}" >&2; exit 64 ;;
 esac

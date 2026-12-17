@@ -20,6 +20,14 @@ use crate::peers::Peer;
 
 use super::wire;
 
+/// Liveness evidence for a forced promotion. Any HTTP response at all, even
+/// an error status, proves a controller (or something answering for it) is up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerProbe {
+    Answered(u16),
+    Unreachable(String),
+}
+
 pub struct PeerClient {
     http: reqwest::Client,
     peer: Peer,
@@ -49,6 +57,24 @@ impl PeerClient {
     /// The handshake, before anything is created anywhere.
     pub async fn node_info(&self) -> Result<wire::NodeInfo> {
         self.get("/api/replication/peer/node").await
+    }
+
+    /// Bounded by this client's timeout. A request that could not even be
+    /// built (malformed peer URL) is a configuration error, never proof of
+    /// absence.
+    pub async fn probe(&self) -> Result<PeerProbe> {
+        let url = self.url("/api/replication/peer/node")?;
+        match self
+            .http
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, &self.auth)
+            .send()
+            .await
+        {
+            Ok(res) => Ok(PeerProbe::Answered(res.status().as_u16())),
+            Err(e) if e.is_builder() => Err(e).with_context(|| format!("building GET {url}")),
+            Err(e) => Ok(PeerProbe::Unreachable(format!("{e:#}"))),
+        }
     }
 
     pub async fn writer_tunnel(&self, req: &wire::WriterTunnelRequest) -> Result<reqwest::Upgraded> {

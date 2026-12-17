@@ -63,6 +63,15 @@ pub fn build(state: DashState) -> Router {
             "/api/replication/peer/replicas",
             post(replication::api_accept_replica),
         )
+        // Operator-only recovery when a physical source host is lost.
+        .route(
+            "/api/replication/{database}/physical-force-promote",
+            post(replication::api_physical_force_promote),
+        )
+        .route(
+            "/api/replication/{database}/physical-source-confirm",
+            post(replication::api_physical_source_confirm),
+        )
         .route("/api/replication/peer/physical-replicas", post(replication::api_accept_physical_replica))
         .route("/api/replication/peer/physical-standby-bind", post(replication::api_accept_physical_standby_bind))
         .route("/api/replication/peer/retire-previous", post(replication::api_accept_retirement))
