@@ -20,6 +20,7 @@
 //! they check an admin role on top of it.
 
 pub mod api;
+pub mod heyo_bearer;
 pub mod identity;
 mod instance_http;
 mod ns;
@@ -56,6 +57,9 @@ pub struct AppState {
     pub runners: Arc<Runners>,
     pub store: Store,
     pub dispatcher: Arc<Dispatcher>,
+    /// Vouches for Heyo bearers on the release API; `None` without
+    /// `CI_HEYO_AUTH_URL`.
+    pub heyo_auth: Option<Arc<heyo_bearer::HeyoAuth>>,
 }
 
 pub fn router(
@@ -76,6 +80,10 @@ pub fn router(
         runners,
         store: store.clone(),
         dispatcher: dispatcher.clone(),
+        heyo_auth: config
+            .heyo_auth_url
+            .clone()
+            .map(|url| Arc::new(heyo_bearer::HeyoAuth::new(url))),
     };
 
     Router::new()
@@ -86,6 +94,8 @@ pub fn router(
         .route("/__ui/{*path}", get(ui_asset))
         .route("/", get(runs_page))
         // Behind the identity gate, never a repository-token/public machine API.
+        // The release routes (not POST /releases) also take a Heyo platform
+        // admin's bearer, checked against Heyo auth: see `may_release`.
         .route("/releases", get(release_catalog).post(register_release))
         .route("/release-builds", get(release_builds).post(build_release))
         .route("/release-environments", get(release_environments))
@@ -172,7 +182,7 @@ pub fn router(
 
 async fn release_mode(State(state): State<AppState>, headers: HeaderMap,
     Json(request): Json<crate::release_environment::ModeRequest>) -> axum::response::Response {
-    let who = match may_manage(&state, &headers).await { Ok(who) => who, Err(response) => return response };
+    let who = match may_release(&state, &headers).await { Ok(who) => who, Err(response) => return response };
     let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
     match crate::release_environment::set_mode(&state.dispatcher, request, actor).await {
         Ok(value) => Json(value).into_response(),
@@ -182,7 +192,7 @@ async fn release_mode(State(state): State<AppState>, headers: HeaderMap,
 
 async fn release_automation(State(state): State<AppState>, headers: HeaderMap,
     Json(request): Json<crate::release_environment::AutomationRequest>) -> axum::response::Response {
-    if let Err(response) = may_manage(&state, &headers).await { return response; }
+    if let Err(response) = may_release(&state, &headers).await { return response; }
     match crate::release_environment::automation(&state.dispatcher, request).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
@@ -190,7 +200,7 @@ async fn release_automation(State(state): State<AppState>, headers: HeaderMap,
 }
 
 async fn release_environments(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(response) = may_manage(&state, &headers).await { return response; }
+    if let Err(response) = may_release(&state, &headers).await { return response; }
     match crate::release_environment::list(&state.dispatcher).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => {
@@ -217,7 +227,7 @@ async fn release_verification_receipt(State(state): State<AppState>, headers: He
 
 async fn promote_release(State(state): State<AppState>, headers: HeaderMap,
     Json(request): Json<crate::release_environment::PromotionRequest>) -> axum::response::Response {
-    let who = match may_manage(&state, &headers).await { Ok(who) => who, Err(response) => return response };
+    let who = match may_release(&state, &headers).await { Ok(who) => who, Err(response) => return response };
     let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
     match crate::release_environment::promote(&state.dispatcher, request, actor).await {
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
@@ -226,7 +236,7 @@ async fn promote_release(State(state): State<AppState>, headers: HeaderMap,
 }
 
 async fn release_builds(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(response) = may_manage(&state, &headers).await { return response; }
+    if let Err(response) = may_release(&state, &headers).await { return response; }
     match crate::release_build::list(&state.store).await {
         Ok(builds) => Json(serde_json::json!({"builds":builds})).into_response(),
         Err(error) => {
@@ -238,7 +248,7 @@ async fn release_builds(State(state): State<AppState>, headers: HeaderMap) -> ax
 
 async fn build_release(State(state): State<AppState>, headers: HeaderMap,
     Json(request): Json<crate::release_build::Request>) -> axum::response::Response {
-    let who = match may_manage(&state, &headers).await {
+    let who = match may_release(&state, &headers).await {
         Ok(who) => who, Err(response) => return response,
     };
     let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
@@ -252,7 +262,7 @@ async fn release_catalog(
     State(state): State<AppState>, headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    if let Err(response) = may_manage(&state, &headers).await { return response; }
+    if let Err(response) = may_release(&state, &headers).await { return response; }
     match crate::release_catalog::list(&state.store, query.get("before").map(String::as_str)).await {
         Ok(releases) => Json(serde_json::json!({"releases":releases})).into_response(),
         Err(error) => {
@@ -1122,6 +1132,67 @@ fn latest_per_workflow(runs: Vec<crate::store::Run>) -> Vec<(String, Option<crat
 }
 
 // ---- registered repositories --------------------------------------------
+
+/// [`may_manage`] for the release API, which also admits a Heyo bearer.
+///
+/// The release console in app-lb's dashboard forwards the signed-in person's
+/// Heyo token, which app-lb's gate cannot verify (see [`heyo_bearer`]). When
+/// `CI_HEYO_AUTH_URL` is set and the request carries a bearer, that bearer is
+/// the only identity considered — never the `x-auth-request-*` headers beside
+/// it — and it must be a platform admin (`fleet:admin`) whom `CI_ADMIN_EMAILS`
+/// also makes an admin here. Anything else falls through to [`may_manage`].
+/// Refusals are JSON, since the caller is a program.
+async fn may_release(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<Identity>, axum::response::Response> {
+    let (Some(auth), Some(token)) = (state.heyo_auth.as_ref(), bearer(headers)) else {
+        return may_manage(state, headers).await;
+    };
+    if token.starts_with(heyo_bearer::APP_LB_TOKEN_PREFIX) {
+        return may_manage(state, headers).await;
+    }
+    check_origin(state, headers)?;
+    let refuse = |status: StatusCode, message: &str| {
+        (status, Json(serde_json::json!({"error": message}))).into_response()
+    };
+    let Some(verified) = auth.resolve(token).await else {
+        return Err(refuse(
+            StatusCode::UNAUTHORIZED,
+            "Heyo sign-in was not accepted; sign in again",
+        ));
+    };
+    if !verified.fleet_admin {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "releases require a Heyo platform administrator",
+        ));
+    }
+    let who = verified.identity.clone();
+    match state
+        .store
+        .upsert_user(
+            &who.subject,
+            &who.email,
+            who.name.as_deref(),
+            &state.config.admin_emails,
+        )
+        .await
+    {
+        Ok(role) if role == "admin" => Ok(Some(who)),
+        Ok(_) => Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this Heyo account is not a CI admin; ask someone on CI_ADMIN_EMAILS to add it",
+        )),
+        Err(e) => {
+            tracing::error!("could not resolve a role: {e}");
+            Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not resolve a role",
+            ))
+        }
+    }
+}
 
 /// Who may register a repository and mint a token for it.
 ///
@@ -2090,6 +2161,55 @@ mod tests {
         let response = app.oneshot(Request::builder().uri(path).header("authorization", "Bearer receipt-reader")
             .body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The release API takes a Heyo platform admin's bearer, and only that:
+    /// a customer, an unknown token, or a platform admin CI's own admin list
+    /// does not name is refused, and identity headers sent beside a bearer are
+    /// never consulted.
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_NATS_URL"]
+    async fn release_routes_accept_a_heyo_platform_admin_bearer() {
+        let (auth_url, _) = heyo_bearer::tests::auth_service().await;
+        let mut config = Arc::try_unwrap(test_config()).unwrap();
+        config.admin_emails = vec!["ops@heyo.computer".into()];
+        config.heyo_auth_url = Some(auth_url);
+        let app = test_router_with_config(Arc::new(config)).await;
+        let call = |bearer: Option<&str>, spoofed: bool| {
+            let mut request = Request::builder().uri("/release-environments");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            if spoofed {
+                request = request
+                    .header(identity::HEADER_USER, "google-sub-of-ops")
+                    .header(identity::HEADER_EMAIL, "ops@heyo.computer");
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        assert_eq!(
+            call(Some("admin-token"), false).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for (bearer, status) in [
+            ("user-token", StatusCode::FORBIDDEN),
+            ("other-admin", StatusCode::FORBIDDEN),
+            ("forged", StatusCode::UNAUTHORIZED),
+        ] {
+            let response = call(Some(bearer), true).await.unwrap();
+            assert_eq!(response.status(), status, "{bearer}");
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&body).is_ok(),
+                "{bearer}: JSON for the console"
+            );
+        }
+        assert_eq!(
+            call(None, false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     /// Binds no port — `oneshot` drives the router directly.
