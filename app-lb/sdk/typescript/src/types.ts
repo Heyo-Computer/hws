@@ -723,6 +723,10 @@ export interface AutoscaleCounts {
   cold_start_hits: number;
   cold_start_timeouts: number;
   boot_timeouts: number;
+  /** Terminal errors before readiness; absent while zero. */
+  boot_errors?: number;
+  /** Unix seconds of the latest scheduling failure; absent until one occurs. */
+  last_scheduling_failure_at?: number;
   /** Creates the daemon refused or that failed client-side, since app-lb started. */
   create_failures: number;
   /** What the most recent failed create said; absent until one has failed. */
