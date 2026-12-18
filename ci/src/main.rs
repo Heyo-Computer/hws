@@ -130,6 +130,22 @@ async fn main() {
             }
             return;
         }
+        if args[0] == "--reconcile-fenced-vm-creation" && args.len() == 2 {
+            let result: anyhow::Result<()> = async {
+                let proof = serde_json::from_slice(&std::fs::read(&args[1])?)?;
+                let config = Arc::new(Config::from_env()?);
+                let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
+                creation_recovery::recover_fenced(&store, &runners::Runners::new(config), &proof).await
+            }.await;
+            match result {
+                Ok(()) => println!("Fenced creation recovery recorded; original job may retry."),
+                Err(error) => {
+                    eprintln!("Fenced creation recovery refused: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if matches!(args[0].as_str(), "--reconcile-vm-cleanup" | "--reconcile-vm-creation") && args.len() == 2 {
             let result: anyhow::Result<()> = async {
                 let config = Arc::new(Config::from_env()?);

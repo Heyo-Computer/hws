@@ -4,6 +4,79 @@ use heyo_sdk::{Sandbox, SandboxInfo};
 use sqlx::Row;
 use crate::{runners::Runners, store::Store};
 
+/// Operator evidence for a legacy request without a durable daemon receipt.
+/// This is an explicit external-fencing attestation, never inferred from age or
+/// empty inventory. The operator must fence delivery, execution, and surviving
+/// child processes and inspect persistent VM state before supplying it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedCreate {
+    pub job_id: String,
+    pub runner_hd_id: String,
+    pub executor_boot: uuid::Uuid,
+    pub failure_event_id: uuid::Uuid,
+    pub fenced_at: chrono::DateTime<chrono::Utc>,
+    pub evidence: String,
+}
+
+/// Recover an externally fenced legacy create only when no matching VM exists.
+/// Inventory and job ownership are checked again while the job is locked. The
+/// complete attestation is retained atomically with requeueing for audit/replay.
+pub async fn recover_fenced(store: &Store, runners: &Runners, proof: &FencedCreate) -> Result<()> {
+    ensure!(!proof.evidence.trim().is_empty() && proof.evidence.len() <= 4096,
+        "external fencing evidence is required (at most 4096 bytes)");
+    let evidence = serde_json::to_value(proof)?;
+    let mut tx = store.pool().begin().await?;
+    let row = sqlx::query("SELECT j.run_id,j.job_key,j.error,j.attempt,j.started_at,j.plan,j.status,j.executor_boot,j.runner_hd_id FROM ci_job j WHERE j.id=$1 FOR UPDATE")
+        .bind(&proof.job_id).fetch_one(&mut *tx).await?;
+    let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_event_outbox WHERE job_id=$1 AND event_type='ci.job.creation_fenced.v1' AND payload->'fencing'=$2)")
+        .bind(&proof.job_id).bind(&evidence).fetch_one(&mut *tx).await?;
+    if recorded { return Ok(()); }
+    ensure!(row.get::<String,_>("status") == "running" && row.get::<i32,_>("attempt") == 1
+        && row.get::<Option<uuid::Uuid>,_>("executor_boot") == Some(proof.executor_boot)
+        && row.get::<Option<String>,_>("runner_hd_id").as_deref() == Some(&proof.runner_hd_id),
+        "job attempt or executor ownership changed");
+    let error: String = row.try_get::<Option<String>,_>("error")?.unwrap_or_default();
+    let name = failed_create_name(&error)?;
+    let work = sqlx::query("SELECT job_id FROM ci_host_work WHERE job_id=$1 AND runner_hd_id=$2 AND executor_boot=$3 AND attempt=1 AND phase='execution' AND (image_submission IS NULL OR image_submission='acknowledged') FOR UPDATE")
+        .bind(&proof.job_id).bind(&proof.runner_hd_id).bind(proof.executor_boot)
+        .fetch_optional(&mut *tx).await?;
+    ensure!(work.is_some(), "matching execution ownership is required");
+    let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_job j JOIN ci_run r ON r.id=j.run_id WHERE j.id=$1 AND r.status='running' AND j.sandbox_id IS NULL) AND NOT EXISTS(SELECT 1 FROM ci_step WHERE job_id=$1 AND idx>=-2) AND NOT EXISTS(SELECT 1 FROM ci_vm_pool WHERE claimed_by_job=$1 OR last_job=$1) AND NOT EXISTS(SELECT 1 FROM ci_vm_cleanup WHERE job_id=$1) AND NOT EXISTS(SELECT 1 FROM ci_service_deployment WHERE job_id=$1)")
+        .bind(&proof.job_id).fetch_one(&mut *tx).await?;
+    ensure!(eligible, "job has executed work or a VM/cleanup/deployment owner");
+    let returned: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT transitioned_at FROM ci_event_outbox WHERE id=$1 AND job_id=$2 AND event_type='ci.job.status.v1' AND status='running' AND error=$3")
+        .bind(proof.failure_event_id).bind(&proof.job_id).bind(&error)
+        .fetch_optional(&mut *tx).await?.ok_or_else(|| anyhow::anyhow!("returned create failure event is required"))?;
+    let since: chrono::DateTime<chrono::Utc> = row.get("started_at");
+    ensure!(returned >= since && proof.fenced_at > returned && proof.fenced_at <= chrono::Utc::now(),
+        "fencing must follow the returned failure and cannot be in the future");
+    let plan: crate::plan::JobPlan = serde_json::from_value(row.get("plan"))?;
+    let competing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_job WHERE id<>$1 AND runner_hd_id=$2 AND plan->>'base_id'=$3 AND started_at IS NOT NULL AND COALESCE(finished_at,now()) >= $4)")
+        .bind(&proof.job_id).bind(&proof.runner_hd_id).bind(&plan.base_id).bind(since)
+        .fetch_one(&mut *tx).await?;
+    ensure!(!competing, "another attempt could own this create name");
+    runners.evict(&proof.runner_hd_id).await;
+    let connection = runners.options_for(&proof.runner_hd_id).await?;
+    let inventory = Sandbox::list(connection.options.clone()).await?;
+    ensure!(!inventory.iter().any(|vm| vm.name == name),
+        "matching VM still exists; use verified VM cleanup instead");
+    let event = Store::add_event(&mut tx, &row.get::<String,_>("run_id"), Some(&proof.job_id),
+        Some(&row.get::<String,_>("job_key")), None, "ci.job.creation_fenced.v1", "passed",
+        Some("Operator fenced legacy create; fresh inventory confirmed no matching VM")).await?;
+    sqlx::query("UPDATE ci_event_outbox SET payload=payload || jsonb_build_object('fencing',$2::jsonb) WHERE id=$1")
+        .bind(event).bind(evidence).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM ci_host_work WHERE job_id=$1 AND attempt=1 AND executor_boot=$2")
+        .bind(&proof.job_id).bind(proof.executor_boot).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_job SET status='pending',runner_hd_id=NULL,sandbox_id=NULL,fingerprint=NULL,executor_boot=NULL,finished_at=NULL,infra_retries=infra_retries+1 WHERE id=$1")
+        .bind(&proof.job_id).execute(&mut *tx).await?;
+    Store::add_event(&mut tx, &row.get::<String,_>("run_id"), Some(&proof.job_id),
+        Some(&row.get::<String,_>("job_key")), None, "ci.job.status.v1", "pending",
+        Some("Retrying after operator fencing of an interrupted first create")).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Legacy creates have no daemon operation receipt. Positive inventory evidence
 /// is required; an empty inventory cannot prove that a delayed create will not run.
 pub(crate) fn created_vm<'a>(inventory: &'a [SandboxInfo], name: &str,
@@ -116,7 +189,12 @@ mod tests {
             "status":"running","status_changed_at":chrono::Utc::now().to_rfc3339(),"created_at":chrono::Utc::now().to_rfc3339()});
         let removed=Arc::new(AtomicBool::new(false));
         let confirmed=removed.clone();
-        let app=Router::new().route("/deployed-sandboxes",get(move || {let vm=fixture.clone();async move {Json(vec![vm])}}))
+        let visible=Arc::new(AtomicBool::new(true));
+        let listed=visible.clone();
+        let app=Router::new().route("/deployed-sandboxes",get(move || {
+            let vm=fixture.clone(); let listed=listed.clone();
+            async move {Json(if listed.load(Ordering::SeqCst) {vec![vm]} else {vec![]})}
+        }))
             .route("/deployed-sandboxes/{id}",get(move || {
                 let confirmed=confirmed.clone(); async move {
                     if confirmed.load(Ordering::SeqCst) { axum::http::StatusCode::NOT_FOUND }
@@ -157,6 +235,59 @@ mod tests {
         crate::vm_cleanup::recover(&store,&runners,&crate::vm::Vms::new(),&id).await.unwrap();
         assert!(!store.has_host_work(&job).await.unwrap());
         assert_eq!(store.get_job(&job).await.unwrap().unwrap().status,"pending");
+
+        // A different first attempt lost its response and has no surviving VM.
+        // Absence alone must remain insufficient; only explicit external fencing
+        // tied to its durable failure may release this ownership.
+        let run=crate::vm::new_id();
+        store.create_run(&run,&crate::store::RunRequest::default(),&plan).await.unwrap();
+        store.set_run_status(&run,crate::store::RunStatus::Running,None).await.unwrap();
+        let job=format!("{run}.build");
+        let runner=format!("fixture-{run}");
+        store.claim_job_for_boot(&job,&runner,1,boot.boot_id()).await.unwrap();
+        assert!(store.begin_job_execution(&job,1,boot.boot_id()).await.unwrap());
+        store.set_job_status_for_boot(&job,crate::store::JobStatus::Running,Some(&diagnostic),1,boot.boot_id()).await.unwrap();
+        let failure=sqlx::query("SELECT id,transitioned_at FROM ci_event_outbox WHERE job_id=$1 AND error=$2")
+            .bind(&job).bind(&diagnostic).fetch_one(store.pool()).await.unwrap();
+        let returned: chrono::DateTime<chrono::Utc> = failure.get("transitioned_at");
+        let mut proof=FencedCreate {job_id:job.clone(),runner_hd_id:runner,executor_boot:boot.boot_id(),
+            failure_event_id:failure.get("id"),fenced_at:chrono::Utc::now(),
+            evidence:"Test operator fenced delivery and execution; no surviving child or persistent VM".into()};
+        visible.store(false,Ordering::SeqCst);
+        assert!(recover(&store,&runners,&job).await.is_err(), "absence alone cannot authorize retry");
+        proof.fenced_at=returned;
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "fence must follow return");
+        proof.fenced_at=chrono::Utc::now()+chrono::Duration::hours(1);
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "future fencing is not evidence");
+        proof.fenced_at=chrono::Utc::now();
+        proof.failure_event_id=uuid::Uuid::new_v4();
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "failure event must exist");
+        proof.failure_event_id=failure.get("id");
+        proof.executor_boot=uuid::Uuid::new_v4();
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "must match the owning boot");
+        proof.executor_boot=boot.boot_id();
+        visible.store(true,Ordering::SeqCst);
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "existing VM requires cleanup");
+        assert!(store.has_host_work(&job).await.unwrap());
+        assert_eq!(store.get_job(&job).await.unwrap().unwrap().status,"running");
+        visible.store(false,Ordering::SeqCst);
+        let step=format!("{job}.checkout");
+        store.create_step(&step,&job,-2,"checkout",None).await.unwrap();
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "checkout may already have effects");
+        sqlx::query("DELETE FROM ci_step WHERE id=$1").bind(&step).execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_job SET status='cancelled' WHERE id=$1").bind(&job).execute(store.pool()).await.unwrap();
+        assert!(recover_fenced(&store,&runners,&proof).await.is_err(), "operator recovery cannot undo cancellation");
+        sqlx::query("UPDATE ci_job SET status='running' WHERE id=$1").bind(&job).execute(store.pool()).await.unwrap();
+        recover_fenced(&store,&runners,&proof).await.unwrap();
+        recover_fenced(&store,&runners,&proof).await.unwrap();
+        assert!(!store.has_host_work(&job).await.unwrap());
+        assert_eq!(store.get_job(&job).await.unwrap().unwrap().status,"pending");
+        let audited: serde_json::Value = sqlx::query_scalar("SELECT payload->'fencing' FROM ci_event_outbox WHERE job_id=$1 AND event_type='ci.job.creation_fenced.v1'")
+            .bind(&job).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(audited,serde_json::to_value(&proof).unwrap());
+        let retries: i32 = sqlx::query_scalar("SELECT infra_retries FROM ci_job WHERE id=$1")
+            .bind(&job).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(retries,1,"repeating recovery must not spend another retry");
         server.abort();
     }
 

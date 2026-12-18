@@ -1223,6 +1223,24 @@ removal releases ownership and requeues the original job. An absent VM is not
 proof that a delayed create cannot still arrive and remains blocked. This command
 does not recover arbitrary process crashes or uncertain executed commands.
 
+For a legacy create with no surviving VM, an operator can instead run
+`ci --reconcile-fenced-vm-creation EVIDENCE.json`. This is **manual external-fencing
+recovery**, not automatic proof that a VM never existed. Before invoking it,
+establish that delivery and execution of the original request cannot resume,
+inspect surviving child processes and persistent VM state, and retain the
+evidence. A daemon restart alone is insufficient when it preserves VM processes.
+Do not use elapsed time or an empty inventory as a substitute for fencing.
+
+The JSON contains `job_id`, `runner_hd_id`, `executor_boot`, `failure_event_id`
+(the returned transport failure in `ci_event_outbox`), `fenced_at` (RFC 3339), and
+`evidence` (the operator's evidence references and findings, up to 4096 bytes).
+The command checks the exact first-attempt owner, failure event, fencing order,
+absence of checkout/steps/deployments/VM claims, and fresh runner inventory.
+It records the entire attestation and releases ownership in one transaction.
+Replaying the same evidence is harmless; a present VM still requires the existing
+verified cleanup path. This does not retrofit tracked creation into legacy jobs
+or switch new CI creates to the daemon's internal-operator creation API.
+
 ## Re-running a run
 
 Jobs without an explicit `if:` require every dependency to succeed. Failure,
