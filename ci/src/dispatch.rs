@@ -2284,6 +2284,14 @@ impl Dispatcher {
         // image building or another job may have consumed admission headroom.
         self.reclaim_disk_space(runner, required).await?;
 
+        if self.config.heyvm.creation_token.is_some()
+            && plan.vm.driver == heyo_sdk::SandboxDriver::Firecracker
+        {
+            let vm = crate::tracked_creation::create(self, runner, plan, fingerprint, job_id, options)
+                .await.map_err(|e| DispatchError::StepFailed(format!("tracked VM creation: {e:#}")))?;
+            return Ok((vm, false));
+        }
+
         let name = sandbox_name(
             &plan.base_id,
             fingerprint,
@@ -5980,7 +5988,7 @@ jobs:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::workflow::Step;
     use std::collections::BTreeMap;
@@ -7396,7 +7404,7 @@ mod tests {
     //   CI_TEST_DATABASE_URL=postgres://… CI_TEST_NATS_URL=nats://127.0.0.1:4222 \
     //     cargo test --bin ci -- --ignored --nocapture end_to_end
 
-    async fn test_dispatcher(workspace_root: &std::path::Path) -> Arc<Dispatcher> {
+    pub(crate) async fn test_dispatcher(workspace_root: &std::path::Path) -> Arc<Dispatcher> {
         // So `--nocapture` shows what the dispatcher actually did; RUST_LOG
         // applies as usual. try_init because a second e2e in one process is
         // not an error.

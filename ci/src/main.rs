@@ -24,6 +24,7 @@ mod release_receipt;
 mod config;
 mod controller_rollout;
 mod creation_recovery;
+mod tracked_creation;
 mod debug_report;
 mod dispatch;
 mod executor;

@@ -1763,12 +1763,23 @@ impl Store {
     /// Fill in VM identity only for the boot and attempt that won the claim.
     pub async fn start_job_for_boot(&self, job_id: &str, runner_hd_id: &str,
         sandbox_id: &str, fingerprint: &str, attempt: i32, boot_id: Uuid) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(StoreError::sql)?;
+        // Read the creation phase with a fresh snapshot after any recovery
+        // transaction releases the job lock, not an UPDATE's pre-wait snapshot.
+        sqlx::query("SELECT id FROM ci_job WHERE id=$1 FOR UPDATE")
+            .bind(job_id).fetch_optional(&mut *tx).await.map_err(StoreError::sql)?;
         let result = sqlx::query(
             "UPDATE ci_job SET sandbox_id=$3,fingerprint=$4
              WHERE id=$1 AND runner_hd_id=$2 AND attempt=$5 AND executor_boot=$6
-               AND status='running'",
+               AND status='running'
+               AND NOT EXISTS(SELECT 1 FROM ci_vm_creation WHERE job_id=$1 AND attempt=$5 AND phase='cleanup')",
         ).bind(job_id).bind(runner_hd_id).bind(sandbox_id).bind(fingerprint)
-            .bind(attempt).bind(boot_id).execute(&self.pool).await.map_err(StoreError::sql)?;
+            .bind(attempt).bind(boot_id).execute(&mut *tx).await.map_err(StoreError::sql)?;
+        if result.rows_affected() > 0 {
+            sqlx::query("UPDATE ci_vm_creation SET phase='executing' WHERE job_id=$1 AND attempt=$2 AND phase='attached'")
+                .bind(job_id).bind(attempt).execute(&mut *tx).await.map_err(StoreError::sql)?;
+        }
+        tx.commit().await.map_err(StoreError::sql)?;
         Ok(result.rows_affected() > 0)
     }
 

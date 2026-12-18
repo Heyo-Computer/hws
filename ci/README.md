@@ -1206,7 +1206,35 @@ a `ci-` name or terminal job status.
 
 ### Recover a lost VM creation response
 
-CI never repeats an unacknowledged create POST. After a transport failure it
+Set `CI_HEYVM_CREATION_TOKEN` through the managed HeyoSecret-backed service
+configuration to enable tracked Firecracker creation. It must be the internal
+service credential accepted by the runner daemons, not a customer token or a
+workflow secret. All eligible runners must support `/sandbox-creations/{id}`
+and its durable cancellation endpoint before enabling it. Without this setting,
+existing installations retain the legacy path below; other VM backends are
+unchanged. An enabled tracked request never falls back to legacy creation when
+authentication or endpoint support fails.
+
+CI commits a creation ID, immutable request, and job/runner/attempt ownership
+before contacting the daemon. A lost response can be recovered from the same
+receipt. If acquisition remains unresolved, the regular cleanup reconciler
+cancels that exact operation, including after a controller restart. The daemon
+must confirm durable cancellation before CI hands the reserved VM ID to cleanup;
+an empty inventory, elapsed time, or an expired executor lease is insufficient.
+Cancellation also runs before cleanup of acknowledged creates, because a queued
+create can outlive a failed boot check. A delayed create cannot run after its
+cancellation tombstone is written.
+
+Only verified VM removal releases ownership and retries the job, bounded by
+`CI_INFRA_RETRIES`. User cancellation and terminal outcomes are preserved.
+Unreachable daemons and mismatched receipts retain ownership and retry recovery
+later. Recovery does not replay checkout, executed steps, or deployment actions,
+and does not recover arbitrary crashes after acquisition has handed off to job
+execution. Requests and receipts remain associated with the run for diagnosis.
+Upgrade every CI instance sharing the pool before enabling this setting; keep
+the credential configured until all tracked creation and cleanup work is settled.
+
+On the legacy path, CI never repeats an unacknowledged create POST. After a transport failure it
 redials and reads inventory, accepting only one matching, newly created,
 CI-image VM with the requested image and driver and no customer account.
 New creation names use UUID nonces to avoid collisions across executor restarts.
@@ -1239,7 +1267,7 @@ absence of checkout/steps/deployments/VM claims, and fresh runner inventory.
 It records the entire attestation and releases ownership in one transaction.
 Replaying the same evidence is harmless; a present VM still requires the existing
 verified cleanup path. This does not retrofit tracked creation into legacy jobs
-or switch new CI creates to the daemon's internal-operator creation API.
+that lack persisted operation IDs.
 
 ## Re-running a run
 

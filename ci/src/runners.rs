@@ -923,6 +923,10 @@ impl Runners {
         Ok(self.tunnel_connection(runner_id, client))
     }
 
+    pub fn creation_token(&self) -> Option<&str> {
+        self.config.heyvm.creation_token.as_deref()
+    }
+
     /// A [`Connection`] over `client`'s tunnel, with a redial back here.
     ///
     /// Synchronous on purpose: the redial's future awaits

@@ -219,6 +219,9 @@ pub struct HeyvmConfig {
     /// Optional bearer for a protected direct daemon. Separate from the Cloud
     /// credential: the host may trust a different internal API key.
     pub local_runner_token: Option<String>,
+    /// Daemon internal service credential for durable Firecracker creation.
+    /// Never supplied by workflows or used for Cloud discovery.
+    pub creation_token: Option<String>,
 }
 
 /// Default for `CI_ALLOW_UNAUTHENTICATED_RUNNERS`.
@@ -515,6 +518,7 @@ impl Config {
                 other => other.trim_end_matches('/').to_string(),
             }),
             local_runner_token: opt("CI_LOCAL_RUNNER_TOKEN"),
+            creation_token: opt("CI_HEYVM_CREATION_TOKEN"),
         };
 
         let nats_url = opt("CI_NATS_URL").unwrap_or_else(|| "nats://127.0.0.1:4222".to_string());

@@ -131,6 +131,9 @@ pub fn spawn(d: std::sync::Arc<Dispatcher>) {
 /// Run during ordinary operation and drain. Independent of the originating
 /// process lifetime; the durable handoff is the authority after restart.
 pub async fn reconcile(d: &Dispatcher) -> Result<()> {
+    if let Err(error) = crate::tracked_creation::reconcile(d).await {
+        tracing::warn!(%error, "tracked creation remains owned; recovery will retry");
+    }
     let runners: Vec<String> = d.runners.snapshot().all_runners().map(|r| r.id.clone()).collect();
     // Bound pool-lock contention per pass so lease renewal is not held behind
     // a whole batch of unreachable daemons. Retry timestamps keep this fair.
@@ -193,6 +196,8 @@ async fn finish(store: &Store, runners: &Runners, vms: &Vms, sandbox: &str, phas
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_job WHERE id=$1 AND attempt=$2 AND (status IN ('success','failure','skipped','cancelled') OR ($3 AND status='running'))) AND NOT EXISTS(SELECT 1 FROM ci_service_deployment s JOIN ci_host_maintenance h ON h.id=s.id WHERE s.job_id=$1)")
         .bind(&job).bind(attempt).bind(requeue).fetch_one(&mut *tx).await?;
     ensure!(valid, "cleanup job identity or lifecycle owner changed");
+    *phase = "fence tracked VM creation";
+    crate::tracked_creation::fence_cleanup(store, runners, &job, sandbox).await?;
     // Covers cleanup intents created by older controllers that requested a
     // stopped warm cache. CI-owned job VMs are now always ephemeral.
     *phase = "retain debug report";
