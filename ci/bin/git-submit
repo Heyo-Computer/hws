@@ -2,7 +2,7 @@
 # git-submit: send a pinned, fetchable revision plus the exact patch to build.
 set -euo pipefail
 
-GIT_SUBMIT_VERSION="0.6.4"
+GIT_SUBMIT_VERSION="0.6.5"
 me="$(basename "$0")"
 cmd="git ${me#git-}"
 die() { printf '%s: %s\n' "$cmd" "$*" >&2; exit 1; }
@@ -14,6 +14,10 @@ Usage: $cmd [pr<number>] [--dirty] [--ref <rev>] [--since <rev>] [--only <workfl
 Submits an exact Git revision and patch to the CI orchestrator. The runner
 checks out the fetchable base revision from repository.url, then applies the
 patch and verifies the resulting tree.
+
+Full submissions merge current trunk into a clean checked-out feature branch
+and push it before starting CI when it is behind. Conflicts stop locally.
+Dry runs, dirty submissions and explicit revisions never merge automatically.
 
 Options:
   pr<number>        fetch and submit that GitHub pull request's exact head
@@ -120,7 +124,8 @@ original_commit="$target_commit"
 branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || printf detached)"
 [ -z "$pr_number" ] || branch="pull/$pr_number"
 repo_name="$(basename "$(git rev-parse --show-toplevel)")"
-default_branch="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+default_branch="$(git ls-remote --symref "$repo_url" HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\).*#\1#p')"
+[ -n "$default_branch" ] || default_branch="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
 release_base=""; [ -z "$default_branch" ] || release_base="$(git ls-remote "$repo_url" "refs/heads/$default_branch" | awk 'NR==1{print $1}')"
 before="$(git rev-parse --verify "${rev}^" 2>/dev/null || true)"
 pusher_name="$(git config --get user.name || true)"; pusher_email="$(git config --get user.email || true)"
@@ -151,6 +156,15 @@ printf '%s\n' "$git_objects" > "$pack/objects/info/alternates"
 git --git-dir="$pack" fetch --quiet --progress --no-tags "$repo_url" '+refs/heads/*:refs/remotes/submit/*' \
   || die "origin branches could not be fetched; fix repository access before submitting"
 
+if [ -z "$default_branch" ]; then
+  for candidate in main master; do
+    if git --git-dir="$pack" show-ref --verify --quiet "refs/remotes/submit/$candidate"; then
+      default_branch="$candidate"; break
+    fi
+  done
+  [ -n "$default_branch" ] || die "cannot determine origin's default branch. No CI jobs were started."
+fi
+
 # Publication cannot advance a trunk that is not in the submitted history.
 # Check the freshly fetched tip before allocating any CI jobs. Explicit --only
 # validation may still inspect an older revision without publishing it.
@@ -158,8 +172,42 @@ if [ -n "$default_branch" ]; then
   release_base="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$default_branch^{commit}")" \
     || die "cannot resolve the current default branch $default_branch"
   if [ "${#only[@]}" -eq 0 ]; then
-    git --git-dir="$pack" merge-base --is-ancestor "$release_base" "$target_commit" \
-      || die "submitted revision does not contain current origin/$default_branch ($release_base); merge or rebase onto it and publish the updated branch before submitting. No CI jobs were started."
+    if ! git --git-dir="$pack" merge-base --is-ancestor "$release_base" "$target_commit"; then
+      stale="submitted revision does not contain current origin/$default_branch ($release_base)"
+      [ "$dry_run$dirty$ref_selected" = 000 ] \
+        || die "$stale; exact-revision, dirty and dry-run submissions do not merge. No CI jobs were started."
+      local_branch="$(git symbolic-ref --quiet --short HEAD || true)"
+      [ -n "$local_branch" ] && [ "$local_branch" != "$default_branch" ] \
+        || die "$stale; check out the feature branch first. No CI jobs were started."
+      [ "$(git rev-parse HEAD)" = "$target_commit" ] && [ -z "$(git status --porcelain)" ] \
+        || die "$stale; automatic merge requires a clean checkout at the submitted head. No CI jobs were started."
+      if [ -n "$pr_number" ]; then
+        command -v gh >/dev/null 2>&1 \
+          || die "$stale; gh is required to verify the PR branch before updating it. No CI jobs were started."
+        gh pr view "$pr_number" --repo "$repo_url" --json headRefName,isCrossRepository,baseRefName > "$work/pr.json"
+        python3 - "$work/pr.json" "$local_branch" "$default_branch" <<'PY' \
+          || die "$stale; check out the same-repository PR branch targeting trunk. No CI jobs were started."
+import json, sys
+pr = json.load(open(sys.argv[1]))
+sys.exit(0 if not pr['isCrossRepository'] and pr['headRefName'] == sys.argv[2]
+         and pr['baseRefName'] == sys.argv[3] else 1)
+PY
+      fi
+      remote_branch="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$local_branch^{commit}" 2>/dev/null || true)"
+      [ -z "$remote_branch" ] || git --git-dir="$pack" merge-base --is-ancestor "$remote_branch" "$target_commit" \
+        || die "$stale; the published branch has diverged. No CI jobs were started."
+      printf 'Merging current origin/%s into %s before submission...\n' "$default_branch" "$local_branch" >&2
+      git fetch --quiet "$pack" "refs/remotes/submit/$default_branch" \
+        || die "cannot fetch the validated trunk tip. No CI jobs were started."
+      git merge --no-edit "$release_base" \
+        || die "merge needs resolution in the worktree; resolve and commit, then submit again. No CI jobs were started."
+      git push origin "HEAD:refs/heads/$local_branch" \
+        || die "merge is saved locally but publishing failed. No CI jobs were started."
+      target_commit="$(git rev-parse HEAD)"
+      original_commit="$target_commit"; after="$target_commit"; rev="$target_commit"
+      target_tree="$(git rev-parse HEAD^{tree})"
+      git --git-dir="$pack" update-ref "refs/remotes/submit/$local_branch" "$target_commit"
+    fi
   fi
 fi
 

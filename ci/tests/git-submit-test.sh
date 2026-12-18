@@ -48,6 +48,7 @@ PY
 
 # Advance the remote from another clone, then submit divergent local work. The
 # selected common base is determined from current remote state, not origin/main.
+# Validation-only submissions preserve the older tree for this patch roundtrip.
 git clone -q "$tmp/origin.git" "$tmp/other"
 git -C "$tmp/other" config user.name Other; git -C "$tmp/other" config user.email other@example.com
 git -C "$tmp/other" checkout -q main
@@ -57,7 +58,7 @@ printf '\x00\x01binary\xff' > "$tmp/client/blob"
 printf '#!/bin/sh\necho yes\n' > "$tmp/client/tool"; chmod +x "$tmp/client/tool"
 rm "$tmp/client/text"; git -C "$tmp/client" add -A; git -C "$tmp/client" commit -qm local
 target_tree="$(git -C "$tmp/client" rev-parse HEAD^{tree})"
-run_submit >/dev/null
+run_submit --only build >/dev/null
 ORIGIN="$tmp/origin.git" TREE="$target_tree" python3 - "$tmp/payload.json" "$tmp/check" <<'PY'
 import base64,json,os,subprocess,sys
 p=json.load(open(sys.argv[1])); d=json.loads(base64.b64decode(p['source']['contentBase64']))
@@ -72,7 +73,7 @@ PY
 # Dirty tracked content travels, but neither index nor HEAD changes.
 head_before="$(git -C "$tmp/client" rev-parse HEAD)"; index_before="$(git -C "$tmp/client" write-tree)"
 printf 'dirty\n' >> "$tmp/client/tool"
-run_submit --dirty >/dev/null
+run_submit --dirty --only build >/dev/null
 test "$head_before" = "$(git -C "$tmp/client" rev-parse HEAD)"
 test "$index_before" = "$(git -C "$tmp/client" write-tree)"
 
@@ -83,6 +84,6 @@ grep -q 'full-repository bundles or archives' "$tmp/archive.out"
 git -C "$tmp/client" checkout -q --orphan unpublished
 git -C "$tmp/client" rm -qrf .
 printf 'root\n' > "$tmp/client/root"; git -C "$tmp/client" add root; git -C "$tmp/client" commit -qm root
-if run_submit >"$tmp/root.out" 2>&1; then echo 'unpublished root unexpectedly succeeded' >&2; exit 1; fi
+if run_submit --only build >"$tmp/root.out" 2>&1; then echo 'unpublished root unexpectedly succeeded' >&2; exit 1; fi
 grep -q 'Push a base commit/branch' "$tmp/root.out"
 printf 'git-submit tests passed\n'

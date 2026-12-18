@@ -300,7 +300,7 @@ class GitSubmitTest(unittest.TestCase):
         self.assertEqual(payload["source"]["format"], "git-patch")
         self.assertEqual(descriptor["targetTree"], self.git("rev-parse", f"{self.pr_sha}^{{tree}}").stdout.strip())
 
-    def test_stale_submission_is_rejected_before_post_but_validation_is_allowed(self):
+    def test_stale_submission_merges_before_post_but_exact_revisions_are_preserved(self):
         tree = self.git("rev-parse", f"{self.main_sha}^{{tree}}").stdout.strip()
         advanced = subprocess.run(
             ["git", "--git-dir", str(self.origin), "-c", "user.name=Test",
@@ -310,7 +310,7 @@ class GitSubmitTest(unittest.TestCase):
         subprocess.run(["git", "--git-dir", str(self.origin), "update-ref",
                         "refs/heads/main", advanced], check=True)
         env = {"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}
-        for selector in [(), ("pr59",), ("--ref", self.feature_sha)]:
+        for selector in [("--dry-run",), ("pr59",), ("--ref", self.feature_sha), ("--dirty",)]:
             with self.subTest(selector=selector):
                 result = self.run_client(*selector, env=env, check=False)
                 self.assertNotEqual(result.returncode, 0)
@@ -319,10 +319,61 @@ class GitSubmitTest(unittest.TestCase):
                 self.assertEqual(SubmitHandler.requests, [])
         self.run_client("--only", "build", env=env)
         self.assertEqual(len(SubmitHandler.requests), 1)
-        self.git("fetch", "-q", "origin", "main")
-        self.git("merge", "--no-edit", "FETCH_HEAD")
         self.run_client(env=env)
         self.assertEqual(len(SubmitHandler.requests), 2)
+        merged = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("merge-base", "--is-ancestor", advanced, merged)
+        self.git("merge-base", "--is-ancestor", self.feature_sha, merged)
+        self.assertIn(merged, self.git("ls-remote", "origin", "refs/heads/feature").stdout)
+        payload = json.loads(SubmitHandler.requests[-1][2])
+        self.assertEqual(payload['after'], merged)
+        self.assertEqual(payload['repository']['releaseBaseSha'], advanced)
+
+    def test_conflicting_trunk_stops_before_push_or_ci(self):
+        self.git("switch", "main")
+        (self.repo / "file.txt").write_text("conflicting trunk\n")
+        self.git("commit", "-qam", "conflict")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "feature")
+        self.git("push", "-q", "origin", "feature")
+        remote_before = self.git("ls-remote", "origin").stdout
+        result = self.run_client(env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("merge needs resolution", result.stderr)
+        self.assertEqual(SubmitHandler.requests, [])
+        self.assertEqual(self.git("ls-remote", "origin").stdout, remote_before)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.feature_sha)
+        self.assertTrue(self.git("diff", "--name-only", "--diff-filter=U").stdout.strip())
+
+    def test_stale_pr_merges_only_the_verified_clean_branch(self):
+        self.git("switch", "main")
+        (self.repo / "new.txt").write_text("new trunk content\n")
+        self.git("add", "new.txt")
+        self.git("commit", "-qm", "advance trunk")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "pr-source")
+        self.git("push", "-q", "origin", "pr-source")
+        tools = pathlib.Path(self.temp.name) / "tools"
+        tools.mkdir()
+        gh = tools / "gh"
+        gh.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"headRefName":"pr-source","isCrossRepository":false,"baseRefName":"main"}\'\n')
+        gh.chmod(0o755)
+        env = {"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN,
+               "PATH": str(tools) + os.pathsep + os.environ['PATH']}
+        (self.repo / "untracked.txt").write_text("preserve me")
+        result = self.run_client("pr59", env=env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(SubmitHandler.requests, [])
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.pr_sha)
+        (self.repo / "untracked.txt").unlink()
+        self.run_client("pr59", env=env)
+        merged = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual((self.repo / "new.txt").read_text(), "new trunk content\n")
+        self.assertEqual((self.repo / "file.txt").read_text(), "pull request\n")
+        self.assertIn(merged, self.git("ls-remote", "origin", "refs/heads/pr-source").stdout)
+        payload = json.loads(SubmitHandler.requests[-1][2])
+        self.assertEqual(payload['after'], merged)
+        self.assertEqual(payload['ref'], 'refs/heads/pull/59')
 
     def test_pr_selector_fetches_a_remote_head_missing_locally(self):
         # Advance only the remote PR, leaving a stale PR commit in the checkout.
