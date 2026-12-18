@@ -401,6 +401,10 @@ pub struct Config {
     /// Emails seeded as admins on first sight. app-lb has no roles, so this app
     /// keeps its own.
     pub admin_emails: Vec<String>,
+    /// The Heyo auth service (`CI_HEYO_AUTH_URL`, an `https://` origin) that
+    /// vouches for a Heyo bearer on the release API. Unset: those routes accept
+    /// only the identity app-lb's gate forwards. See [`crate::web::heyo_bearer`].
+    pub heyo_auth_url: Option<String>,
 
     /// Whether to accept a runner whose daemon serves its API with no auth. See
     /// [`ALLOW_UNAUTHENTICATED_RUNNERS`].
@@ -665,6 +669,16 @@ impl Config {
             })
             .unwrap_or_default();
 
+        let heyo_auth_url = opt("CI_HEYO_AUTH_URL")
+            .map(|raw| {
+                crate::web::heyo_bearer::origin(&raw).map_err(|reason| ConfigError::BadValue {
+                    var: "CI_HEYO_AUTH_URL",
+                    value: raw.clone(),
+                    reason: reason.to_string(),
+                })
+            })
+            .transpose()?;
+
         let release_builds = opt("CI_RELEASE_BUILDS");
         crate::release_build::policies(release_builds.as_deref()).map_err(|error| ConfigError::BadValue {
             var: "CI_RELEASE_BUILDS", value: "<operator policy>".into(), reason: error.to_string(),
@@ -754,6 +768,7 @@ impl Config {
                 .unwrap_or_else(|| ".ci/workflows/*.yml".to_string()),
             max_source_bytes: bytes("CI_MAX_SOURCE_BYTES", 64 * 1024 * 1024)?,
             admin_emails,
+            heyo_auth_url,
             vm_log_lines: bytes("CI_VM_LOG_LINES", 500)?,
             log_retention: days("CI_LOG_RETENTION_DAYS", 2)?,
             max_job_duration: secs("CI_MAX_JOB_SECONDS", 4 * 60 * 60)?,
