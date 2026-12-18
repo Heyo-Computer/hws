@@ -23,6 +23,7 @@ mod release_receipt;
 // each one wires its own routes. See `ui/README.md`.
 mod config;
 mod controller_rollout;
+mod creation_recovery;
 mod debug_report;
 mod dispatch;
 mod executor;
@@ -129,12 +130,15 @@ async fn main() {
             }
             return;
         }
-        if args[0] == "--reconcile-vm-cleanup" && args.len() == 2 {
+        if matches!(args[0].as_str(), "--reconcile-vm-cleanup" | "--reconcile-vm-creation") && args.len() == 2 {
             let result: anyhow::Result<()> = async {
                 let config = Arc::new(Config::from_env()?);
                 let store = Store::connect_with_pool(&config.database_url, config.log_dir.clone(), config.db_statement_timeout, config.db_max_connections).await?;
                 let runners = runners::Runners::new(config);
-                vm_cleanup::recover(&store, &runners, &Vms::new(), &args[1]).await
+                let sandbox = if args[0] == "--reconcile-vm-creation" {
+                    creation_recovery::recover(&store, &runners, &args[1]).await?
+                } else { args[1].clone() };
+                vm_cleanup::recover(&store, &runners, &Vms::new(), &sandbox).await
             }.await;
             match result {
                 Ok(()) => println!("VM removal verified and cleanup recorded; original job outcome preserved."),

@@ -42,7 +42,6 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long to wait for a VM to boot before giving up on a job.
@@ -75,10 +74,6 @@ const ARTIFACT_GUEST_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Where the submitted tree lands, and where steps run, when the `vm:` block
 /// does not say. Matches the daemon's own default mount.
 const DEFAULT_WORKDIR: &str = "/workspace";
-
-/// Nonce source for VM names. Hex, because the daemon derives a tap subnet from
-/// the sandbox id by parsing it as hex.
-static NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// What a submit produced: the runs it started, and anything the submitter
 /// should know that did not stop it starting them.
@@ -2292,7 +2287,7 @@ impl Dispatcher {
         let name = sandbox_name(
             &plan.base_id,
             fingerprint,
-            NONCE.fetch_add(1, Ordering::Relaxed),
+            uuid::Uuid::new_v4().as_u128(),
         );
 
         // Recorded before the attempt, so /vms shows the machine while it is
@@ -5989,6 +5984,7 @@ mod tests {
     use super::*;
     use crate::workflow::Step;
     use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn command_recording_retries_until_database_recovers() {

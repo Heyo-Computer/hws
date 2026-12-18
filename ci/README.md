@@ -1204,6 +1204,25 @@ and crashes before handoff are not retroactively declared safe; they still need
 ownership reconciliation. Do not clear their claims or delete VMs based only on
 a `ci-` name or terminal job status.
 
+### Recover a lost VM creation response
+
+CI never repeats an unacknowledged create POST. After a transport failure it
+redials and reads inventory, accepting only one matching, newly created,
+CI-image VM with the requested image and driver and no customer account.
+New creation names use UUID nonces to avoid collisions across executor restarts.
+Missing, duplicate, older or customer-owned matches retain the unresolved
+execution fence.
+
+For an older controller's returned first-create transport error, run
+`ci --reconcile-vm-creation JOB_ID` with that controller's managed configuration.
+Recovery requires matching job/boot/runner ownership, no checkout or job steps,
+no deployment action, and positive daemon evidence for the exact recorded name,
+creation window, image and driver. It refuses overlapping same-job-name attempts
+on the runner or missing resolved-image evidence. It transfers the VM to durable cleanup; only verified
+removal releases ownership and requeues the original job. An absent VM is not
+proof that a delayed create cannot still arrive and remains blocked. This command
+does not recover arbitrary process crashes or uncertain executed commands.
+
 ## Re-running a run
 
 Jobs without an explicit `if:` require every dependency to succeed. Failure,

@@ -584,7 +584,8 @@ impl Vms {
         spec: &VmSpec,
         ttl: Duration,
     ) -> Result<Vm, VmError> {
-        let connection = options.into();
+        let mut connection = options.into();
+        let started = chrono::Utc::now();
         let opts = SandboxCreateOptions {
             name: Some(name.to_string()),
             driver: Some(spec.driver),
@@ -611,12 +612,36 @@ impl Vms {
         // `setup_hooks`, `disk_size_gb`, `working_directory`, `env_vars` and
         // `ttl_seconds` straight through (mvm-ctrl/src/api.rs:2449). So the whole
         // `vm:` block lands, and none of it is silently defaulted.
-        let sandbox = Sandbox::create(opts, connection.options.clone())
-            .await
-            .map_err(|e| VmError::Create {
+        let sandbox = match Sandbox::create(opts, connection.options.clone()).await {
+            Ok(sandbox) => sandbox,
+            Err(source) if is_transport(&source) => {
+                // Never replay an unacknowledged POST. A fresh read may prove
+                // that the original VM exists, allowing normal ownership handoff.
+                let recovered: anyhow::Result<Sandbox> = async {
+                    if let Some(redial) = connection.redial.clone() {
+                        connection = redial(connection.options.base_url.clone().unwrap_or_default())
+                            .await.map_err(anyhow::Error::msg)?;
+                    }
+                    let inventory = Sandbox::list(connection.options.clone()).await?;
+                    let vm = crate::creation_recovery::created_vm(&inventory, name, started, chrono::Utc::now())?;
+                    anyhow::ensure!(spec.image.as_deref() == Some(vm.image.as_str()), "created image differs from requested image");
+                    let driver = serde_json::to_value(spec.driver)?;
+                    anyhow::ensure!(vm.backend_type.as_deref() == driver.as_str(), "created driver differs from requested driver");
+                    Ok(Sandbox::connect(vm.id.clone(), connection.options.clone())?)
+                }.await;
+                match recovered {
+                    Ok(sandbox) => sandbox,
+                    Err(error) => {
+                        tracing::warn!(%name, %error, "create outcome unresolved; refusing to replay POST");
+                        return Err(VmError::Create { name: name.to_string(), source });
+                    }
+                }
+            }
+            Err(source) => return Err(VmError::Create {
                 name: name.to_string(),
-                source: e,
-            })?;
+                source,
+            }),
+        };
 
         let id = sandbox.sandbox_id().to_string();
         let lock = self.lock_for(&id).await;
@@ -1456,7 +1481,7 @@ pub fn new_id() -> String {
 /// valid hex silently collapses to `172.16.0.2` — and every such VM collides on
 /// one address. The daemon assigns the id rather than us, but keeping our names
 /// hex-safe avoids feeding it anything pathological.
-pub fn sandbox_name(workflow: &str, fingerprint: &str, nonce: u64) -> String {
+pub fn sandbox_name(workflow: &str, fingerprint: &str, nonce: u128) -> String {
     let workflow: String = workflow
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
