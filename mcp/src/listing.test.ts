@@ -35,7 +35,7 @@ const everything = (): Tool[] =>
  * 56-name list navigable at all. The exceptions are deliberate: a tool named
  * after the *question* it answers rather than the service it happens to hit.
  */
-const PREFIXES = ["applb_", "sandbox_", "art_", "repo_", "ci_", "obs_", "heyo_", "diagnose_"];
+const PREFIXES = ["applb_", "sandbox_", "art_", "repo_", "pg_", "ci_", "obs_", "heyo_", "diagnose_"];
 const UNPREFIXED = ["fleet_overview", "deployment_logs", "namespace_telemetry"];
 
 test("every listed tool is well formed", () => {
