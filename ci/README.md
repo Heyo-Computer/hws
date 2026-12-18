@@ -462,11 +462,15 @@ git submit --only apps  # run one workflow file, skip the rest
 ```
 
 Before a full submission, the client checks that the selected revision contains
-the freshly fetched default-branch tip. A stale branch or PR reference fails
-locally without starting CI jobs; merge or rebase onto the current trunk and
-publish the updated branch first. Explicit `--only` validation can still test an
-older revision without publishing it. This check does not lock trunk: publication
-still refuses if another submission advances it during validation.
+the freshly fetched default-branch tip. For a clean checked-out feature branch,
+it merges that tip and publishes the branch with a normal, non-force push before
+starting CI. A conflicting merge stays in the worktree for resolution; no jobs
+start. `pr<number>` also requires that checkout to match the PR head and uses
+`gh` to verify its branch, repository and target before updating it.
+Dirty checkouts, detached heads, `--ref`, and `--dry-run` do not automatically
+merge. Explicit `--only` validation can still test an older revision without
+publishing it. This check does not lock trunk: publication still refuses if
+another submission advances it during validation.
 
 The client follows accepted runs by default, printing workflow, job, and step
 transitions with elapsed times. It waits for the submission's release run as well
