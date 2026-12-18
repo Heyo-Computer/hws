@@ -1,7 +1,7 @@
 [package]
 name = "hws"
-version.workspace = true
-edition.workspace = true
+version = "0.6.0"
+edition = "2024"
 description = "Heyo Web Services SDK: create and manage workloads on app-lb, read their telemetry, and the `heyctl` CLI"
 license = "Apache-2.0"
 repository = "https://github.com/Heyo-Computer/hws"
@@ -12,6 +12,9 @@ keywords = ["heyo", "microvm", "load-balancer", "sdk", "observability"]
 categories = ["api-bindings", "command-line-utilities", "web-programming::http-client"]
 # The installer is embedded by `heyctl upgrade`; only its publisher is excluded.
 exclude = ["publish-versions.sh"]
+
+# SDK releases own their version and lockfile independently of the server.
+[workspace]
 
 # Published to crates.io as `hws` (formerly `serverctl`); the binary keeps the
 # `heyctl` name.
@@ -76,31 +79,25 @@ libc = { version = "0.2", optional = true }
 dirs = { version = "6", optional = true }
 
 # --- library ----------------------------------------------------------------
-serde.workspace = true
+serde = { version = "1", features = ["derive"] }
 # `preserve_order` keeps a spec's key order stable through the read-modify-write
 # commands (`set`, `scale`, `edit`), so an edit doesn't reshuffle the file the
 # user is looking at. Note for library consumers: this is a global serde_json
 # feature, so enabling this crate also puts serde_json's maps in insertion order
 # for everything else in your build. That is the price of lossless spec
 # round-tripping, and it is why writes go through `Value` at all.
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
-# rustls rather than the platform's native TLS, with the *system* trust store
-# rather than webpki's bundled roots. Two reasons, in order: app-lb resolves
-# reqwest with `rustls-tls`, and cargo unifies features across a workspace build
-# — adding `native-tls` here would flip reqwest's default connector for the LB
-# too, moving its outbound TLS without a line in either manifest saying so. And
-# `-native-roots` is what preserves today's behaviour, since the ureq client this
-# replaces used the platform store.
-reqwest = { workspace = true, features = ["json", "rustls-tls-native-roots"] }
-tokio = { workspace = true, features = ["sync", "time", "macros"] }
+# Keep rustls and the system trust store without enabling reqwest's native TLS.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
-futures.workspace = true
-base64.workspace = true
+futures = "0.3"
+base64 = "0.22"
 # `artifact push` addresses a rootfs by the sha256 of its bytes, so the digest
 # has to be computed here — the store's `PUT /blobs/{digest}` takes the name as
 # part of the URL and answers 409 if what arrives hashes to anything else.
-sha2 = { workspace = true, optional = true }
+sha2 = { version = "0.10", optional = true }
 # The artifact store is a *different service* on a different auth model, reached
 # only by the CLI. It keeps its own small blocking client rather than being
 # folded into the async one: a blob upload is a long streaming PUT with a
@@ -116,7 +113,7 @@ flate2 = { version = "1", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 # docs.rs builds the library surface: every feature a library consumer can
 # turn on, with the `doc(cfg)` badges that say which one a type needs. `cli` is

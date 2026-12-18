@@ -50,11 +50,11 @@ write permission to the destination (it does not invoke sudo). Installer
 environment variables still apply. `HEYCTL_INSTALL_BASE_URL` overrides the
 default `https://heyo-cli-releases.s3.amazonaws.com/heyctl` release prefix.
 
-Or build it:
+Or build it from the repository root:
 
 ```sh
-cargo build --release -p hws
-install -m 0755 target/release/heyctl ~/.local/bin/
+cargo build --release --manifest-path app-lb/heyctl/Cargo.toml
+install -m 0755 app-lb/heyctl/target/release/heyctl ~/.local/bin/
 ```
 
 It is a separate crate from the load balancer, so installing it doesn't drag in pingora, openssl
@@ -364,7 +364,7 @@ lb.wait_for_job(&job.id)
     .await?;
 ```
 
-Full API documentation: `cargo doc -p hws --no-default-features --open`.
+Full API documentation: `cargo doc --manifest-path app-lb/heyctl/Cargo.toml --no-default-features --open`.
 
 ## App-tokens
 

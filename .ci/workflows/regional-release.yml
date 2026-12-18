@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Verify us3 host app-lb replacement
-        if: ${{ changed('app-lb/**', '.ci/workflows/app-lb.yml', '.ci/image/apps/**', '.ci/workflows/regional-release.yml') }}
+        if: ${{ changed('app-lb/*', 'app-lb/src/**', 'app-lb/deploy/**', 'app-lb/schema/**', 'app-lb/testdata/**', 'app-lb/examples/**', 'pg-fc/api/**', '.ci/workflows/app-lb.yml', '.ci/rust-cache.sh', '.ci/image/apps/**', '.ci/workflows/regional-release.yml', 'orchestrator/src/handlers/regional*.rs') }}
         uses: ci/rollout-host-app-lb
         timeout-minutes: 20
         with:
@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Verify eu1 host app-lb replacement
-        if: ${{ changed('app-lb/**', '.ci/workflows/app-lb.yml', '.ci/image/apps/**', '.ci/workflows/regional-release.yml') }}
+        if: ${{ changed('app-lb/*', 'app-lb/src/**', 'app-lb/deploy/**', 'app-lb/schema/**', 'app-lb/testdata/**', 'app-lb/examples/**', 'pg-fc/api/**', '.ci/workflows/app-lb.yml', '.ci/rust-cache.sh', '.ci/image/apps/**', '.ci/workflows/regional-release.yml', 'orchestrator/src/handlers/regional*.rs') }}
         uses: ci/rollout-host-app-lb
         timeout-minutes: 20
         with:
