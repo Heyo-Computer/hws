@@ -168,7 +168,13 @@ test("the listing stays within its size budget", () => {
   // applb_scale's generated ScalingPolicy now carries. Both are the
   // scheduled-wake feature's whole tool surface; the ScheduleSpec interior
   // stays collapsed, one applb_spec_schema call away.
-  const BUDGET = 65_600;
+  //
+  // 2026-12-18: 70,276 bytes across 80 tools, up from 65,517 across 77. Two
+  // things, both for Claude's connector directory. +2,259 is a `title`
+  // annotation on every tool, which its review requires; +2,538 is the three
+  // `pg_*` tools over app-lb's postgres plugin, the one customer resource the
+  // server had no tool for.
+  const BUDGET = 70_400;
   const bytes = JSON.stringify(toolListing(everything())).length;
   assert.ok(
     bytes <= BUDGET,
