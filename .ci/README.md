@@ -50,10 +50,15 @@ with `cargo package`. TypeScript runs `npm ci`, tests, `npm pack`, and an import
 from an installed tarball. Node is installed only when missing from the reusable
 runner; both jobs reuse the existing CI image rather than building a new image.
 
+Rust validation omits debugger symbols in the CI job's dev and test profiles
+to reduce compiler output and shared-cache transfers. Debug assertions and
+overflow checks retain their normal defaults. Tests, the library-only check,
+and package verification run as separate steps with separate timings and logs;
+none is skipped. Published manifests and release build profiles are unchanged.
+
 These jobs upload packages for review; they do not publish to npm/crates.io or
 update the binary installer. Server releases still bundle a separately built
-`heyctl` binary. This workflow change itself touches server build configuration
-and therefore runs the server gates once; subsequent SDK-only releases do not.
+`heyctl` binary.
 
 ## Shared Rust compiler cache
 

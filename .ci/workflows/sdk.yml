@@ -25,10 +25,15 @@ jobs:
     timeout-minutes: 20
     env:
       CARGO_TERM_COLOR: never
+      # Validation needs assertions, not debugger symbols. Smaller compiler
+      # outputs also reduce shared-cache upload/download time. These overrides
+      # apply only to this job, never to the published crate or release builds.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
-      - name: Test and package Rust SDK
+      - name: Test Rust SDK
         working-directory: /workspace/app-lb/heyctl
-        env:
+        env: &sdk_rust_cache_env
           CI_RUST_CACHE_MODE: ${{ vars.CI_RUST_CACHE_MODE || secrets.CI_RUST_CACHE_MODE }}
           SCCACHE_BUCKET: ${{ vars.CI_RUST_CACHE_BUCKET || secrets.CI_RUST_CACHE_BUCKET }}
           SCCACHE_ENDPOINT: ${{ vars.CI_RUST_CACHE_ENDPOINT || secrets.CI_RUST_CACHE_ENDPOINT }}
@@ -36,10 +41,16 @@ jobs:
           SCCACHE_S3_KEY_PREFIX: ${{ vars.CI_RUST_CACHE_PREFIX || secrets.CI_RUST_CACHE_PREFIX }}
           CI_RUST_CACHE_ACCESS_KEY_ID: ${{ secrets.CI_RUST_CACHE_ACCESS_KEY_ID }}
           CI_RUST_CACHE_SECRET_ACCESS_KEY: ${{ secrets.CI_RUST_CACHE_SECRET_ACCESS_KEY }}
+        run: sh /workspace/.ci/rust-cache.sh cargo test --locked --features test-util
+      - name: Check library-only SDK
+        working-directory: /workspace/app-lb/heyctl
+        env: *sdk_rust_cache_env
+        run: sh /workspace/.ci/rust-cache.sh cargo check --locked --no-default-features
+      - name: Verify Rust package
+        working-directory: /workspace/app-lb/heyctl
+        env: *sdk_rust_cache_env
         run: |
           set -eu
-          sh /workspace/.ci/rust-cache.sh cargo test --locked --features test-util
-          sh /workspace/.ci/rust-cache.sh cargo check --locked --no-default-features
           sh /workspace/.ci/rust-cache.sh cargo package --locked
           mkdir -p /workspace/sdk-packages/rust
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
