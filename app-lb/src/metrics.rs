@@ -257,6 +257,10 @@ struct AutoscaleCounts {
     /// reach its own `min_replicas`, and a deployment that only ever produces
     /// these is one whose guest never starts.
     boot_timeouts: AtomicU64,
+    /// Booting VMs that became terminal or unroutable before the timeout.
+    boot_errors: AtomicU64,
+    /// Latest create, boot or cold-start failure, independent of polling and recovery.
+    last_scheduling_failure_at: AtomicU64,
     /// Creates the daemon refused — the pool asked for a VM and did not get an
     /// id back.
     ///
@@ -292,6 +296,8 @@ impl AutoscaleCounts {
             cold_start_hits: self.cold_start_hits.load(Ordering::Relaxed),
             cold_start_timeouts: self.cold_start_timeouts.load(Ordering::Relaxed),
             boot_timeouts: self.boot_timeouts.load(Ordering::Relaxed),
+            boot_errors: self.boot_errors.load(Ordering::Relaxed),
+            last_scheduling_failure_at: self.last_scheduling_failure_at.load(Ordering::Relaxed),
             create_failures: self.create_failures.load(Ordering::Relaxed),
             rollout_stalls: self.rollout_stalls.load(Ordering::Relaxed),
             last_create_error: self
@@ -314,6 +320,10 @@ pub struct AutoscaleSnapshot {
     pub cold_start_hits: u64,
     pub cold_start_timeouts: u64,
     pub boot_timeouts: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub boot_errors: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub last_scheduling_failure_at: u64,
     pub create_failures: u64,
     /// Omitted while zero, so the payload is unchanged for a fleet that has
     /// never had a rollout stall.
@@ -338,6 +348,8 @@ impl AutoscaleSnapshot {
         self.cold_start_hits += o.cold_start_hits;
         self.cold_start_timeouts += o.cold_start_timeouts;
         self.boot_timeouts += o.boot_timeouts;
+        self.boot_errors += o.boot_errors;
+        self.last_scheduling_failure_at = self.last_scheduling_failure_at.max(o.last_scheduling_failure_at);
         self.create_failures += o.create_failures;
         self.rollout_stalls += o.rollout_stalls;
         if self.last_create_error.is_none() {
@@ -719,12 +731,22 @@ impl Metrics {
 
     /// A cold-start wait ended in timeout with no VM.
     pub fn record_cold_start_timeout(&self, deployment: &str) {
-        self.deployment(deployment).autoscale.cold_start_timeouts.fetch_add(1, Ordering::Relaxed);
+        let m = self.deployment(deployment);
+        m.autoscale.cold_start_timeouts.fetch_add(1, Ordering::Relaxed);
+        m.autoscale.last_scheduling_failure_at.fetch_max(crate::deployment::now_secs(), Ordering::Relaxed);
     }
 
     /// A booting VM was given up on for never passing its health check.
     pub fn record_boot_timeout(&self, deployment: &str) {
-        self.deployment(deployment).autoscale.boot_timeouts.fetch_add(1, Ordering::Relaxed);
+        let m = self.deployment(deployment);
+        m.autoscale.boot_timeouts.fetch_add(1, Ordering::Relaxed);
+        m.autoscale.last_scheduling_failure_at.fetch_max(crate::deployment::now_secs(), Ordering::Relaxed);
+    }
+
+    pub fn record_boot_error(&self, deployment: &str) {
+        let m = self.deployment(deployment);
+        m.autoscale.boot_errors.fetch_add(1, Ordering::Relaxed);
+        m.autoscale.last_scheduling_failure_at.fetch_max(crate::deployment::now_secs(), Ordering::Relaxed);
     }
 
     /// The daemon refused to create a VM, and what it said.
@@ -735,6 +757,7 @@ impl Metrics {
     pub fn record_create_failure(&self, deployment: &str, error: &str) {
         let m = self.deployment(deployment);
         m.autoscale.create_failures.fetch_add(1, Ordering::Relaxed);
+        m.autoscale.last_scheduling_failure_at.fetch_max(crate::deployment::now_secs(), Ordering::Relaxed);
         // A poisoned lock loses the message, never the count: the counter is
         // what a dashboard alerts on, and it is an atomic that cannot be lost.
         if let Ok(mut last) = m.autoscale.last_create_error.lock() {

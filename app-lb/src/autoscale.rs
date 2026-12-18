@@ -1748,6 +1748,7 @@ impl Autoscaler {
                         error = %e,
                         "giving up on VM",
                     );
+                    self.metrics.record_boot_error(&d.spec.id);
                     d.set_last_boot_error(now_secs(), format!("VM {} after {age}s: {e}", p.sandbox_id));
                     self.feed.issue(
                         &d.spec,
@@ -4789,6 +4790,28 @@ mod tests {
 
     fn pending(id: &str) -> PendingVm {
         PendingVm::new(id.into())
+    }
+
+    #[tokio::test]
+    async fn terminal_boot_errors_remain_observable_after_recovery() {
+        let (a, reg) = autoscaler();
+        let d = reg.get("demo").unwrap();
+        d.set_pending(vec![pending("sb-failed")]);
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "id": "sb-failed", "name": "failed-test", "status": "stopped",
+            "image": "img", "guest_ip": "127.0.0.1", "uptime_secs": 0,
+            "is_deployed": true, "status_changed_at": "", "urls": []
+        })).unwrap();
+        let fleet = vm::index_by_id(vec![info]);
+        a.promote_pending(&d, &fleet).await;
+        assert!(d.pending().is_empty());
+        assert!(d.last_boot_error().is_some());
+        d.note_boot_success();
+        a.promote_pending(&d, &fleet).await;
+        let counts = a.metrics.deployment_snapshot("demo").autoscale;
+        assert_eq!(counts.boot_errors, 1, "recovery must not erase the failure, nor a later poll recount it");
+        assert_eq!(counts.boot_timeouts, 0, "an immediate terminal error is not a boot timeout");
+        assert!(counts.last_scheduling_failure_at > 0);
     }
 
     #[tokio::test]

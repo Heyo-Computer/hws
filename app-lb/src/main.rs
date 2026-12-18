@@ -807,6 +807,13 @@ fn main() {
     let github_runners_plugin = plugins::github_runners::GithubRunnersPlugin::new(
         registry.clone(), secrets.clone(),
     );
+    let scheduling_alerts = plugins::alerting::operator::SchedulingAlerts::new(
+        registry.clone(), secrets.clone(), plugin_store.dir().join("state"),
+        registry.fleet_host().map(str::to_owned)
+            .or_else(|| std::env::var("APP_LB_FLEET_HOST").ok())
+            .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
+            .unwrap_or_else(|| "local".into()),
+    );
     let plugin_host = Arc::new(plugins::PluginHost::new(
         vec![
             plugins::pgfc::PgFcPlugin::new(secrets.clone()),
@@ -847,6 +854,7 @@ fn main() {
                 ),
             },
             alerting_plugin.clone(),
+            scheduling_alerts.clone(),
         ],
         plugin_store,
     ).with_host(fleet_stores.as_ref().map(|fs| fs.host.clone())));
@@ -1192,6 +1200,7 @@ fn main() {
     // (which serves the dashboard from it).
     let metrics = Arc::new(Metrics::new());
     alerting_plugin.attach(metrics.clone());
+    scheduling_alerts.attach(metrics.clone());
 
     // Note: nothing above may spawn threads or build a runtime — `run_forever`
     // may fork for daemonization and anything created before it would be lost.

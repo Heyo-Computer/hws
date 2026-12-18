@@ -17206,6 +17206,9 @@ mod tests {
             // history is fleet state.
             assert!(matches!(at("/jobs", "/jobs"), Verdict::Forbidden(_)));
             assert!(matches!(at("/services", "/services"), Verdict::Forbidden(_)));
+            // Operator scheduling receivers and cross-namespace status are fleet-only.
+            assert!(matches!(at("/api/plugins", "/api/plugins"), Verdict::Forbidden(_)));
+            assert!(matches!(at("/api/plugins/:id", "/api/plugins/scheduling-alerts"), Verdict::Forbidden(_)));
             // Billable usage names every metered account on the host.
             assert!(matches!(at("/usage", "/usage"), Verdict::Forbidden(_)));
             assert!(matches!(at("/fleet", "/fleet"), Verdict::Forbidden(_)));
