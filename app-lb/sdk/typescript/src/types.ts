@@ -157,6 +157,8 @@ export interface HealthCheck {
 }
 
 export interface VmSpec {
+  private_network?: import("./private-networks.js").PrivateNetworkSelection;
+  correlated_creates?: boolean;
   driver: "firecracker" | "kvm" | "libvirt";
   image?: string;
   port: number;

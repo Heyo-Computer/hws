@@ -40,6 +40,19 @@ test("usage", async () => {
   assert.deepEqual(await one((c) => c.usage()), { url: "/usage", method: "GET", body: undefined });
 });
 
+test("private networks preserve namespace, group rules and optimistic revision", async () => {
+  const spec = { id: "backend", subnet: "10.42.0.0/24", groups: [{ id: "app", rules: [] }] };
+  const base = "/namespaces/team-a/private-networks";
+  assert.deepEqual(await one(c => c.privateNetworks("team-a").create(spec)),
+    { url: base, method: "POST", body: spec });
+  assert.deepEqual(await one(c => c.privateNetworks("team-a").update("backend", 7, spec.groups)),
+    { url: `${base}/backend`, method: "PUT", body: { revision: 7, groups: spec.groups } });
+  assert.deepEqual(await one(c => c.privateNetworks("team-a").delete("backend", 8)),
+    { url: `${base}/backend?revision=8`, method: "DELETE", body: undefined });
+  assert.deepEqual(await one(c => c.privateNetworks("team-a").reconcile("backend")),
+    { url: `${base}/backend/reconcile`, method: "POST", body: undefined });
+});
+
 test("whoami", async () => {
   assert.deepEqual(await one((c) => c.whoami()), { url: "/whoami", method: "GET", body: undefined });
 });

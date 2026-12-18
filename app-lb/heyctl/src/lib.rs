@@ -82,6 +82,8 @@ pub mod images;
 pub mod recovery;
 pub mod obs;
 pub mod postgres;
+pub mod private_networks;
+pub use private_networks::*;
 pub mod shell;
 pub mod transport;
 pub mod types;

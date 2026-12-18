@@ -8,6 +8,7 @@ import {
 import { ObsClient } from "./obs.js";
 import { PostgresClient } from "./postgres.js";
 import { AlertingClient } from "./alerting.js";
+import { PrivateNetworksClient } from "./private-networks.js";
 import { ArtifactsClient } from "./artifacts.js";
 import { applyGate, pluginFor, type Gate } from "./gate.js";
 import type {
@@ -925,6 +926,10 @@ export class Heyctl {
   /** One namespace's alerts through the `alerting` plugin. Makes no request. */
   alerting(namespace: string): AlertingClient {
     return new AlertingClient(this, namespace);
+  }
+
+  privateNetworks(namespace: string): PrivateNetworksClient {
+    return new PrivateNetworksClient(this, namespace);
   }
 
   // -- secrets --------------------------------------------------------------

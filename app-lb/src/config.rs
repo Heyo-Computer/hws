@@ -57,6 +57,9 @@ pub struct LbConfig {
     pub name: String,
     /// heyvm daemon base URL. Defaults to `HeyoClient::local()`'s target.
     pub daemon_url: Option<String>,
+    /// Fleet-wide customer network authority, configured by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_network_controller: Option<PrivateNetworkController>,
     /// Optional HTTP Basic Auth gate on the dashboard and its `/metrics` data
     /// source. Auth is enabled iff `password` is set; `user` defaults to
     /// `"admin"`. The rest of the admin API (deployment CRUD, healthz) is
@@ -319,6 +322,7 @@ impl Default for LbConfig {
             guard_path: default_guard_path(),
             name: default_name(),
             daemon_url: None,
+            private_network_controller: None,
             dashboard_user: None,
             dashboard_password: None,
             dashboard_auth: true,
@@ -1217,6 +1221,8 @@ enum SandboxSizeSchema {
 /// `VmSpec`s to decide whether the VMs must be rebuilt.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct VmSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_network: Option<PrivateNetworkSelection>,
     /// Same-host company isolation and explicit ingress permissions. Requires
     /// correlated creates and a daemon with company-policy-v1 admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1369,34 @@ pub struct VmSpec {
 
 fn default_vm_ttl_secs() -> u64 {
     3600
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateNetworkController {
+    pub url: String,
+    pub auth: crate::secrets::SecretRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateNetworkSelection {
+    pub network: String,
+    pub groups: Vec<String>,
+}
+
+impl PrivateNetworkSelection {
+    pub fn validate(&self) -> Result<(), String> {
+        let identifier = |s: &str| !s.is_empty() && s.len() <= 128
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+        if !identifier(&self.network) || self.groups.is_empty() || self.groups.len() > 16
+            || self.groups.iter().any(|g| !identifier(g))
+            || self.groups.iter().collect::<std::collections::BTreeSet<_>>().len() != self.groups.len()
+        {
+            return Err("expected a network ID and 1..16 distinct security group IDs".into());
+        }
+        Ok(())
+    }
 }
 
 /// Account/namespace are supplied by the authenticated deployment door, never
@@ -4643,6 +4677,7 @@ pub enum SpecError {
     InvalidPlacement(String),
     InvalidSuspend(String),
     InvalidCompanyPolicy(String),
+    InvalidPrivateNetwork(String),
     InvalidSourceAllowlist(String),
     /// A `rollout` block that cannot be honoured, with why.
     InvalidRollout(String),
@@ -4966,6 +5001,7 @@ impl std::fmt::Display for SpecError {
             Self::InvalidPlacement(why) => write!(f, "{why}"),
             Self::InvalidSuspend(why) => write!(f, "idle_action suspend: {why}"),
             Self::InvalidCompanyPolicy(why) => write!(f, "vm.company_policy: {why}"),
+            Self::InvalidPrivateNetwork(why) => write!(f, "vm.private_network: {why}"),
             Self::InvalidSourceAllowlist(why) => write!(f, "source_allowlist: {why}"),
             Self::InvalidRollout(why) => write!(f, "rollout: {why}"),
             Self::IngressWithoutVm => write!(
@@ -6205,6 +6241,17 @@ impl DeploymentSpec {
 
         if let Some(vm) = &self.vm {
             // Managed: validate the VM template and scaling policy.
+            if let Some(network) = &vm.private_network {
+                network.validate().map_err(SpecError::InvalidPrivateNetwork)?;
+                if vm.driver != Driver::Firecracker || !vm.correlated_creates
+                    || vm.company_policy.is_some() || vm.workspace_archive.is_some()
+                    || self.account_id.as_deref().is_none_or(str::is_empty)
+                    || self.namespace == "default" || self.scaling.idle_action == IdleAction::Suspend
+                    || !self.routes.is_empty() || self.ingress.is_some() || !vm.open_ports.is_empty()
+                {
+                    return Err(SpecError::InvalidPrivateNetwork("requires an owned namespace, private-only plain Firecracker and correlated creates; public routes/ports, company policy, archive boot and stateful lifecycle are unsupported".into()));
+                }
+            }
             if let Some(policy) = &vm.company_policy {
                 policy.validate()?;
                 if !vm.correlated_creates || !matches!(vm.driver, Driver::Firecracker | Driver::Kvm)
@@ -7160,6 +7207,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_network_requires_owned_private_only_correlated_vms() {
+        let mut s = spec();
+        s.namespace = "team-a".into();
+        s.account_id = Some("account-a".into());
+        s.routes.clear();
+        let vm = s.vm.as_mut().unwrap();
+        vm.correlated_creates = true;
+        vm.private_network = Some(PrivateNetworkSelection { network: "backend".into(), groups: vec!["app".into()] });
+        assert!(s.validate().is_ok());
+        for invalid in 0..5 {
+            let mut bad = s.clone();
+            match invalid {
+                0 => bad.account_id = None,
+                1 => bad.vm.as_mut().unwrap().correlated_creates = false,
+                2 => bad.routes = spec().routes,
+                3 => bad.scaling.idle_action = IdleAction::Suspend,
+                _ => bad.vm.as_mut().unwrap().private_network.as_mut().unwrap().groups.push("app".into()),
+            }
+            assert!(matches!(bad.validate(), Err(SpecError::InvalidPrivateNetwork(_))), "case {invalid}");
+        }
+    }
+
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
             source_allowlist: None,
@@ -7179,6 +7249,7 @@ mod tests {
                 redirect: None,
             }],
             vm: Some(VmSpec {
+                private_network: None,
                 company_policy: None,
                 correlated_creates: false,
                 image_artifact: None,
@@ -10487,7 +10558,7 @@ mod tests {
             find_closed(&schema, String::from("#"), &mut closed);
             // Policy inputs intentionally reject unknown keys so a misspelled
             // restriction cannot silently become an unrestricted setting.
-            assert_eq!(closed, ["#/$defs/CompanyIngressRule", "#/$defs/CompanyPolicy"]);
+            assert_eq!(closed, ["#/$defs/CompanyIngressRule", "#/$defs/CompanyPolicy", "#/$defs/PrivateNetworkSelection"]);
             assert!(serde_json::from_value::<CompanyPolicy>(serde_json::json!({
                 "company":"alpha", "role":"api", "namespace":"forged"
             })).is_err());

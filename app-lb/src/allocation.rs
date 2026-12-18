@@ -97,7 +97,9 @@ async fn request(client: &HeyoClient, transport: &str, intent: &Intent, body: Op
     // prevents it from allocating an unprotected guest, even if it replaced
     // the daemon between capability discovery and submission. Recovery is a
     // read of the same durable receipt and cannot allocate a VM.
-    let prefix = if body.is_some_and(|b| !b["request"]["company_policy"].is_null()) {
+    let prefix = if body.is_some_and(|b| !b["request"]["private_network"].is_null()) {
+        "/private-network-v1"
+    } else if body.is_some_and(|b| !b["request"]["company_policy"].is_null()) {
         "/company-policy-v1"
     } else { "" };
     let url = format!("{}{prefix}/sandbox-creations/{}", client.base_url().trim_end_matches('/'), intent.operation_id);

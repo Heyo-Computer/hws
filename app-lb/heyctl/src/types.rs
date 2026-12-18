@@ -428,6 +428,8 @@ impl RouteRule {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VmSpec {
+    pub private_network: Option<crate::PrivateNetworkSelection>,
+    pub correlated_creates: bool,
     pub driver: String,
     pub image: Option<String>,
     pub port: u16,

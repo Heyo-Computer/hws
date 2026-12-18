@@ -351,6 +351,9 @@ fn create_request(
             if let Some(policy) = &spec.company_policy {
                 extra.insert("company_policy".into(), serde_json::json!(policy));
             }
+            if let Some(network) = &spec.private_network {
+                extra.insert("private_network".into(), serde_json::json!(network));
+            }
             extra
         },
         ..DaemonCreateRequest::default()
@@ -789,7 +792,7 @@ impl VmManager {
         secret_env: HashMap<String, String>,
         stateful: bool,
     ) -> Result<Sandbox, VmError> {
-        if spec.company_policy.is_some() {
+        if spec.company_policy.is_some() || spec.private_network.is_some() {
             return Err(VmError::Runtime("company policy requires the durable autoscaler allocation path; legacy and rollout-candidate creation are not supported".into()));
         }
         let req = self.prepare_create(spec, name, workspace, owner, secret_env, stateful).await?;
@@ -819,6 +822,16 @@ impl VmManager {
             });
         }
 
+        if spec.private_network.is_some() {
+            if !spec.correlated_creates || stateful || spec.driver != Driver::Firecracker {
+                return Err(VmError::Runtime("private networks require plain Firecracker correlated creates".into()));
+            }
+            let capabilities: serde_json::Value = self.client.request(
+                reqwest::Method::GET, "/capabilities", None::<&serde_json::Value>, heyo_sdk::RequestOptions::default()).await?;
+            if capabilities["privateNetworkV1"] != true {
+                return Err(VmError::Runtime("daemon is not configured for customer private networks".into()));
+            }
+        }
         if spec.company_policy.is_some() {
             if !spec.correlated_creates {
                 return Err(VmError::Runtime("company policy requires correlated creates".into()));
@@ -1731,6 +1744,7 @@ mod tests {
 
     fn spec_with(mounts: Vec<MountSpec>) -> VmSpec {
         VmSpec {
+            private_network: None,
             company_policy: None,
             correlated_creates: false,
             image_artifact: None,

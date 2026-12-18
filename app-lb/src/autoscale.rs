@@ -1731,6 +1731,10 @@ impl Autoscaler {
             let age = p.age_secs();
 
             let addr = match vm::routable_addr(info, d.spec.vm_spec().port) {
+                // Private-only VMs deliberately reject management-NIC app
+                // probes. Running follows the daemon's network setup; this
+                // admits VM capacity, not application-level health or ingress.
+                Ok(addr) if d.spec.vm_spec().private_network.is_some() && d.spec.routes.is_empty() => Some(addr),
                 Ok(addr) => health::probe(addr, &d.spec.health).await.then_some(addr),
                 // Provisioning, or a status the daemon hasn't classified yet.
                 Err(vm::VmError::NotRunning { status, .. }) if !vm::is_terminal(&status) => None,
@@ -3800,6 +3804,7 @@ mod tests {
                 redirect: None,
             }],
             vm: Some(VmSpec {
+                private_network: None,
                 company_policy: None,
                 correlated_creates: false,
                 image_artifact: None,
@@ -4784,6 +4789,32 @@ mod tests {
 
     fn pending(id: &str) -> PendingVm {
         PendingVm::new(id.into())
+    }
+
+    #[tokio::test]
+    async fn private_network_capacity_waits_for_running_without_probing_management_ports() {
+        let (a, reg) = autoscaler();
+        // Reserve an unserved port so a normal HTTP probe cannot accidentally
+        // pass against a developer's running application.
+        let unserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut s = spec();
+        s.routes.clear();
+        s.vm.as_mut().unwrap().port = unserved.local_addr().unwrap().port();
+        s.vm.as_mut().unwrap().private_network = Some(crate::config::PrivateNetworkSelection {
+            network: "backend".into(), groups: vec!["app".into()],
+        });
+        let d = reg.upsert(s);
+        d.set_pending(vec![pending("sb-private")]);
+        for (status, ready) in [("provisioning", false), ("running", true)] {
+            let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+                "id":"sb-private", "name":"private-test", "status":status,
+                "image":"img", "guest_ip":"127.0.0.1", "uptime_secs":0,
+                "is_deployed":true, "status_changed_at":"", "urls":[]
+            })).unwrap();
+            a.promote_pending(&d, &vm::index_by_id(vec![info])).await;
+            assert_eq!(!d.backends().is_empty(), ready);
+            assert_eq!(d.pending().is_empty(), ready);
+        }
     }
 
     #[test]

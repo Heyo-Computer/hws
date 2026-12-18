@@ -1058,6 +1058,25 @@
         "command"
       ]
     },
+    "PrivateNetworkSelection": {
+      "type": "object",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "network": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "network",
+        "groups"
+      ]
+    },
     "Providers": {
       "description": "One provider, or several. A single provider is written as a bare string so a gate authored before app-tokens existed round-trips unchanged.",
       "anyOf": [
@@ -1749,6 +1768,16 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0
+        },
+        "private_network": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivateNetworkSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rootfs": {
           "description": "How the VM's root filesystem relates to its image.\n\n`copy` (the default) boots from a private copy of the image that heyvm\nmakes on every cold boot — a reflink where the filesystem can, a full\ncopy where it cannot (ext4). `shared` attaches the image itself\nread-only, so no copy is made at all: the image must bring its own\nwritable layer (the hub's base images mount tmpfs over the paths that\nneed writing), and anything that must persist lives on the data disk or\nthe workspace mount. The reuse a `/workspace` VM wants.\n\nheyvm versions without per-sandbox `rootfs_mode` ignore it and copy.",

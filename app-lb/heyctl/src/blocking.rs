@@ -613,6 +613,11 @@ impl Client {
         }
     }
 
+    /// Namespace-scoped private networks. See [`crate::Client::private_networks`].
+    pub fn private_networks(&self, namespace: impl Into<String>) -> PrivateNetworksClient<'_> {
+        PrivateNetworksClient { client: self, inner: self.inner.private_networks(namespace) }
+    }
+
     /// One namespace's alerts. See [`crate::Client::alerting`].
     pub fn alerting(&self, namespace: impl Into<String>) -> AlertingClient<'_> {
         AlertingClient {
@@ -679,6 +684,33 @@ impl ObsClient<'_> {
 
     pub fn delete_alert(&self, id: &str) -> Result<()> {
         block_on(&self.client.rt, self.inner.delete_alert(id))?
+    }
+}
+
+/// Namespace-scoped private networks, without an async runtime.
+pub struct PrivateNetworksClient<'a> {
+    client: &'a Client,
+    inner: crate::PrivateNetworksClient,
+}
+
+impl PrivateNetworksClient<'_> {
+    pub fn list(&self) -> Result<Vec<crate::PrivateNetwork>> {
+        block_on(&self.client.rt, self.inner.list())?
+    }
+    pub fn get(&self, id: &str) -> Result<crate::PrivateNetwork> {
+        block_on(&self.client.rt, self.inner.get(id))?
+    }
+    pub fn create(&self, spec: &crate::PrivateNetworkSpec) -> Result<crate::PrivateNetwork> {
+        block_on(&self.client.rt, self.inner.create(spec))?
+    }
+    pub fn update(&self, id: &str, revision: u64, groups: &[crate::PrivateNetworkGroup]) -> Result<crate::PrivateNetwork> {
+        block_on(&self.client.rt, self.inner.update(id, revision, groups))?
+    }
+    pub fn delete(&self, id: &str, revision: u64) -> Result<crate::PrivateNetworkDeleted> {
+        block_on(&self.client.rt, self.inner.delete(id, revision))?
+    }
+    pub fn reconcile(&self, id: &str) -> Result<crate::PrivateNetworkReconciled> {
+        block_on(&self.client.rt, self.inner.reconcile(id))?
     }
 }
 

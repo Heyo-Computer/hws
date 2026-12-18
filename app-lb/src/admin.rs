@@ -6,6 +6,8 @@
 //! port in exchange for real routing — an acceptable deal for an admin API.
 
 use crate::autoscale::{Autoscaler, EvictOutcome};
+#[path = "admin_private_networks.rs"]
+mod private_networks;
 use crate::config::DeploymentSpec;
 use crate::jobs::{Jobs, StartError};
 use crate::deployment::{Deployment, UpstreamDrain, now_secs};
@@ -172,6 +174,7 @@ fn html_escape(s: &str) -> String {
 
 #[derive(Clone)]
 struct AdminState {
+    private_network_controller: Option<crate::config::PrivateNetworkController>,
     views: Option<Arc<crate::fleet::ViewStore>>,
     /// Background commands in sandboxes. Absent in tests that do not need them,
     /// where the routes answer 501.
@@ -421,6 +424,7 @@ impl AdminApi {
         Self {
             addr,
             state: AdminState {
+                private_network_controller: None,
                 views: None,
                 operations: None,
                 transfers: None,
@@ -522,6 +526,11 @@ impl AdminApi {
 
     pub fn with_artifact_store(mut self, store: Arc<crate::store_gateway::StoreSlot>) -> Self {
         self.state.artifact_store = store;
+        self
+    }
+
+    pub fn with_private_network_controller(mut self, config: Option<crate::config::PrivateNetworkController>) -> Self {
+        self.state.private_network_controller = config;
         self
     }
 
@@ -1066,6 +1075,11 @@ fn decide_access(
             Some(id) if !caller.may_touch(id, req.target_namespace) => {
                 return Verdict::Forbidden(out_of_scope(id));
             }
+            None if private_networks::target(matched, req.path).is_some() => {
+                if !caller.reaches_namespace(private_networks::target(matched, req.path).unwrap_or_default()) {
+                    return Verdict::Forbidden("private network namespace is outside this credential's scope".into());
+                }
+            }
             None if namespace_artifact_target(matched, req.path).is_some() => {
                 // The global artifact store, walled the same way: a namespace
                 // token reaches its own namespace's artifacts and no other, and
@@ -1214,7 +1228,7 @@ async fn authorize(
             matched
                 .as_deref()
                 .and_then(|m| {
-                    namespace_plugin_target(m, &path).or_else(|| namespace_artifact_target(m, &path)).or_else(|| namespace_tunnel_target(m, &path))
+                    namespace_plugin_target(m, &path).or_else(|| namespace_artifact_target(m, &path)).or_else(|| namespace_tunnel_target(m, &path)).or_else(|| private_networks::target(m, &path))
                 })
                 .map(str::to_owned)
         });
@@ -4054,6 +4068,11 @@ async fn set_namespace_owner(
         )
         .into_response();
     }
+    if state.namespaces.get(&name).and_then(|n| n.owner_account.clone()) != body.owner_account {
+        if let Err(response) = private_networks::require_empty(&state, &name).await {
+            return response;
+        }
+    }
     let spec = match state.namespaces.get(&name) {
         Some(existing) => crate::config::NamespaceSpec { owner_account: body.owner_account, ..(*existing).clone() },
         None => crate::config::NamespaceSpec {
@@ -4115,6 +4134,9 @@ async fn delete_namespace(
             ),
         )
         .into_response();
+    }
+    if let Err(response) = private_networks::require_empty(&state, &name).await {
+        return response;
     }
     match state.namespaces.remove(&name) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -5361,6 +5383,9 @@ async fn register(
     // Policy admission must validate the authoritative owner, not a missing
     // or caller-supplied account that namespace attribution replaces later.
     stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if let Err(response) = private_networks::admit(&state, &mut spec, caller.as_ref().map(|c| &c.0)).await {
+        return response;
+    }
     // Validation is the gate that keeps unroutable VMs (e.g. libvirt, which has
     // no guest_ip) from ever being booted.
     if let Err(e) = spec.validate() {
@@ -5538,6 +5563,9 @@ async fn update(
     assume_site_root(&mut spec, state.jobs.sites_dir());
     spec.normalize();
     stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if let Err(response) = private_networks::admit(&state, &mut spec, caller.as_ref().map(|c| &c.0)).await {
+        return response;
+    }
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -10035,6 +10063,8 @@ fn router(state: AdminState) -> Router {
         // it names only namespaces whose deployments the caller can already
         // list, so it is the directory's own information regrouped.
         .route("/namespaces", get(namespaces))
+        .route("/namespaces/:name/private-networks", get(private_networks::list))
+        .route("/namespaces/:name/private-networks/:id", get(private_networks::get))
         // View tier, and it narrows itself to the caller's namespaces exactly as
         // `/namespaces` does — a scoped token gets its own providers rather than
         // a 403. The item reads and every write are on the CRUD side below.
@@ -10089,6 +10119,9 @@ fn router(state: AdminState) -> Router {
     // that expose the spec (env vars can hold secrets). Gated too iff
     // `admin_auth` is on; otherwise it stays open, as before.
     let crud = Router::new()
+        .route("/namespaces/:name/private-networks", post(private_networks::create).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route("/namespaces/:name/private-networks/:id", put(private_networks::update).delete(private_networks::delete).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route("/namespaces/:name/private-networks/:id/reconcile", post(private_networks::reconcile))
         .route("/deployments", post(register).get(list))
         .route("/deployments/:id/rollouts", post(start_rollout))
         .route("/deployments/:id/rollouts/:operation", get(get_rollout))
@@ -13238,6 +13271,81 @@ mod tests {
 
             fn static_spec(id: &str, ns: &str, host: &str) -> String {
                 serde_json::json!({"id": id, "namespace": ns, "routes": [{"host": host}], "upstreams": ["127.0.0.1:1"]}).to_string()
+            }
+
+            #[tokio::test]
+            async fn private_network_routes_enforce_namespace_and_write_permissions() {
+                let f = gated().await;
+                let (status, body) = send(&f, "PUT", "/namespaces/team-a/owner", &operator(),
+                    serde_json::json!({"owner_account":"account-a"}).to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let admin = format!("Bearer {}", token(&f, "team-a"));
+                let viewer = format!("Bearer {}", f.state.tokens.mint(NewToken {
+                    tunnel: false, fleet: false, name: "network viewer".into(),
+                    admin: AdminScope::View, namespace: Some("team-a".into()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap().1);
+                let base = "/namespaces/team-a/private-networks";
+                for (method, suffix, body) in [
+                    ("GET", "", ""), ("GET", "/backend", ""),
+                    ("POST", "", r#"{"id":"backend","subnet":"10.42.0.0/24","groups":[]}"#),
+                    ("PUT", "/backend", r#"{"revision":1,"groups":[]}"#),
+                    ("DELETE", "/backend?revision=1", ""),
+                    ("POST", "/backend/reconcile", ""),
+                ] {
+                    let path = format!("{base}{suffix}");
+                    assert_eq!(send(&f, method, &path, "", body.into()).await.0, StatusCode::UNAUTHORIZED);
+                    assert_eq!(send(&f, method, &path.replace("team-a", "team-b"), &admin, body.into()).await.0,
+                        StatusCode::FORBIDDEN);
+                    let admitted = if method == "GET" && suffix.is_empty() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+                    let expected = if method == "GET" { admitted } else { StatusCode::FORBIDDEN };
+                    assert_eq!(send(&f, method, &path, &viewer, body.into()).await.0, expected, "{method} {path}");
+                    assert_eq!(send(&f, method, &path, &admin, body.into()).await.0,
+                        admitted, "authorized request must reach the network handler");
+                }
+                let injected = r#"{"id":"backend","subnet":"10.42.0.0/24","groups":[],"account":"other"}"#;
+                assert_eq!(send(&f, "POST", base, &admin, injected.into()).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+                let ungated = fixture(true).await;
+                assert_eq!(send(&ungated, "GET", base, "", String::new()).await.0, StatusCode::UNAUTHORIZED);
+            }
+
+            #[tokio::test]
+            async fn private_network_authority_uses_recorded_owner_and_blocks_namespace_removal() {
+                use serde_json::{json, Value};
+                let mut f = gated().await;
+                assert_eq!(send(&f, "PUT", "/namespaces/team-a/owner", &operator(),
+                    json!({"owner_account":"account-a"}).to_string()).await.0, StatusCode::OK);
+                let authority = Router::new().route("/private-network-v1/control", axum::routing::post(
+                    |headers: HeaderMap, Json(request): Json<Value>| async move {
+                        assert_eq!(headers[header::AUTHORIZATION], "Bearer local-test-only");
+                        assert_eq!(request["scope"], json!({"account":"account-a","namespace":"team-a"}));
+                        match request["action"]["action"].as_str().unwrap() {
+                            "list" => Json(json!([{"id":"backend"}])).into_response(),
+                            "get" => Json(json!({"id":"backend","status":"ready","groups":[{"id":"app","rules":[]}]})).into_response(),
+                            _ => (StatusCode::CONFLICT, "sensitive controller stderr").into_response(),
+                        }
+                    }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, authority).await.unwrap() });
+                f.state.secrets.put(serde_json::from_value(json!({
+                    "id":"network-authority", "data":{"token":"local-test-only"}
+                })).unwrap());
+                f.state.private_network_controller = Some(serde_json::from_value(json!({
+                    "url":url, "auth":{"secret":"network-authority"}
+                })).unwrap());
+                let auth = format!("Bearer {}", token(&f, "team-a"));
+                let (status, body) = send(&f, "GET", "/namespaces/team-a/private-networks", &auth, String::new()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!([{"id":"backend"}]));
+                assert_eq!(send(&f, "DELETE", "/namespaces/team-a", &operator(), String::new()).await.0, StatusCode::CONFLICT);
+                assert_eq!(send(&f, "PUT", "/namespaces/team-a/owner", &operator(),
+                    json!({"owner_account":"account-b"}).to_string()).await.0, StatusCode::CONFLICT);
+                let (status, body) = send(&f, "POST", "/namespaces/team-a/private-networks/backend/reconcile", &auth, String::new()).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(!body.contains("sensitive"));
+                assert_eq!(f.state.namespaces.get("team-a").unwrap().owner_account.as_deref(), Some("account-a"));
+                server.abort();
             }
 
             #[tokio::test]

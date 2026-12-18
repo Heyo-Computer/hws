@@ -1262,6 +1262,7 @@ mod tests {
                 redirect: None,
             }],
             vm: Some(VmSpec {
+                private_network: None,
                 company_policy: None,
                 correlated_creates: false,
                 image_artifact: None,

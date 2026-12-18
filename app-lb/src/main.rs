@@ -1597,6 +1597,7 @@ fn main() {
         ).unwrap_or_else(|error| panic!("invalid view configuration: {error}"))))
         .with_images(image_catalog.clone())
         .with_artifact_store(store_slot.clone())
+        .with_private_network_controller(cfg.private_network_controller.clone())
         .with_wakes(wakes.clone())
         .with_fleet_store(fleet_stores.as_ref().map(|fs| fs.fleet.clone()))
         .with_fleet_admin(fleet_admin.clone())

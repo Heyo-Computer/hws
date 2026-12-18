@@ -3,6 +3,40 @@
 An application load balancer for [heyvm](https://heyo.computer) Firecracker/KVM microVMs,
 built on [Pingora 0.9](https://github.com/cloudflare/pingora/releases/tag/0.9.0).
 
+## Customer private networks
+
+The namespace API exposes `/namespaces/:name/private-networks`: GET lists and
+POST creates `{id, subnet, groups}`. Item GET reads status and reserved members;
+PUT replaces groups with `{revision, groups}`; DELETE takes `?revision=N`;
+POST to `/:id/reconcile` finishes pending intent. Reads require namespace view,
+mutations require admin. Account scope comes from recorded namespace ownership,
+never the request body. Host enrollment and address reservation are internal-only.
+
+Configure `private_network_controller: {"url":"https://network-authority.example",
+"auth":{"secret":"network-authority","key":"token"}}` in app-lb's operator
+configuration. All gateways must reference the same authority. Provision its
+credential in the managed secret store; do not place it in customer deployment
+specifications. HTTPS is required except for loopback HTTP. This setting does
+not install or enroll OVN hosts. HWS must be upgraded before the matching Cloud
+namespace deletion checks; older gateways cannot answer that inventory check.
+
+Deployments select `vm.private_network: {"network":"backend","groups":["app"]}`.
+This requires plain correlated Firecracker creation (`correlated_creates: true`),
+an account-owned non-default namespace, and no archive, company policy or stateful
+suspend. Empty security groups deny traffic. Rules are scoped to their own
+network and require explicit ingress and egress allowances. These workloads
+cannot use application ingress on the legacy management NIC: omit routes,
+ingress and open ports. Readiness means the VM is running with its private NIC;
+app-lb does not probe application health inside the private network.
+
+TypeScript uses `client.privateNetworks(namespace)`; Rust uses
+`client.private_networks(namespace)`. Both provide list/get/create/update/delete/
+reconcile. Updates and deletion require the last observed revision. A timed-out
+mutation may have persisted: read status and reconcile pending intent before
+retrying. Stop/restart preserves addresses; deletion releases them after VM
+cleanup. Delete member VMs, then networks, before deleting or transferring a
+namespace. Do not remove authority configuration while it owns networks.
+
 The 0.9 upgrade retains app-lb's routing and process lifecycle. It adopts
 Pingora's default upstream hop-by-hop header sanitization (including headers
 nominated by `Connection`), normalized valid WebSocket upgrades, and bounded
