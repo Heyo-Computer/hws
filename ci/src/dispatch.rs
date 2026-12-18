@@ -7599,16 +7599,18 @@ jobs:
     steps: [{uses: ci/verify-deployment}]
 "#).unwrap();
         let plan = crate::plan::Plan::build(&workflow).unwrap();
-        for managed in [false, true] {
+        for (managed, deploy_failed) in [(false, false), (true, false), (false, true), (true, true)] {
             for outcome in ["passed", "failed"] {
-                let run = format!("sanity-{managed}-{outcome}");
+                let run = format!("sanity-{managed}-{deploy_failed}-{outcome}");
                 d.store.create_run(&run, &crate::store::RunRequest::default(), &plan).await.unwrap();
                 let deploy = crate::store::job_id(&run, "deploy");
                 let verify = crate::store::job_id(&run, "verify");
                 let step = crate::store::step_id(&deploy, 0);
-                d.store.set_job_status(&deploy, JobStatus::Success, None).await.unwrap();
-                sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status) VALUES($1,$2,0,'Deploy','ci/deploy-controller','success')")
-                    .bind(&step).bind(&deploy).execute(d.store.pool()).await.unwrap();
+                let status = if deploy_failed { JobStatus::Failure } else { JobStatus::Success };
+                d.store.set_job_status(&deploy, status, None).await.unwrap();
+                sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status) VALUES($1,$2,0,'Deploy','ci/deploy-controller',$3)")
+                    .bind(&step).bind(&deploy).bind(if deploy_failed { "failure" } else { "success" })
+                    .execute(d.store.pool()).await.unwrap();
                 if managed {
                     sqlx::query("INSERT INTO ci_managed_update(operation_id,step_id,run_id,job_id,service_id,request) VALUES($1,$2,$1,$3,$1,'{}')")
                         .bind(&run).bind(&step).bind(&deploy).execute(d.store.pool()).await.unwrap();
@@ -7619,18 +7621,27 @@ jobs:
                 d.advance_run(&run).await.unwrap();
                 assert_eq!(d.store.get_job(&verify).await.unwrap().unwrap().status, "pending",
                     "request acceptance must not start probes or occupy a draining worker");
+                d.nudge_stalled_runs().await;
+                assert_eq!(d.store.get_job(&verify).await.unwrap().unwrap().status, "pending",
+                    "even a failed run must wait for the uncertain remote operation to settle");
                 let update = if managed {
                     "UPDATE ci_managed_update SET result=$2 WHERE operation_id=$1"
                 } else {
                     "UPDATE ci_service_deployment SET status=$2 WHERE id=$1"
                 };
                 sqlx::query(update).bind(&run).bind(outcome).execute(d.store.pool()).await.unwrap();
-                d.advance_run(&run).await.unwrap();
+                // Receipt reconciliation happens after the original scheduler
+                // wave. The periodic nudge must find failed runs too.
+                d.nudge_stalled_runs().await;
                 let checked = d.store.get_job(&verify).await.unwrap().unwrap();
-                assert_eq!(checked.status, if outcome == "passed" { "failure" } else { "skipped" });
-                if outcome == "passed" {
+                assert_eq!(checked.status, if outcome == "passed" && !deploy_failed { "failure" } else { "skipped" });
+                if outcome == "passed" && !deploy_failed {
                     assert!(checked.error.unwrap().contains("frozen operator policy"),
                         "the probe executes only after deployment and rejects this unfrozen test plan");
+                }
+                if deploy_failed {
+                    assert_eq!(d.store.get_run(&run).await.unwrap().unwrap().status, "failure",
+                        "a recovered remote receipt must not rewrite failed CI history as success");
                 }
                 assert!(checked.sandbox_id.is_none(), "sanity checks must not provision a VM");
                 assert!(!d.store.has_host_work(&verify).await.unwrap());
