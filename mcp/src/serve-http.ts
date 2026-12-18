@@ -12,9 +12,21 @@ import { createServer as createHttpServer, type IncomingMessage, type Server as 
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import type { Config } from "./config.js";
-import { configured, credentialFaults, faultBanner, withForwardedAuth } from "./config.js";
+import { bearerToken, configured, credentialFaults, faultBanner, withForwardedAuth } from "./config.js";
 import { buildTools, createServer } from "./server.js";
 import { identityFrom, identityRequired, Unauthenticated } from "./identity.js";
+import {
+  challenge,
+  configForSignIn,
+  Introspector,
+  IntrospectionUnavailable,
+  invalidTokenChallenge,
+  isMetadataPath,
+  OAUTH_TOKEN_PREFIX,
+  oauthFrom,
+  protectedResourceMetadata,
+  UnknownRegion,
+} from "./oauth.js";
 
 const MCP_PATH = "/mcp";
 
@@ -24,8 +36,16 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
-export async function serveHttp(config: Config, port: number, host: string): Promise<HttpServer> {
+export async function serveHttp(
+  config: Config,
+  port: number,
+  host: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<HttpServer> {
   const tools = buildTools(config);
+  // Read once, and fatally if malformed: see `oauthFrom`.
+  const oauth = oauthFrom(env, MCP_PATH);
+  const introspector = oauth ? new Introspector(oauth, config.timeoutMs) : undefined;
 
   const http = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -44,13 +64,66 @@ export async function serveHttp(config: Config, port: number, host: string): Pro
       return;
     }
 
+    // Open by necessity: a client reads this before it has any credential.
+    if (oauth && isMetadataPath(url.pathname, MCP_PATH)) {
+      json(res, 200, protectedResourceMetadata(oauth));
+      return;
+    }
+
     if (url.pathname !== MCP_PATH) {
       json(res, 404, { error: `no such path; MCP is served at ${MCP_PATH}` });
       return;
     }
 
-    let who = "anonymous";
-    if (identityRequired()) {
+    // No credential at all, and somewhere to get one: say where. This is what
+    // starts a hosted client's sign-in. A request that does carry a bearer is
+    // never challenged here; app-lb judges it, per call.
+    if (oauth && !req.headers.authorization?.trim()) {
+      const text = JSON.stringify({
+        error: "unauthorized",
+        error_description:
+          "Sign in to Heyo to use this server. Protected resource metadata: " + oauth.metadataUrl,
+      });
+      res.writeHead(401, {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(text),
+        "www-authenticate": challenge(oauth),
+      });
+      res.end(text);
+      return;
+    }
+
+    // A token from a sign-in is checked with the service that issued it, and
+    // what goes upstream is the namespace token that service answers with,
+    // never the caller's own. Anything else takes the forwarding path below.
+    const presented = bearerToken(req.headers.authorization ?? "");
+    let signedIn: { who: string; config: Config } | undefined;
+    if (oauth && introspector && presented?.startsWith(OAUTH_TOKEN_PREFIX)) {
+      try {
+        const signIn = await introspector.resolve(presented);
+        if (!signIn) {
+          const text = JSON.stringify({ error: "invalid_token" });
+          res.writeHead(401, {
+            "content-type": "application/json",
+            "content-length": Buffer.byteLength(text),
+            "www-authenticate": invalidTokenChallenge(oauth),
+          });
+          res.end(text);
+          return;
+        }
+        signedIn = { who: signIn.who, config: configForSignIn(config, oauth, signIn) };
+      } catch (e) {
+        if (e instanceof IntrospectionUnavailable || e instanceof UnknownRegion) {
+          console.error(`[${new Date().toISOString()}] sign-in check failed: ${e.message}`);
+          json(res, 503, { error: e.message });
+          return;
+        }
+        throw e;
+      }
+    }
+
+    let who = signedIn?.who ?? "anonymous";
+    if (!signedIn && identityRequired()) {
       try {
         who = identityFrom(req.headers).who;
       } catch (e) {
@@ -69,7 +142,7 @@ export async function serveHttp(config: Config, port: number, host: string): Pro
     // A hosted instance without an app-lb credential of its own acts as the
     // caller: their bearer goes upstream, and the tool set is rebuilt for it.
     // With a configured credential this is the shared config and shared tools.
-    const requestConfig = withForwardedAuth(config, req.headers);
+    const requestConfig = signedIn?.config ?? withForwardedAuth(config, req.headers);
     const requestTools = requestConfig === config ? tools : buildTools(requestConfig);
     const server = createServer(requestConfig, requestTools);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -92,7 +165,8 @@ export async function serveHttp(config: Config, port: number, host: string): Pro
   console.error(
     `heyo-mcp on http://${host}:${port}${MCP_PATH} — ${tools.length} tools; ` +
       `upstreams: ${configured(config).join(", ") || "nothing"}; ` +
-      `identity ${identityRequired() ? "required" : "NOT REQUIRED (testing)"}`,
+      `identity ${identityRequired() ? "required" : "NOT REQUIRED (testing)"}; ` +
+      `oauth ${oauth ? `via ${oauth.authorizationServers[0]}` : "off"}`,
   );
   const faults = faultBanner(config);
   if (faults) console.error(`\n${faults}`);
