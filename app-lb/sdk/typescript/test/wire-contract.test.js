@@ -44,7 +44,7 @@ const KNOWN = {
     ScalingPolicy: ["min_replicas", "max_replicas", "warm_pool", "target_concurrency", "scale_to_zero_after_secs", "cold_start_timeout_secs", "drain_timeout_secs", "boot_timeout_secs", "idle_action", "schedules"],
     ScheduleSpec: ["name", "cron", "timezone", "awake_for_secs", "lead_secs"],
     ScheduleStatus: ["name", "cron", "timezone", "awake_for_secs", "next_wake_at", "holding_until"],
-    HealthCheck: ["expected_header", "path", "port", "timeout_secs"],
+    HealthCheck: ["expected_header", "path", "port", "timeout_secs", "replace_after_secs"],
     ExpectedHeader: ["name", "value"],
     BuildSpec: ["repo", "store", "ref", "dockerfile", "context", "image_name", "image_size_mb", "auth"],
     ArtifactSpec: ["store", "ref", "auth", "grow_gb", "image_name", "strip_components"],

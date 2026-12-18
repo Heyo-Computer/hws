@@ -4,6 +4,23 @@ All notable changes to the `hws` crate (the Heyo Web Services SDK and the
 `heyctl` CLI). The crate follows [semantic versioning](https://semver.org/);
 while it is `0.x`, a minor bump may break the API.
 
+## 0.6.0 — 2026-12-18
+
+### Added
+
+- `Client::private_networks(namespace)` and its blocking counterpart support
+  listing, creating, reading, updating, deleting and reconciling private networks.
+  Updates and deletion require the current network revision.
+- Private-network types describe subnets, security groups, ingress/egress rules,
+  members and reconciliation results. `VmSpec::private_network` selects the
+  network and security groups for a deployment.
+
+### Compatibility
+
+- Code constructing `VmSpec` with a struct literal must include the new optional
+  `private_network` field, or use `..Default::default()` where appropriate.
+  Omitting the field on the wire preserves existing deployment behavior.
+
 ## 0.5.0 — 2026-12-11
 
 ### Added

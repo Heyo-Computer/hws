@@ -163,10 +163,39 @@ served over HTTPS from a host you control.
 
 ```toml
 [dependencies]
-hws = { version = "0.2", default-features = false }
+hws = { version = "0.6", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 ```
+
+### Private networks
+
+Version 0.6.0 adds `client.private_networks("team-a")` for namespace-scoped
+`list`, `get`, `create`, `update`, `delete` and `reconcile` operations. The blocking
+client exposes the same methods. Reads require namespace view access; mutations
+require namespace admin access. Platform operators configure the hosts first.
+
+```rust,no_run
+# async fn example(client: hws::Client) -> hws::Result<()> {
+let networks = client.private_networks("team-a");
+let network = networks.get("backend").await?;
+let selection = hws::PrivateNetworkSelection {
+    network: network.spec.id,
+    groups: vec!["app".into()],
+};
+// Include this value in the JSON passed to create_deployment or update_deployment.
+let vm = serde_json::json!({
+    "driver": "firecracker", "port": 8080,
+    "private_network": selection,
+});
+# Ok(())
+# }
+```
+
+Attach that VM spec to a deployment in the same namespace. Security-group rules
+must explicitly permit traffic. Updates and deletion require the latest network
+revision; remove member deployments before deleting a network. `reconcile`
+retries pending reconciliation without exposing host enrollment or credentials.
 
 ### Quick start: a workload in your namespace
 

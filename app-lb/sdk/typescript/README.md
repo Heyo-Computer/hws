@@ -10,6 +10,35 @@ Same wire contract and the same version as the [Rust crate](../../heyctl)
 `heyctl` CLI. Both are checked against the golden fixtures app-lb's own tests
 write.
 
+## Private networks
+
+Version 0.6.0 adds namespace-scoped private networks. Reads require namespace
+view access; mutations require namespace admin access. Hosts must already have
+private networking configured by the platform operator.
+
+```ts
+import { Hws } from "@heyocomputer/hws";
+
+const lb = new Hws({ server: "https://admin.us5.heyo.work", token: process.env.APP_LB_TOKEN });
+const networks = lb.privateNetworks("team-a");
+const network = await networks.create({
+  id: "backend", subnet: "10.80.0.0/24",
+  groups: [{ id: "app", rules: [
+    { direction: "ingress", protocol: "tcp", peer_group: "app", port: 8080 },
+    { direction: "egress", protocol: "tcp", peer_group: "app", port: 8080 },
+  ] }],
+});
+// Set vm.private_network on a deployment in the same namespace:
+const selection = { network: network.id, groups: ["app"] };
+// Read the latest revision before changing rules or deleting the network.
+const current = await networks.get(network.id);
+```
+
+Use `update(id, revision, groups)` to change rules and `reconcile(id)` to retry
+pending reconciliation. Remove member deployments before calling
+`delete(id, revision)`. Membership alone does not grant traffic: security-group
+rules must permit it. This API does not expose host enrollment or credentials.
+
 ```sh
 npm install @heyocomputer/hws
 ```
