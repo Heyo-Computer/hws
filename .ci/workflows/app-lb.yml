@@ -333,6 +333,10 @@ jobs:
     vm: *apps_vm
     env:
       CARGO_TERM_COLOR: never
+      # Keep assertions and overflow checks, without debugger symbols in
+      # disposable test binaries. The release job is unchanged.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     timeout-minutes: 150
     steps:
       - *guard_cache_disk
@@ -346,13 +350,21 @@ jobs:
 
       # Keep the disposable CA feature out of the shipped release binary.
       # Unit, protocol and drain tests share this job's debug compilation.
-      - name: Test app-lb and build protocol test binary
+      - name: Test app-lb
         working-directory: /workspace
         env: *rust_cache_env
         run: |
           set -eu
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --bin app-lb --bin app-lb-fleet-import
+        timeout-minutes: 60
+
+      - name: Build protocol test binary
+        working-directory: /workspace
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --bin app-lb --features reqwest/rustls-tls-native-roots
         timeout-minutes: 60
 
@@ -360,6 +372,15 @@ jobs:
         working-directory: /workspace
         run: APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb" python3 -u -B app-lb/testdata/gateway_smoke.py
         timeout-minutes: 3
+
+      - name: Compile gateway integration tests
+        working-directory: /workspace/orchestrator
+        timeout-minutes: 75
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin orchestrator --no-run
 
       - name: Verify real gateway drain and stale-authority rejection
         working-directory: /workspace/orchestrator

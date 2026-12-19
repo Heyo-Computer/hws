@@ -60,6 +60,15 @@ These jobs upload packages for review; they do not publish to npm/crates.io or
 update the binary installer. Server releases still bundle a separately built
 `heyctl` binary.
 
+## Gateway validation
+
+The app-lb protocol job omits debugger symbols in both dev and test profiles,
+including the orchestrator test binary. Assertions, overflow checks, test
+features and the release job remain unchanged. App-lb tests, protocol binary
+compilation, gateway test compilation and gateway execution have separate step
+timings. The gateway scenario still exercises the real discovery-expiry wait,
+draining, crash recovery and rollback; no checks or deadlines are shortened.
+
 ## Shared Rust compiler cache
 
 All active Linux Rust build/test workflows use [`rust-cache.sh`](rust-cache.sh)
