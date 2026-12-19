@@ -311,7 +311,21 @@ pub async fn prepare(
     })
 }
 
+/// Publishes the persisted candidate. Every error is redacted of `token`, so
+/// callers may log it.
 pub async fn publish(
+    source: &Path,
+    repository: &str,
+    token: &str,
+    base: &str,
+    prepared: &PreparedRelease,
+) -> Result<(), String> {
+    publish_candidate(source, repository, token, base, prepared)
+        .await
+        .map_err(|e| redact_git_error(e, token))
+}
+
+async fn publish_candidate(
     source: &Path,
     repository: &str,
     token: &str,
@@ -442,18 +456,10 @@ pub async fn publish(
         }
     }
     let push_refs: Vec<&str> = push_args.iter().map(String::as_str).collect();
-    if git(
-        source,
-        &env,
-        &push_refs,
-        None,
-    )
-    .await
-    .map_err(|e| redact_git_error(e, token))
-    .is_ok()
-    {
-        return Ok(());
-    }
+    let push_error = match git(source, &env, &push_refs, None).await {
+        Ok(_) => return Ok(()),
+        Err(e) => redact_git_error(e, token),
+    };
     // A transport failure may have lost the acknowledgement. Never regenerate or replay.
     let after = git(
         source,
@@ -469,7 +475,9 @@ pub async fn publish(
     {
         Ok(())
     } else {
-        Err("exact-base release push failed and the remote does not contain the candidate".into())
+        Err(format!(
+            "exact-base release push failed and the remote does not contain the candidate: {push_error}"
+        ))
     }
 }
 
@@ -1165,6 +1173,70 @@ mod tests {
         run(&repo, &["push", bare.to_str().unwrap(), &format!("{head}:{}", prepared.tags[0])]);
         assert!(publish(&repo, bare.to_str().unwrap(), "unused", &base, &prepared).await.unwrap_err().contains("already exists"));
         assert_eq!(run(&repo, &["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/main"]), base);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_push_reports_why_without_the_token() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("work");
+        fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README"), "base\n").unwrap();
+        let base = commit(&repo, "initial");
+        fs::write(repo.join("README"), "head\n").unwrap();
+        let head = commit(&repo, "fix: docs");
+        let prepared = prepare(
+            &repo,
+            &base,
+            &head,
+            "refs/heads/main",
+            &[],
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let bare = temp.path().join("remote.git");
+        run(temp.path(), &["init", "--bare", bare.to_str().unwrap()]);
+        run(
+            &repo,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("{base}:refs/heads/main"),
+            ],
+        );
+        // The remote refuses the push and echoes the credential back, as a
+        // misbehaving server or proxy might.
+        let token = "ghs_publish_test_secret";
+        let hook = bare.join("hooks/pre-receive");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\necho \"push denied for {token}\" >&2\nexit 1\n"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            &hook,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+
+        let error = publish(&repo, bare.to_str().unwrap(), token, &base, &prepared)
+            .await
+            .unwrap_err();
+        assert!(error.contains("push denied for [REDACTED]"), "{error}");
+        assert!(!error.contains(token), "{error}");
+        assert_eq!(
+            run(
+                &repo,
+                &[
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "rev-parse",
+                    "refs/heads/main"
+                ]
+            ),
+            base
+        );
     }
 
     #[tokio::test]
