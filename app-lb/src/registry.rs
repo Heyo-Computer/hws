@@ -1200,10 +1200,20 @@ impl Registry {
         Ok(())
     }
 
+    /// Archive before unlinking, then remove the in-memory registration. Unlike
+    /// ordinary removal this preserves correlated receipts. The caller must
+    /// hold the registry/lifecycle guards and verify empty runtime/disk inventories.
+    pub fn archive_and_remove(&self, deployment: &Deployment) -> std::io::Result<()> {
+        self.archive_record(deployment)?;
+        self.forget(&deployment.spec.id)?;
+        self.install(None, &deployment.spec.id);
+        Ok(())
+    }
+
     /// Save the exact spec and completed history outside the startup registry.
     /// Content addressing makes retries idempotent without rewriting old reports.
     /// Caller holds the registry and lifecycle guards through record removal.
-    pub fn archive_record(&self, deployment: &Deployment) -> std::io::Result<()> {
+    fn archive_record(&self, deployment: &Deployment) -> std::io::Result<()> {
         let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_snapshot_inner(deployment, &deployment.state())?;
         let Some((bytes, _)) = self.records.get(&state_key(&deployment.spec.id))? else {

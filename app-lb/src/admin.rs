@@ -6917,7 +6917,15 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
         return Some("retired record archival requires a managed Firecracker deployment");
     }
     if state.create_attempts.iter().any(|a| a.allocation.is_some()) {
-        return Some("correlated allocation receipts must be retained");
+        if !archive_history {
+            return Some("correlated allocation receipts must be retained");
+        }
+        if !state.allocation_history_complete || state.create_attempts.iter().any(|a|
+            a.allocation.as_ref().is_none_or(|intent| !a.runtime_observed
+                || a.receipt.as_ref().is_none_or(|receipt| !intent.accepts(receipt)
+                    || a.sandbox_id.as_ref() != Some(&receipt.sandbox_id)))) {
+            return Some("correlated allocations require complete history, matching receipts and observed runtimes before archival");
+        }
     }
     // Legacy creates never set runtime_observed. A known ID can be checked
     // against the complete runtime and disk inventories below; an unknown ID
@@ -6939,6 +6947,9 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
     }
     if !state.suspended.is_empty() {
         return Some("record-only removal requires zero suspended VMs");
+    }
+    if !state.adopted.is_empty() {
+        return Some("release adopted VMs before record-only removal");
     }
     if crate::rollout::reserved(d) || (!archive_history && (state.active_prefix.is_some() || !state.rollouts.is_empty())) {
         return Some("record-only removal requires no retained rollout generations");
@@ -7131,19 +7142,19 @@ async fn remove_deployment_record(
                 }
                 _ => return err(StatusCode::SERVICE_UNAVAILABLE, "historical runtime inventory unavailable").into_response(),
             }
-            if let Err(error) = state.registry.archive_record(&d) {
+            if let Err(error) = state.registry.archive_and_remove(&d) {
                 tracing::error!(deployment = %id, %error, "failed to archive retired deployment");
-                return err(StatusCode::INTERNAL_SERVER_ERROR, "deployment history was not archived; record retained").into_response();
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "deployment archival/removal did not complete; registration retained").into_response();
             }
+        } else {
+            // Unlink first. A failure leaves the live registry untouched.
+            // This path deliberately never invokes teardown.
+            if let Err(error) = state.registry.forget(&id) {
+                tracing::error!(deployment = %id, %error, "failed record-only deregistration");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("deployment record was not removed: {error}")).into_response();
+            }
+            state.registry.remove(&id).expect("deployment remained under registry mutation gate");
         }
-        // Unlink first. A failure leaves the live registry untouched; a crash
-        // between unlink and the in-memory removal merely keeps the record
-        // until restart. This path deliberately never invokes teardown.
-        if let Err(error) = state.registry.forget(&id) {
-            tracing::error!(deployment = %id, %error, "failed record-only deregistration");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("deployment record was not removed: {error}")).into_response();
-        }
-        let d = state.registry.remove(&id).expect("deployment remained under registry mutation gate");
         state.metrics.retire(&id);
         tracing::info!(deployment = %id, "removed empty deployment record only");
         state.feed.announce(
@@ -7170,6 +7181,19 @@ async fn deregister(
     Path(id): Path<String>,
     params: Option<Query<DeregisterParams>>,
 ) -> impl IntoResponse {
+    if let Some(d) = state.registry.get(&id).filter(|d|
+        d.state().create_attempts.iter().any(|a| a.allocation.is_some())) {
+        // Preserve receipts through the existing fail-closed archival path.
+        // Recheck this exact spec under its lifecycle/registry locks; a
+        // concurrent replacement must not silently change the deletion target.
+        let etag = match deployment_etag(&d.spec) {
+            Ok(etag) => etag,
+            Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to serialize deployment ETag").into_response(),
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::IF_MATCH, etag.parse().expect("deployment ETag is an ASCII digest"));
+        return remove_deployment_record(state, id, headers, true).await;
+    }
     let release = params.is_some_and(|Query(p)| p.release);
     let change = state.registry.change_guard().await;
     if !release && state.registry.get(&id).is_some_and(|d| !d.state().adopted.is_empty()) {
@@ -15139,6 +15163,77 @@ mod tests {
                 d.mutate_state(|s| {let op = &mut s.rollouts[0]; op.status = status.into();
                     op.failure_settled = settled; op.readiness_verified = ready; op.previous_stopped = stopped;});
                 assert_eq!(record_removal_refusal(&d, false, true).is_none(), permitted, "{status}/{settled}/{ready}/{stopped}");
+            }
+        }
+
+        #[tokio::test]
+        async fn correlated_delete_archives_only_settled_empty_deployments() {
+            let sandbox = "sb-0123456789abcdef0123456789abcdef";
+            for case in ["ready", "missing receipt", "wrong receipt", "wrong sandbox", "unobserved",
+                "incomplete history", "unknown attempt", "runtime remains", "inventory unavailable", "archive failure"] {
+                let mut f = fixture(case != "inventory unavailable").await;
+                let d = f.registry.get("obsolete").unwrap();
+                d.mutate_state(|s| {
+                    s.allocation_history_complete = case != "incomplete history";
+                    s.create_attempts.push(crate::retirement::CreateAttempt {
+                        name: "applb-obsolete-1".into(), sandbox_id: Some(sandbox.into()),
+                        allocation: Some(crate::allocation::Intent { operation_id: "create-1".into(),
+                            request_digest: "request".into(), backend_request_digest: "backend".into(),
+                            transport: "http://daemon".into() }),
+                        receipt: (case != "missing receipt").then(|| crate::allocation::Receipt {
+                            operation_id: "create-1".into(), sandbox_id: if case == "wrong sandbox" {"sb-ffffffffffffffffffffffffffffffff"} else {sandbox}.into(),
+                            request_digest: if case == "wrong receipt" {"wrong"} else {"request"}.into(),
+                            backend_request_digest: "backend".into(),
+                        }),
+                        runtime_observed: case != "unobserved", ..Default::default()
+                    });
+                    if case == "unknown attempt" { s.create_attempts.push(Default::default()); }
+                });
+                if case == "runtime remains" {
+                    f.inactive.lock().unwrap().push(serde_json::json!({
+                        "id":sandbox, "name":"renamed", "status":"stopped",
+                        "image":"artifacts", "uptime_secs":0, "is_deployed":true, "status_changed_at":"", "urls":[]
+                    }));
+                }
+                if case == "archive failure" {
+                    std::fs::write(f.registry.state_dir().join("retired"), b"not a directory").unwrap();
+                }
+                f.state.gate_admin = true;
+                let (_, token) = f.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: false, name: "namespace admin".into(),
+                    admin: crate::tokens::AdminScope::Admin, namespace: Some(d.spec.namespace.clone()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                let saved = (*d.state()).clone();
+                let mut app = router(f.state.clone());
+                let request = Request::builder().method("DELETE").uri("/deployments/obsolete")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty()).unwrap();
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app, cx)).await.unwrap();
+                let response = app.call(request).await.unwrap();
+                let expected = match case {
+                    "ready" => StatusCode::NO_CONTENT,
+                    "inventory unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                    "archive failure" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert_eq!(status, expected, "{case}: {}", String::from_utf8_lossy(&body));
+                if case == "ready" {
+                    assert!(f.registry.get("obsolete").is_none());
+                    let files: Vec<_> = std::fs::read_dir(f.registry.state_dir().join("retired")).unwrap().map(Result::unwrap).collect();
+                    assert_eq!(files.len(), 1);
+                    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+                    assert_eq!(report["state"], serde_json::to_value(saved).unwrap());
+                    let restarted = Registry::new(f.root.join("deployments.json"));
+                    restarted.load().unwrap();
+                    restarted.require_complete_load().unwrap();
+                    assert!(restarted.get("obsolete").is_none());
+                } else {
+                    assert!(f.registry.get("obsolete").is_some());
+                    assert_eq!(*d.state(), saved);
+                }
             }
         }
 

@@ -1313,7 +1313,7 @@ First withdraw routes, scale to zero, drain, and explicitly clean up the approve
 VM generations through the runtime/disk APIs. This endpoint never performs that
 resource cleanup. Both ownership names and historical sandbox IDs must be absent
 from complete runtime and disk inventories. Running, uncertain or unsettled
-rollouts, correlated allocations, workspace state and job history remain blockers.
+rollouts, unresolved correlated allocations, workspace state and job history remain blockers.
 Before removing the registration it durably archives the exact spec and state to
 `<state-dir>/retired/<sha256>.json`; these reports are not loaded as deployments.
 Archive failure preserves the registration. Export this report to the operator's
@@ -2510,6 +2510,13 @@ allocation. Unknown outcomes block ordinary deployment mutations and cleanup;
 receipt-backed pending allocations remain reserved until the exact runtime is
 observed running. Resolved request bodies and secrets are not written to the
 allocation journal. Deployment deletion cannot discard correlated receipts.
+For a plain Firecracker deployment with complete allocation history, matching
+receipts and observed runtimes, stop it with `idle_action: destroy` and remove
+its routes before `DELETE /deployments/:id`. Deletion checks complete runtime
+and disk inventories, then durably archives the exact spec and receipts before
+removing the registration. Remaining resources, unresolved allocations and
+archive failures preserve the registration. Retained disks must be explicitly
+deleted first; deletion does not bypass retention or workspace recovery.
 
 This option covers **autoscaler creates only**, not rollout candidate creation.
 It does not repair historical allocation completeness or prove that old queued
