@@ -241,9 +241,18 @@ pub async fn merge(
     {
         return Err("cancelled job cannot publish a release".into());
     }
-    if let Err(_publish_error) =
+    if let Err(publish_error) =
         release_git::publish(release_checkout.path(), &run.repo_url, token, release_base, &saved).await
     {
+        // The job and the release record keep the generic outcome; operators
+        // get the redacted reason here, or nothing would say why it failed.
+        tracing::warn!(
+            run = %msg.run_id,
+            job = %msg.job_key,
+            release_sha = %saved.release_sha,
+            error = %publish_error,
+            "release publication failed; outcome recorded as unknown"
+        );
         let generic = "release publication outcome is unknown; retry the persisted candidate";
         let mut tx = store.pool().begin().await.map_err(|e| e.to_string())?;
         let changed = sqlx::query("UPDATE ci_release SET status='unknown',error=$2,updated_at=now() WHERE run_id=$1 AND candidate_sha=$3 AND status <> 'published'")
