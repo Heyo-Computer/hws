@@ -139,6 +139,10 @@ pub enum Condition {
     BootTimeouts { n: u64, window_secs: u64 },
     /// At least `n` requests gave up waiting for a cold start in the window.
     ColdStartTimeouts { n: u64, window_secs: u64 },
+    /// Managed capacity is below the autoscaler's demand, including waiters.
+    SchedulingPending,
+    /// A create, boot or cold-start request failed within the window.
+    SchedulingFailures { window_secs: u64 },
     /// A static (`upstreams`) deployment has an upstream failing its health
     /// check.
     UpstreamUnhealthy,
@@ -156,6 +160,8 @@ impl Condition {
             Condition::CreateFailures { .. } => "create_failures",
             Condition::BootTimeouts { .. } => "boot_timeouts",
             Condition::ColdStartTimeouts { .. } => "cold_start_timeouts",
+            Condition::SchedulingPending => "scheduling_pending",
+            Condition::SchedulingFailures { .. } => "scheduling_failures",
             Condition::UpstreamUnhealthy => "upstream_unhealthy",
             Condition::RolloutStalled => "rollout_stalled",
             Condition::CheckFailing { .. } => "check_failing",
@@ -391,6 +397,9 @@ pub fn parse_install(config: &Value, policy: net_guard::Policy) -> Result<Alerti
             | Condition::BootTimeouts { n, window_secs }
             | Condition::ColdStartTimeouts { n, window_secs } => {
                 check_window(&r.id, *n, *window_secs)?
+            }
+            Condition::SchedulingFailures { window_secs } => {
+                check_window(&r.id, 1, *window_secs)?
             }
             Condition::CheckFailing { check } => {
                 let Some(c) = cfg.checks.iter().find(|c| &c.id == check) else {

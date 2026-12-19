@@ -159,6 +159,8 @@
       "cold_start_hits": 1,
       "cold_start_timeouts": 1,
       "boot_timeouts": 1,
+      "boot_errors": 1,
+      "last_scheduling_failure_at": 1722400000,
       "create_failures": 1,
       "rollout_stalls": 1,
       "last_create_error": "api error (500): No space left on device"
@@ -387,6 +389,8 @@
           "cold_start_hits": 1,
           "cold_start_timeouts": 1,
           "boot_timeouts": 1,
+          "boot_errors": 1,
+          "last_scheduling_failure_at": 1722400000,
           "create_failures": 1,
           "rollout_stalls": 1,
           "last_create_error": "api error (500): No space left on device"

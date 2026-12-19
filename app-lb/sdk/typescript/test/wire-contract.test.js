@@ -65,7 +65,7 @@ const KNOWN = {
     StatusCounts: ["total", "c2xx", "c3xx", "c4xx", "c5xx", "errors"],
     Histogram: ["count", "sum", "mean", "p50", "p90", "p99", "buckets"],
     Bucket: ["le", "count"],
-    AutoscaleCounts: ["vms_created", "vms_drained", "vms_reaped", "scale_up_events", "scale_down_events", "cold_start_waits", "cold_start_hits", "cold_start_timeouts", "boot_timeouts", "create_failures", "last_create_error", "rollout_stalls"],
+    AutoscaleCounts: ["vms_created", "vms_drained", "vms_reaped", "scale_up_events", "scale_down_events", "cold_start_waits", "cold_start_hits", "cold_start_timeouts", "boot_timeouts", "boot_errors", "last_scheduling_failure_at", "create_failures", "last_create_error", "rollout_stalls"],
     HostUsage: ["available", "cpu_count", "cpu_percent", "memory_total_bytes", "memory_used_bytes", "sampled_at_ms"],
     FleetPool: ["deployments", "ready", "draining", "pending", "total_in_flight"],
     ObsStats: ["queued", "dropped", "shipped", "failed", "healthy"],

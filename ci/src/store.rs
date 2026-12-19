@@ -1876,15 +1876,18 @@ impl Store {
         } else { tx.commit().await.map_err(StoreError::sql)?; Ok(false) }
     }
 
-    /// Active runs that still have a job waiting to be scheduled.
+    /// Runs that still have a job waiting to be scheduled or settled.
     ///
     /// The scheduler is otherwise only driven by a submit and by jobs finishing,
     /// so a run whose every job failed to publish has nothing left to nudge it.
+    /// A failed run can also be waiting for a remote deployment receipt. Once
+    /// it settles, the scheduler must propagate failure to pending dependants
+    /// so release history can close the promotion without rewriting its result.
     pub async fn runs_with_pending_jobs(&self, limit: i64) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
             "SELECT DISTINCT r.id FROM ci_run r
                JOIN ci_job j ON j.run_id = r.id
-              WHERE r.status NOT IN ('success','failure','cancelled')
+              WHERE r.status NOT IN ('success','cancelled')
                 AND (j.status = 'pending' OR (j.status = 'running' AND j.plan->>'controller_execution'='true'))
                 AND (NOT EXISTS (
                     SELECT 1 FROM ci_submission_validation m JOIN ci_run v ON v.id=m.validation_run_id

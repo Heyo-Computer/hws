@@ -4022,6 +4022,8 @@ Conditions, by `type`:
 | `create_failures` `{n, window_secs}` | At least `n` VM creates were refused in the window (60–86400s) |
 | `boot_timeouts` `{n, window_secs}` | At least `n` VMs never passed their health check in the window |
 | `cold_start_timeouts` `{n, window_secs}` | At least `n` requests gave up waiting for a cold start in the window |
+| `scheduling_pending` | A managed pool has a nonzero autoscaler target and fewer ready replicas than its target, or requests waiting. Use `for_secs` to allow normal boots |
+| `scheduling_failures` `{window_secs}` | Any create, boot or cold-start failure in the window (60–86400s), including the most recent boot error |
 | `upstream_unhealthy` | A static deployment has an upstream failing its health check |
 | `rollout_stalled` | A rolling rollout of the deployment stopped making progress |
 | `check_failing` `{check}` | The named check is failing (it probes its own deployment) |
@@ -4104,6 +4106,93 @@ Alerts, acknowledgements and silences persist in
 `app-lb-plugins.d/state/alerting.json` (the `alerting-state` document in a
 fleet). If it cannot be read, alerts still fire but acks and silences are
 refused, and the file is left for an operator to fix.
+
+### Operator scheduling alerts (`scheduling-alerts`)
+
+This separate, opt-in plugin alerts Heyo operators about managed deployments
+in **every namespace on each app-lb host**, even namespaces without an
+`alerting` install. It runs on every fleet member, rather than only the plugin's
+home. Existing customer alert rules, receivers, acknowledgements and silences
+remain isolated. Customers cannot install this plugin or read its alerts through
+the namespace API.
+
+The operator's plugin configuration uses the same receivers and signing format
+as `alerting`. Every receiver must reference a signing secret. For example:
+
+```json
+{
+  "secret_namespace": "operators",
+  "receivers": [{
+    "id": "security-agent",
+    "url": "https://operator-receiver.example/alerts",
+    "secret": {"secret": "operator-alerts", "key": "key"}
+  }],
+  "pending_secs": 300,
+  "repeat_secs": 3600
+}
+```
+
+Keep `secret_namespace` operator-owned: customer administrators must not have
+write access to those secrets. Signing always resolves in this namespace,
+regardless of the receiver reference's namespace or the affected customer's
+namespace. The webhook's `namespace` identifies the affected customer;
+`alert.labels.host` identifies the fleet host and `alert.labels.scope` is
+`operator`. Use stable, unique host identities (`APP_LB_FLEET_HOST` in a fleet;
+otherwise the machine hostname). Receiver rules can map US1, US4 and US5 host
+identities to regions. No region is inferred from a customer's name.
+
+Every 15 seconds, two fixed critical rules evaluate all local managed pools:
+
+- `scheduling_failed` fires on any observed create failure, boot timeout,
+  terminal/unroutable boot error or cold-start timeout within a ten-minute
+  window. Failures before the first poll also count. Repeated failures in the
+  same host/namespace/deployment are grouped into one incident.
+- `scheduling_pending` fires when ready capacity stays below the autoscaler's
+  actual target, or requests remain waiting with a nonzero target, for
+  `pending_secs` (15–86400, default 300). Booting replicas do not count as ready.
+  This covers image waits, create backoff and an unreachable runtime before
+  any create attempt. The target includes request waiters and external demand
+  leases, and follows fleet placement. Idle scale-to-zero and explicitly paused
+  pools whose target is zero do not fire this rule; static upstreams and sites
+  are excluded. A prolonged ordinary boot or capacity saturation can fire too:
+  the rule reports unavailable demanded capacity, not a diagnosis of its cause.
+
+`repeat_secs` defaults to 3600, is at least 60, or is 0 to disable repeats.
+Recovery sends a resolve. Host identity participates in each fingerprint, so a
+spread deployment's failures on different hosts are distinct incidents. State
+persists locally in `app-lb-plugins.d/state/scheduling-alerts.json`; hosts must
+not share this file. Observed failure times, pending deadlines and notification timestamps survive
+restarts. An unreadable file stops evaluation and reports `state_error` in
+operator plugin status; a write failure suppresses that tick's delivery and
+retries persistence on a later tick.
+
+Delivery reuses the bounded queue, five-attempt backoff and URL/DNS protections
+described above, including `allow_private` and `allow_insecure`. The operator
+plugin owns its own queue and logs, separate from customer alerting. Delivery
+queues are in memory, and a failure lost before the next poll is not durable:
+this is grouped operational notification, not a per-VM event audit.
+A crash between saving notification state and sending
+can lose that notification until the next repeat; a lost HTTP acknowledgement
+can duplicate delivery. Receivers should deduplicate `delivery_id` and group by
+fingerprint. Monitor failed/dropped delivery counters and plugin `state_error`
+through the operator plugin status, plus host availability independently.
+
+**Coverage boundary and production rollout:** deploying and configuring this
+plugin on every production app-lb in US1, US4 and US5 is still required. A shared
+fleet record reaches every member; independent installations each need the
+operator configuration and secret. Enabling `alerting` in `default` does not
+provide this coverage. Test signed delivery, pre-create waits, failure, recovery
+and isolation on each host before treating production coverage as active.
+
+App-lb cannot observe Cloud VM admission/placement requests that have not yet
+created a managed deployment or demand lease here, or VM creates made directly
+through Cloud/heyvmd outside these pools. Full production VM coverage therefore
+also needs an operator-owned observer in `Heyo-Computer/heyo` at the authoritative
+scheduling request store: capture failed/rejected requests and age accepted
+pending requests even when no host or create attempt exists, retain request,
+customer and region identity, and deduplicate/recover with durable state. That
+Cloud integration is not implemented here. App-lb downtime likewise needs an
+external observer. This change does not deploy or configure production alerts.
 
 ### Namespace hosts
 

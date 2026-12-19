@@ -613,3 +613,160 @@ async fn a_paused_rollout_fires_rollout_stalled_and_resolves_when_it_moves_on() 
     wait_for(|| rx.seen.lock().unwrap().len() == 2).await;
     assert_eq!(rx.seen.lock().unwrap()[1].0["x-heyo-event"], "alert.resolved");
 }
+
+#[tokio::test]
+async fn operator_alerts_cover_all_hosts_without_namespace_installs() {
+    use super::operator::{SchedulingAlerts, PLUGIN_ID as OPS};
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(SecretStore::new(dir.path().join("secrets.json"), None));
+    for (ns, key) in [("operators", "operator-key"), ("thecompanytool", "customer-key")] {
+        secrets.put(SecretSpec { id: "hook".into(), namespace: ns.into(), description: None,
+            data: [("key".into(), key.into())].into(), updated_at: 0 });
+    }
+    let (rx, url) = receiver(vec![]).await;
+    let cfg = json!({"secret_namespace": "operators", "pending_secs": 30, "repeat_secs": 60,
+        "allow_insecure": true, "allow_private": true,
+        "receivers": [{"id": "ops", "url": url,
+            "secret": {"secret": "hook", "key": "key", "namespace": "thecompanytool"}}]});
+    let now = now_secs();
+    let mut fingerprints = std::collections::BTreeSet::new();
+    for (index, host_name) in ["us1", "us4", "us5"].into_iter().enumerate() {
+        let state = dir.path().join(host_name);
+        let registry = Arc::new(Registry::new(state.join("registry.json")));
+        let spec = |id: &str, ns: &str, min: u32, max: u32| serde_json::from_value(json!({
+            "id": id, "namespace": ns, "routes": [], "vm": {"driver": "firecracker", "port": 8080},
+            "scaling": {"min_replicas": min, "max_replicas": max, "warm_pool": 0,
+                "scale_to_zero_after_secs": 0}
+        })).unwrap();
+        let waiting = registry.upsert(spec("waiting", "thecompanytool", 0, 2));
+        let minimum = registry.upsert(spec("minimum", "default", 1, 2));
+        registry.upsert(spec("idle", "other-customer", 0, 2));
+        let paused = registry.upsert(spec("paused", "other-customer", 0, 0));
+        let _paused_waiter = paused.track_waiter();
+        registry.upsert(static_deployment("static", "other-customer", "127.0.0.1:9"));
+        let metrics = Arc::new(Metrics::new());
+        let p = SchedulingAlerts::new(registry.clone(), secrets.clone(), &state, host_name.into());
+        p.attach(metrics.clone());
+        // All three hosts load the same plugin record, whose home remains US1.
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.load();
+        let host = PluginHost::new(vec![p.clone()], store).with_host(Some(host_name.into()));
+        if index == 0 { host.set(OPS, true, Some(cfg.clone())).await.unwrap(); }
+        else { assert!(host.start_enabled().await.is_empty()); }
+        assert!(host.is_enabled(OPS));
+        assert!(host.namespace_plugin(OPS, "thecompanytool").is_none());
+        assert!(host.install(OPS, "thecompanytool", cfg.clone(), None).await.is_err());
+        let response = host.dispatch_namespace(OPS, "thecompanytool", req("GET", "/api/alerts", Value::Null, None)).await;
+        assert_ne!(response.status(), StatusCode::OK);
+
+        let waiter = waiting.track_waiter();
+        waiting.set_image_wait(Some("image pull queued".into()));
+        p.tick_at(now).await;
+        p.tick_at(now + 29).await;
+        assert_eq!(p.status().await["deliveries"]["queued"], 0);
+        assert_eq!(p.status().await["deliveries"]["delivered"], 0);
+        p.tick_at(now + 30).await;
+        wait_for(|| rx.seen.lock().unwrap().len() == index * 6 + 2).await;
+        let seen = rx.seen.lock().unwrap().clone();
+        for (headers, body) in &seen[index * 6..] {
+            assert_eq!(body["alert"]["labels"]["host"], host_name);
+            assert_eq!(body["alert"]["labels"]["scope"], "operator");
+            assert_eq!(body["alert"]["labels"]["namespace"], body["namespace"]);
+            assert_eq!(body["alert"]["rule"], "scheduling_pending");
+            assert!(matches!(body["namespace"].as_str(), Some("default" | "thecompanytool")));
+            assert!(fingerprints.insert(body["alert"]["fingerprint"].as_str().unwrap().to_string()));
+            let sig = headers["x-heyo-signature"].to_str().unwrap();
+            let t = sig.split(',').next().unwrap().strip_prefix("t=").unwrap().parse().unwrap();
+            let raw = serde_json::to_vec(body).unwrap();
+            assert_eq!(sig, delivery::signature(b"operator-key", t, &raw).unwrap());
+        }
+        assert_eq!(metrics.deployment_snapshot("waiting").autoscale.create_failures, 0);
+        p.tick_at(now + 45).await;
+        // Reload durable alert state with the same host identity. No new firing.
+        p.apply(None).await.unwrap();
+        let restored = SchedulingAlerts::new(registry.clone(), secrets.clone(), &state, host_name.into());
+        restored.attach(metrics);
+        restored.apply(Some(cfg.clone())).await.unwrap();
+        restored.tick_at(now + 59).await;
+        assert_eq!(restored.status().await["deliveries"]["queued"], 0);
+        assert_eq!(restored.status().await["deliveries"]["delivered"], 0);
+        restored.tick_at(now + 90).await;
+        wait_for(|| rx.seen.lock().unwrap().len() == index * 6 + 4).await;
+        drop(waiter);
+        registry.remove(&minimum.spec.id);
+        restored.tick_at(now + 105).await;
+        wait_for(|| rx.seen.lock().unwrap().len() == index * 6 + 6).await;
+        assert!(rx.seen.lock().unwrap()[index * 6 + 4..].iter().all(|(_, b)| b["status"] == "resolved"));
+        restored.apply(None).await.unwrap();
+    }
+    assert_eq!(fingerprints.len(), 6, "host identity separates the same deployment on three hosts");
+}
+
+#[tokio::test]
+async fn operator_failures_fire_on_first_sample_and_resolve_after_the_window() {
+    use super::operator::SchedulingAlerts;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(Registry::new(dir.path().join("registry.json")));
+    let secrets = Arc::new(SecretStore::new(dir.path().join("secrets.json"), None));
+    secrets.put(SecretSpec { id: "hook".into(), namespace: "operators".into(), description: None,
+        data: [("key".into(), "key".into())].into(), updated_at: 0 });
+    let (rx, url) = receiver(vec![]).await;
+    let p = SchedulingAlerts::new(registry.clone(), secrets.clone(), dir.path(), "us4".into());
+    let metrics = Arc::new(Metrics::new());
+    p.attach(metrics.clone());
+    let cfg = json!({"secret_namespace": "operators", "repeat_secs": 0,
+        "allow_insecure": true, "allow_private": true,
+        "receivers": [{"id": "ops", "url": url, "secret": {"secret": "hook", "key": "key"}}]});
+    p.apply(Some(cfg.clone())).await.unwrap();
+    for id in ["create", "boot", "timeout", "cold"] {
+        registry.upsert(serde_json::from_value(json!({"id": id, "namespace": "customer", "routes": [],
+            "vm": {"driver": "firecracker", "port": 8080},
+            "scaling": {"min_replicas": 0, "warm_pool": 0, "scale_to_zero_after_secs": 0}})).unwrap());
+    }
+    metrics.record_create_failure("create", "no disk space");
+    metrics.record_boot_error("boot");
+    metrics.record_boot_timeout("timeout");
+    metrics.record_cold_start_timeout("cold");
+    let now = now_secs();
+    p.tick_at(now).await;
+    wait_for(|| rx.seen.lock().unwrap().len() == 4).await;
+    assert!(rx.seen.lock().unwrap().iter().all(|(_, b)| b["alert"]["rule"] == "scheduling_failed" && b["status"] == "firing"));
+    p.apply(None).await.unwrap();
+    let restarted = SchedulingAlerts::new(registry.clone(), secrets.clone(), dir.path(), "us4".into());
+    restarted.attach(Arc::new(Metrics::new()));
+    restarted.apply(Some(cfg.clone())).await.unwrap();
+    restarted.tick_at(now + 300).await;
+    assert_eq!(restarted.status().await["active"], 4, "reset counters are not recovery");
+    assert_eq!(restarted.status().await["deliveries"]["queued"], 0, "no duplicate firing or false resolve");
+    restarted.tick_at(now + 600).await;
+    wait_for(|| rx.seen.lock().unwrap().len() == 8).await;
+    assert!(rx.seen.lock().unwrap()[4..].iter().all(|(_, b)| b["status"] == "resolved"));
+    restarted.apply(None).await.unwrap();
+    // Enabling on a long-running process must not misdate lifetime counters
+    // as new failures, even though this evaluator has no baseline sample.
+    let late = SchedulingAlerts::new(registry.clone(), secrets.clone(), dir.path().join("late"), "us4".into());
+    late.attach(metrics.clone());
+    late.apply(Some(cfg.clone())).await.unwrap();
+    late.tick_at(now + 3600).await;
+    assert_eq!(late.status().await["active"], 0);
+    assert_eq!(late.status().await["deliveries"]["queued"], 0);
+    late.apply(None).await.unwrap();
+    // Corrupt deduplication state must be visible and must not page every
+    // customer afresh on each restart or overwrite the file being repaired.
+    let state = dir.path().join("scheduling-alerts.json");
+    std::fs::write(&state, b"broken").unwrap();
+    let broken = SchedulingAlerts::new(registry, secrets, dir.path(), "us4".into());
+    broken.attach(metrics);
+    broken.apply(Some(cfg.clone())).await.unwrap();
+    broken.tick_at(now).await;
+    assert!(broken.status().await["state_error"].is_string());
+    assert_eq!(broken.status().await["deliveries"]["queued"], 0);
+    assert_eq!(std::fs::read(&state).unwrap(), b"broken");
+    broken.apply(None).await.unwrap();
+    for bad in [json!({}), json!({"secret_namespace": "operators", "receivers": []}),
+        { let mut c = cfg.clone(); c["pending_secs"] = json!(0); c },
+        { let mut c = cfg.clone(); c["repeat_secs"] = json!(1); c },
+        { let mut c = cfg.clone(); c["receivers"][0]["secret"] = Value::Null; c }] {
+        assert!(p.validate(&bad).is_err());
+    }
+}

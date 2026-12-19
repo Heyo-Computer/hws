@@ -88,6 +88,11 @@ pub struct Observation {
     pub counters: Counters,
     /// Why a rollout is stalled, when one is.
     pub rollout_stall: Option<String>,
+    /// Autoscaler target, absent for deployments without managed capacity.
+    pub desired: Option<u32>,
+    pub waiters: usize,
+    pub last_scheduling_failure_at: u64,
+    pub last_boot_error: Option<(u64, String)>,
 }
 
 /// The last result of one check.
@@ -181,6 +186,19 @@ pub fn evaluate(
             let d = samples.delta(deployment, now, *window_secs).cold_start_timeouts;
             (d >= *n).then(|| {
                 format!("{deployment}: {d} requests timed out waiting for a cold start in the last {window_secs}s")
+            })
+        }
+        Condition::SchedulingPending => obs.desired.filter(|n| *n > 0 && (*n > obs.available || obs.waiters > 0)).map(|n| {
+            format!("{deployment}: waiting for managed capacity ({} of {n} ready, {} requests waiting)", obs.available, obs.waiters)
+        }),
+        Condition::SchedulingFailures { window_secs } => {
+            let recent = obs.last_boot_error.as_ref()
+                .filter(|(t, _)| now.saturating_sub(*t) < *window_secs);
+            ((obs.last_scheduling_failure_at > 0
+                && now.saturating_sub(obs.last_scheduling_failure_at) < *window_secs)
+                || recent.is_some()).then(|| {
+                format!("{deployment}: create, boot or cold-start failure in the last {window_secs}s{}",
+                    recent.map(|(_, e)| format!(": {e}")).unwrap_or_default())
             })
         }
         Condition::UpstreamUnhealthy => (!obs.unhealthy_upstreams.is_empty()).then(|| {
@@ -315,6 +333,10 @@ pub struct NsState {
     pub resolved: VecDeque<Alert>,
     #[serde(default)]
     pub silences: Vec<Silence>,
+    /// Operator observer's recent failure times, so resetting process metrics
+    /// on restart cannot falsely resolve and immediately re-page an incident.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scheduling_failures: BTreeMap<String, u64>,
 }
 
 impl NsState {
@@ -673,6 +695,16 @@ mod tests {
         assert!(evaluate(&Condition::RolloutStalled, "web", &obs, &checks, &samples, 0).is_none());
         let stalled = Observation { rollout_stall: Some("candidate unhealthy".into()), ..Default::default() };
         assert!(evaluate(&Condition::RolloutStalled, "web", &stalled, &checks, &samples, 0).is_some());
+
+        let shortage = Condition::SchedulingPending;
+        for (desired, available, waiters, fires) in [
+            (Some(0), 0, 0, false), (Some(0), 0, 1, false),
+            (Some(2), 1, 0, true), (Some(2), 2, 0, false),
+            (Some(2), 2, 1, true), (None, 0, 1, false),
+        ] {
+            let obs = Observation { desired, available, waiters, ..Default::default() };
+            assert_eq!(evaluate(&shortage, "web", &obs, &checks, &samples, 0).is_some(), fires);
+        }
 
         let mut checks = BTreeMap::new();
         checks.insert("home".to_string(), CheckResult {
