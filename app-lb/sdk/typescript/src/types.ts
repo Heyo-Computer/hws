@@ -841,6 +841,8 @@ export interface PoolStatus {
    * its health check. Absent while nothing is failing.
    */
   last_boot_error?: { at: number; error: string };
+  /** Last 20 boot/create failures, oldest first; survives recovery, edits and host restarts. */
+  boot_failure_history?: { at: number; error: string }[];
   /** What the pool waits on before it can create a VM: its image being pulled or built. */
   image_wait?: string;
   /** `scaling.schedules` with each one's next wake; absent when there are none. */

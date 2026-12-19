@@ -816,6 +816,11 @@ impl Registry {
                 s.adopted = previous.state().adopted.clone();
                 s.rollouts = previous.state().rollouts.clone();
                 s.create_attempts = previous.state().create_attempts.clone();
+                s.boot_failure_history = if previous.spec.namespace == deployment.spec.namespace {
+                    previous.state().boot_failure_history.clone()
+                } else {
+                    Vec::new()
+                };
                 s.allocation_history_complete = previous.state().allocation_history_complete;
                 s.rollout_revision = crate::rollout::revision();
             });
@@ -1895,12 +1900,21 @@ mod tests {
         for _ in 0..12 {
             before.note_boot_failure(crate::deployment::now_secs());
         }
+        for at in 0..23 {
+            before.set_last_boot_error(at, format!("failure {at}"));
+        }
         assert_eq!(before.boot_failure_streak(), 12);
         assert!(before.boot_backoff_remaining(crate::deployment::now_secs()).is_some());
 
         let after = r.upsert(spec("web", vec![]));
         assert_eq!(after.boot_failure_streak(), 0);
         assert_eq!(after.boot_backoff_remaining(crate::deployment::now_secs()), None);
+        assert_eq!(after.state().boot_failure_history.len(), 20);
+        assert_eq!(after.state().boot_failure_history[0].error, "failure 3");
+        assert_eq!(after.state().boot_failure_history[19].error, "failure 22");
+        let mut reassigned = after.spec.clone();
+        reassigned.namespace = "other-tenant".into();
+        assert!(r.upsert(reassigned).state().boot_failure_history.is_empty());
     }
 
     #[test]

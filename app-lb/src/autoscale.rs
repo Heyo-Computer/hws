@@ -1749,7 +1749,7 @@ impl Autoscaler {
                         "giving up on VM",
                     );
                     self.metrics.record_boot_error(&d.spec.id);
-                    d.set_last_boot_error(now_secs(), format!("VM {} after {age}s: {e}", p.sandbox_id));
+                    self.record_boot_failure(d, format!("VM {} after {age}s: {e}", p.sandbox_id));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM failed to boot", d.spec.id),
@@ -1834,8 +1834,8 @@ impl Autoscaler {
                      can try again",
                 );
                 self.metrics.record_boot_timeout(&d.spec.id);
-                d.set_last_boot_error(
-                    now_secs(),
+                self.record_boot_failure(
+                    d,
                     format!("VM {} never became ready inside its {boot_timeout}s boot timeout", p.sandbox_id),
                 );
                 self.feed.issue(
@@ -2360,7 +2360,7 @@ impl Autoscaler {
                     // sent every investigation to the guest image, which in this
                     // failure mode never runs at all.
                     self.metrics.record_create_failure(&d.spec.id, &e.to_string());
-                    d.set_last_boot_error(now_secs(), format!("create failed: {e}"));
+                    self.record_boot_failure(d, format!("create failed: {e}"));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM create failed", d.spec.id),
@@ -2721,6 +2721,15 @@ impl Autoscaler {
                 "could not reclaim the disks of a VM that never came up; they stay until \
                  the disk sweep reclaims them",
             );
+        }
+    }
+
+    /// Save the reason before failed VMs are removed or a healthy boot clears
+    /// the active error. Failure history does not depend on feed opt-in.
+    fn record_boot_failure(&self, d: &Deployment, error: String) {
+        d.set_last_boot_error(now_secs(), error);
+        if let Err(error) = self.registry.persist_one(&d.spec.id) {
+            tracing::error!(deployment = %d.spec.id, %error, "failed to persist boot failure history");
         }
     }
 
@@ -4800,6 +4809,7 @@ mod tests {
         let info: SandboxInfo = serde_json::from_value(serde_json::json!({
             "id": "sb-failed", "name": "failed-test", "status": "stopped",
             "image": "img", "guest_ip": "127.0.0.1", "uptime_secs": 0,
+            "error_message": "guest init failed",
             "is_deployed": true, "status_changed_at": "", "urls": []
         })).unwrap();
         let fleet = vm::index_by_id(vec![info]);
@@ -4812,6 +4822,15 @@ mod tests {
         assert_eq!(counts.boot_errors, 1, "recovery must not erase the failure, nor a later poll recount it");
         assert_eq!(counts.boot_timeouts, 0, "an immediate terminal error is not a boot timeout");
         assert!(counts.last_scheduling_failure_at > 0);
+        assert!(d.last_boot_error().is_none(), "recovery still clears the active error");
+        let restarted = Registry::new(reg.state_dir().with_extension("json"));
+        assert_eq!(restarted.load().unwrap(), 1);
+        let restored = restarted.get("demo").unwrap();
+        let state = restored.state();
+        assert_eq!(state.boot_failure_history.len(), 1);
+        assert!(state.boot_failure_history[0].error.contains("sb-failed"));
+        assert!(state.boot_failure_history[0].error.contains("guest init failed"));
+        assert!(state.boot_failure_history[0].at > 0);
     }
 
     #[tokio::test]

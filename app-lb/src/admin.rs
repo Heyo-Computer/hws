@@ -1763,6 +1763,10 @@ struct PoolStatus {
     /// health check. Absent for a pool with nothing failing.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_boot_error: Option<BootErrorView>,
+    /// Last 20 boot/create failures on this host, oldest first. Survives
+    /// recovery, spec edits and restarts; independent of feed opt-in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boot_failure_history: Vec<crate::deployment::BootFailure>,
     /// What the pool waits on before it can create a VM: its image being
     /// pulled from the namespace's hub copy or built on this host.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2091,6 +2095,7 @@ fn pool_status_of(d: &Arc<crate::deployment::Deployment>) -> PoolStatus {
         boot_failures: d.boot_failure_streak(),
         boot_backoff_secs: d.boot_backoff_remaining(now_secs()),
         last_boot_error: d.last_boot_error().map(|(at, error)| BootErrorView { at, error }),
+        boot_failure_history: d.state().boot_failure_history.clone(),
         image_wait: d.image_wait(),
         schedules: schedule_status_of(d),
         woken_until: d.demand_lease_until(crate::schedule::MANUAL_LEASE),
@@ -9229,11 +9234,17 @@ async fn list_jobs(State(state): State<AdminState>) -> impl IntoResponse {
 async fn deployment_jobs(
     State(state): State<AdminState>,
     Path(id): Path<String>,
+    caller: Option<axum::Extension<Caller>>,
 ) -> impl IntoResponse {
     if state.registry.get(&id).is_none() {
         return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     }
-    Json(state.jobs.records(Some(&id))).into_response()
+    let records: Vec<_> = state.jobs.records(Some(&id)).into_iter().filter(|r| {
+        confined(caller.as_deref()).is_none_or(|c| {
+            r.target_namespace.as_deref().is_none_or(|ns| c.reaches_namespace(ns))
+        })
+    }).collect();
+    Json(records).into_response()
 }
 
 async fn get_job(
@@ -9248,9 +9259,13 @@ async fn get_job(
             c.may_touch(deployment, ns.as_deref())
         }
     };
-    match state.jobs.record(&job_id).filter(|r| visible(&r.deployment)) {
+    match state.jobs.record(&job_id).filter(|r| {
+        visible(&r.deployment) && confined(caller.as_deref()).is_none_or(|c| {
+            r.target_namespace.as_deref().is_none_or(|ns| c.reaches_namespace(ns))
+        })
+    }) {
         Some(r) => Json(r).into_response(),
-        // History is in memory and bounded, so an id can be forgotten rather
+        // Ordinary history is bounded, so an id can be forgotten rather
         // than never having existed. Say so.
         None => err(
             StatusCode::NOT_FOUND,
@@ -14714,6 +14729,14 @@ mod tests {
             assert!(op.contains(r#"NS_RE.test("")"#));
             assert!(op.contains(r#"href="/storage""#) && op.contains(r#"href="/releases""#), "the fleet's bar");
 
+            for namespace in ["team-a", "team-b"] {
+                let mut spec = (*empty()).spec.clone();
+                spec.id = format!("history-{namespace}");
+                spec.namespace = namespace.into();
+                let d = f.registry.upsert(spec);
+                d.set_last_boot_error(1234, format!("{namespace} create failed"));
+                d.note_boot_success();
+            }
             let metrics = |c: Caller| {
                 metrics_snapshot(State(f.state.clone()), Query(MetricsQuery::default()), Some(axum::Extension(c)))
             };
@@ -14721,6 +14744,12 @@ mod tests {
             assert_eq!(ns_view["host"]["available"], false, "no host usage behind a namespace wall");
             assert_eq!(ns_view["host"]["cpu_count"], 0);
             assert!(ns_view.get("obs").is_none());
+            let pools = ns_view["deployments"].as_array().unwrap();
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0]["pool"]["boot_failure_history"], serde_json::json!([
+                {"at": 1234, "error": "team-a create failed"}
+            ]));
+            assert!(pools[0]["pool"].get("last_boot_error").is_none());
             let op_view: serde_json::Value = serde_json::from_str(&body(metrics(Caller::Operator).await.into_response()).await).unwrap();
             assert!(op_view["host"].is_object());
         }
@@ -14744,6 +14773,9 @@ mod tests {
             };
             f.state.jobs.remember_for_test(job("job-mine", "mine"));
             f.state.jobs.remember_for_test(job("job-theirs", "obsolete"));
+            let mut old_owner = job("job-old-owner", "mine");
+            old_owner.target_namespace = Some("team-b".into());
+            f.state.jobs.remember_for_test(old_owner);
 
             let (summary, _) = f
                 .state
@@ -14765,6 +14797,12 @@ mod tests {
                 get_job(State(f.state.clone()), Path(id.to_string()), c.map(axum::Extension))
             };
             assert_eq!(get("job-mine", Some(caller.clone())).await.into_response().status(), StatusCode::OK);
+            assert_eq!(get("job-old-owner", Some(caller.clone())).await.into_response().status(), StatusCode::NOT_FOUND);
+            let listed = deployment_jobs(State(f.state.clone()), Path("mine".into()), Some(axum::Extension(caller.clone()))).await.into_response();
+            let bytes = axum::body::to_bytes(listed.into_body(), usize::MAX).await.unwrap();
+            let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(listed[0]["id"], "job-mine");
             let theirs = get("job-theirs", Some(caller.clone())).await.into_response();
             let never = get("job-never", Some(caller)).await.into_response();
             assert_eq!(theirs.status(), StatusCode::NOT_FOUND);

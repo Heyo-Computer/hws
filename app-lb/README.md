@@ -1797,11 +1797,17 @@ everything that has changed a backend.
 Builds are asynchronous — a `docker build` takes minutes, so `POST` returns `202`
 with a record and the outcome is polled from `GET /jobs/:id`. One job runs per
 deployment at a time; a second request while one is in flight is a `409`. Job
-records live in memory, so they do not survive a restart — the durable outcome of
-a build is the `image` in the persisted spec.
+records are synced to `app-lb-state.d/jobs/` before work starts and when it
+finishes. Terminal records include the error and the last 400 log lines. After
+a restart, an unfinished job reports `failed` with `reconciliation_required:
+true` and an uncertain-outcome error; app-lb does not replay it. Progress logs
+from an interrupted ordinary job may be lost. If submission cannot be persisted,
+the API refuses the job before starting work.
 
-Retention is **per deployment**: the 20 most recent jobs each, under a 2000-job
-ceiling for the whole LB. Per-deployment rather than one global cap, because a
+Retention is **per deployment**: the 20 most recent finished ordinary jobs each,
+under a 2000-job ceiling for the whole LB, on disk and in memory. Running jobs
+and correlated operation records are not evicted by these limits.
+Per-deployment rather than one global cap, because a
 global cap is a race and not a policy — one deployment pulling images in a loop
 would evict everybody else's history, and the job you came to investigate is the
 one already gone.
@@ -1857,9 +1863,14 @@ deployment's `vm.image` is not on its host and nothing can supply it (no
 finishes. That covers a host-only build from another fleet host, or one from
 before builds were published. If that build does not produce the image, creates
 go ahead and fail with the daemon's reason; no second build starts for the same
-image. `GET /deployments/:id` says what the pool is waiting on (`pool.image_wait`)
-and why the last VM failed to boot (`pool.last_boot_error`, until a VM passes
-its health check), and `heyctl get` prints both.
+image. `GET /metrics?namespace=<namespace>` says what each pool is waiting on
+(`pool.image_wait`) and why the last VM failed to boot (`pool.last_boot_error`,
+until a VM passes its health check). `pool.boot_failure_history` retains the
+last 20 boot/create failures on that host, oldest first, as `{at, error}` entries.
+It survives recovery, same-namespace spec edits and process restarts without
+enabling the optional event feed. This is bounded diagnostic history, not an
+unlimited audit log; it follows the deployment's host-local state and is removed
+with that state. Failures before this feature was installed cannot be recovered.
 
 **Builds need the `docker` group.** `heyvm mvm build` shells out to `docker`,
 whose socket is `root:docker` at `0660`, and the
@@ -2046,10 +2057,11 @@ rollout automatically.
 
 Records are synced to `jobs/` beneath the configured per-deployment state
 directory (for example `app-lb-state.d/jobs/`). Correlation records are not
-evicted by the ordinary in-memory history limits. An unreadable ledger disables
-new correlated pulls until repaired and app-lb restarted; it is never treated
+evicted by the ordinary history limits. An unreadable ledger disables
+new jobs until repaired and app-lb restarted; it is never treated
 as an empty ledger. Status persistence failures require reconciliation, not a
-successful CI result. Legacy pulls retain their existing behavior.
+successful CI result. Ordinary pulls also persist submission and terminal status,
+but do not gain correlated pulls' idempotency or readiness verification.
 
 **Two transports, chosen by how `store` is spelled.** They are not fallbacks for
 each other — they are different situations:
@@ -5571,9 +5583,9 @@ configuration must not be able to take the data plane down.
   `APP_LB_OBS_DEPLOYMENT` (`_lb` by default).
 - **Deploy-job output** — every line an image build or host update writes,
   attributed to the deployment being deployed and tagged `source=job`. The job
-  record served by `GET /jobs/:id` holds only a bounded tail, in memory, until the
-  process restarts; this is the copy that survives, and the one to read when a
-  build *hangs* rather than fails.
+  record served by `GET /jobs/:id` holds a bounded tail, persisted at completion.
+  The collector holds the longer transcript, including progress from jobs that
+  were interrupted, subject to log-delivery and collector-retention limits.
 
 - **Security alerts** — one record per finding from
   [security monitoring](#security-monitoring), tagged `source=security`, with the

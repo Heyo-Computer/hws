@@ -65,9 +65,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How many jobs are remembered **per deployment**. Records are in memory only:
-/// a job is a transient event, and the durable outcome of a successful one is
-/// either the `image` in the persisted spec or the state of the host itself.
+/// How many ordinary jobs are remembered **per deployment**, on disk and in
+/// memory. Submission and terminal outcomes survive process restarts.
 ///
 /// Per-deployment rather than global, because a global cap is not a retention
 /// policy at fleet scale — it is a race. One deployment pulling images in a loop
@@ -166,6 +165,9 @@ pub struct JobRecord {
     pub status: JobStatus,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+    /// Host-local submission order, including jobs started in the same second.
+    #[serde(default, skip_serializing_if = "sequence_is_zero")]
+    pub history_sequence: u64,
     /// Caller correlation for durable, idempotent pulls. Absent for legacy jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
@@ -311,6 +313,7 @@ impl JobRecord {
         Self {
             id,
             deployment,
+            history_sequence: 0,
             kind,
             status: JobStatus::Running,
             started_at: now_secs(),
@@ -519,16 +522,16 @@ fn deployment_config_fingerprint(spec: &crate::config::DeploymentSpec) -> String
 }
 
 fn persist_job(dir: &Path, record: &JobRecord) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.json", record.id));
-    let temporary = dir.join(format!("{}.json.tmp", record.id));
+    use crate::fleet_store::{Document, Expect, FileDocument, FileOptions};
     let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
-    std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())
+    FileDocument::new(
+        dir.join(format!("{}.json", record.id)),
+        FileOptions { private: true, ..FileOptions::SYNCED },
+    ).write(&bytes, Expect::Any).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn sequence_is_zero(sequence: &u64) -> bool {
+    *sequence == 0
 }
 
 fn load_durable_jobs(dir: &Path) -> Result<Vec<JobRecord>, String> {
@@ -546,7 +549,7 @@ fn load_durable_jobs(dir: &Path) -> Result<Vec<JobRecord>, String> {
         let bytes = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
         records.push(serde_json::from_slice(&bytes).map_err(|e| format!("unreadable durable job {}: {e}", entry.path().display()))?);
     }
-    records.sort_by_key(|r: &JobRecord| r.started_at);
+    records.sort_by_key(|r: &JobRecord| (r.history_sequence, r.started_at));
     Ok(records)
 }
 
@@ -646,8 +649,8 @@ impl Jobs {
     ) -> Self {
         let durable_dir = registry.state_dir().join("jobs");
         let (mut history, mut durable_error) = match load_durable_jobs(&durable_dir) {
-            Ok(history) => (history, None),
-            Err(error) => (Vec::new(), Some(error)),
+            Ok(history) => (VecDeque::from(history), None),
+            Err(error) => (VecDeque::new(), Some(error)),
         };
         for record in &mut history {
             if record.status == JobStatus::Running {
@@ -655,14 +658,18 @@ impl Jobs {
                 record.finished_at = Some(now_secs());
                 record.reconciliation_required = true;
                 record.readiness_verified = Some(false);
-                record.error = Some("app-lb restarted while this rollout was running; outcome is uncertain and reconciliation is required; destructive work was not replayed".into());
+                record.error = Some("app-lb restarted while this job was running; outcome is uncertain and reconciliation is required; work was not replayed".into());
                 if let Err(error) = persist_job(&durable_dir, record) {
                     durable_error = Some(error);
                 }
             }
         }
+        let deployments: HashSet<_> = history.iter().map(|r| r.deployment.clone()).collect();
+        for deployment in deployments {
+            trim_durable_history(&durable_dir, &mut history, &deployment);
+        }
         if let Some(error) = &durable_error {
-            tracing::error!(%error, "correlated pulls disabled: durable job history needs repair");
+            tracing::error!(%error, "new jobs disabled: durable job history needs repair");
         }
         Self {
             puller: Puller::new(
@@ -675,7 +682,7 @@ impl Jobs {
             registry,
             autoscaler,
             secrets,
-            history: Mutex::new(history.into()),
+            history: Mutex::new(history),
             durable_dir,
             durable_error,
             running: Mutex::new(HashSet::new()),
@@ -1099,8 +1106,9 @@ impl Jobs {
         record.source_spec_fingerprint = Some(fingerprint(&deployment.spec));
         record.store = Some(self.display_store(&artifact));
         record.artifact_ref = Some(digest.clone());
+        record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
         history.push_back(record.clone());
-        trim_history(&mut history, deployment_id);
+        trim_durable_history(&self.durable_dir, &mut history, deployment_id);
         if let Err(e) = persist_job(&self.durable_dir, &record) {
             // Rename may have succeeded before directory sync failed. Keep
             // the identity reserved even though no worker will be started.
@@ -1312,6 +1320,9 @@ impl Jobs {
         F: FnOnce(Arc<Self>, String, String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send,
     {
+        if let Some(error) = &self.durable_error {
+            return Err(StartError::Persistence(error.clone()));
+        }
         {
             let mut running = self.running.lock().expect("job slot mutex poisoned");
             if self.registry.get(deployment_id).is_some_and(|d| crate::rollout::reserved(&d)) {
@@ -1323,11 +1334,18 @@ impl Jobs {
         }
 
         let mut record = JobRecord::new(new_job_id(), deployment_id.to_string(), kind);
+        record.target_namespace = self.registry.get(deployment_id).map(|d| d.spec.namespace.clone());
         describe(&mut record);
         {
             let mut history = self.history.lock().expect("job history mutex poisoned");
+            record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
+            if let Err(error) = persist_job(&self.durable_dir, &record) {
+                drop(history);
+                self.running.lock().expect("job slot mutex poisoned").remove(deployment_id);
+                return Err(StartError::Persistence(error));
+            }
             history.push_back(record.clone());
-            trim_history(&mut history, deployment_id);
+            trim_durable_history(&self.durable_dir, &mut history, deployment_id);
         }
 
         let jobs = self.clone();
@@ -1389,12 +1407,18 @@ impl Jobs {
                 return;
             }
             f(r);
-            if r.operation_id.is_some() && let Err(e) = persist_job(&self.durable_dir, r) {
-                tracing::error!(job = %job_id, error = %e, "failed to persist correlated job update");
+            // Ordinary jobs checkpoint at submission and completion rather
+            // than fsyncing every output line. Their terminal record includes
+            // the bounded log tail; a crash leaves an explicit interrupted job.
+            if (r.operation_id.is_some() || r.status != JobStatus::Running)
+                && let Err(e) = persist_job(&self.durable_dir, r)
+            {
+                tracing::error!(job = %job_id, error = %e, "failed to persist job update");
                 r.status = JobStatus::Failed;
                 r.reconciliation_required = true;
                 r.readiness_verified = Some(false);
-                r.error = Some(format!("could not persist rollout status; reconciliation required: {e}"));
+                let outcome = r.error.take().unwrap_or_else(|| "worker finished".into());
+                r.error = Some(format!("{outcome}; could not persist job status; reconciliation required: {e}"));
             }
         }
     }
@@ -1425,6 +1449,10 @@ impl Jobs {
             r.finished_at = Some(now_secs());
             r.error = error;
         });
+        let mut history = self.history.lock().expect("job history mutex poisoned");
+        if let Some(deployment) = history.iter().find(|r| r.id == job_id).map(|r| r.deployment.clone()) {
+            trim_durable_history(&self.durable_dir, &mut history, &deployment);
+        }
     }
 
     // -- image builds ------------------------------------------------------
@@ -2834,28 +2862,43 @@ async fn probe_peer(
 /// global [`HISTORY_LIMIT`] apply, and by construction it almost never bites.
 ///
 /// Oldest-first order is preserved, so `records` still reads newest-first.
-fn trim_history(history: &mut VecDeque<JobRecord>, deployment: &str) {
+fn trim_history(history: &mut VecDeque<JobRecord>, deployment: &str) -> Vec<String> {
+    let mut removed = Vec::new();
     // Correlation records are the retry ledger, not expendable log history.
-    // Keep them until an explicit operation-retention policy exists.
-    let mut mine = history.iter().filter(|r| r.deployment == deployment && r.operation_id.is_none()).count();
+    // Running jobs must also stay until they can record a terminal outcome.
+    let evictable = |r: &JobRecord| r.operation_id.is_none() && r.status != JobStatus::Running;
+    let mut mine = history.iter().filter(|r| r.deployment == deployment && evictable(r)).count();
     if mine > HISTORY_PER_DEPLOYMENT {
         history.retain(|r| {
-            if r.operation_id.is_some() || r.deployment != deployment || mine <= HISTORY_PER_DEPLOYMENT {
+            if !evictable(r) || r.deployment != deployment || mine <= HISTORY_PER_DEPLOYMENT {
                 return true;
             }
             mine -= 1;
+            removed.push(r.id.clone());
             false
         });
     }
-    let mut excess = history.iter().filter(|r| r.operation_id.is_none()).count().saturating_sub(HISTORY_LIMIT);
+    let mut excess = history.iter().filter(|r| evictable(r)).count().saturating_sub(HISTORY_LIMIT);
     history.retain(|r| {
-        if r.operation_id.is_none() && excess > 0 {
+        if evictable(r) && excess > 0 {
             excess -= 1;
+            removed.push(r.id.clone());
             false
         } else {
             true
         }
     });
+    removed
+}
+
+fn trim_durable_history(dir: &Path, history: &mut VecDeque<JobRecord>, deployment: &str) {
+    for id in trim_history(history, deployment) {
+        if let Err(error) = std::fs::remove_file(dir.join(format!("{id}.json"))) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(job = %id, %error, "failed to prune expired job history");
+            }
+        }
+    }
 }
 
 /// Whether a site's root still holds something worth serving.
@@ -3094,11 +3137,13 @@ mod retention {
 
     fn push(history: &mut VecDeque<JobRecord>, deployment: &str, n: usize) {
         for i in 0..n {
-            history.push_back(JobRecord::new(
+            let mut record = JobRecord::new(
                 format!("{deployment}-{i}"),
                 deployment.to_string(),
                 JobKind::ImageBuild,
-            ));
+            );
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(history, deployment);
         }
     }
@@ -3143,7 +3188,9 @@ mod retention {
         // One job each from more deployments than the ceiling allows.
         for i in 0..HISTORY_LIMIT + 10 {
             let id = format!("d{i}");
-            history.push_back(JobRecord::new(format!("{id}-0"), id.clone(), JobKind::ImageBuild));
+            let mut record = JobRecord::new(format!("{id}-0"), id.clone(), JobKind::ImageBuild);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, &id);
         }
         assert_eq!(history.len(), HISTORY_LIMIT);
@@ -3206,6 +3253,82 @@ mod tests {
 
     fn jobs_at(dir: &Path) -> Arc<Jobs> {
         jobs_with_timeout(dir, Duration::ZERO)
+    }
+
+    #[tokio::test]
+    async fn ordinary_build_failures_survive_restart_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_with_timeout(dir.path(), Duration::from_secs(5));
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(BuildSpec {
+            repo: Some(dir.path().join("missing-repository").display().to_string()),
+            ..build_spec()
+        });
+        jobs.registry.upsert(spec);
+        let mut ids = Vec::new();
+        for _ in 0..HISTORY_PER_DEPLOYMENT + 2 {
+            let job = jobs.start_build("web", None, false, None).unwrap();
+            ids.push(job.id.clone());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while jobs.is_busy("web") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            let finished = jobs.record(&job.id).unwrap();
+            assert_eq!(finished.status, JobStatus::Failed);
+            assert!(finished.error.as_ref().is_some_and(|e| e.contains("git exited")), "{finished:?}");
+            assert!(!finished.log.is_empty());
+        }
+        let last = jobs.record(ids.last().unwrap()).unwrap();
+        let restored = jobs_at(dir.path());
+        assert_eq!(restored.records(Some("web")).len(), HISTORY_PER_DEPLOYMENT);
+        assert!(restored.record(&ids[0]).is_none());
+        let saved = restored.record(&last.id).unwrap();
+        assert_eq!(saved.status, JobStatus::Failed);
+        assert_eq!(saved.error, last.error);
+        assert_eq!(saved.log, last.log);
+        assert_eq!(saved.target_namespace.as_deref(), Some("ci"));
+        assert_eq!(saved.finished_at, last.finished_at);
+        assert!(!saved.reconciliation_required);
+    }
+
+    #[test]
+    fn ordinary_job_interrupted_before_execution_is_reported_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let id = {
+            let _entered = runtime.enter();
+            let jobs = jobs_at(dir.path());
+            let mut spec = deployment_spec();
+            spec.artifact = None;
+            spec.build = Some(build_spec());
+            jobs.registry.upsert(spec);
+            jobs.start_build("web", None, false, None).unwrap().id
+        };
+        // No worker was polled and no network request was sent.
+        drop(runtime);
+        let restored = jobs_at(dir.path());
+        let saved = restored.record(&id).unwrap();
+        assert_eq!(saved.status, JobStatus::Failed);
+        assert!(saved.reconciliation_required);
+        assert!(saved.error.unwrap().contains("outcome is uncertain"));
+        assert!(!restored.is_busy("web"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_job_rejects_an_unwritable_history_before_starting_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_at(dir.path());
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(build_spec());
+        jobs.registry.upsert(spec);
+        std::fs::create_dir_all(dir.path().join("state.d")).unwrap();
+        std::fs::write(dir.path().join("state.d/jobs"), "not a directory").unwrap();
+        assert!(matches!(jobs.start_build("web", None, false, None), Err(StartError::Persistence(_))));
+        assert!(!jobs.is_busy("web"));
+        assert!(jobs.records(None).is_empty());
     }
 
     fn jobs_with_timeout(dir: &Path, timeout: Duration) -> Arc<Jobs> {
@@ -3992,17 +4115,23 @@ mod tests {
         let mut durable = JobRecord::new("durable".into(), "web".into(), JobKind::ArtifactPull);
         durable.operation_id = Some("run-1".into());
         history.push_back(durable);
+        history.push_back(JobRecord::new("running".into(), "active".into(), JobKind::ImageBuild));
         for i in 0..HISTORY_PER_DEPLOYMENT + 10 {
-            history.push_back(JobRecord::new(format!("web-{i}"), "web".into(), JobKind::ArtifactPull));
+            let mut record = JobRecord::new(format!("web-{i}"), "web".into(), JobKind::ArtifactPull);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, "web");
         }
         for i in 0..HISTORY_LIMIT + 10 {
             let id = format!("other-{i}");
-            history.push_back(JobRecord::new(id.clone(), id.clone(), JobKind::ArtifactPull));
+            let mut record = JobRecord::new(id.clone(), id.clone(), JobKind::ArtifactPull);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, &id);
         }
         assert_eq!(history.front().unwrap().id, "durable");
-        assert_eq!(history.len(), HISTORY_LIMIT + 1);
+        assert!(history.iter().any(|r| r.id == "running"));
+        assert_eq!(history.len(), HISTORY_LIMIT + 2);
     }
 
     #[test]

@@ -1491,6 +1491,8 @@ pub struct PoolStatus {
     /// The last failed boot's reason, in the daemon's words, until a VM
     /// passes its health check.
     pub last_boot_error: Option<BootError>,
+    /// Last 20 boot/create failures, oldest first; survives recovery and restart.
+    pub boot_failure_history: Vec<BootError>,
     /// What the pool waits on before it can create a VM: its image being
     /// pulled or built on this host.
     pub image_wait: Option<String>,

@@ -786,6 +786,7 @@ fn metrics_response_is_stable() {
                     boot_failures: 3,
                     boot_backoff_secs: Some(240),
                     last_boot_error: None,
+                    boot_failure_history: vec![],
                     image_wait: None,
                     schedules: vec![ScheduleStatus {
                         name: "weekday-agents".into(),
@@ -885,6 +886,7 @@ fn a_site_view_carries_its_root_and_spa_flag() {
                 boot_failures: 0,
                 boot_backoff_secs: None,
                 last_boot_error: None,
+                boot_failure_history: vec![],
                 image_wait: None,
                 schedules: Vec::new(),
                 woken_until: None,
@@ -908,6 +910,7 @@ fn job_records_are_stable() {
         status: JobStatus::Succeeded,
         started_at: 1_722_400_000,
         finished_at: Some(1_722_400_123),
+        history_sequence: 0,
         operation_id: None,
         target_namespace: None,
         intent_fingerprint: None,
