@@ -3,7 +3,7 @@
 Versioned with the [`hws`](https://crates.io/crates/hws) crate; the two
 releases share a wire contract and are checked against the same app-lb fixtures.
 
-## 0.6.0 — 2026-12-18
+## 0.6.0 — 2026-12-19
 
 ### Added
 
@@ -14,10 +14,17 @@ releases share a wire contract and are checked against the same app-lb fixtures.
   members and reconciliation status. `VmSpec.private_network` selects a network
   and its security groups for a deployment.
 - `HealthCheck.replace_after_secs` configures unhealthy-replica replacement.
+- `PoolStatus.boot_failure_history` lists the last 20 boot or create failures,
+  oldest first. Unlike `last_boot_error`, it survives recovery, spec edits and
+  host restarts.
+- `AutoscaleCounts.boot_errors` counts terminal errors before a VM became ready,
+  and `AutoscaleCounts.last_scheduling_failure_at` gives the Unix time of the
+  latest scheduling failure. Both are absent until they apply.
 
 ### Fixed
 
-- The wire-contract check now includes the existing `replace_after_secs` field.
+- The wire-contract check now includes the existing `replace_after_secs` field
+  and the scheduling metrics.
 
 ## 0.5.0 — 2026-12-11
 

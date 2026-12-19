@@ -4,7 +4,7 @@ All notable changes to the `hws` crate (the Heyo Web Services SDK and the
 `heyctl` CLI). The crate follows [semantic versioning](https://semver.org/);
 while it is `0.x`, a minor bump may break the API.
 
-## 0.6.0 — 2026-12-18
+## 0.6.0 — 2026-12-19
 
 ### Added
 
@@ -14,6 +14,12 @@ while it is `0.x`, a minor bump may break the API.
 - Private-network types describe subnets, security groups, ingress/egress rules,
   members and reconciliation results. `VmSpec::private_network` selects the
   network and security groups for a deployment.
+- `PoolStatus::boot_failure_history` lists the last 20 boot or create failures,
+  oldest first. Unlike `last_boot_error`, it survives recovery, spec edits and
+  host restarts.
+- `AutoscaleCounts::boot_errors` counts terminal errors reported before a VM
+  became ready, and `AutoscaleCounts::last_scheduling_failure_at` gives the
+  Unix time of the latest scheduling failure (zero until one occurs).
 
 ### Compatibility
 

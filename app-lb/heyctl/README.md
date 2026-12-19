@@ -10,7 +10,7 @@ Published on crates.io as [`hws`](https://crates.io/crates/hws) (formerly
 `serverctl`). See the [changelog](CHANGELOG.md).
 
 One crate, two products. `cargo install hws` gets the `heyctl` CLI;
-`hws = { version = "0.2", default-features = false }` gets the library
+`hws = { version = "0.6", default-features = false }` gets the library
 with none of clap, rpassword or a terminal linked in. The CLI is the library's
 own first consumer, which is the point: a field the client stops understanding
 becomes a compile error rather than a silently blank column at somebody's
