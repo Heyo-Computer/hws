@@ -1069,8 +1069,8 @@ async fn persist(
     .bind(&service)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE ci_release_service_environment SET active_run=$2,automation_held=automation_held OR $3,updated_at=now() WHERE name=$1 AND service=$4")
-        .bind(&request.environment).bind(&run_id).bind(!automatic).bind(&service).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_release_service_environment SET active_run=$2,updated_at=now() WHERE name=$1 AND service=$3")
+        .bind(&request.environment).bind(&run_id).bind(&service).execute(&mut *tx).await?;
     let scopes = crate::release_history::scopes(plan)?;
     crate::release_history::enroll(
         &mut tx,
@@ -2488,7 +2488,8 @@ mod tests {
         .unwrap();
         assert_eq!(state.get::<String, _>("current_bundle"), "old");
         assert!(state.get::<Option<String>, _>("previous_bundle").is_none());
-        assert!(state.get::<bool, _>("automation_held"));
+        assert!(!state.get::<bool, _>("automation_held"),
+            "a successful manual promotion must not pause automatic deployment");
         request.environment = "stage".into();
         request.bundle_id = "new".into();
         bundle = super::bundle(&store, "new").await.unwrap();
@@ -2499,8 +2500,12 @@ mod tests {
             .await
             .is_err()
         );
+        let automatic = Policy {
+            mode: Mode::Automatic,
+            ..policy.clone()
+        };
         let next = persist(
-            &store, &request, &policy, &bundle, &plan, &source, "alice", false,
+            &store, &request, &automatic, &bundle, &plan, &source, "policy", true,
         )
         .await
         .unwrap();
@@ -2550,10 +2555,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        let automatic = Policy {
-            mode: Mode::Automatic,
-            ..policy.clone()
-        };
         set_automation(&store, &automatic, toggle(false))
             .await
             .unwrap();
@@ -2610,6 +2611,8 @@ mod tests {
             previous, "old",
             "redeploying current must preserve rollback target"
         );
+        assert!(service_view(&store, "stage", "api").await.unwrap()["state"]["automation_held"]
+            .as_bool().unwrap(), "a successful deployment must preserve an explicit operator hold");
         set_automation(&store, &automatic, toggle(false))
             .await
             .unwrap();

@@ -2241,8 +2241,9 @@ presented as a complete daily platform release. The build-only path below
 freezes the revision and builds the configured component set independently.
 Environment promotion must reuse those exact artifacts.
 Stage automatic policy and production manual policy will be operator-owned;
-manual deployment in an automatic environment needs an explicit hold/resume so
-automation cannot immediately overwrite the operator's selected version.
+manual deployment does not pause future automatic deployments. An operator who
+wants to pin a selected version must explicitly hold automation and resume it
+when that version no longer needs to remain pinned.
 
 ### Importing validated namespace artifacts
 
@@ -2589,8 +2590,10 @@ These endpoints use the same admin identity and origin checks as release builds.
 
 Automatic mode selects this service's latest ready build by **build admission time**, not
 completion time. An older slow build cannot displace a newer completed build.
-Manual promotion holds automation, including in automatic environments. Failure
-also holds automation and leaves the last successful bundle unchanged. A failed
+Manual promotion does not create an automation hold. The active run prevents
+overlapping promotions; after success, automatic deployment can continue.
+Explicit operator holds and existing failure holds remain in place. Failure
+holds automation and leaves the last successful bundle unchanged. A failed
 partial rollout may leave mixed service revisions: inspect its deployment records;
 the current bundle is the last complete success, not a live inventory claim.
 Existing managed rollout recovery must settle before the active run is cleared.
