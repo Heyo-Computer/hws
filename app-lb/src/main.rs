@@ -130,6 +130,11 @@ fn config_from_env() -> LbConfig {
     if let Ok(v) = std::env::var("APP_LB_DAEMON_URL") {
         cfg.daemon_url = Some(v);
     }
+    if let Ok(v) = std::env::var("APP_LB_PRIVATE_NETWORK_CONTROLLER") {
+        cfg.private_network_controller = Some(serde_json::from_str(&v).unwrap_or_else(|_| {
+            panic!("APP_LB_PRIVATE_NETWORK_CONTROLLER must be JSON containing url and an auth secret reference")
+        }));
+    }
     if let Ok(v) = std::env::var("APP_LB_DASHBOARD_USER") {
         cfg.dashboard_user = Some(v);
     }
@@ -1769,4 +1774,44 @@ fn main() {
     proxy_handle.add_dependency(&autoscaler_handle);
 
     server.run_forever();
+}
+
+#[cfg(test)]
+mod startup_tests {
+    #[test]
+    fn private_network_authority_configuration() {
+        const SETTING: &str = "APP_LB_PRIVATE_NETWORK_CONTROLLER";
+        const CHILD: &str = "APP_LB_TEST_NETWORK_CONFIG";
+        if std::env::var_os(CHILD).is_some() {
+            let config = super::config_from_env();
+            if std::env::var_os(SETTING).is_some() {
+                let authority = config.private_network_controller.expect("configured authority");
+                assert_eq!(authority.url, "https://authority.example");
+                assert_eq!(authority.auth.secret, "network-authority");
+                assert_eq!(authority.auth.key, "token");
+                assert_eq!(authority.auth.namespace(), "default");
+            } else {
+                assert!(config.private_network_controller.is_none());
+            }
+            return;
+        }
+        for (value, succeeds) in [
+            (None, true),
+            (Some(r#"{"url":"https://authority.example","auth":{"secret":"network-authority","key":"token"}}"#), true),
+            (Some(""), false),
+            (Some("null"), false),
+            (Some(r#"{"url":"https://authority.example","token":"not-a-secret-reference"}"#), false),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "startup_tests::private_network_authority_configuration", "--nocapture"])
+                .env(CHILD, "1").env_remove(SETTING);
+            if let Some(value) = value { command.env(SETTING, value); }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.success(), succeeds, "{} {}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            if !succeeds {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("must be JSON containing url and an auth secret reference"));
+            }
+        }
+    }
 }

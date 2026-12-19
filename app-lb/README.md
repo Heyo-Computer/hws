@@ -12,9 +12,11 @@ POST to `/:id/reconcile` finishes pending intent. Reads require namespace view,
 mutations require admin. Account scope comes from recorded namespace ownership,
 never the request body. Host enrollment and address reservation are internal-only.
 
-Configure `private_network_controller: {"url":"https://network-authority.example",
-"auth":{"secret":"network-authority","key":"token"}}` in app-lb's operator
-configuration. All gateways must reference the same authority. Provision its
+Set `APP_LB_PRIVATE_NETWORK_CONTROLLER` to the JSON object
+`{"url":"https://network-authority.example","auth":{"secret":"network-authority","key":"token"}}`
+in app-lb's managed host environment. Invalid JSON or a missing field prevents
+startup; leaving the variable unset keeps customer networking disabled.
+All gateways must reference the same authority. Provision its
 credential in the managed secret store; do not place it in customer deployment
 specifications. HTTPS is required except for loopback HTTP. This setting does
 not install or enroll OVN hosts. HWS must be upgraded before the matching Cloud
