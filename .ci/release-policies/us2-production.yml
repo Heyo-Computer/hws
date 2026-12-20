@@ -186,13 +186,16 @@ CI_RELEASE_ENVIRONMENTS:
                 status: 200
                 revision_header: x-heyo-revision
               # The host's own admin API answers for the fleet's
-              # deployment registry, with the rollout's credential.
+              # deployment registry, with the rollout's credential. That
+              # token is scoped to the app-lb-admin-* deployments it rolls
+              # out, so the probe reads this host's own one; any other
+              # deployment answers 403.
               - name: managed-deployment
-                url: https://admin.us4.heyo.work/deployments/heyo-auth
+                url: https://admin.us4.heyo.work/deployments/app-lb-admin-us4
                 token_secret: APP_LB_US_FLEET_TOKEN
                 status: 200
                 json:
-                  /spec/id: heyo-auth
+                  /spec/id: app-lb-admin-us4
           us5:
             probes:
               - name: revision
@@ -200,13 +203,16 @@ CI_RELEASE_ENVIRONMENTS:
                 status: 200
                 revision_header: x-heyo-revision
               # The host's own admin API answers for the fleet's
-              # deployment registry, with the rollout's credential.
+              # deployment registry, with the rollout's credential. That
+              # token is scoped to the app-lb-admin-* deployments it rolls
+              # out, so the probe reads this host's own one; any other
+              # deployment answers 403.
               - name: managed-deployment
-                url: https://admin.us5.heyo.work/deployments/heyo-auth
+                url: https://admin.us5.heyo.work/deployments/app-lb-admin-us5
                 token_secret: APP_LB_US_FLEET_TOKEN
                 status: 200
                 json:
-                  /spec/id: heyo-auth
+                  /spec/id: app-lb-admin-us5
           us1:
             probes:
               - name: revision
@@ -214,13 +220,16 @@ CI_RELEASE_ENVIRONMENTS:
                 status: 200
                 revision_header: x-heyo-revision
               # The host's own admin API answers for the fleet's
-              # deployment registry, with the rollout's credential.
+              # deployment registry, with the rollout's credential. That
+              # token is scoped to the app-lb-admin-* deployments it rolls
+              # out, so the probe reads this host's own one; any other
+              # deployment answers 403.
               - name: managed-deployment
-                url: https://admin.us1.heyo.work/deployments/heyo-auth
+                url: https://admin.us1.heyo.work/deployments/app-lb-admin-us1
                 token_secret: APP_LB_US_FLEET_TOKEN
                 status: 200
                 json:
-                  /spec/id: heyo-auth
+                  /spec/id: app-lb-admin-us1
 
       # One spread deployment across us1/us4/us5. Auth and Cloud share the
       # production database, so their promotions never overlap.

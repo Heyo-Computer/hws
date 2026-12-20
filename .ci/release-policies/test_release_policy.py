@@ -172,5 +172,33 @@ class StagingFirstPolicy(unittest.TestCase):
             self.assertEqual(job["steps"][0]["with"]["target"], "app-lb-" + region)
 
 
+
+class UsFleetProduction(unittest.TestCase):
+    """ci.us2's live policy (us2-production.yml)."""
+
+    def setUp(self):
+        config = load((ROOT / "us2-production.yml").read_text())
+        self.app_lb = config["CI_RELEASE_ENVIRONMENTS"]["production"]["services"]["app-lb"]
+
+    def test_app_lb_hosts_are_verified_with_what_the_release_token_may_read(self):
+        # Regression: each host's managed-deployment probe read heyo-auth.
+        # APP_LB_US_FLEET_TOKEN is scoped to the app-lb-admin-* deployments it
+        # rolls out, so every probe answered 403 and the first host's release
+        # failed after a successful rollout. Each host reads its own.
+        jobs = load(self.app_lb["workflow"])["jobs"]
+        verification = self.app_lb["verification"]
+        self.assertEqual(set(verification), set(jobs))
+        for host in jobs:
+            with self.subTest(host=host):
+                probes = {p["name"]: p for p in verification[host]["probes"]}
+                probe = probes["managed-deployment"]
+                deployment = "app-lb-admin-" + host
+                self.assertEqual(probe["token_secret"], "APP_LB_US_FLEET_TOKEN")
+                self.assertEqual(probe["url"],
+                                 f"https://admin.{host}.heyo.work/deployments/{deployment}")
+                self.assertEqual(probe["json"], {"/spec/id": deployment})
+                self.assertEqual(probes["revision"]["url"],
+                                 f"https://admin.{host}.heyo.work/healthz")
+
 if __name__ == "__main__":
     unittest.main()
