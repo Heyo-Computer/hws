@@ -1788,6 +1788,7 @@ fn disk_inventory_is_stable() {
             },
             disks: vec![running, orphan, pinned],
             archives: vec![],
+            archive_objects: Default::default(),
         },
     );
 }

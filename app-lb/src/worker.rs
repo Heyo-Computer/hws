@@ -800,6 +800,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc process identity")]
     fn a_process_is_known_by_pid_and_start_time() {
         let me = std::process::id() as i32;
         let started = start_time(me).expect("this process has a start time");
@@ -827,6 +828,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc process exit detection")]
     async fn exits_fire_when_the_process_goes() {
         let exits = Exits::default();
         assert!(

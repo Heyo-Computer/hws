@@ -49,7 +49,7 @@ use heyo_sdk::{PurgeParts, SandboxInfo, SandboxStatus, StorageInventory};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -448,6 +448,49 @@ struct DiskPolicy {
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived: Option<ArchiveRecord>,
+    /// Upload destinations, including interrupted attempts. Keep them after
+    /// local cleanup so a later erasure can find every possible remote copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archive_objects: Vec<String>,
+    /// Source identity at upload admission, not permission to delete a remote
+    /// object. Bind it to each destination: sandbox IDs may later be reused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archive_sources: Vec<ArchiveSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    erasures: Vec<ErasureRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchiveSource {
+    uri: String,
+    deployment: String,
+    identity: crate::erasure::CompanyIdentity,
+}
+
+pub(crate) struct CompanyBackup {
+    pub sandbox_id: String,
+    pub deployment: String,
+    pub objects: usize,
+}
+
+/// Historical results, never authority to delete a sandbox with a reused ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ErasureRecord {
+    pub deployment: String,
+    pub namespace: String,
+    pub account_id: Option<String>,
+    pub company: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+impl ErasureRecord {
+    fn matches(&self, spec: &crate::config::DeploymentSpec) -> bool {
+        self.deployment == spec.id && self.namespace == spec.namespace
+            && self.account_id == spec.account_id
+            && self.company.as_deref() == spec.vm.as_ref()
+                .and_then(|vm| vm.company_policy.as_ref()).map(|p| p.company.as_str())
+    }
 }
 
 impl DiskPolicy {
@@ -456,6 +499,7 @@ impl DiskPolicy {
     /// rather than every sandbox that ever existed.
     fn is_empty(&self) -> bool {
         !self.retain && self.note.is_none() && self.archived.is_none()
+            && self.archive_objects.is_empty() && self.archive_sources.is_empty() && self.erasures.is_empty()
     }
 }
 
@@ -501,6 +545,10 @@ pub struct Inventory {
     pub totals: Totals,
     pub disks: Vec<DiskInfo>,
     pub archives: Vec<ArchiveView>,
+    /// Durable destinations, not proof that an upload completed or still exists.
+    /// Includes sandboxes whose local files have already been purged.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub archive_objects: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -624,6 +672,10 @@ pub struct DiskStore {
     registry: Arc<Registry>,
     workspaces: Option<Arc<crate::workspace::Workspaces>>,
     policies: Mutex<BTreeMap<String, DiskPolicy>>,
+    policy_load_failed: AtomicBool,
+    persist_lock: Mutex<()>,
+    pub(crate) erasure_gate: tokio::sync::Mutex<()>,
+    pub(crate) coordination_gate: tokio::sync::Mutex<()>,
     archives: Mutex<VecDeque<ArchiveJob>>,
     /// Sandboxes with an archive in flight. Held separately from `archives` so
     /// the check is a set lookup and cannot be confused by history.
@@ -634,6 +686,11 @@ pub struct DiskStore {
     archive_slots: tokio::sync::Semaphore,
 }
 
+struct ErasureLease<'a> { store: &'a DiskStore, sandbox: String }
+impl Drop for ErasureLease<'_> {
+    fn drop(&mut self) { self.store.archiving.lock().unwrap().remove(&self.sandbox); }
+}
+
 impl DiskStore {
     pub fn new(cfg: DiskConfig, vms: VmManager, registry: Arc<Registry>) -> Self {
         Self {
@@ -642,6 +699,10 @@ impl DiskStore {
             registry,
             workspaces: None,
             policies: Mutex::new(BTreeMap::new()),
+            policy_load_failed: AtomicBool::new(false),
+            persist_lock: Mutex::new(()),
+            erasure_gate: tokio::sync::Mutex::new(()),
+            coordination_gate: tokio::sync::Mutex::new(()),
             archives: Mutex::new(VecDeque::new()),
             archiving: Mutex::new(HashSet::new()),
             archive_seq: AtomicU64::new(0),
@@ -660,6 +721,13 @@ impl DiskStore {
 
     /// Load retention decisions. A missing file is not an error.
     pub fn load(&self) -> Result<usize, String> {
+        self.policy_load_failed.store(true, Ordering::SeqCst);
+        let result = self.load_policies();
+        if result.is_ok() { self.policy_load_failed.store(false, Ordering::SeqCst); }
+        result
+    }
+
+    fn load_policies(&self) -> Result<usize, String> {
         let bytes = match std::fs::read(&self.cfg.state_path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -676,20 +744,145 @@ impl DiskStore {
     }
 
     fn persist(&self) -> Result<(), String> {
+        // Serialize the snapshot and rename, so concurrent archive completion
+        // cannot replace a newer inventory or share another writer's temp file.
+        let _persist = self.persist_lock.lock().unwrap();
         let disks = self.policies.lock().unwrap().clone();
         let json = serde_json::to_vec_pretty(&StoredPolicies { version: 1, disks })
             .map_err(|e| e.to_string())?;
-        if let Some(parent) = self
-            .cfg
-            .state_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        use crate::fleet_store::{Document, Expect, FileDocument, FileOptions};
+        FileDocument::new(&self.cfg.state_path, FileOptions::SYNCED)
+            .write(&json, Expect::Any).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn erasure_records(&self, spec: &crate::config::DeploymentSpec)
+        -> Result<BTreeMap<String, ErasureRecord>, String> {
+        if self.policy_load_failed.load(Ordering::SeqCst) {
+            return Err("erasure history is unavailable; reconcile the policy store first".into());
         }
-        let tmp = self.cfg.state_path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.cfg.state_path).map_err(|e| e.to_string())
+        Ok(self.policies.lock().unwrap().iter().filter_map(|(id, p)|
+            p.erasures.iter().find(|r| r.matches(spec)).map(|r| (id.clone(), r.clone()))).collect())
+    }
+
+    /// Find recorded backups even after ordinary cleanup removed the live VM
+    /// claim or its deployment. Legacy objects are never assigned retroactively.
+    pub(crate) fn company_backups(&self, identity: &crate::erasure::CompanyIdentity)
+        -> Result<Vec<CompanyBackup>, String> {
+        if self.policy_load_failed.load(Ordering::SeqCst) {
+            return Err("backup source inventory is unavailable".into());
+        }
+        let mut groups: BTreeMap<(String, String), HashSet<String>> = BTreeMap::new();
+        for (sandbox, policy) in self.policies.lock().unwrap().iter() {
+            for source in &policy.archive_sources {
+                if &source.identity == identity && (policy.archive_objects.contains(&source.uri)
+                    || policy.archived.as_ref().is_some_and(|a| a.uri == source.uri)) {
+                    groups.entry((source.deployment.clone(), sandbox.clone())).or_default()
+                        .insert(source.uri.clone());
+                }
+            }
+        }
+        Ok(groups.into_iter().map(|((deployment, sandbox_id), objects)|
+            CompanyBackup { sandbox_id, deployment, objects: objects.len() }).collect())
+    }
+
+    pub(crate) fn record_erasure(&self, spec: &crate::config::DeploymentSpec,
+        sandbox: &str, status: &str, reason: Option<&str>) -> Result<(), String> {
+        if self.policy_load_failed.load(Ordering::SeqCst) {
+            return Err("erasure history is unavailable".into());
+        }
+        {
+            let mut policies = self.policies.lock().unwrap();
+            let records = &mut policies.entry(sandbox.into()).or_default().erasures;
+            records.retain(|r| !r.matches(spec));
+            records.push(ErasureRecord {
+                deployment: spec.id.clone(), namespace: spec.namespace.clone(),
+                account_id: spec.account_id.clone(),
+                company: spec.vm.as_ref().and_then(|vm| vm.company_policy.as_ref()).map(|p| p.company.clone()),
+                status: status.into(), reason: reason.map(str::to_owned),
+            });
+        }
+        self.persist().inspect_err(|_| {
+            // Do not let a subsequent request trust an unsaved success in RAM.
+            self.policy_load_failed.store(true, Ordering::SeqCst);
+        })
+    }
+
+    /// Observe existing consumers before acknowledging freeze and before purge.
+    /// This preserves bytes; it never authorizes a new restore after deletion.
+    pub(crate) fn preserve_backup_consumers(&self, identity: &crate::erasure::CompanyIdentity) -> Result<(), String> {
+        self.registry.require_complete_load().map_err(|e| e.to_string())?;
+        let resources = self.registry.company_deletions.resources(identity)?;
+        let keys: HashSet<_> = resources.values().filter(|resource| resource.kind == "disk_backup")
+            .flat_map(|resource| resource.locations.iter()).filter_map(|uri|
+                uri.strip_prefix("s3://").and_then(|value| value.split_once('/')).map(|(_, key)| key)).collect();
+        if keys.is_empty() { return Ok(()); }
+        let specs = self.registry.backup_consumer_specs().map_err(|e| e.to_string())?;
+        for spec in specs {
+            if spec.vm.as_ref().and_then(|vm| vm.workspace_archive.as_ref()).and_then(|archive| archive.key())
+                .is_some_and(|key| keys.contains(key)) {
+                self.registry.company_deletions.preserve_backup_references(&spec)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only in the service cleanup phase, after fleet quiescence. A new
+    /// backup's reservation proves its owner; old source annotations do not.
+    pub(crate) async fn erase_company_backups(&self, identity: &crate::erasure::CompanyIdentity,
+        fleet_frozen: bool) -> Vec<serde_json::Value> {
+        let ownership = &self.registry.company_deletions;
+        if self.preserve_backup_consumers(identity).is_err() {
+            return vec![serde_json::json!({"kind":"disk_backup","status":"blocked",
+                "reason":"existing backup consumers could not be reconciled"})];
+        }
+        let resources = match ownership.resources(identity) {
+            Ok(resources) => resources,
+            Err(_) => return vec![serde_json::json!({"kind":"disk_backup","status":"blocked",
+                "reason":"company ownership inventory is unavailable"})],
+        };
+        let host = self.registry.fleet_host().unwrap_or("local");
+        let mut results = Vec::new();
+        for (id, resource) in resources.iter().filter(|(_, resource)| resource.kind == "disk_backup" && resource.host == host) {
+            let outcome = async {
+                if !fleet_frozen || self.policy_load_failed.load(Ordering::SeqCst) {
+                    return Err("fleet freeze or archive inventory remains unconfirmed".to_string());
+                }
+                let uri = resource.locations.first().ok_or("backup reservation has no destination")?;
+                let reservation = ownership.erasable_backup(identity, uri, host, now_secs())?;
+                // A local alias without this company's recorded provenance is
+                // still a blocker, even if no active deployment references it.
+                let unknown_alias = self.policies.lock().unwrap().values().any(|policy|
+                    (policy.archive_objects.contains(uri) || policy.archived.as_ref().is_some_and(|a| a.uri == *uri))
+                    && (policy.retain
+                        || !policy.archive_sources.iter().any(|source| source.uri == *uri && source.identity == *identity)
+                        || policy.archive_sources.iter().any(|source| source.uri == *uri && source.identity != *identity)));
+                if unknown_alias { return Err("backup has a retained, shared or unattributed local reference".into()); }
+                let erased = if resource.erased {
+                    crate::erasure::verify_object_absent(&self.cfg, uri).await
+                } else {
+                    crate::erasure::erase_object(&self.cfg, uri).await
+                };
+                if let Err(error) = erased {
+                    tracing::warn!(resource = %id, %error, "company backup erasure remains unverified");
+                    return Err("backup storage did not verify erasure; no successful receipt recorded".into());
+                }
+                ownership.record_erased(&reservation)?;
+                {
+                    let mut policies = self.policies.lock().unwrap();
+                    for policy in policies.values_mut() {
+                        policy.archive_objects.retain(|object| object != uri);
+                        policy.archive_sources.retain(|source| source.uri != *uri);
+                        if policy.archived.as_ref().is_some_and(|a| a.uri == *uri) { policy.archived = None; }
+                    }
+                }
+                self.persist().inspect_err(|_| { self.policy_load_failed.store(true, Ordering::SeqCst); })?;
+                Ok::<(), String>(())
+            }.await;
+            results.push(serde_json::json!({"kind":"disk_backup","resource_id":id,"deployment":resource.deployment,
+                "owner_recorded":true,"producer_host":host,"status":if outcome.is_ok() {"erased"} else {"blocked"},
+                "reason":outcome.err()}));
+        }
+        results
     }
 
     // -- inventory ---------------------------------------------------------
@@ -842,6 +1035,13 @@ impl DiskStore {
             totals,
             disks,
             archives: self.archive_views(),
+            archive_objects: self.policies.lock().unwrap().iter().filter_map(|(id, p)| {
+                let mut objects = p.archive_objects.clone();
+                if let Some(record) = &p.archived {
+                    if !objects.contains(&record.uri) { objects.push(record.uri.clone()); }
+                }
+                (!objects.is_empty()).then(|| (id.clone(), objects))
+            }).collect(),
         }
     }
 
@@ -941,21 +1141,34 @@ impl DiskStore {
     }
 
     fn record_archive(&self, sandbox_id: &str, record: ArchiveRecord) {
-        self.policies
-            .lock()
-            .unwrap()
-            .entry(sandbox_id.to_string())
-            .or_default()
-            .archived = Some(record);
+        {
+            let mut policies = self.policies.lock().unwrap();
+            let policy = policies.entry(sandbox_id.to_string()).or_default();
+            if let Some(previous) = &policy.archived {
+                if !policy.archive_objects.contains(&previous.uri) {
+                    policy.archive_objects.push(previous.uri.clone());
+                }
+            }
+            if !policy.archive_objects.contains(&record.uri) {
+                policy.archive_objects.push(record.uri.clone());
+            }
+            policy.archived = Some(record);
+        }
         if let Err(e) = self.persist() {
             tracing::warn!(sandbox = %sandbox_id, error = %e, "failed to record disk archive");
         }
     }
 
     fn forget(&self, sandbox_id: &str) {
-        if self.policies.lock().unwrap().remove(sandbox_id).is_some()
-            && let Err(e) = self.persist()
         {
+            let mut policies = self.policies.lock().unwrap();
+            if let Some(policy) = policies.get_mut(sandbox_id) {
+                policy.retain = false;
+                policy.note = None;
+                if policy.is_empty() { policies.remove(sandbox_id); }
+            }
+        }
+        if let Err(e) = self.persist() {
             tracing::warn!(sandbox = %sandbox_id, error = %e, "failed to persist disk policy");
         }
     }
@@ -978,6 +1191,30 @@ impl DiskStore {
         self.purge_resolved(disk, complete, force).await
     }
 
+    /// Explicit customer deletion: never infer ownership from a sandbox name.
+    pub async fn purge_deployment_disk(&self, deployment: &str, namespace: &str, sandbox_id: &str) -> Result<PurgeOutcome, DiskError> {
+        let (disk, complete) = self.one(sandbox_id).await?;
+        self.purge_checked(disk, complete, true, Some((deployment, namespace, None))).await
+    }
+
+    /// Called only by the explicitly confirmed company-erasure endpoint.
+    pub async fn erase_deployment_disk(&self, expected: &crate::config::DeploymentSpec, sandbox_id: &str) -> Result<PurgeOutcome, DiskError> {
+        let (disk, complete) = self.one(sandbox_id).await?;
+        self.purge_checked(disk, complete, true, Some((&expected.id, &expected.namespace, Some(expected)))).await
+    }
+
+    pub(crate) fn owns_disk(d: &crate::deployment::Deployment, id: &str) -> bool {
+        d.spec.is_managed() && !d.is_adopted(id) && Self::references_disk(d, id)
+    }
+
+    pub(crate) fn references_disk(d: &crate::deployment::Deployment, id: &str) -> bool {
+        d.is_adopted(id) || (
+            d.backends().iter().any(|b| b.sandbox_id == id)
+            || d.pending().iter().any(|p| p.sandbox_id == id)
+            || d.state().suspended.iter().chain(d.state().suspending.iter()).any(|s| s == id)
+            || crate::rollout::protected_ids(&d.state()).any(|s| s == id))
+    }
+
     /// [`purge`](Self::purge) against a disk the caller has already resolved.
     ///
     /// Split out for the sweep, which has an inventory in hand and must not
@@ -990,7 +1227,59 @@ impl DiskStore {
         complete: bool,
         force: bool,
     ) -> Result<PurgeOutcome, DiskError> {
+        self.purge_checked(disk, complete, force, None).await
+    }
+
+    async fn purge_checked(
+        &self, mut disk: DiskInfo, complete: bool, force: bool,
+        scope: Option<(&str, &str, Option<&crate::config::DeploymentSpec>)>,
+    ) -> Result<PurgeOutcome, DiskError> {
         let _retirement=self.registry.retirement_gate.read().await;
+        // Keep ownership and the zero-replica policy stable through deletion.
+        let _change = if scope.is_some() { Some(self.registry.change_guard().await) } else { None };
+        for d in self.registry.deployments().values().filter(|d| Self::references_disk(d, &disk.sandbox_id)) {
+            if self.registry.company_deletions.blocks(&d.spec) {
+                let due = scope.and_then(|(_, _, expected)| expected)
+                    .filter(|expected| **expected == d.spec)
+                    .and_then(crate::company_deletion::Store::identity)
+                    .and_then(|identity| self.registry.company_deletions.get(&identity).ok().flatten())
+                    .is_some_and(|op| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .is_ok_and(|now| now.as_secs() >= op.purge_after));
+                if !due {
+                    return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                        reason: "company tombstone pins storage until scheduled permanent cleanup", forceable: false });
+                }
+            }
+        }
+        if let Some((deployment, namespace, expected)) = scope {
+            if self.registry.require_complete_load().is_err() || self.policy_load_failed.load(Ordering::SeqCst) {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "deployment or archive ownership inventory failed to load", forceable: false });
+            }
+            let d = self.registry.get(deployment).filter(|d|
+                d.spec.namespace == namespace && Self::owns_disk(d, &disk.sandbox_id))
+                .ok_or_else(|| DiskError::NotFound(disk.sandbox_id.clone()))?;
+            if expected.is_some_and(|spec| *spec != d.spec) {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "deployment changed after company deletion was planned", forceable: false });
+            }
+            disk.deployment = Some(d.spec.id.clone());
+            if self.registry.deployments().values().any(|other|
+                other.spec.id != deployment && Self::references_disk(other, &disk.sandbox_id)) {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "shared resource: another deployment references this sandbox", forceable: false });
+            }
+            if crate::rollout::protected_ids(&d.state()).any(|id| id == &disk.sandbox_id) {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "an active rollout protects this sandbox", forceable: false });
+            }
+            if !complete || (d.spec.scaling.max_replicas != 0 && d.state().company_deleted_at.is_none()) || !d.pending().is_empty()
+                || !d.backends().is_empty() || !d.state().suspending.is_empty() || disk.retain {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "set max_replicas to 0 and wait for the pool to stop; inventory must be complete and operator retention must be cleared",
+                    forceable: false });
+            }
+        }
         if self.registry.allocation_protects(&disk.sandbox_id) {
             return Err(DiskError::Held {sandbox_id:disk.sandbox_id,
                 reason:"correlated allocation is not reconciled",forceable:false});
@@ -1003,6 +1292,10 @@ impl DiskStore {
         // Share admission's lock: a stale sweep inventory cannot race a newly
         // persisted recovery pin. No force flag overrides the selected source.
         let _recovery = match &self.workspaces { Some(ws) => Some(ws.lifecycle_guard().await), None => None };
+        if scope.is_some() && self.is_retained(&disk.sandbox_id) {
+            return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                reason: "operator retention must be cleared before deletion", forceable: false });
+        }
         if self.workspaces.as_ref().is_some_and(|ws| ws.recovery_pinned(&disk.sandbox_id)) {
             return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
                 reason: "explicit workspace recovery permanently pins this source", forceable: false });
@@ -1035,6 +1328,56 @@ impl DiskStore {
             "an unreachable daemon must leave every disk held",
         );
 
+        let _erasure = if scope.is_some_and(|(_, _, expected)| expected.is_some()) {
+            if !self.archiving.lock().unwrap().insert(disk.sandbox_id.clone()) {
+                return Err(DiskError::AlreadyArchiving(disk.sandbox_id));
+            }
+            let lease = ErasureLease { store: self, sandbox: disk.sandbox_id.clone() };
+            let objects = {
+                let policies = self.policies.lock().unwrap();
+                let mut objects = Vec::new();
+                if let Some(policy) = policies.get(&disk.sandbox_id) {
+                    objects.extend(policy.archive_objects.iter().cloned());
+                    objects.extend(policy.archived.iter().map(|a| a.uri.clone()));
+                }
+                objects.sort(); objects.dedup();
+                if policies.iter().any(|(id, p)| id != &disk.sandbox_id &&
+                    (p.archive_objects.iter().any(|uri| objects.contains(uri))
+                    || p.archived.as_ref().is_some_and(|a| objects.contains(&a.uri)))) {
+                    return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                        reason: "shared resource: another sandbox references a recorded backup", forceable: false });
+                }
+                objects
+            };
+            let uses_archive = |spec: &crate::config::DeploymentSpec| {
+                spec.vm.as_ref().and_then(|vm| vm.workspace_archive.as_ref())
+                    .and_then(|archive| archive.key()).is_some_and(|key| objects.iter().any(|uri|
+                        uri.strip_prefix("s3://").and_then(|s| s.split_once('/'))
+                            .is_some_and(|(_, object_key)| object_key == key)))
+            };
+            if self.registry.deployments().values().any(|other|
+                (disk.deployment.as_deref() != Some(other.spec.id.as_str()) && uses_archive(&other.spec))
+                || other.state().rollouts.iter().any(|op| uses_archive(&op.spec)
+                    || op.prepared.as_ref().is_some_and(&uses_archive))) {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "shared resource: a deployment or rollout uses this backup as a workspace archive", forceable: false });
+            }
+            if !objects.is_empty() {
+                return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                    reason: "backup ownership is not established across hosts; local references cannot authorize permanent S3 erasure", forceable: false });
+            }
+            for uri in &objects {
+                crate::erasure::erase_object(&self.cfg, uri).await.map_err(DiskError::Io)?;
+            }
+            // Do not forget retry targets until every recorded object is verified
+            // absent. Local deletion comes afterwards, retaining ownership on failure.
+            if let Some(policy) = self.policies.lock().unwrap().get_mut(&disk.sandbox_id) {
+                policy.archive_objects.clear(); policy.archive_sources.clear(); policy.archived = None;
+            }
+            self.persist().map_err(DiskError::Io)?;
+            Some(lease)
+        } else { None };
+
         let killed = match disk.state {
             DiskState::Stopped | DiskState::Unknown => {
                 match self.vms.kill(&disk.sandbox_id).await {
@@ -1054,7 +1397,14 @@ impl DiskStore {
             DiskState::Running => unreachable!("refused above"),
         };
 
-        let (removed, failed, bytes) = purge_on_daemon(&self.vms, &disk.sandbox_id, PurgeParts::All).await;
+        let (removed, mut failed, bytes) = purge_on_daemon(&self.vms, &disk.sandbox_id, PurgeParts::All).await;
+        if scope.is_some() && failed.is_empty() {
+            match self.vms.storage().await {
+                Ok(inventory) if inventory.sandboxes.iter().all(|s| s.sandbox_id != disk.sandbox_id || s.parts.is_empty()) => {}
+                Ok(_) => failed.push("the daemon still reports sandbox files after deletion".into()),
+                Err(_) => failed.push("could not verify storage after deletion".into()),
+            }
+        }
 
         // Nothing went. Reported as an error rather than as a purge that freed
         // zero bytes, because the two are not the same claim and only one of
@@ -1085,12 +1435,14 @@ impl DiskStore {
         // the next scale-up not to resume a sandbox that is still perfectly
         // resumable, and forgetting the policy first would lose a `retain` flag
         // protecting a disk this call failed to delete.
-        if disk.claimed {
+        if failed.is_empty() && disk.claimed {
             // Or the next scale-up spends a resume attempt on a sandbox whose
             // disks are gone and then boots a fresh VM anyway.
             self.drop_claim(&disk.sandbox_id);
         }
-        self.forget(&disk.sandbox_id);
+        if failed.is_empty() {
+            self.forget(&disk.sandbox_id);
+        }
 
         // A partial failure stays a success — the bytes that went are gone — but
         // it is not something to log at the same level as a clean one, and the
@@ -1174,6 +1526,14 @@ impl DiskStore {
         disk: DiskInfo,
         purge_after: bool,
     ) -> Result<ArchiveView, DiskError> {
+        if self.policy_load_failed.load(Ordering::SeqCst) {
+            return Err(DiskError::Io("archive inventory is unavailable; no upload started".into()));
+        }
+        if self.registry.deployments().values().any(|d|
+            Self::references_disk(d, &disk.sandbox_id) && self.registry.company_deletions.blocks(&d.spec)) {
+            return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                reason: "company deletion forbids creating new backup copies", forceable: false });
+        }
         let Some(bucket) = self.cfg.bucket.clone() else {
             return Err(DiskError::NoArchiveTarget);
         };
@@ -1208,8 +1568,57 @@ impl DiskStore {
         let started_at = now_secs();
         let seq = self.archive_seq.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("arch-{started_at:x}-{seq:x}");
-        let key = format!("{}/{}/{started_at}.tar.gz", self.cfg.prefix, disk.sandbox_id);
+        let mut nonce = [0u8; 16];
+        openssl::rand::rand_bytes(&mut nonce).expect("entropy for an archive id");
+        let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let key = format!("{}/{}/{nonce}.tar.gz", self.cfg.prefix, disk.sandbox_id);
         let uri = format!("s3://{bucket}/{key}");
+        // Write intent before creating a remote object. A crash after upload
+        // must not make that copy disappear from the erasure inventory.
+        // Only exact recorded claims identify the source. A daemon name, an
+        // adopted disk or multiple claimants cannot establish its company.
+        let deployments = self.registry.deployments();
+        let claimants: Vec<_> = deployments.values()
+            .filter(|d| Self::references_disk(d, &disk.sandbox_id)).collect();
+        let source = match claimants.as_slice() {
+            [d] if self.registry.require_complete_load().is_ok() && Self::owns_disk(d, &disk.sandbox_id) => {
+                d.spec.account_id.as_ref().filter(|a| !a.trim().is_empty())
+                    .zip(d.spec.vm.as_ref().and_then(|vm| vm.company_policy.as_ref())
+                        .filter(|p| !p.company.trim().is_empty()))
+                    .filter(|_| !d.spec.namespace.trim().is_empty())
+                    .map(|(account, policy)| ArchiveSource {
+                        uri: uri.clone(), deployment: d.spec.id.clone(),
+                        identity: crate::erasure::CompanyIdentity {
+                            account_id: account.clone(), namespace: d.spec.namespace.clone(), company: policy.company.clone(),
+                        },
+                    })
+            }
+            _ => None,
+        };
+        let reservation = match claimants.as_slice() {
+            [d] if self.registry.require_complete_load().is_ok() && Self::owns_disk(d, &disk.sandbox_id) => {
+                match self.registry.company_deletions.reserve(&d.spec, "disk_backup",
+                    self.registry.fleet_host().unwrap_or("local"), vec![uri.clone()]) {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        self.archiving.lock().unwrap().remove(&disk.sandbox_id);
+                        return Err(DiskError::Io(error));
+                    }
+                }
+            }
+            _ => None,
+        };
+        {
+            let mut policies = self.policies.lock().unwrap();
+            let policy = policies.entry(disk.sandbox_id.clone()).or_default();
+            policy.archive_objects.push(uri.clone());
+            if let Some(source) = source { policy.archive_sources.push(source); }
+        }
+        if let Err(e) = self.persist() {
+            self.policy_load_failed.store(true, Ordering::SeqCst);
+            self.archiving.lock().unwrap().remove(&disk.sandbox_id);
+            return Err(DiskError::Io(e));
+        }
         let sent = Arc::new(AtomicU64::new(0));
 
         let view = {
@@ -1253,7 +1662,12 @@ impl DiskStore {
             // the operator asked for this one too. The job reads `running` with
             // zero bytes sent while it waits, which is what is happening.
             let _slot = store.archive_slots.acquire().await;
-            let result = store.run_archive(&sandbox, &uri, disk.apparent_bytes, &sent).await;
+            let mut result = store.run_archive(&sandbox, &uri, disk.apparent_bytes, &sent).await;
+            if result.is_ok() {
+                if let Some(reservation) = &reservation {
+                    result = store.registry.company_deletions.finish(reservation, &[]);
+                }
+            }
             let (status, error) = match &result {
                 Ok(()) => (ArchiveStatus::Succeeded, None),
                 Err(e) => (ArchiveStatus::Failed, Some(e.clone())),
@@ -1272,11 +1686,12 @@ impl DiskStore {
                 if purge_after {
                     match store.purge(&sandbox, false).await {
                         Ok(o) => {
-                            purged = true;
+                            purged = o.failed.is_empty();
                             tracing::info!(
                                 sandbox = %sandbox,
                                 bytes = o.bytes,
-                                "purged sandbox disks after a successful archive",
+                                purged,
+                                "finished disk purge attempt after a successful archive",
                             );
                         }
                         Err(e) => tracing::warn!(
@@ -1502,7 +1917,8 @@ impl DiskStore {
             // every guard still applies to each disk individually.
             match self.purge_resolved(disk, true, false).await {
                 Ok(o) => {
-                    outcome.purged += 1;
+                    outcome.purged += usize::from(o.failed.is_empty());
+                    outcome.failed += usize::from(!o.failed.is_empty());
                     outcome.bytes += o.bytes;
                 }
                 Err(e) => {
@@ -1574,7 +1990,8 @@ impl DiskStore {
             // inventory this loop was built from.
             match self.purge_resolved(disk, true, false).await {
                 Ok(o) => {
-                    outcome.purged += 1;
+                    outcome.purged += usize::from(o.failed.is_empty());
+                    outcome.failed += usize::from(!o.failed.is_empty());
                     outcome.bytes += o.bytes;
                 }
                 Err(e) => {
@@ -2193,6 +2610,206 @@ mod tests {
             assert!(p["sb-1"].retain, "the policy survives a purge that reclaimed nothing");
             assert_eq!(p["sb-1"].note.as_deref(), Some("still needed"));
             let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn partial_disk_purge_preserves_claim_and_retention_for_retry() {
+            let url = fake_daemon(serde_json::json!({
+                "removed": ["/data/run/sb-1/scratch"],
+                "failed": [{"path":"/data/run/sb-1/data.ext4","error":"permission denied"}],
+                "bytes": 512,
+            })).await;
+            let root = tempfile::tempdir().unwrap();
+            let registry = Arc::new(Registry::new(root.path().join("state.json")));
+            let d = registry.upsert(serde_json::from_value(serde_json::json!({
+                "id":"mine","routes":[],"vm":{"driver":"firecracker","port":8080}
+            })).unwrap());
+            d.mutate_state(|s| s.suspended.push("sb-1".into()));
+            let vms = VmManager::new(Some(url),None,
+                crate::mounts::MountStore::new(root.path().join("mounts"),0)).unwrap();
+            let store = DiskStore::new(cfg_at(root.path()),vms,registry);
+            store.set_policy("sb-1",Some(true),None).unwrap();
+            let outcome = store.purge("sb-1",true).await.unwrap();
+            assert_eq!(outcome.bytes,512);
+            assert_eq!(outcome.failed.len(),1);
+            assert!(store.is_retained("sb-1"));
+            assert!(d.state().suspended.contains(&"sb-1".to_string()));
+        }
+
+        #[tokio::test]
+        async fn company_erasure_blocks_a_backup_shared_with_another_sandbox() {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("disks.json"), serde_json::json!({
+                "version":1,"disks":{
+                    "sb-1":{"archive_objects":["s3://test/shared.tar.gz"]},
+                    "sb-2":{"archive_objects":["s3://test/shared.tar.gz"]}
+                }
+            }).to_string()).unwrap();
+            let url = fake_daemon(serde_json::json!({"removed":[],"failed":[],"bytes":0})).await;
+            let vms = VmManager::new(Some(url),None,
+                crate::mounts::MountStore::new(root.path().join("mounts"),0)).unwrap();
+            let registry = Arc::new(Registry::new(root.path().join("state.json")));
+            let d = registry.upsert(serde_json::from_value(serde_json::json!({
+                "id":"mine","namespace":"team-a","routes":[],
+                "vm":{"driver":"firecracker","port":8080},"scaling":{"max_replicas":0}
+            })).unwrap());
+            d.mutate_state(|s| s.suspended.push("sb-1".into()));
+            let mut cfg = cfg_at(root.path()); cfg.aws_bin = "/must-not-run".into();
+            let s = DiskStore::new(cfg,vms,registry.clone());
+            s.load().unwrap();
+            assert!(matches!(s.erase_deployment_disk(&d.spec,"sb-1").await,
+                Err(DiskError::Held { reason, forceable:false, .. }) if reason.starts_with("shared resource:")));
+            assert_eq!(s.inventory().await.archive_objects.len(),2);
+            assert_eq!(d.state().suspended,vec!["sb-1"]);
+            // A reference through a different deployment's boot archive also
+            // protects the object, even without a second disk-policy record.
+            s.policies.lock().unwrap().remove("sb-2");
+            registry.upsert(serde_json::from_value(serde_json::json!({
+                "id":"consumer","namespace":"team-b","routes":[],
+                "vm":{"driver":"firecracker","port":8080,
+                    "workspace_archive":{"s3_key":"shared.tar.gz"}}
+            })).unwrap());
+            assert!(matches!(s.erase_deployment_disk(&d.spec,"sb-1").await,
+                Err(DiskError::Held { reason, forceable:false, .. }) if reason.starts_with("shared resource:")));
+            assert_eq!(s.inventory().await.archive_objects.len(),1);
+            let mut consumer = registry.get("consumer").unwrap().spec.clone();
+            consumer.vm.as_mut().unwrap().workspace_archive = None;
+            registry.upsert(consumer);
+            // No local consumer does not prove global exclusive ownership.
+            assert!(matches!(s.erase_deployment_disk(&d.spec,"sb-1").await,
+                Err(DiskError::Held { reason, forceable:false, .. }) if reason.contains("across hosts")));
+            assert_eq!(s.inventory().await.archive_objects["sb-1"],vec!["s3://test/shared.tar.gz"]);
+            assert_eq!(d.state().suspended,vec!["sb-1"]);
+            let mut reassigned = d.spec.clone();
+            reassigned.account_id = Some("new-account".into());
+            registry.upsert(reassigned).mutate_state(|state| {
+                if !state.suspended.contains(&"sb-1".into()) { state.suspended.push("sb-1".into()); }
+            });
+            assert!(matches!(s.erase_deployment_disk(&d.spec,"sb-1").await,
+                Err(DiskError::Held { reason, forceable:false, .. }) if reason.contains("changed after")));
+        }
+
+        #[tokio::test]
+        async fn archive_locations_survive_local_purge_and_restart() {
+            let root = tempfile::tempdir().unwrap();
+            // Upgrade an existing record: it must survive alongside later copies.
+            std::fs::write(root.path().join("disks.json"), serde_json::json!({
+                "version":1,"disks":{"sb-1":{"archived":{
+                    "uri":"s3://old-bucket/sb-1/legacy.tar.gz","at":1,"bytes":20
+                }}}
+            }).to_string()).unwrap();
+            let url = fake_daemon(serde_json::json!({
+                "removed":["/data/run/sb-1"],"failed":[],"bytes":4096
+            })).await;
+            let vms = VmManager::new(Some(url),None,
+                crate::mounts::MountStore::new(root.path().join("mounts"),0)).unwrap();
+            let s = DiskStore::new(cfg_at(root.path()),vms,
+                Arc::new(Registry::new(root.path().join("state.json"))));
+            s.load().unwrap();
+            s.record_archive("sb-1", ArchiveRecord {
+                uri:"s3://new-bucket/sb-1/new.tar.gz".into(),at:2,bytes:30
+            });
+            assert!(s.purge("sb-1",true).await.unwrap().failed.is_empty());
+            let reloaded = store(root.path());
+            reloaded.load().unwrap();
+            let inventory = reloaded.inventory().await;
+            assert_eq!(inventory.archive_objects["sb-1"], vec![
+                "s3://old-bucket/sb-1/legacy.tar.gz", "s3://new-bucket/sb-1/new.tar.gz"
+            ]);
+            assert!(inventory.disks.is_empty());
+        }
+
+        #[tokio::test]
+        async fn company_tombstone_refuses_new_archive_copies_before_upload_admission() {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = cfg_at(root.path());
+            cfg.bucket = Some("test-archive".into());
+            let registry = Arc::new(Registry::new(root.path().join("state.json")));
+            let owner = registry.upsert(serde_json::from_value(serde_json::json!({
+                "id":"mine","namespace":"team-a","account_id":"account-a","routes":[],
+                "vm":{"driver":"firecracker","port":8080,
+                    "company_policy":{"company":"alpha","role":"web","ingress":[]}}
+            })).unwrap());
+            owner.mutate_state(|state| state.suspended.push("sb-1".into()));
+            registry.company_deletions.begin(crate::company_deletion::Store::identity(&owner.spec).unwrap(),
+                "mine".into(),now_secs()).unwrap();
+            let vms = VmManager::new(Some("http://127.0.0.1:1".into()),None,
+                crate::mounts::MountStore::new(root.path().join("mounts"),0)).unwrap();
+            let store = Arc::new(DiskStore::new(cfg,vms,registry));
+            let mut candidate = disk(DiskState::Stopped,false,false,0);
+            candidate.roots = vec!["run/sb-1".into()];
+            assert!(matches!(store.archive_resolved(candidate,false),
+                Err(DiskError::Held { forceable:false, .. })));
+            assert!(store.inventory().await.archive_objects.is_empty());
+            assert!(store.archive_views().is_empty());
+        }
+
+        #[tokio::test]
+        async fn archive_destination_is_durable_before_upload_and_requires_persistence() {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = cfg_at(root.path());
+            cfg.bucket = Some("test-archive".into());
+            let vms = VmManager::new(Some("http://127.0.0.1:1".into()),None,
+                crate::mounts::MountStore::new(root.path().join("mounts"),0)).unwrap();
+            let s = Arc::new(DiskStore::new(cfg,vms,
+                Arc::new(Registry::new(root.path().join("state.json")))));
+            let owner = s.registry.upsert(serde_json::from_value(serde_json::json!({
+                "id":"mine","namespace":"team-a","account_id":"account-a","routes":[],
+                "vm":{"driver":"firecracker","port":8080,
+                    "company_policy":{"company":"alpha","role":"web","ingress":[]}}
+            })).unwrap());
+            owner.mutate_state(|state| state.suspended.push("sb-1".into()));
+            let identity = crate::erasure::CompanyIdentity {
+                account_id:"account-a".into(),namespace:"team-a".into(),company:"alpha".into(),
+            };
+            let mut candidate = disk(DiskState::Stopped,false,false,0);
+            candidate.roots = vec!["run/sb-1".into()];
+            let upload = s.archive_resolved(candidate.clone(),false).unwrap();
+            // The spawned upload has not run yet on this current-thread runtime.
+            // Neither removing the live claim nor the whole role can erase the
+            // identity of the bytes whose upload was already admitted.
+            s.drop_claim("sb-1");
+            s.forget("sb-1");
+            s.registry.remove("mine");
+            // Reusing the role name cannot assign old objects or unclaimed
+            // disks to it. Multiple claimants also leave provenance unknown.
+            let restored = s.registry.upsert(owner.spec.clone());
+            restored.mutate_state(|state| state.suspended.push("sb-shared".into()));
+            let mut other = owner.spec.clone(); other.id = "other-role".into();
+            s.registry.upsert(other).mutate_state(|state| state.suspended.push("sb-shared".into()));
+            for id in ["sb-unclaimed", "sb-shared"] {
+                let mut unknown = candidate.clone(); unknown.sandbox_id = id.into();
+                unknown.deployment = Some("mine".into());
+                unknown.roots = vec![format!("run/{id}")];
+                s.archive_resolved(unknown,false).unwrap();
+            }
+            s.registry.remove("mine");
+            s.registry.remove("other-role");
+            let reloaded = store(root.path());
+            reloaded.load().unwrap();
+            let backups = reloaded.company_backups(&identity).unwrap();
+            assert_eq!(backups.len(),1);
+            assert_eq!((&*backups[0].deployment,&*backups[0].sandbox_id,backups[0].objects),("mine","sb-1",1));
+            for field in ["account", "namespace", "company"] {
+                let mut other = identity.clone();
+                match field {
+                    "account" => other.account_id = "account-b".into(),
+                    "namespace" => other.namespace = "team-b".into(),
+                    _ => other.company = "beta".into(),
+                }
+                assert!(reloaded.company_backups(&other).unwrap().is_empty());
+            }
+            assert_eq!(reloaded.inventory().await.archive_objects["sb-1"],vec![upload.uri]);
+
+            let bad_root = root.path().join("not-a-directory");
+            std::fs::write(&bad_root,"blocked").unwrap();
+            let mut cfg = cfg_at(&bad_root);
+            cfg.bucket = Some("test-archive".into());
+            let bad = Arc::new(DiskStore::new(cfg,s.vms.clone(),s.registry.clone()));
+            assert!(matches!(bad.archive_resolved(candidate.clone(),false),Err(DiskError::Io(_))));
+            assert!(bad.archive_views().is_empty());
+            assert!(bad.company_backups(&identity).is_err());
+            assert!(matches!(bad.archive_resolved(candidate,false),Err(DiskError::Io(_))));
         }
 
         /// An entry that says nothing is dropped, so the file tracks decisions

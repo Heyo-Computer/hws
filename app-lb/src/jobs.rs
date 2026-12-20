@@ -65,6 +65,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod company;
+
 /// How many ordinary jobs are remembered **per deployment**, on disk and in
 /// memory. Submission and terminal outcomes survive process restarts.
 ///
@@ -707,6 +709,7 @@ impl Jobs {
     /// [`Registry::record_image_artifact`]).
     pub async fn publish_host_image(self: &Arc<Self>, deployment_id: &str) -> Result<Option<String>, String> {
         let Some(deployment) = self.registry.get(deployment_id) else { return Ok(None) };
+        if self.registry.company_deletions.blocks(&deployment.spec) { return Ok(None); }
         let Some(image) = host_only_image(&deployment.spec).map(str::to_string) else { return Ok(None) };
         // Recording is refused mid-rollout, so do not upload gigabytes for it.
         if deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active()) {
@@ -723,6 +726,8 @@ impl Jobs {
             }
         }
         let _slot = JobSlot { jobs: self.clone(), deployment: deployment_id.to_string() };
+        self.registry.company_deletions.reference_image(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &image)?;
         let Some(info) = self.autoscaler.vms().image(&image).await.map_err(|e| format!("heyvm: {e}"))? else {
             return Ok(None);
         };
@@ -732,9 +737,15 @@ impl Jobs {
         tracing::info!(deployment = %deployment_id, %image, bytes = size,
             "publishing a host-only image to the private artifact store");
         let namespace = deployment.spec.namespace.clone();
-        let (digest, _) = self.puller
+        let reservation = self.registry.company_deletions.reserve(&deployment.spec, "image_publication",
+            self.registry.fleet_host().unwrap_or("local"), vec![image.clone(), store.base().to_string()])?;
+        let (digest, _) = self.puller.for_company(&deployment.spec, self.registry.clone())
             .publish_build(store.base(), &namespace, &path, store.key().unwrap_or_default())
             .await?;
+        if let Some(reservation) = &reservation {
+            self.registry.company_deletions.finish_artifact(reservation, store.base(), &digest)?;
+            self.registry.company_deletions.finish(reservation, std::slice::from_ref(&digest))?;
+        }
         let artifact = ArtifactSpec {
             store: store.base().to_string(), artifact_ref: digest.clone(),
             image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
@@ -772,6 +783,7 @@ impl Jobs {
         }
         if self.is_busy(deployment_id)
             || crate::rollout::reserved(&deployment)
+            || self.registry.company_deletions.blocks(spec)
             || deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active())
         {
             return Err(StartError::AlreadyRunning(deployment_id.to_string()));
@@ -1106,6 +1118,11 @@ impl Jobs {
         record.source_spec_fingerprint = Some(fingerprint(&deployment.spec));
         record.store = Some(self.display_store(&artifact));
         record.artifact_ref = Some(digest.clone());
+        let reservation = match self.registry.company_deletions.reserve(&deployment.spec, "artifact-pull",
+            self.registry.fleet_host().unwrap_or("local"), vec![format!("job:{}", record.id), artifact.store.clone(), digest.clone()]) {
+            Ok(reservation) => reservation,
+            Err(error) => { running.remove(deployment_id); return Err(StartError::Persistence(error)); }
+        };
         record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
         history.push_back(record.clone());
         trim_durable_history(&self.durable_dir, &mut history, deployment_id);
@@ -1129,7 +1146,15 @@ impl Jobs {
         let deployment_id = deployment_id.to_string();
         tokio::spawn(async move {
             let _slot = JobSlot { jobs: jobs.clone(), deployment: deployment_id.clone() };
-            let result = jobs.run_pull(&job_id, &deployment_id, &artifact, force).await;
+            let result = async {
+                let result = jobs.run_pull(&job_id, &deployment_id, &artifact, force).await?;
+                if let Some(reservation) = &reservation {
+                    let locations = jobs.record(&job_id).map(|record|
+                        [record.image, record.site_root].into_iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
+                    jobs.registry.company_deletions.finish(reservation, &locations)?;
+                }
+                Ok::<_, String>(result)
+            }.await;
             match result {
                 Ok(_) => jobs.finish(&job_id, JobStatus::Succeeded, None),
                 Err(e) => jobs.finish(&job_id, JobStatus::Failed, Some(e)),
@@ -1213,7 +1238,7 @@ impl Jobs {
     pub fn mounts_need_pulling(&self, spec: &crate::config::DeploymentSpec) -> bool {
         spec.vm
             .as_ref()
-            .is_some_and(|vm| vm.mounts.iter().any(|m| self.cfg.mounts.resolve(m).is_none()))
+            .is_some_and(|vm| vm.mounts.iter().any(|m| self.cfg.mounts.for_spec(spec).resolve(m).is_none()))
     }
 
     pub fn with_rollout_slot<T>(&self, id: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -1225,10 +1250,15 @@ impl Jobs {
     /// Materialize privately: never install a spec or recycle its serving pool.
     /// Force verification rather than trusting catalog name/size reuse.
     pub async fn prepare_candidate(&self, spec: &crate::config::DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<crate::config::DeploymentSpec, String> {
-        let mut puller = self.puller.for_candidate()?;
+        if self.registry.company_deletions.blocks(spec) {
+            return Err("company deletion forbids preparing new resource copies".into());
+        }
+        let mut puller = self.puller.for_company(spec, self.registry.clone()).for_candidate()?;
         puller.preparation_progress = Some(progress.clone());
         let mut prepared = spec.clone();
         let artifact = spec.artifact.clone().ok_or("pinned rootfs artifact required")?;
+        let reservation = self.registry.company_deletions.reserve(spec, "candidate_materialization_owned",
+            self.registry.fleet_host().unwrap_or("local"), vec![format!("rollout-{generation}"), artifact.store.clone(), artifact.artifact_ref.clone()])?;
         progress.send_replace("rootfs_credentials".into());
         let (mut artifact, key) = self.artifact_source(&artifact, &spec.namespace)?;
         artifact.image_name = Some(format!("rollout-{}", generation));
@@ -1249,6 +1279,9 @@ impl Jobs {
             progress.send_replace("mount_materialization".into());
             let pulled = puller.pull_mount(mount, &self.cfg.mounts, key.as_deref(), true, &mut log).await?;
             if Some(&pulled.digest) != mount.digest.as_ref() { return Err("mount digest differs from requested artifact".into()); }
+        }
+        if let Some(reservation) = &reservation {
+            self.registry.company_deletions.finish(reservation, &[])?;
         }
         Ok(prepared)
     }
@@ -1292,6 +1325,9 @@ impl Jobs {
         let Some(deployment) = self.registry.get(deployment_id) else {
             return Err(StartError::NoDeployment(deployment_id.to_string()));
         };
+        if self.registry.company_deletions.blocks(&deployment.spec) {
+            return Err(StartError::BadRef("company deletion forbids new jobs".into()));
+        }
         if crate::rollout::reserved(&deployment) { return Err(StartError::AlreadyRunning(deployment_id.into())); }
         let backend = deployment.spec.backend();
         if !kind.applies_to(backend) {
@@ -1336,6 +1372,22 @@ impl Jobs {
         let mut record = JobRecord::new(new_job_id(), deployment_id.to_string(), kind);
         record.target_namespace = self.registry.get(deployment_id).map(|d| d.spec.namespace.clone());
         describe(&mut record);
+        let reservation = self.registry.get(deployment_id).map(|d|
+            self.registry.company_deletions.reserve(&d.spec, match (kind, d.spec.site.is_none()) {
+                (JobKind::ImageBuild, true) => "build_owned",
+                (JobKind::ArtifactPull, true) => "pull_owned",
+                (JobKind::MountPull, _) => "mounts_owned",
+                _ => kind.label(),
+            },
+                self.registry.fleet_host().unwrap_or("local"), vec![format!("job:{}", record.id)]))
+            .transpose();
+        let reservation = match reservation {
+            Ok(reservation) => reservation.flatten(),
+            Err(error) => {
+                self.running.lock().expect("job slot mutex poisoned").remove(deployment_id);
+                return Err(StartError::Persistence(error));
+            }
+        };
         {
             let mut history = self.history.lock().expect("job history mutex poisoned");
             record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
@@ -1373,6 +1425,22 @@ impl Jobs {
             let started = std::time::Instant::now();
             match run(jobs.clone(), job_id.clone(), deployment_id.clone()).await {
                 Ok(outcome) => {
+                    if let Some(reservation) = &reservation {
+                        if let Some(record) = jobs.record(&job_id)
+                            && let (Some(store), Some(digest)) = (&record.store, &record.digest) {
+                            if let Err(error) = jobs.registry.company_deletions.finish_artifact(reservation, store, digest) {
+                                jobs.finish(&job_id, JobStatus::Failed, Some(format!("artifact ownership receipt: {error}")));
+                                return;
+                            }
+                        }
+                        let locations = jobs.record(&job_id).map(|record|
+                            [record.image, record.store, record.digest, record.site_root]
+                                .into_iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
+                        if let Err(error) = jobs.registry.company_deletions.finish(reservation, &locations) {
+                            jobs.finish(&job_id, JobStatus::Failed, Some(format!("resource ownership receipt: {error}")));
+                            return;
+                        }
+                    }
                     tracing::info!(
                         deployment = %deployment_id,
                         job = %job_id,
@@ -1477,8 +1545,13 @@ impl Jobs {
         if let Some(site) = self.registry.get(deployment_id).and_then(|d| d.spec.site.clone()) {
             return self.run_site_build(job_id, deployment_id, spec, &site).await;
         }
-        let namespace = self.registry.get(deployment_id)
-            .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?.spec.namespace.clone();
+        let deployment = self.registry.get(deployment_id)
+            .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?;
+        let copy = self.registry.company_deletions.reserve_directory(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &self.company_copy_root())?;
+        let private = copy.as_ref().map(|(_, path)| path.as_path());
+        let namespace = deployment.spec.namespace.clone();
+        let company_puller = self.puller.for_company(&deployment.spec, self.registry.clone());
         // A private global store with a key publishes the build for the
         // fleet. Without one the build stays on this host, as every build did
         // before publishing existed: a host that is not configured for the
@@ -1492,9 +1565,9 @@ impl Jobs {
                  `store` set, so there is no Dockerfile to build"
             )
         })? {
-            BuildSource::Git { .. } => self.prepare_git_build(job_id, deployment_id, spec).await?,
+            BuildSource::Git { .. } => self.prepare_git_build(job_id, deployment_id, spec, private).await?,
             BuildSource::Dockerfile { store, reference } => {
-                self.prepare_store_build(job_id, deployment_id, spec, store, reference)
+                self.prepare_store_build(job_id, deployment_id, spec, store, reference, private)
                     .await?
             }
         };
@@ -1521,6 +1594,7 @@ impl Jobs {
                 ),
             );
             self.update_record(job_id, |r| { r.reused = true; r.image = Some(image.clone()); });
+            if let Some((reservation, _)) = &copy { self.registry.company_deletions.finish(reservation, &[])?; }
             return Ok(image);
         }
 
@@ -1567,14 +1641,27 @@ impl Jobs {
         // The CLI installs its result under `$MVM_DATA_DIR/images/firecracker`.
         // Pointed at app-lb's own scratch, not the daemon's data directory:
         // the image reaches the daemon by upload, not by sharing a filesystem.
-        cmd.env("MVM_DATA_DIR", &self.cfg.images_dir);
+        let images_dir = private.map(|path| path.join("runtime")).unwrap_or_else(|| self.cfg.images_dir.clone());
+        cmd.env("MVM_DATA_DIR", &images_dir);
+        let builder = if let Some(private) = private {
+            let temp = private.join("tmp");
+            crate::tls::create_dir_private(&temp).map_err(|e| e.to_string())?;
+            cmd.env("TMPDIR", &temp);
+            let builder = self.create_company_builder(job_id, &deployment.spec).await?;
+            cmd.arg("--isolated-builder").arg(&builder.1);
+            Some(builder)
+        } else { None };
         self.log(job_id, format!("image build limit: {}s", build_timeout.as_secs()));
-        self.step(job_id, "heyvm", cmd, build_timeout).await?;
+        let built_result = self.step(job_id, "heyvm", cmd, build_timeout).await;
+        // Even a failed build may leave layers. Remove its dedicated BuildKit
+        // state and verify absence before finishing the cache writer receipt.
+        if let Some((reservation, builder)) = builder {
+            self.remove_company_builder(job_id, &reservation, &builder).await?;
+        }
+        built_result?;
 
         // -- upload ----------------------------------------------------------
-        let built = self
-            .cfg
-            .images_dir
+        let built = images_dir
             .join("images")
             .join("firecracker")
             .join(format!("{image}.ext4"));
@@ -1594,7 +1681,7 @@ impl Jobs {
         let published = match &store {
             Some(store) => {
                 self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
-                match self.puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
+                match company_puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
                     Ok((digest, _)) => Some((store.base().to_string(), digest)),
                     Err(e) => {
                         tracing::warn!(deployment = %deployment_id, job = %job_id, error = %e,
@@ -1631,12 +1718,18 @@ impl Jobs {
             }
         });
         self.log(job_id, format!("uploading {image} to the daemon"));
+        let preexisting = self.autoscaler.vms().image(&image).await.map_err(|error| error.to_string())?.is_some();
+        let image_reservation = self.registry.company_deletions.reserve_image(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &image, preexisting)?;
         let installed = self
             .autoscaler
             .vms()
             .upload_image(&image, &built, &heyo_sdk::ImageUploadOptions::default())
             .await
             .map_err(|e| format!("could not upload {image} to the daemon: {e}"))?;
+        if let Some(reservation) = &image_reservation {
+            self.registry.company_deletions.finish(reservation, &[])?;
+        }
         let _ = tokio::fs::remove_file(&built).await;
         self.log(job_id, format!("installed as {} on the daemon", installed.path));
         if let Some(images) = self.images.get() {
@@ -1648,6 +1741,7 @@ impl Jobs {
 
         // -- roll out --------------------------------------------------------
         self.roll_out(job_id, deployment_id, &image, artifact.map(|a| (namespace.as_str(), a))).await?;
+        if let Some((reservation, _)) = &copy { self.registry.company_deletions.finish(reservation, &[])?; }
         Ok(image)
     }
 
@@ -1784,9 +1878,11 @@ impl Jobs {
         job_id: &str,
         deployment_id: &str,
         spec: &BuildSpec,
+        private: Option<&Path>,
     ) -> Result<Prepared, String> {
         let repo = spec.repo.as_deref().expect("a git source has a repo");
-        let checkout = self.cfg.work_dir.join(sanitize_dir(deployment_id));
+        let checkout = private.map(|path| path.join("checkout"))
+            .unwrap_or_else(|| self.cfg.work_dir.join(sanitize_dir(deployment_id)));
         crate::tls::create_dir_private(&checkout)
             .map_err(|e| format!("could not create {}: {e}", checkout.display()))?;
 
@@ -1834,6 +1930,7 @@ impl Jobs {
         spec: &BuildSpec,
         store: &str,
         reference: &str,
+        private: Option<&Path>,
     ) -> Result<Prepared, String> {
         // Inside the deployment's own work directory, not beside it: a sibling
         // called `<id>-recipe` would collide with a deployment actually named
@@ -1846,7 +1943,8 @@ impl Jobs {
         // is exactly what `git clean -xffdq` exists to prevent on the other
         // path. Switching the other way needs nothing: `git clean` removes this
         // directory along with everything else it did not put there.
-        let deployment_dir = self.cfg.work_dir.join(sanitize_dir(deployment_id));
+        let deployment_dir = private.map(|path| path.join("checkout"))
+            .unwrap_or_else(|| self.cfg.work_dir.join(sanitize_dir(deployment_id)));
         // `0700` here rather than in the puller: a build context holds whatever
         // the person who pushed it put in it, and the mode is a property of
         // where app-lb stages work, not of how the bytes were fetched.
@@ -2117,8 +2215,10 @@ impl Jobs {
         }
 
         let mut log = |line: String| self.log(job_id, line);
+        let deployment = self.registry.get(deployment_id).ok_or("deployment disappeared before artifact read")?;
         let pulled = self
             .puller
+            .for_company(&deployment.spec, self.registry.clone())
             .pull(deployment_id, spec, api_key.as_deref(), force, &mut log)
             .await?;
 
@@ -2307,6 +2407,8 @@ impl Jobs {
         let mut resolved: Vec<(String, String)> = Vec::with_capacity(mounts.len());
         let mut moved = 0u64;
         let mut reused = 0usize;
+        let deployment = self.registry.get(deployment_id).ok_or("deployment disappeared before mount read")?;
+        let puller = self.puller.for_company(&deployment.spec, self.registry.clone());
 
         for (index, mount) in mounts.iter().enumerate() {
             // Resolved per mount rather than once: each names its own store, and
@@ -2314,7 +2416,7 @@ impl Jobs {
             let api_key = self.store_key(mount.auth.as_ref())?;
             let pulled = {
                 let mut log = |line: String| self.log(job_id, line);
-                self.puller
+                puller
                     .pull_mount(mount, &self.cfg.mounts, api_key.as_deref(), force, &mut log)
                     .await
                     .map_err(|e| format!("mount {}: {e}", mount.guest_path()))?

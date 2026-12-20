@@ -257,6 +257,30 @@ creates through Incus itself (`APP_LB_LXC_*`), not through heyvm.
   otherwise uses `http://127.0.0.1:34099`
 - `cmake` — a hard build dependency of `pingora-core`, via `flate2`'s `zlib-ng` backend
 
+## Tests
+
+Run `cargo test --locked --manifest-path app-lb/Cargo.toml` from the repository
+root. Linux is required for the complete suite, including the worker process
+identity/exit tests and the fake guest's operation-liveness test: they execute
+real `/proc` probes. On other operating systems those three tests report an
+explicit ignored reason; they still run normally on Linux.
+
+The sparse-download test checks reconstructed bytes, digest verification and
+wire savings on every platform. Its physical-allocation assertion runs on Linux,
+where the storage path must preserve holes. For container runs, keep `TMPDIR`
+and `CARGO_TARGET_DIR` on the container's native Linux filesystem (for example,
+`/tmp` and `/tmp/app-lb-target`), not a macOS bind mount. The source checkout can
+be mounted read-only. Linux CI uses `.ci/workflows/app-lb.yml` and the build
+dependencies in `.ci/image/apps/Dockerfile`; passing macOS tests alone is not a
+replacement for that Linux run.
+
+Run containers with `--init` and an image native to the host's architecture.
+Without init, killed subprocesses can remain as zombies and fail process-group
+cleanup assertions. On ARM hosts, x86 emulation also changes Rust's failed-exec
+behavior: executing a script held open for writing can produce exit status 127
+instead of the expected `ETXTBSY` spawn error. Fix the container setup rather than
+skipping these Linux tests.
+
 ## Rolling updates (the default)
 
 Changing a VM pool's template — `PUT /deployments/:id` with a new `vm` block,

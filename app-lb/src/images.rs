@@ -1209,6 +1209,10 @@ impl ImageCatalog {
     /// image, which skips the idle age and nothing else.
     pub async fn offload(&self, name: &str, explicit: bool) -> Result<(), ImageError> {
         let _held = self.busy.lock().await;
+        if self.registry.company_deletions.image_owned(self.registry.fleet_host().unwrap_or("local"), name)
+            .map_err(ImageError::Unclassifiable)? {
+            return Err(ImageError::NotEligible(name.into(), "company-owned images require coordinated cleanup; ordinary offload cannot create an untracked copy".into()));
+        }
         let snapshot = self.snapshot().await.map_err(ImageError::Unclassifiable)?;
         let Some(record) = self.store.get(name) else {
             return Err(ImageError::NotFound(name.into()));
@@ -1326,6 +1330,41 @@ impl ImageCatalog {
         Ok(())
     }
 
+    /// Erase a recorded company-created copy after retention and writer drain.
+    /// Unlike ordinary deletion, frozen roles of this exact company may still
+    /// reference the image. Every other reference continues to protect it.
+    pub async fn erase_company_image(&self, identity: &crate::erasure::CompanyIdentity, name: &str) -> Result<(), String> {
+        if !is_catalog_name(name) { return Err("invalid local image identity".into()); }
+        let _held = self.busy.lock().await;
+        let ledger = &self.registry.company_deletions;
+        let reservations = ledger.erasable_image(identity, self.registry.fleet_host().unwrap_or("local"), name, now_secs())?;
+        let records = ledger.resources(identity)?;
+        let snapshot = self.snapshot().await?;
+        if snapshot.present.contains_key(name) && reservations.iter().any(|reservation| records[&reservation.id].erased) {
+            return Err("local image reappeared after erasure; reconcile before deleting".into());
+        }
+        for reference in snapshot.refs.get(name).into_iter().flatten() {
+            let allowed = match reference {
+                Reference::Deployment { id } => self.registry.get(id).is_some_and(|deployment|
+                    crate::company_deletion::Store::identity(&deployment.spec).as_ref() == Some(identity)
+                    && deployment.state().company_deleted_at.is_some()),
+                _ => false,
+            };
+            if !allowed { return Err(format!("local image is held by {}", describe(reference))); }
+        }
+        if !reservations.iter().all(|reservation| records[&reservation.id].erased) {
+            // Missing must be an explicit supported daemon receipt, not a 404
+            // from an older daemon that has no image-deletion capability.
+            self.delete_on_daemon(name).await.map_err(|error| error.to_string())?;
+            if self.vms.image(name).await.map_err(|error| error.to_string())?.is_some() {
+                return Err("daemon still reports the image after deletion".into());
+            }
+        }
+        self.store.remove(name).map_err(|error| error.to_string())?;
+        for reservation in reservations { ledger.record_erased(&reservation)?; }
+        Ok(())
+    }
+
     /// `PATCH /images/:name {pinned}`.
     pub fn set_pinned(&self, name: &str, pinned: bool) -> Result<ImageRecord, ImageError> {
         self.store
@@ -1407,7 +1446,7 @@ impl ImageCatalog {
     }
 
     /// Pull an offloaded image back under its own name.
-    pub async fn thaw(&self, name: &str) -> Result<(), String> {
+    pub async fn thaw(&self, name: &str, deployment: &crate::config::DeploymentSpec) -> Result<(), String> {
         let _held = self.busy.lock().await;
         let record = self
             .store
@@ -1428,6 +1467,7 @@ impl ImageCatalog {
         let mut log = |line: String| tracing::info!(image = name, "thaw: {line}");
         let pulled = self
             .puller
+            .for_company(deployment, self.registry.clone())
             .pull_as(name, &spec, key.as_deref(), &mut log)
             .await?;
         self.store
@@ -1451,12 +1491,13 @@ impl ImageCatalog {
     /// chose the name (a candidate rollout's is named for its generation), so
     /// a host without the image takes it under that name rather than
     /// rewriting the spec for every host with a name of its own.
-    async fn fetch_as(&self, name: &str, artifact: &ArtifactSpec) -> Result<(), String> {
+    async fn fetch_as(&self, name: &str, artifact: &ArtifactSpec, deployment: &crate::config::DeploymentSpec) -> Result<(), String> {
         let _held = self.busy.lock().await;
         let key = self.store_key(artifact.auth.as_ref(), &artifact.store, &artifact.artifact_ref).await?;
         let mut log = |line: String| tracing::info!(image = name, "fetch: {line}");
         let pulled = self
             .puller
+            .for_company(deployment, self.registry.clone())
             .pull_as(name, artifact, key.as_deref(), &mut log)
             .await?;
         self.note_pulled(
@@ -1477,7 +1518,7 @@ impl ImageCatalog {
     /// Unpack a `spread` deployment's mount from its store by the digest
     /// its spec pins, never by tag, so every host mounts the same bytes.
     /// Only the tree lands; the spec is the fleet's and stays as it is.
-    async fn fetch_mount(&self, mount: &MountSpec, digest: &str) -> Result<(), String> {
+    async fn fetch_mount(&self, mount: &MountSpec, digest: &str, deployment: &crate::config::DeploymentSpec) -> Result<(), String> {
         let key = self.store_key(mount.auth.as_ref(), &mount.store, digest).await?;
         let pinned = MountSpec {
             artifact_ref: digest.to_string(),
@@ -1487,6 +1528,7 @@ impl ImageCatalog {
         let mut log = |line: String| tracing::info!(mount = %path, "fetch: {line}");
         let pulled = self
             .puller
+            .for_company(deployment, self.registry.clone())
             .pull_mount(&pinned, self.vms.mount_store(), key.as_deref(), false, &mut log)
             .await?;
         if pulled.digest != digest {
@@ -1531,13 +1573,14 @@ impl ImageCatalog {
     /// waits rather than failing with `MountNotPulled`. Every other
     /// deployment answers `true`: its own pull job puts its trees here.
     pub async fn ensure_mounts(self: &Arc<Self>, d: &Arc<Deployment>) -> bool {
+        if self.registry.company_deletions.blocks(&d.spec) { return false; }
         if !crate::fleet_placement::spreads(&d.spec) {
             return true;
         }
         let Some(vm) = d.spec.vm.as_ref() else {
             return true;
         };
-        let store = self.vms.mount_store();
+        let store = self.vms.mount_store().for_spec(&d.spec);
         let missing: Vec<(MountSpec, String)> = vm
             .mounts
             .iter()
@@ -1566,8 +1609,10 @@ impl ImageCatalog {
             }
             tracing::info!(deployment = %d.spec.id, mount = %mount.guest_path(), %digest, "a spread deployment's mount is not on this host; fetching it");
             let me = self.clone();
+            let d = d.clone();
             tokio::spawn(async move {
-                if let Err(e) = me.fetch_mount(&mount, &digest).await {
+                if let Err(e) = me.registry.company_deletions.copy(&d.spec, "mount_materialization_owned",
+                    me.registry.fleet_host().unwrap_or("local"), vec![digest.clone()], me.fetch_mount(&mount, &digest, &d.spec)).await {
                     tracing::warn!(mount = %mount.guest_path(), %digest, error = %e, "fetching a spread deployment's mount failed");
                 }
                 me.thawing.lock().unwrap().remove(&flight);
@@ -1582,6 +1627,7 @@ impl ImageCatalog {
     /// the create waits for the image instead of booting heyvm's default.
     /// Anything this cannot decide answers `true` and leaves it to the create.
     pub async fn ensure_image(self: &Arc<Self>, d: &Arc<Deployment>) -> bool {
+        if self.registry.company_deletions.blocks(&d.spec) { return false; }
         let Some(vm) = d.spec.vm.as_ref() else {
             return true;
         };
@@ -1591,6 +1637,13 @@ impl ImageCatalog {
         let id = d.spec.id.clone();
         let image = vm.image.clone();
         let has_artifact = d.spec.artifact.is_some();
+        if let Some(name) = &image {
+            if let Err(error) = self.registry.company_deletions.reference_image(&d.spec,
+                self.registry.fleet_host().unwrap_or("local"), name) {
+                d.set_image_wait(Some(error));
+                return false;
+            }
+        }
         match &image {
             Some(name) => match self.present(name).await {
                 Ok(true) => {
@@ -1635,8 +1688,10 @@ impl ImageCatalog {
             if self.thawing.lock().unwrap().insert(name.clone()) {
                 tracing::info!(deployment = %id, image = %name, "image is offloaded; pulling it back before creating a VM");
                 let me = self.clone();
+                let d = d.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = me.thaw(&name).await {
+                    if let Err(e) = me.registry.company_deletions.copy(&d.spec, "image_materialization",
+                        me.registry.fleet_host().unwrap_or("local"), vec![name.clone()], me.thaw(&name, &d.spec)).await {
                         tracing::warn!(image = %name, error = %e, "thaw failed");
                     }
                     me.thawing.lock().unwrap().remove(&name);
@@ -1663,7 +1718,9 @@ impl ImageCatalog {
                 let me = self.clone();
                 let d = d.clone();
                 tokio::spawn(async move {
-                    match me.fetch_as(&name, &artifact).await {
+                    match me.registry.company_deletions.copy(&d.spec, "image_materialization",
+                        me.registry.fleet_host().unwrap_or("local"),
+                        vec![name.clone(), artifact.store.clone(), artifact.artifact_ref.clone()], me.fetch_as(&name, &artifact, &d.spec)).await {
                         Ok(()) => d.set_image_wait(None),
                         Err(e) => {
                             tracing::warn!(image = %name, error = %e, "pulling deployment image failed; VM creation remains blocked");
@@ -2355,6 +2412,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn company_image_erasure_preserves_other_accounts_and_never_deletes_reappeared_bytes() {
+        for shared in [false, true] {
+            let h = harness(&[]).await;
+            let mut spec: crate::config::DeploymentSpec = serde_json::from_value(serde_json::json!({
+                "id":"company-web","namespace":"room","account_id":"account-a","routes":[],
+                "vm":{"driver":"firecracker","port":8080,"image":"company-image",
+                    "company_policy":{"company":"trial","role":"web","ingress":[]}}
+            })).unwrap();
+            spec.normalize();
+            let ledger = &h.catalog.registry.company_deletions;
+            let owner = crate::company_deletion::Store::identity(&spec).unwrap();
+            let reservation = ledger.reserve_image(&spec, "local", "company-image", false).unwrap().unwrap();
+            h.fake.images.lock().unwrap().push("company-image".into());
+            assert!(h.catalog.erase_company_image(&owner, "company-image").await.is_err());
+            ledger.finish(&reservation, &[]).unwrap();
+            let deployment = h.catalog.registry.upsert(spec.clone());
+            if shared {
+                spec.account_id = Some("account-b".into());
+                // This consumer need not remain in the current registry: its
+                // historical use alone protects its data after owner deletion.
+                ledger.reference_image(&spec, "local", "company-image").unwrap();
+            }
+            ledger.begin(owner.clone(), "company-web".into(), 0).unwrap();
+            deployment.mutate_state(|state| state.company_deleted_at = Some(0));
+            assert_eq!(h.catalog.erase_company_image(&owner, "company-image").await.is_ok(), !shared);
+            assert_eq!(h.fake.images.lock().unwrap().contains(&"company-image".to_string()), shared);
+            if !shared {
+                h.catalog.erase_company_image(&owner, "company-image").await.unwrap();
+                h.fake.images.lock().unwrap().push("company-image".into());
+                assert!(h.catalog.erase_company_image(&owner, "company-image").await.is_err());
+                assert!(h.fake.images.lock().unwrap().contains(&"company-image".to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn an_idle_pull_is_verified_then_recorded_then_deleted_and_a_held_one_is_kept() {
         let h = harness(&["img-idle0000000000", "img-held00000000000", "stranger"]).await;
         h.catalog
@@ -2677,6 +2770,17 @@ mod tests {
             !h.catalog.ensure_image(&gone).await,
             "still held, and backing off rather than re-thawing"
         );
+        let mut deleted = deployment(Some("img-held00000000000")).spec.clone();
+        deleted.account_id = Some("account-a".into());
+        deleted.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+            company:"deleted-company".into(),role:"web".into(),ingress:vec![],
+        });
+        h.catalog.registry.company_deletions.begin(
+            crate::company_deletion::Store::identity(&deleted).unwrap(),deleted.id.clone(),now_secs()).unwrap();
+        let deleted = Arc::new(Deployment::new(deleted));
+        assert!(!h.catalog.ensure_image(&deleted).await,"a cached image cannot revive a deleted company");
+        assert!(!h.catalog.ensure_mounts(&deleted).await);
+        assert!(h.catalog.ensure_image(&deployment(None)).await,"unrelated deployments still use their default image");
     }
 
     #[tokio::test]

@@ -832,7 +832,13 @@ The keys are described under [Metrics](app-lb.md#metrics). The response begins:
 
 ### Disks, certificates, workflows (operator)
 
-All of these routes are fleet-wide.
+Disk listing also accepts namespace- and deployment-scoped credentials. Scoped
+responses include only disks whose sandbox IDs are recorded by an accessible
+deployment, with scoped byte totals. They omit host paths, filesystem capacity,
+operator notes and archive locations. Unattributed disks require an operator;
+an empty scoped list is not proof that all customer data has been deleted.
+Inventory is local to the gateway queried, so query each host holding replicas.
+The other operator routes below remain fleet-wide.
 
 | Method and path | Tier | Does |
 | --- | --- | --- |
@@ -845,6 +851,227 @@ All of these routes are fleet-wide.
 | `GET /certs` | CRUD | Issued certificates: `[{host, not_after, issuer, needs_renewal}]`. |
 | `POST /workflows`, `GET /workflows` | CRUD | CI workflow objects that [ci](ci.md) polls. `GET` returns `{"workflows": [...]}`. |
 | `GET /workflows/:id`, `PUT /workflows/:id`, `DELETE /workflows/:id` | CRUD | One workflow. |
+
+#### Delete a deployment's retained disk
+
+`DELETE /deployments/:id/disks/:sandbox_id` requires an authenticated admin for
+that deployment. Set its `scaling.max_replicas` to `0` (and `min_replicas` and
+`warm_pool` to `0`) and wait until its running, pending and stopping replicas
+are gone before requesting deletion. Read the remaining stopped disk IDs from
+`GET /disks`. Delete disks before deregistering the deployment so their ownership
+is still recorded. Requests for another deployment's or an unknown disk return
+`404`. An active pool, incomplete inventory, operator retention or a protected
+rollout, recovery or retirement returns `409`; there is no customer force override.
+
+Success is `200 {"sandbox_id":"…","complete":true,"bytes":4096,"failed_paths":0,"scope":"…"}`.
+The server checks storage again before reporting completion. A partial failure
+returns `500` with `complete:false` and retains the disk claim for retry. An
+unavailable backend or a total failure also returns an error, never a deletion
+confirmation. Operator disk purges likewise return `500` on partial cleanup.
+
+This operation deletes local sandbox files only. It does not remove published
+image artifacts, S3 archives, object versions or external backups. Neither this
+receipt nor deployment deletion certifies all copies erased. A retained disk
+has no automatic expiry while its deployment claims it; unclaimed disk TTLs
+are host-specific cleanup settings, not a deletion SLA. app-lb does not set a
+retained-storage price or a backup deletion deadline.
+
+The operator's `GET /disks` response includes `archive_objects`, grouped by
+sandbox ID, when destinations are known. Destinations are saved before upload
+and survive local disk deletion and server restart. They include interrupted
+uploads and are not proof that an object exists. Scoped responses omit these
+bucket locations. Older installations recorded only the latest successful
+archive, so historical erasure also requires inventorying the archive bucket;
+upgrading cannot reconstruct locations that were already forgotten.
+
+New uploads also save the source account, namespace, company and role before
+uploading, when exactly one managed deployment claims the sandbox by its recorded
+ID. This source record belongs to that destination, not to a reusable sandbox or
+deployment name. It survives disk cleanup, role removal and restart. Unclaimed,
+adopted or multiply claimed disks have no inferred company; existing archives
+are not retroactively assigned to a current owner. An unreadable archive inventory
+or a failed intent write prevents new uploads until the inventory is reconciled.
+
+#### Explicit company deletion and delayed erasure
+
+`POST /deployments/:id/erasure` accepts
+`{"confirm_company_deletion":"<exact deployment id>"}` from that deployment's
+authenticated namespace admin. This is a separate, destructive request. Ordinary
+deployment deletion, disk purge, expiry, stopping and `retain` do not invoke it.
+The deployment selects the company: the request includes every known role with
+the same `vm.company_policy.company`, `account_id` and namespace. It never expands
+across accounts or namespaces, even when the company string matches. Missing
+account or company identity returns `409` before deletion. The caller must have
+admin access to every selected role; a token limited to just one role is refused
+before the company is tombstoned. A successful request returns `202` with durable
+`requested_at` and `purge_after` timestamps. The default retention period is seven
+days. Repeating the request does not extend it. There is no customer undelete API;
+retention postpones physical destruction, not access revocation.
+
+The tombstone hides company deployments from the HWS deployment directory and
+rejects new routing, deployment mutations and new roles for that exact company
+identity. Each host freezes its controllers and attempts to stop exclusively
+owned VMs while keeping their disks. Shared, adopted or unresolved allocations
+remain blockers. `state: "quiescing"` means host shutdown is not confirmed;
+`retained_pending_purge` means the reported host phase succeeded, not that every
+external copy is inaccessible or erased. Cloud archive access is revoked when
+its authority receives the tombstone on the next worker tick. Previously issued
+storage capabilities must expire before physical erasure. Legacy archives and
+direct image access still require their own ownership reconciliation.
+
+The request also includes backups with a recorded source matching the same
+account, namespace and company, even if their role no longer exists. The caller
+must be authorized for those historical role IDs too, before any deletion.
+Legacy source-only records appear as `kind: "disk_backup"` with a destination
+count and a `blocked` status. Bucket locations are not exposed. Source attribution
+does not establish exclusive remote ownership or prove that all historical copies
+were found.
+
+New company resource operations reserve durable provenance before writing, in the
+same company record that fences admission when tombstoned. Successful completion
+records the resulting locations; interrupted or failed writers remain blockers.
+The record survives deployment removal, bounded job history and coordinator restart.
+Backup reservations identify an exact S3 destination and producer host. Image builds,
+publications, materializations and workspace operations record their company too,
+but do not acquire exclusive ownership of pre-existing or shared content-addressed
+blobs. Ordinary user uploads remain user-owned; no historical ownership is inferred.
+
+With fleet forwarding configured, the coordinator asks every known member and
+recorded placement home to stop and retain its eligible local company workloads.
+After the deadline, service reconciliation attempts permanent cleanup. The peer must
+verify both the fleet hop and the original caller's credential, and match the
+account, namespace and company supplied by the coordinator. Host-local requests
+(`scope=host`) are admitted only from authenticated peers and never fan out again.
+Results identify the serving `host`; `hosts` lists peers as `reported` or
+`unconfirmed`. An offline host, timeout, authorization refusal or invalid receipt
+is unconfirmed, never evidence that its data was erased. Without fleet forwarding,
+remote roles remain blocked.
+
+Each local role's spec is rechecked under the mutation lock before deleting its
+disk, so changes to its company or account invalidate the plan. The entire local
+disk target set is persisted before the first deletion. The coordinator also
+saves its host set and received replies in the authoritative fleet PostgreSQL
+store when configured. Concurrent updates merge under compare-and-swap, so a
+retry through another coordinator retains previously targeted hosts even if they
+disappeared from membership. An unavailable shared store refuses the operation;
+it never falls back to a local journal. Without fleet storage, the journal is a
+private, crash-durable file beside the disk policy file. Existing local targets
+and receipts are imported when that coordinator first uses shared storage.
+Previous replies are historical evidence, not confirmation that an unreachable
+host is empty. Shared receipt storage does not fence image or backup writers and
+does not establish exclusive storage ownership.
+
+Cloud runs a dedicated company-deletion worker every 60 seconds under its existing
+PostgreSQL leader lock. It calls the internal `POST /company-deletions/reconcile`
+with the configured fleet service credential. This is separate from customer
+webhook cron and introduces no Cadence dependency. HWS owns the tombstones,
+deadlines, host targets and receipts. Fleet installations use their shared
+PostgreSQL authority; standalone installations use durable local files. A failed
+shared-store read fails closed. Existing standalone tombstones must be reconciled
+with the shared store before enabling fleet mode; they are not silently ignored.
+
+Before `purge_after`, even service reconciliation only retries the stop-and-retain
+phase. Ordinary cleanup cannot purge tombstoned company disks. After the deadline,
+the worker attempts recorded, exclusively owned local disks and newly reserved S3
+backups. Backup cleanup requires acknowledged freeze receipts from every current
+and historically targeted host, confirmed writers and no shared or unattributed
+reference. Restore admission records cross-company sharing before reading a managed
+backup; sharing remains a blocker after the live consumer disappears. Freeze and
+cleanup also inventory existing deployment, rollout, handoff and retired records
+to preserve consumers admitted by older versions. Incomplete inventory blocks cleanup.
+Only the recorded producer erases the exact object, including historical versions,
+delete markers and multipart uploads, and saves success after verifying absence.
+Legacy source-only backups remain blocked. The pool must be stopped and protected
+retention, recovery and retirement holds still require resolution.
+
+A disk or recorded backup referenced by another deployment/sandbox is a shared
+resource blocker. Unknown ownership is also blocked; creation by this company
+alone is not permission to erase another company's shared resource. The response
+lists `erased`, `blocked` and `failed` resources without exposing other tenants'
+identities. Some exclusive resources can be erased even when others are blocked.
+Targets and results are saved in the host's disk policy store, bound to the
+deployment, namespace, account and company. A retry after restart retains prior
+results even after successful cleanup removed the live VM claims. An interrupted
+attempt with no remaining ownership evidence stays blocked for reconciliation;
+it is never reported as erased just because the files are absent. A resource
+that reappears after a saved success is blocked rather than erased again.
+History-write failure returns `503`; destructive work may already have occurred
+when saving its result fails. Host receipts remain local; the coordinator saves
+copies of the peer receipts it receives.
+
+`GET /deployments/:id/erasure` returns the durable operation and last observed
+host receipts, with the same company-role authorization as the deletion request.
+Customer POST requests remain `202`; they cannot force early purge.
+`?process=true` is reserved for authenticated fleet administration/service calls.
+Deploy the HWS endpoints and shared tombstone store before the Cloud worker;
+without the worker, accepted requests remain retained until reconciliation runs.
+Worker timeouts and failures retry on later ticks without changing the deadline.
+
+Reconciliation includes an `archive_request` for each operation, even when host
+cleanup is blocked. It binds the full company identity, original timestamps,
+known archive references and host freeze confirmations. Cloud records the
+tombstone in its archive authority, blocks admission, and reconciles both pending
+uploads and finalized archives. Only authenticated, explicitly company-owned
+uploads qualify; a deployment reference never adopts a user-owned archive.
+Shared and legacy consumers remain blockers after their live deployment disappears.
+
+New company archive uploads use Cloud-controlled, one-shot PUT capabilities
+(100 MiB maximum), with durable writer intent before provider I/O and completion
+only after provider acknowledgement. Freeze revokes unused capabilities. Cloud
+derives storage-writer quiescence from these records; HWS host freeze and URL
+expiry never establish it. Failed, interrupted or legacy external PUTs remain
+blocked. Ordinary user-owned uploads retain their existing behavior. A saved
+erasure receipt triggers read-only absence verification on retry; reappeared
+objects or unavailable inventory block success without deleting new data.
+
+Cloud returns its durable report through the internal
+`POST /company-deletions/archive-receipt` using the fleet service credential.
+HWS rejects a receipt for a different identity or deadline and stores it across
+restarts. A workspace archive clears only when that authority names the exact
+archive as erased with no remaining blockers. The next reconciliation incorporates
+the receipt; an omitted archive cannot clear a recorded reference. Neither endpoint
+is available to namespace-only callers. Both services must be upgraded before
+company archive cleanup can complete.
+
+New company image copies carry durable ownership records. Cleanup verifies the
+daemon's complete image inventory and references before deleting an exclusive
+image. Ordinary image offload does not create untracked copies of company-owned
+images. Shared or pre-existing unattributed images remain blocked.
+
+New workspace directories carry an exact company ownership marker. Runtime seed
+trees use company-scoped IDs, so two companies using the same snapshot do not
+share a deletable runtime seed. Cleanup requires the retention deadline, finished
+writers, every host's freeze acknowledgment and confirmed disk erasure before it
+removes these copies. A directory receipt also covers completed local captures
+and restores within that directory, but never a published archive. Legacy,
+shared, unfinished or reappeared copies remain blocked.
+
+New company workspace publications use immutable private S3/local destinations
+and a durable, compare-and-swap head. Remote artifact publications use the
+workspace's own service credential and company ownership protocol, without
+updating an ordinary shared tag. Cleanup addresses the original store and
+endpoint, verifies permanent deletion, and refuses shared or incomplete receipts.
+Legacy snapshot references remain visible blockers; reading one does not adopt
+its source as exclusively owned.
+
+Company builds use isolated Docker-container Buildx builders and direct tar
+export, rather than the host's shared Docker layer cache. The builder container
+and cache volume must disappear before the cache writer is confirmed. Checkouts,
+recipes, rootfs downloads and build temporary files have private ownership
+directories. Mounts and their runtime tree copies are scoped by account,
+namespace and company, even when their source digest is identical. Ordinary
+deployments retain the shared cache and mount paths. This requires a runtime
+supporting `heyvm mvm build --local-only --isolated-builder`; an older runtime
+fails the company build instead of silently falling back to shared layers.
+
+The permanent-cleanup phase returns `200` with `recorded_resources_erased:true`
+only when every recorded resource and current or historical host reports success.
+Otherwise it returns `409` with resource and host blockers. **A `409` can include
+completed destructive work.** The status endpoint reports the last saved result;
+it does not perform a fresh inventory. `company_erasure_complete` remains false:
+these receipts do not certify unrecorded copies, legacy workspace publications,
+unattributed historical build/materialization copies or provider backups. An empty recorded
+inventory is not an all-copies company deletion certificate.
 
 ### Fleet views, control plane and releases (operator)
 

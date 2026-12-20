@@ -133,6 +133,7 @@ struct Inner {
     /// Last time each blob was served, for least-recently-used eviction.
     access: Mutex<HashMap<Digest, SystemTime>>,
     public: RwLock<Arc<PublicIndex>>,
+    ownership_cache: tokio::sync::OnceCell<String>,
 }
 
 impl Registry {
@@ -154,6 +155,7 @@ impl Registry {
                 fills: Mutex::new(HashMap::new()),
                 access: Mutex::new(HashMap::new()),
                 public: RwLock::new(Arc::new(PublicIndex::default())),
+                ownership_cache: tokio::sync::OnceCell::new(),
             }),
         }
     }
@@ -164,6 +166,120 @@ impl Registry {
 
     pub fn remote(&self) -> Option<&Remote> {
         self.inner.remote.as_ref()
+    }
+
+    pub fn ownership(&self) -> Result<crate::ownership::Ledger> {
+        let remote = match self.remote() {
+            Some(remote) => remote.clone(),
+            None => Remote::fs(self.store().root().join("company-ownership"))?,
+        };
+        Ok(crate::ownership::Ledger::new(remote))
+    }
+
+    async fn ownership_cache(&self) -> Result<&str> {
+        self.inner.ownership_cache.get_or_try_init(|| async {
+            let local = Remote::fs(self.store().root().join("company-cache"))?;
+            let id = match local.get("id", None).await? {
+                Fetched::Found { body, .. } => String::from_utf8(body).map_err(|_| Error::Remote("invalid cache identity".into()))?,
+                Fetched::NotFound => {
+                    let id = crate::ownership::nonce()?;
+                    match local.put("id", id.as_bytes().to_vec(), Cond::IfAbsent).await {
+                        Ok(_) => id,
+                        Err(Error::PreconditionFailed(_)) => match local.get("id", None).await? {
+                            Fetched::Found { body, .. } => String::from_utf8(body).map_err(|_| Error::Remote("invalid cache identity".into()))?,
+                            _ => return Err(Error::Remote("cache identity disappeared".into())),
+                        },
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => return Err(Error::Remote("cache identity unavailable".into())),
+            };
+            if local.head("inventoried").await?.is_none() {
+                // A pre-upgrade cache is an independent, unattributed copy.
+                // Never infer company ownership from a matching content hash.
+                for blob in self.store().list_blobs().await? {
+                    self.ownership()?.write(&blob.digest, None, &id, true).await?.finish().await?;
+                }
+                local.put("inventoried", b"complete\n".to_vec(), Cond::Always).await?;
+            }
+            Ok::<_, Error>(id)
+        }).await.map(String::as_str)
+    }
+
+    pub async fn begin_blob_write(&self, digest: &Digest) -> Result<crate::ownership::Lease> {
+        let cache = self.ownership_cache().await?;
+        let ledger = self.ownership()?;
+        let owner = crate::ownership::current_owner();
+        let mut preexisting = self.store().has(digest).await?;
+        if owner.is_some() && ledger.get(digest).await?.is_none() {
+            let remote = self.remote().ok_or(Error::ReadOnly)?;
+            preexisting |= remote.head(&keys::blob(digest)).await?.is_some();
+            if !preexisting { remote.verify_absent(&keys::blob(digest)).await?; }
+        }
+        ledger.write(digest, owner.as_deref(), cache, preexisting).await
+    }
+
+    async fn access_blob(&self, digest: &Digest) -> Result<()> {
+        let cache = self.ownership_cache().await?;
+        let owner = crate::ownership::current_owner();
+        crate::ownership::keep_read(self.ownership()?.access(digest, owner.as_deref(), cache).await?);
+        Ok(())
+    }
+
+    async fn share_blob(&self, digest: &Digest) -> Result<()> {
+        if let Some(lease) = self.ownership()?.access(digest, None, self.ownership_cache().await?).await? {
+            lease.finish().await?;
+        }
+        Ok(())
+    }
+
+    /// Clear revoked bytes on every regional cache, including on restart.
+    pub async fn reconcile_company_cache(&self) -> Result<()> {
+        let cache = self.ownership_cache().await?;
+        let ledger = self.ownership()?;
+        for (digest, record) in ledger.records().await? {
+            if !record.revoked || !record.caches.contains(cache) { continue; }
+            if record.conflicted_caches.contains(cache) {
+                return Err(Error::Remote("cache content requires operator reconciliation".into()));
+            }
+            if record.cleared_caches.contains(cache) {
+                if self.store().has(&digest).await? {
+                    ledger.cache_conflicted(&digest, cache).await?;
+                    return Err(Error::Remote("erased cache content reappeared; operator review required".into()));
+                }
+                continue;
+            }
+            self.store().evict_blob(&digest).await?;
+            if self.store().has(&digest).await? { continue; } // A hardlink/materialization still holds it.
+            self.inner.confirmed.lock().expect("confirmed lock").remove(&digest);
+            ledger.cache_erased(&digest, cache).await?;
+        }
+        Ok(())
+    }
+
+    /// The caller freezes company producers first. Shared/unknown content and
+    /// unconfirmed regional copies remain explicit blockers, not successes.
+    pub async fn erase_company_blobs(&self, owner: &str) -> Result<Vec<serde_json::Value>> {
+        let ledger = self.ownership()?;
+        ledger.revoke_owner(owner).await?;
+        let mut results = Vec::new();
+        for (digest, record) in ledger.records().await? {
+            if record.owner.as_deref() != Some(owner) && !record.consumers.contains(owner) { continue; }
+            let result = async {
+                let record = ledger.fence(&digest, owner).await?;
+                self.reconcile_company_cache().await?;
+                let remote = self.remote().ok_or(Error::ReadOnly)?;
+                if record.remote_erased { remote.verify_absent(&keys::blob(&digest)).await?; }
+                else { remote.erase(&keys::blob(&digest)).await?; ledger.remote_erased(&digest).await?; }
+                ledger.get(&digest).await?.ok_or_else(|| Error::Remote("erasure receipt disappeared".into()))
+            }.await;
+            match result {
+                Ok(record) => results.push(serde_json::json!({"digest":digest,"status":if record.complete() {"erased"} else {"pending"},
+                    "caches":record.caches,"cleared_caches":record.cleared_caches,"conflicted_caches":record.conflicted_caches})),
+                Err(error) => results.push(serde_json::json!({"digest":digest,"status":"blocked","reason":error.to_string()})),
+            }
+        }
+        Ok(results)
     }
 
     pub fn public_index(&self) -> Arc<PublicIndex> {
@@ -187,6 +303,9 @@ impl Registry {
     }
 
     async fn tick(&self) {
+        if let Err(error) = self.reconcile_company_cache().await {
+            tracing::warn!(%error, "company cache erasure remains unconfirmed");
+        }
         if self.inner.remote.is_some() {
             match self.sync().await {
                 Ok(r) if r.fetched > 0 || r.removed > 0 => {
@@ -242,10 +361,13 @@ impl Registry {
     /// Make an uploaded blob durable in the remote. Called after the local
     /// insert has verified the bytes; returns once the remote holds them.
     pub async fn publish_blob(&self, d: &Digest) -> Result<()> {
+        let lease = self.begin_blob_write(d).await?;
         let Some(remote) = &self.inner.remote else {
+            lease.finish().await?;
             return Ok(());
         };
         if self.blob_in_remote(d).await? {
+            lease.finish().await?;
             return Ok(());
         }
         let enc = self.inner.store.encode_blob(d).await?;
@@ -254,6 +376,7 @@ impl Registry {
         remote.upload(&keys::blob(d), Box::new(enc), len).await?;
         tracing::info!(digest = %d, bytes = len, secs = started.elapsed().as_secs_f32(), "blob uploaded to the remote");
         self.confirm(d);
+        lease.finish().await?;
         Ok(())
     }
 
@@ -291,6 +414,23 @@ impl Registry {
     /// Make sure the blob is in the local cache, fetching it from the remote
     /// if need be. `NotFound` if neither has it.
     pub async fn ensure_blob(&self, d: &Digest) -> Result<BlobInfo> {
+        self.access_blob(d).await?;
+        self.ensure_blob_inner(d).await
+    }
+
+    /// HEAD transfers metadata, not a customer copy of the bytes. It still
+    /// registers the cache and participates in revocation and in-flight drain.
+    pub async fn blob_metadata(&self, d: &Digest) -> Result<BlobInfo> {
+        let cache = self.ownership_cache().await?;
+        let ledger = self.ownership()?;
+        let owner = crate::ownership::current_owner();
+        let lease = ledger.metadata(d, owner.as_deref(), cache).await?;
+        let result = self.ensure_blob_inner(d).await;
+        if let Some(lease) = lease { lease.finish().await?; }
+        result
+    }
+
+    async fn ensure_blob_inner(&self, d: &Digest) -> Result<BlobInfo> {
         self.touch(d);
         match self.inner.store.stat(d).await {
             Err(Error::NotFound(_)) if self.inner.remote.is_some() => {}
@@ -407,6 +547,7 @@ impl Registry {
     /// Make sure the remote holds blob `d`, publishing the local copy if only
     /// this region has it. `false` if neither does.
     async fn promote_blob(&self, d: &Digest) -> Result<bool> {
+        self.share_blob(d).await?;
         if self.blob_in_remote(d).await? {
             return Ok(true);
         }
@@ -452,6 +593,7 @@ impl Registry {
     /// Whatever `d` names — manifest or blob — in the remote. `false` if
     /// neither the remote nor this region holds it.
     async fn promote(&self, d: &Digest) -> Result<bool> {
+        self.share_blob(d).await?;
         if self.manifest_in_remote(d).await? || self.blob_in_remote(d).await? {
             return Ok(true);
         }

@@ -95,7 +95,7 @@ impl Operation {
 
 pub fn reserved(d: &Deployment) -> bool {
     let state = d.state();
-    state.retirement.is_some() || state.rollouts.iter().any(|o| matches!(o.status.as_str(), "running" | "reconciliation_required")
+    state.retirement.is_some() || state.company_deleted_at.is_some() || state.rollouts.iter().any(|o| matches!(o.status.as_str(), "running" | "reconciliation_required")
         || o.status == "failed" && !o.failure_settled)
         || state.create_attempts.iter().any(|a| a.allocation.is_some() && !a.runtime_observed)
         || state.route_handoff.as_ref().is_some_and(|h| h.phase != crate::registry::RouteHandoffPhase::Committed)
@@ -108,7 +108,7 @@ pub fn protected_ids(state: &DeploymentState) -> impl Iterator<Item = &String> {
 /// Both startup and continuous adoption must apply this before health or cleanup.
 pub fn adoptable(d: &Deployment, name: &str, id: &str) -> bool {
     let state = d.state();
-    if state.retirement.is_some() {return false;}
+    if state.retirement.is_some() || state.company_deleted_at.is_some() {return false;}
     if state.rollouts.iter().any(|o| o.retained_source_ids.iter().any(|retained| retained == id)) {return false;}
     if state.create_attempts.iter().any(|a| a.allocation.is_some() && !a.runtime_observed) { return false; }
     if let Some(prefix) = &state.active_prefix {

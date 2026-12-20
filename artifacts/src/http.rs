@@ -51,6 +51,7 @@ pub struct ServeState {
     api_key: Option<Arc<String>>,
     /// Reject every mutating route. For a VM that only serves content.
     read_only: bool,
+    company_erasure: bool,
 }
 
 impl ServeState {
@@ -59,7 +60,15 @@ impl ServeState {
             registry,
             api_key: api_key.map(Arc::new),
             read_only,
+            company_erasure: false,
         }
+    }
+
+    /// Enable only after every regional daemon has upgraded and inventoried
+    /// its cache. Mixed-version fleets cannot issue all-cache erasure receipts.
+    pub fn with_company_erasure(mut self, enabled: bool) -> Self {
+        self.company_erasure = enabled;
+        self
     }
 
     fn store(&self) -> &Store {
@@ -107,7 +116,8 @@ pub async fn serve(config: &Config, opts: ServeOptions) -> crate::Result<()> {
         crate::registry::options_from_env(config)?,
     );
     registry.start_background().await;
-    let state = ServeState::new(registry.clone(), opts.api_key.clone(), opts.read_only);
+    let state = ServeState::new(registry.clone(), opts.api_key.clone(), opts.read_only)
+        .with_company_erasure(std::env::var("ART_COMPANY_ERASURE_ENABLED").as_deref() == Ok("1"));
     let hub = opts.hub.then(|| crate::hub::HubState {
         registry: registry.clone(),
         host: opts.hub_host.clone(),
@@ -236,6 +246,8 @@ pub fn router(state: ServeState) -> Router {
         .with_state(state.clone());
 
     let rest = Router::new()
+        .route("/companies/{owner}/revocation", axum::routing::post(revoke_company_blobs))
+        .route("/companies/{owner}/erasure", axum::routing::post(erase_company_blobs))
         .route("/blobs/{digest}", get(get_blob).head(head_blob))
         // Wildcards, so a namespaced reference reaches the handler whether
         // its '/' arrives raw (`/tags/heyo/postgres:16`) or percent-encoded.
@@ -387,6 +399,9 @@ async fn require_dashboard_auth(
 /// flag would hide the day the key rotated.
 async fn authorize(State(st): State<ServeState>, mut req: Request, next: Next) -> Response {
     let Some(expected) = &st.api_key else {
+        if req.headers().contains_key("x-art-company-owner") || req.uri().path().starts_with("/companies/") {
+            return ApiError(Error::Unauthorized).into_response();
+        }
         return next.run(req).await;
     };
     // `x-api-key` first: a request carrying both is the gate-plus-store shape,
@@ -405,6 +420,9 @@ async fn authorize(State(st): State<ServeState>, mut req: Request, next: Next) -
         && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD)
         && anon_allowed(&st, req.uri().path()).await
     {
+        if req.headers().contains_key("x-art-company-owner") {
+            return ApiError(Error::Unauthorized).into_response();
+        }
         req.extensions_mut().insert(Anonymous);
         return next.run(req).await;
     }
@@ -427,7 +445,55 @@ async fn authorize(State(st): State<ServeState>, mut req: Request, next: Next) -
         // silently drops it.
         return ApiError(Error::Unauthorized).into_response();
     }
-    next.run(req).await
+    let Some(owner) = req.headers().get("x-art-company-owner") else { return next.run(req).await; };
+    let Ok(owner) = owner.to_str().ok().and_then(|owner| Digest::parse(owner).ok()).ok_or(()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let read = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
+    if !read && (!st.company_erasure || st.registry.remote().is_none() || !req.uri().path().starts_with("/blobs/")) {
+        return (StatusCode::CONFLICT, "company blob ownership is not enabled on this store").into_response();
+    }
+    let scope = Arc::new(crate::ownership::RequestScope {
+        owner: Some(owner.to_string()), reads: std::sync::Mutex::new(Vec::new()),
+    });
+    let response = crate::ownership::REQUEST.scope(scope.clone(), next.run(req)).await;
+    response.map(|body| {
+        use futures_util::StreamExt;
+        Body::from_stream(futures_util::stream::unfold((body.into_data_stream(), scope), |(mut stream, scope)| async {
+            stream.next().await.map(|chunk| (chunk, (stream, scope)))
+        }))
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct EraseCompanyBlobs { confirm_owner: String }
+
+async fn revoke_company_blobs(State(st): State<ServeState>, Path(owner): Path<String>, Json(body): Json<EraseCompanyBlobs>)
+    -> Result<Response, ApiError> {
+    st.writable()?;
+    if !st.company_erasure || st.registry.remote().is_none() {
+        return Ok((StatusCode::CONFLICT, "company erasure is not enabled on this store").into_response());
+    }
+    Digest::parse(&owner).map_err(Error::from)?;
+    if body.confirm_owner != owner { return Ok(StatusCode::BAD_REQUEST.into_response()); }
+    st.registry.ownership()?.revoke_owner(&owner).await?;
+    Ok(Json(serde_json::json!({"owner":owner,"revoked":true})).into_response())
+}
+
+async fn erase_company_blobs(State(st): State<ServeState>, Path(owner): Path<String>, Json(body): Json<EraseCompanyBlobs>)
+    -> Result<Response, ApiError> {
+    st.writable()?;
+    if !st.company_erasure || st.registry.remote().is_none() {
+        return Ok((StatusCode::CONFLICT, "company erasure is not enabled on this store").into_response());
+    }
+    Digest::parse(&owner).map_err(Error::from)?;
+    if body.confirm_owner != owner { return Ok(StatusCode::BAD_REQUEST.into_response()); }
+    let resources = st.registry.erase_company_blobs(&owner).await?;
+    let complete = resources.iter().all(|resource| resource["status"] == "erased");
+    Ok((if complete { StatusCode::OK } else { StatusCode::CONFLICT }, Json(serde_json::json!({
+        "owner":owner,"resources":resources,"recorded_blobs_erased":complete,
+        "scope":"recorded company blobs and enrolled regional caches; not external materializations"
+    }))).into_response())
 }
 
 /// Whether an anonymous `GET`/`HEAD` of `path` is allowed.
@@ -522,8 +588,8 @@ async fn head_blob(
     Path(digest): Path<String>,
 ) -> Result<Response, ApiError> {
     let d = Digest::parse(&digest).map_err(Error::from)?;
-    let info = st.registry.ensure_blob(&d).await?;
-    Ok(blob_headers(&info).into_response())
+    let info = st.registry.blob_metadata(&d).await?;
+    Ok(response_blob_headers(&st.registry, &info).await?.into_response())
 }
 
 /// The media type of a blob sent as [`crate::asp`], requested with `Accept`.
@@ -562,7 +628,7 @@ async fn get_blob(
             Ok::<_, std::io::Error>((!chunk.is_empty()).then_some((chunk, enc)))
         });
         let mut resp = Body::from_stream(stream).into_response();
-        let mut h = blob_headers(&info);
+        let mut h = response_blob_headers(&st.registry, &info).await?;
         h.insert(header::CONTENT_LENGTH, len.into());
         h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(SPARSE_MEDIA_TYPE));
         // Another representation of the same digest: a cache must not hand
@@ -578,7 +644,7 @@ async fn get_blob(
     // digest covers the logical stream, and that is what a caller expects.
     let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
     let mut resp = Body::from_stream(stream).into_response();
-    *resp.headers_mut() = blob_headers(&info);
+    *resp.headers_mut() = response_blob_headers(&st.registry, &info).await?;
     Ok(resp)
 }
 
@@ -589,6 +655,7 @@ async fn put_blob(
 ) -> Result<Response, ApiError> {
     st.writable()?;
     let expected = Digest::parse(&digest).map_err(Error::from)?;
+    let lease = st.registry.begin_blob_write(&expected).await?;
 
     use futures_util::TryStreamExt;
     let reader = tokio_util::io::StreamReader::new(
@@ -616,12 +683,28 @@ async fn put_blob(
     // then the local copy is only a cache, and a region that fails here has
     // not published anything.
     st.registry.publish_blob(&info.digest).await?;
+    lease.finish().await?;
     let status = if info.deduped {
         StatusCode::OK
     } else {
         StatusCode::CREATED
     };
-    Ok((status, Json(blob_json(&info))).into_response())
+    let mut result = blob_json(&info);
+    if let Some(owner) = crate::ownership::current_owner() {
+        let record = st.registry.ownership()?.get(&info.digest).await?
+            .ok_or_else(|| ApiError(Error::Remote("ownership receipt disappeared".into())))?;
+        result["company_owner"] = serde_json::json!(owner);
+        result["company_exclusive"] = serde_json::json!(record.exclusive(&owner));
+    }
+    Ok((status, Json(result)).into_response())
+}
+
+async fn response_blob_headers(registry: &Registry, info: &BlobInfo) -> Result<HeaderMap, ApiError> {
+    let mut headers = blob_headers(info);
+    if registry.ownership()?.get(&info.digest).await?.is_some_and(|record| record.owner.is_some()) {
+        headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store"));
+    }
+    Ok(headers)
 }
 
 fn blob_headers(info: &BlobInfo) -> HeaderMap {
@@ -1171,6 +1254,128 @@ mod tests {
 
     async fn body_string(r: Response) -> String {
         String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn company_erasure_drains_reads_and_waits_for_every_cache_after_restart() {
+        use sha2::{Digest as _, Sha256};
+        let d = tmpdir();
+        let remote = crate::remote::Remote::fs(d.path().join("bucket")).unwrap();
+        let region = |name: &str| {
+            let store = Store::open(&Config {
+                root: d.path().join(name), min_free_bytes: 0, gc_min_age: Duration::ZERO,
+                heyvm_images_dir: d.path().join(format!("{name}-images")),
+            }).unwrap();
+            let registry = Registry::new(store, Some(remote.clone()), Default::default());
+            let app = router(ServeState::new(registry.clone(), Some("secret".into()), false)
+                .with_company_erasure(true));
+            (app, registry)
+        };
+        let owner = "a".repeat(64);
+        let data = b"company-exclusive-rootfs";
+        let digest = format!("{:x}", Sha256::digest(data));
+        let blob = format!("/blobs/{digest}");
+        let (first, first_registry) = region("first");
+        let (second, second_registry) = region("second");
+        let response = first.clone().oneshot(HttpRequest::put(&blob)
+            .header("x-api-key", "secret").header("x-art-company-owner", &owner)
+            .body(Body::from(data.to_vec())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let receipt: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(receipt["company_exclusive"], true);
+        let held = second.clone().oneshot(HttpRequest::get(&blob)
+            .header("x-api-key", "secret").header("x-art-company-owner", &owner)
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(held.headers()[header::CACHE_CONTROL], "private, no-store");
+        let erase = || HttpRequest::post(format!("/companies/{owner}/erasure"))
+            .header("x-api-key", "secret").header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({"confirm_owner":owner}).to_string())).unwrap();
+        let response = first.clone().oneshot(erase()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(first_registry.store().has(&Digest::parse(&digest).unwrap()).await.unwrap());
+        let response = first.clone().oneshot(HttpRequest::put(&blob)
+            .header("x-api-key", "secret").body(Body::from(data.to_vec())).unwrap()).await.unwrap();
+        assert!(!response.status().is_success(), "unscoped uploads cannot acquire revoked bytes while a reader delays purge");
+        assert_eq!(body_string(held).await.as_bytes(), data);
+        // Body-drop releases the durable read asynchronously. Until then the
+        // HTTP erasure endpoint must remain a conflict, never an early success.
+        for _ in 0..100 {
+            let response = first.clone().oneshot(erase()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let report: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+            if report["resources"][0]["status"] == "pending" { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for app in [&first, &second] {
+            let response = app.clone().oneshot(HttpRequest::get(&blob)
+                .header("x-api-key", "secret").header("x-art-company-owner", &owner)
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert!(!response.status().is_success(), "revoked cache hits must not serve bytes");
+        }
+        drop(second);
+        drop(second_registry);
+        let (_, restarted) = region("second");
+        restarted.reconcile_company_cache().await.unwrap();
+        let response = first.clone().oneshot(erase()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{}", body_string(response).await);
+        assert!(!restarted.store().has(&Digest::parse(&digest).unwrap()).await.unwrap());
+        let response = first.clone().oneshot(HttpRequest::put(&blob)
+            .header("x-api-key", "secret").header("x-art-company-owner", &owner)
+            .body(Body::from(data.to_vec())).unwrap()).await.unwrap();
+        assert!(!response.status().is_success(), "retries cannot resurrect deleted company bytes");
+        // Out-of-band reappearance invalidates a receipt and is preserved for
+        // investigation rather than silently deleted on the next retry.
+        restarted.store().insert_async(data.as_slice(), crate::Shape::SQUASH).await.unwrap();
+        assert!(restarted.reconcile_company_cache().await.is_err());
+        assert_eq!(first.oneshot(erase()).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn company_erasure_preserves_shared_and_user_owned_bytes() {
+        use sha2::{Digest as _, Sha256};
+        for ordinary_upload in [false, true] {
+            let d = tmpdir();
+            let store = Store::open(&Config {
+                root: d.path().join("cache"), min_free_bytes: 0, gc_min_age: Duration::ZERO,
+                heyvm_images_dir: d.path().join("images"),
+            }).unwrap();
+            let remote = crate::remote::Remote::fs(d.path().join("bucket")).unwrap();
+            let registry = Registry::new(store, Some(remote), Default::default());
+            let app = router(ServeState::new(registry, Some("secret".into()), false).with_company_erasure(true));
+            let owner = "a".repeat(64);
+            let other = "b".repeat(64);
+            let data = b"shared-rootfs";
+            let digest = format!("{:x}", Sha256::digest(data));
+            let path = format!("/blobs/{digest}");
+            let mut upload = HttpRequest::put(&path).header("x-api-key", "secret");
+            if !ordinary_upload { upload = upload.header("x-art-company-owner", &owner); }
+            let response = app.clone().oneshot(upload.body(Body::from(data.to_vec())).unwrap()).await.unwrap();
+            assert!(response.status().is_success());
+            body_string(response).await;
+            // Both companies consume it. Ownership cannot be inferred from a
+            // digest that an ordinary upload created before either company.
+            for company in [&owner, &other] {
+                let response = app.clone().oneshot(HttpRequest::get(&path)
+                    .header("x-api-key", "secret").header("x-art-company-owner", company)
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(body_string(response).await.as_bytes(), data);
+            }
+            let response = app.clone().oneshot(HttpRequest::post(format!("/companies/{owner}/erasure"))
+                .header("x-api-key", "secret").header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({"confirm_owner":owner}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            for method in ["GET", "HEAD"] {
+                for (company, allowed) in [(&owner, false), (&other, true)] {
+                    let response = app.clone().oneshot(HttpRequest::builder().method(method).uri(&path)
+                        .header("x-api-key", "secret").header("x-art-company-owner", company)
+                        .body(Body::empty()).unwrap()).await.unwrap();
+                    assert_eq!(response.status().is_success(), allowed, "{method}, ordinary={ordinary_upload}");
+                    if allowed && method == "GET" { assert_eq!(body_string(response).await.as_bytes(), data); }
+                }
+            }
+        }
     }
 
     #[test]
