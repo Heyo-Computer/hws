@@ -1093,6 +1093,7 @@ impl Jobs {
             });
         };
         if let Some(r) = ref_override {
+            refuse_off_spec_ref_on_spread_site(&deployment.spec, &r)?;
             spec.artifact_ref = r;
             // The stored spec was validated on registration; an override was not.
             let probe = crate::config::DeploymentSpec {
@@ -1145,6 +1146,7 @@ impl Jobs {
         if deployment.spec.vm.is_some() && deployment.desired_replicas() == 0 {
             return Err(StartError::BadRef("correlated pulls require a non-zero desired replica target; app-lb will not invent scaling demand".into()));
         }
+        refuse_off_spec_ref_on_spread_site(&deployment.spec, &digest)?;
         let Some(mut artifact) = deployment.spec.artifact.clone() else {
             return Err(StartError::NoSpec { id: deployment_id.into(), kind: JobKind::ArtifactPull });
         };
@@ -3192,6 +3194,33 @@ fn describe(cmd: &tokio::process::Command) -> String {
     out
 }
 
+/// A spread site serves its spec's `artifact.ref` on every host
+/// (`Jobs::sync_spread_sites`). A pull of any other `ref` would change this
+/// host's files only: the fleet would serve two builds under one name, and
+/// this host would go back to the spec's `ref` after its next restart. So a
+/// different build is rolled out by editing `artifact.ref`, never by a one-off
+/// pull on one host.
+fn refuse_off_spec_ref_on_spread_site(
+    spec: &crate::config::DeploymentSpec,
+    requested: &str,
+) -> Result<(), StartError> {
+    let spread = spec
+        .placement
+        .as_ref()
+        .is_some_and(|p| p.mode == crate::config::PlacementMode::Spread);
+    let current = spec.artifact.as_ref().map(|a| a.artifact_ref.as_str());
+    if spec.site.is_some() && spread && current != Some(requested) {
+        return Err(StartError::BadRef(format!(
+            "`{}` is a spread site, so every host serves its artifact.ref; a pull of another \
+             ref would change this host only. Set artifact.ref to {requested} instead, and \
+             each host pulls it within {}s",
+            spec.id,
+            SITE_SYNC_INTERVAL.as_secs()
+        )));
+    }
+    Ok(())
+}
+
 fn new_job_id() -> String {
     let mut bytes = [0u8; 6];
     if openssl::rand::rand_bytes(&mut bytes).is_err() {
@@ -3553,6 +3582,54 @@ mod tests {
         jobs.registry.upsert(site("retail", second, spread));
         assert_eq!(jobs.sync_spread_sites(), vec!["retail".to_string()]);
         idle(&jobs, "retail").await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A one-off `ref` on one host of a spread site would leave the fleet
+    /// serving two builds under one name, and that host would go back to the
+    /// spec's `ref` after a restart. Both pull forms refuse it and name the
+    /// edit to make instead; the spec's own `ref`, and any pinned site, still
+    /// take a one-off pull.
+    #[tokio::test]
+    async fn a_spread_site_pulls_only_its_specs_ref() {
+        let dir = scratch("site-one-off");
+        let jobs = jobs_at(&dir);
+        let root = dir.join("sites").join("default").join("retail");
+        let current = "4bb6eee246fcdfeff9d9467caec81df044e95d58777cdfebb830b1c58f03c1e2";
+        let other = "19bdaff1dc422fa861ec9f0a227ca8e327ce66b5783e8cd2b8b88b253f6f57ed";
+        let site = |id: &str, placement: serde_json::Value| -> crate::config::DeploymentSpec {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "namespace": "default", "routes": [{"host": format!("{id}.example")}],
+                "site": {"root": root.display().to_string()},
+                "artifact": {"store": "http://127.0.0.1:1", "ref": current},
+                "placement": placement,
+            }))
+            .unwrap()
+        };
+        jobs.registry
+            .upsert(site("retail", serde_json::json!({"mode": "spread"})));
+        jobs.registry.upsert(site(
+            "docs",
+            serde_json::json!({"mode": "pinned", "home": "us5"}),
+        ));
+
+        let refused = |r: Result<JobRecord, StartError>| match r {
+            Err(StartError::BadRef(m)) => {
+                assert!(m.contains("spread site") && m.contains(other), "{m}")
+            }
+            other => panic!("expected a refusal naming artifact.ref, got {other:?}"),
+        };
+        refused(jobs.start_pull("retail", Some(other.into()), false));
+        refused(jobs.start_correlated_pull("retail", "op-1".into(), other.into(), true));
+        assert!(!jobs.is_busy("retail"), "a refused pull takes no slot");
+
+        // The spec's own ref is what every host serves anyway.
+        jobs.start_pull("retail", Some(current.into()), false)
+            .unwrap();
+        idle(&jobs, "retail").await;
+        // A pinned site is one host's, so a one-off pull there is a rollback tool.
+        jobs.start_pull("docs", Some(other.into()), false).unwrap();
+        idle(&jobs, "docs").await;
         std::fs::remove_dir_all(&dir).ok();
     }
 

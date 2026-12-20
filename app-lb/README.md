@@ -5495,8 +5495,9 @@ pulls that digest into its own copy of `site.root`. A fleet host checks every
 20 s, starts a pull for each spread site it is not yet serving, and retries a
 failed one after 5 minutes. Any host can then answer the site's routes, and DNS
 can name all of them. Rolling out a new build is one edit of `artifact.ref`, on
-any host; each host's next check pulls it. A site whose files got there any
-other way, or one that names a tag, stays `pinned`:
+any host; each host's next check pulls it. A one-off `pull` of any other `ref`
+is refused on a spread site, because it would change one host only. A site
+whose files got there any other way, or one that names a tag, stays `pinned`:
 
 ```json
 "artifact": {"store": "https://art.example", "ref": "4bb6eee2…c1e2", "strip_components": 1},
