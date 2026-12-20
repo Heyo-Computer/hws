@@ -24,7 +24,7 @@ pub(crate) async fn tip(repository: &str, reference: &str, token: &str) -> Resul
     let home_s = home.path().to_string_lossy();
     let key = format!("http.{repository}.extraHeader");
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-    let auth = format!("Authorization: Basic {basic}");
+    let auth = if token.is_empty() { String::new() } else { format!("Authorization: Basic {basic}") };
     let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "3"),
@@ -55,7 +55,7 @@ pub(crate) async fn speculative_source(
     let home_s = home.path().to_string_lossy();
     let key = format!("http.{repository}.extraHeader");
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-    let auth = format!("Authorization: Basic {basic}");
+    let auth = if token.is_empty() { String::new() } else { format!("Authorization: Basic {basic}") };
     let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "4"),
@@ -141,7 +141,7 @@ pub async fn build_source_scoped(
     let home_s = home.path().to_string_lossy();
     let key = format!("http.{repository}.extraHeader");
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-    let auth = format!("Authorization: Basic {basic}");
+    let auth = if token.is_empty() { String::new() } else { format!("Authorization: Basic {basic}") };
     let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "3"),
