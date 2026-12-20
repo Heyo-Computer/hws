@@ -70,6 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod company;
 mod recovery;
 pub use recovery::{Recovery, RecoveryRequest};
 
@@ -314,6 +315,12 @@ pub struct Workspaces {
     http: reqwest::Client,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DirectoryOwner {
+    identity: crate::erasure::CompanyIdentity,
+    reservation: String,
+}
+
 impl Workspaces {
     pub fn new(
         cfg: WorkspaceConfig,
@@ -484,10 +491,178 @@ impl Workspaces {
         }
     }
 
+    /// Only a directory created under this protocol receives ownership. An old
+    /// directory without a marker remains unattributed, even if its name matches.
+    fn ensure_directory(&self, deployment_id: &str) -> Result<(), String> {
+        if !matches!(Path::new(deployment_id).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]) {
+            return Err("invalid workspace directory identity".into());
+        }
+        self.ensure_root()?;
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(self.cfg.root.join(".ownership.lock")).map_err(|error| error.to_string())?;
+        lock.lock().map_err(|error| error.to_string())?;
+        let deployment = self.registry.get(deployment_id);
+        if deployment.as_ref().is_some_and(|deployment| self.registry.company_deletions.blocks(&deployment.spec)) {
+            return Err("company deletion forbids workspace writes".into());
+        }
+        let directory = self.dir(deployment_id);
+        let created = match std::fs::create_dir(&directory) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?.file_type().is_symlink() {
+                    return Err("workspace directory is a symlink".into());
+                }
+                false
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let marker = directory.join(".company-owner.json");
+        if created && let Some(deployment) = &deployment {
+            if let Some(reservation) = self.registry.company_deletions.reserve(&deployment.spec, "workspace_directory",
+                self.registry.fleet_host().unwrap_or("local"), vec![directory.to_string_lossy().into_owned()])? {
+                use std::io::Write;
+                let owner = DirectoryOwner { identity: reservation.identity.clone(), reservation: reservation.id.clone() };
+                let bytes = serde_json::to_vec(&owner).map_err(|error| error.to_string())?;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker).map_err(|error| error.to_string())?;
+                file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+                std::fs::File::open(&directory).and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
+                self.registry.company_deletions.finish(&reservation, &[])?;
+            }
+        } else if marker.exists() {
+            let owner: DirectoryOwner = serde_json::from_slice(&std::fs::read(&marker).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+            if deployment.as_ref().and_then(|deployment| crate::company_deletion::Store::identity(&deployment.spec)).as_ref() != Some(&owner.identity) {
+                return Err("workspace directory belongs to another company identity".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_directory_for(&self, spec: &DeploymentSpec) -> Result<(), String> {
+        self.ensure_directory(&spec.id)?;
+        match std::fs::read(self.dir(&spec.id).join(".company-owner.json")) {
+            Ok(bytes) => {
+                let owner: DirectoryOwner = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                if crate::company_deletion::Store::identity(spec).as_ref() != Some(&owner.identity) {
+                    return Err("workspace writer identity differs from its directory owner".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        Ok(())
+    }
+
+    /// Company seed copies use a separate runtime identity. Sharing a source
+    /// snapshot does not make one company's runtime cache another's property.
+    pub async fn prepare_company_seed(&self, spec: &DeploymentSpec, seed: &crate::vm::WorkspaceSeed)
+        -> Result<crate::vm::WorkspaceSeed, String> {
+        let Some(identity) = crate::company_deletion::Store::identity(spec) else {
+            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+                return Err("company seed requires account ownership".into());
+            }
+            return Ok(seed.clone());
+        };
+        let id = crate::company_deletion::Store::seed_id(&identity, &seed.tree_id);
+        let host = self.registry.fleet_host().unwrap_or("local");
+        let ledger = &self.registry.company_deletions;
+        let existing = ledger.resources(&identity)?;
+        let copies: Vec<_> = existing.values().filter(|resource| resource.kind == "workspace_seed"
+            && resource.host == host && resource.locations == [id.as_str()]).collect();
+        if copies.iter().any(|resource| resource.erased || !resource.writer_finished) {
+            return Err("workspace seed is erased or its previous writer remains unconfirmed".into());
+        }
+        let present = self.vms.list_trees().await.map_err(|error| error.to_string())?.iter().any(|tree| tree.id == id);
+        let reservation = ledger.reserve(spec, "workspace_seed", host, vec![id.clone()])?
+            .ok_or("company seed requires a complete ownership identity")?;
+        if present && copies.is_empty() {
+            ledger.preserve(&reservation, "pre-existing runtime tree without ownership")?;
+            ledger.finish(&reservation, &[])?;
+            return Err("runtime seed already exists without exclusive ownership".into());
+        }
+        if copies.iter().any(|resource| !resource.shared_with.is_empty()) {
+            ledger.preserve(&reservation, "runtime tree has a preserved ownership conflict")?;
+            ledger.finish(&reservation, &[])?;
+            return Err("runtime seed ownership requires reconciliation".into());
+        }
+        self.vms.ensure_tree(&id, &seed.tree).await.map_err(|error| error.to_string())?;
+        ledger.finish(&reservation, &[])?;
+        Ok(crate::vm::WorkspaceSeed { tree_id: id, tree: seed.tree.clone() })
+    }
+
+    pub async fn erase_company_seed(&self, identity: &crate::erasure::CompanyIdentity, id: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let ledger = &self.registry.company_deletions;
+        let operation = ledger.get(identity)?.ok_or("company deletion was not requested")?;
+        let resources = ledger.resources(identity)?;
+        if now_secs() < operation.purge_after || resources.values().any(|resource| !resource.writer_finished) {
+            return Err("company retention or writer drain is incomplete".into());
+        }
+        let copies: Vec<_> = resources.iter().filter(|(_, resource)| resource.kind == "workspace_seed"
+            && resource.host == self.registry.fleet_host().unwrap_or("local") && resource.locations == [id]).collect();
+        if copies.is_empty() || copies.iter().any(|(_, resource)| !resource.shared_with.is_empty()) {
+            return Err("runtime seed has no exclusive ownership record".into());
+        }
+        // A successful list proves the daemon supports this inventory. A bare
+        // 404 from DELETE on an old daemon is not evidence of absence.
+        let present = self.vms.list_trees().await.map_err(|error| error.to_string())?.iter().any(|tree| tree.id == id);
+        if present && copies.iter().any(|(_, resource)| resource.erased) {
+            return Err("runtime seed reappeared after erasure; reconcile before deleting".into());
+        }
+        if present { self.vms.delete_tree(id).await.map_err(|error| error.to_string())?; }
+        if self.vms.list_trees().await.map_err(|error| error.to_string())?.iter().any(|tree| tree.id == id) {
+            return Err("runtime seed remains after deletion".into());
+        }
+        for (id, _) in copies {
+            ledger.record_erased(&crate::company_deletion::Reservation { identity: identity.clone(), id: id.clone() })?;
+        }
+        Ok(())
+    }
+
+    /// This receipt covers the app-lb directory, not published blobs or daemon
+    /// seed trees. Those copies require their own cleanup acknowledgments.
+    pub async fn erase_company_directory(&self, identity: &crate::erasure::CompanyIdentity, deployment: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if !matches!(Path::new(deployment).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]) {
+            return Err("invalid workspace directory identity".into());
+        }
+        let ledger = &self.registry.company_deletions;
+        let operation = ledger.get(identity)?.ok_or("company deletion was not requested")?;
+        let resources = ledger.resources(identity)?;
+        if now_secs() < operation.purge_after || resources.values().any(|resource| !resource.writer_finished) {
+            return Err("company retention or writer drain is incomplete".into());
+        }
+        let directory = self.dir(deployment);
+        let candidates: Vec<_> = resources.iter().filter(|(_, resource)| resource.kind == "workspace_directory"
+            && resource.deployment == deployment && resource.host == self.registry.fleet_host().unwrap_or("local")
+            && resource.locations == [directory.to_string_lossy().as_ref()]).collect();
+        if candidates.len() != 1 { return Err("workspace directory has no unique creation ownership record".into()); }
+        let (id, resource) = candidates[0];
+        if !resource.shared_with.is_empty() { return Err("shared workspace directory must be preserved".into()); }
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => {
+                if resource.erased || !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err("workspace directory identity changed or reappeared after erasure".into());
+                }
+                let owner: DirectoryOwner = serde_json::from_slice(&std::fs::read(directory.join(".company-owner.json"))
+                    .map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+                if owner.identity != *identity || owner.reservation != *id { return Err("workspace ownership marker does not match".into()); }
+                std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+                std::fs::File::open(&self.cfg.root).and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        ledger.record_erased(&crate::company_deletion::Reservation { identity: identity.clone(), id: id.clone() })?;
+        self.records.lock().unwrap().remove(deployment);
+        self.runtime.lock().unwrap().remove(deployment);
+        Ok(())
+    }
+
     fn persist(&self, deployment_id: &str, record: &WorkspaceRecord) -> Result<(), String> {
+        self.ensure_directory(deployment_id)?;
         let path = self.state_path(deployment_id);
         let dir = path.parent().unwrap();
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let tmp = dir.join(".state.json.tmp");
         let text = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
         use std::io::Write;
@@ -602,6 +777,7 @@ impl Workspaces {
         let Some(_ws) = d.spec.vm.as_ref().and_then(|vm| vm.workspace.as_ref()) else {
             return Ok(None);
         };
+        self.ensure_directory_for(&d.spec)?;
         if let Some(why) = self.blocked(d) {
             self.request_restore_if_needed(&d.spec.id);
             return Err(why);
@@ -609,10 +785,13 @@ impl Workspaces {
         let id = &d.spec.id;
         let record = self.record(id);
         let tree = self.tree_path(id, record.digest.as_deref());
+        let reservation = self.registry.company_deletions.reserve(&d.spec, "workspace_seed_local",
+            self.registry.fleet_host().unwrap_or("local"), vec![self.dir(id).to_string_lossy().into_owned()])?;
         if record.digest.is_none() {
             std::fs::create_dir_all(&tree)
                 .map_err(|e| format!("cannot create {}: {e}", tree.display()))?;
         }
+        if let Some(reservation) = &reservation { self.registry.company_deletions.finish(reservation, &[])?; }
         Ok(Some(Seeded {
             tree,
             digest: record.digest.clone(),
@@ -936,9 +1115,7 @@ impl Workspaces {
 
     fn remember_spec(&self, spec: &DeploymentSpec) {
         let path = self.dir(&spec.id).join("spec.json");
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        if self.ensure_directory_for(spec).is_err() { return; }
         if let Ok(text) = serde_json::to_string(spec) {
             let _ = std::fs::write(path, text);
         }
@@ -1124,10 +1301,14 @@ impl Workspaces {
             }
         }
 
-        self.set_phase(&id, Some("capturing"));
         let cfg = self.cfg.clone();
         let dir = self.dir(&id);
         let staging = self.staging_path(&id);
+        self.ensure_directory_for(spec).map_err(CaptureError::Retry)?;
+        let reservation = self.registry.company_deletions.reserve(spec, "workspace_snapshot",
+            self.registry.fleet_host().unwrap_or("local"), vec![dir.to_string_lossy().into_owned()])
+            .map_err(CaptureError::Retry)?;
+        self.set_phase(&id, Some("capturing"));
         let timeout = cfg.timeout;
         let result = match tokio::time::timeout(timeout, self.capture_via_daemon(&cfg, &dir, &sandbox_id, &guest_path, &staging)).await {
             Ok(r) => r,
@@ -1136,6 +1317,10 @@ impl Workspaces {
         self.set_phase(&id, None);
 
         let captured = result?;
+        if let Some(reservation) = &reservation {
+            self.registry.company_deletions.finish(reservation, std::slice::from_ref(&captured.digest))
+                .map_err(CaptureError::Retry)?;
+        }
         tracing::info!(
             deployment = %id,
             sandbox = %sandbox_id,
@@ -1285,6 +1470,18 @@ impl Workspaces {
             self.with_record(&id, |r| r.push_pending = false);
             return;
         }
+        match self.registry.company_deletions.workspace_head(spec) {
+            Ok(Some(publication)) if publication.digest == digest && publication.store == ws.store => {
+                // The shared commit may have succeeded before this host saved
+                // its local result. Reconcile it without publishing twice.
+                self.with_record(&id, |record| {
+                    record.pushed = Some(digest.clone()); record.push_pending = false; record.last_error = None;
+                });
+                return;
+            }
+            Err(error) => { self.note_error(&id, error); return; }
+            _ => {}
+        }
         let bundle = self.bundle_path(&id, &digest);
         if !bundle.is_file() {
             self.note_error(
@@ -1297,13 +1494,33 @@ impl Workspaces {
             self.with_record(&id, |r| r.push_pending = false);
             return;
         }
+        let reservation = match self.registry.company_deletions.reserve(spec, "workspace_publication_owned",
+            self.registry.fleet_host().unwrap_or("local"), vec![ws.store.clone(), digest.clone()]) {
+            Ok(reservation) => reservation,
+            Err(error) => { self.note_error(&id, error); return; }
+        };
         self.set_phase(&id, Some("pushing"));
-        let result = tokio::time::timeout(
+        let mut result = tokio::time::timeout(
             self.cfg.timeout,
-            self.push(&ws, &id, &digest, &bundle, record.pushed.as_deref()),
+            async {
+                if let Some(reservation) = &reservation {
+                    self.push_company(&ws, reservation, &digest, &bundle, record.pushed.as_deref()).await
+                } else {
+                    self.push(&ws, &id, &digest, &bundle, record.pushed.as_deref()).await
+                }
+            },
         )
         .await
         .unwrap_or_else(|_| Err(format!("push exceeded {}s", self.cfg.timeout.as_secs())));
+        if result.is_ok() {
+            if let Some(reservation) = &reservation {
+                result = self.registry.company_deletions.finish(reservation, &[]);
+            }
+        } else if let Some(reservation) = &reservation {
+            if let Err(error) = self.registry.company_deletions.cancel_unprepared_workspace(reservation) {
+                result = Err(error);
+            }
+        }
         self.set_phase(&id, None);
         match result {
             Ok(()) => {
@@ -1432,6 +1649,10 @@ impl Workspaces {
         store: &WorkspaceStore,
         deployment_id: &str,
     ) -> Result<Option<String>, String> {
+        if let Some(deployment) = self.registry.get(deployment_id)
+            && let Some(publication) = self.registry.company_deletions.workspace_head(&deployment.spec)? {
+            return Ok(Some(publication.digest));
+        }
         match store {
             WorkspaceStore::S3 { bucket, prefix } => {
                 let latest = s3_key(prefix, deployment_id, "latest");
@@ -1512,6 +1733,15 @@ impl Workspaces {
         let Some(ws) = d.spec.vm.as_ref().and_then(|vm| vm.workspace.clone()) else {
             return;
         };
+        if let Err(error) = self.ensure_directory_for(&d.spec) {
+            self.note_error(&id, error);
+            return;
+        }
+        let reservation = match self.registry.company_deletions.reserve(&d.spec, "workspace_restore",
+            self.registry.fleet_host().unwrap_or("local"), vec![self.dir(&id).to_string_lossy().into_owned()]) {
+            Ok(reservation) => reservation,
+            Err(error) => { self.note_error(&id, error); return; }
+        };
         self.set_phase(&id, Some("restoring"));
         let result = tokio::time::timeout(self.cfg.timeout, self.restore(&ws, &id))
             .await
@@ -1519,6 +1749,13 @@ impl Workspaces {
         self.set_phase(&id, None);
         match result {
             Ok(restored) => {
+                if let Some(reservation) = &reservation {
+                    let locations: Vec<_> = restored.iter().map(|(digest, _, _)| digest.clone()).collect();
+                    if let Err(error) = self.registry.company_deletions.finish(reservation, &locations) {
+                        self.note_error(&id, error);
+                        return;
+                    }
+                }
                 match &restored {
                     Some((digest, files, bytes)) => tracing::info!(
                         deployment = %id, digest = %digest, files, bytes, store = %ws.store,
@@ -1585,7 +1822,30 @@ impl Workspaces {
         std::fs::create_dir_all(bundle.parent().unwrap()).map_err(|e| e.to_string())?;
         if !bundle.is_file() || !verify_file(&bundle, &digest)? {
             let tmp = self.staging_path(id).with_extension("tar.gz");
-            match &store {
+            let owned = if let Some(deployment) = self.registry.get(id)
+                && let Some(identity) = crate::company_deletion::Store::identity(&deployment.spec) {
+                // Reading the head also checks the tombstone before consulting
+                // historical publications for a retained VM's older snapshot.
+                self.registry.company_deletions.workspace_head(&deployment.spec)?;
+                self.registry.company_deletions.resources(&identity)?.values()
+                    .filter(|resource| resource.deployment == id && resource.writer_finished && !resource.erased)
+                    .filter_map(|resource| resource.workspace.as_ref())
+                    .find(|publication| publication.digest == digest)
+                    .cloned().map(|publication| (identity, publication))
+            } else { None };
+            if let Some((identity, publication)) = owned {
+                self.fetch_company_publication(&identity, &publication, &tmp).await?;
+            } else {
+                // A reference to an old/shared snapshot is not creation
+                // ownership. Keep it visible after the role or tag disappears.
+                if let Some(deployment) = self.registry.get(id)
+                    && let Some(reservation) = self.registry.company_deletions.reserve(&deployment.spec,
+                        "legacy_workspace_reference", self.registry.fleet_host().unwrap_or("local"),
+                        vec![ws.store.clone(), digest.clone()])? {
+                    self.registry.company_deletions.preserve(&reservation, "source predates exclusive publication ownership")?;
+                    self.registry.company_deletions.finish(&reservation, &[])?;
+                }
+                match &store {
                 WorkspaceStore::S3 { bucket, prefix } => {
                     let key = s3_key(prefix, id, &format!("{digest}.tar.gz"));
                     self.aws(
@@ -1634,7 +1894,7 @@ impl Workspaces {
                     )
                     .await?;
                 }
-            }
+            }}
             if !verify_file(&tmp, &digest)? {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(format!(
@@ -2055,6 +2315,243 @@ mod tests {
         .unwrap();
         s.validate().unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn company_publications_restore_and_erase_without_touching_shared_tags_or_other_accounts() {
+        let (ws, registry, dir) = store("company-publications");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_root = dir.join("artifact-store");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(store_root.join("ordinary-tag"), b"keep ordinary publication").unwrap();
+        let bundle = dir.join("bundle");
+        let bytes = b"a company snapshot, identical contents for two accounts";
+        std::fs::write(&bundle, bytes).unwrap();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let mut published = Vec::new();
+        for account in ["account-a", "account-b"] {
+            let mut spec = workspace_spec();
+            spec.account_id = Some(account.into());
+            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                company: "trial".into(), role: "web".into(), ingress: vec![],
+            });
+            let config = spec.vm.as_mut().unwrap().workspace.as_mut().unwrap();
+            config.store = store_root.to_string_lossy().into_owned();
+            let config = config.clone();
+            let reservation = registry.company_deletions.reserve(&spec, "workspace_publication_owned", "local", vec![]).unwrap().unwrap();
+            ws.push_company(&config, &reservation, &digest, &bundle, None).await.unwrap();
+            let head = registry.company_deletions.workspace_head(&spec).unwrap().unwrap();
+            assert_eq!(std::fs::read(&head.location).unwrap(), bytes);
+            let restored = dir.join(format!("restored-{account}"));
+            ws.fetch_company_publication(&reservation.identity, &head, &restored).await.unwrap();
+            assert_eq!(std::fs::read(restored).unwrap(), bytes);
+            published.push((reservation, head));
+        }
+        assert_ne!(published[0].1.location, published[1].1.location);
+        let (reservation, publication) = &published[0];
+        assert!(ws.erase_company_publication(reservation).await.is_err());
+        registry.company_deletions.begin(reservation.identity.clone(), "demo".into(), 0).unwrap();
+        let (restarted, _, _) = store_at(dir.clone());
+        restarted.erase_company_publication(reservation).await.unwrap();
+        restarted.erase_company_publication(reservation).await.unwrap();
+        assert!(!Path::new(&publication.location).exists());
+        assert_eq!(std::fs::read(&published[1].1.location).unwrap(), bytes);
+        assert_eq!(std::fs::read(store_root.join("ordinary-tag")).unwrap(), b"keep ordinary publication");
+        std::fs::write(&publication.location, bytes).unwrap();
+        assert!(restarted.erase_company_publication(reservation).await.is_err());
+        assert!(Path::new(&publication.location).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_company_publications_require_scoped_credentials_and_exclusive_erasure_receipts() {
+        use axum::{Router, Json, routing::{get, post}, response::IntoResponse, http::{HeaderMap, StatusCode}};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (ws, registry, dir) = store("remote-company-publication");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut spec = workspace_spec();
+        spec.account_id = Some("account-a".into());
+        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+            company: "trial".into(), role: "web".into(), ingress: vec![],
+        });
+        let reservation = registry.company_deletions.reserve(&spec, "workspace_publication_owned", "local", vec![]).unwrap().unwrap();
+        let owner = crate::company_deletion::Store::key(&reservation.identity);
+        let bytes = b"workspace-only snapshot";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let shared = Arc::new(AtomicBool::new(true));
+        let app = Router::new().route("/blobs/:digest", get(move |headers: HeaderMap| async move {
+            if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer workspace-credential") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            bytes.as_slice().to_vec().into_response()
+        }).put({
+            let owner = owner.clone(); let digest = digest.clone();
+            move |headers: HeaderMap, body: axum::body::Bytes| {
+                let owner = owner.clone(); let digest = digest.clone(); async move {
+                    if headers.get("x-api-key").and_then(|h| h.to_str().ok()) != Some("workspace-credential")
+                        || headers.get("x-art-company-owner").and_then(|h| h.to_str().ok()) != Some(owner.as_str())
+                        || body.as_ref() != bytes {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    Json(serde_json::json!({"digest":digest,"company_owner":owner,"company_exclusive":true})).into_response()
+                }
+            }
+        })).route("/companies/:owner/erasure", post({
+            let owner = owner.clone(); let digest = digest.clone(); let shared = shared.clone();
+            move |headers: HeaderMap| {
+                let owner = owner.clone(); let digest = digest.clone(); let shared = shared.clone(); async move {
+                    if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer workspace-credential") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let blocked = shared.load(Ordering::SeqCst);
+                    (if blocked { StatusCode::CONFLICT } else { StatusCode::OK }, Json(serde_json::json!({
+                        "owner":owner,"recorded_blobs_erased":!blocked,
+                        "resources":[{"digest":digest,"status":if blocked {"blocked"} else {"erased"}}]
+                    }))).into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = spec.vm.as_ref().unwrap().workspace.clone().unwrap();
+        config.store = format!("http://{}", listener.local_addr().unwrap());
+        config.auth = Some(serde_json::from_value(serde_json::json!({"secret":"workspace-store"})).unwrap());
+        ws.secrets.put(serde_json::from_value(serde_json::json!({"id":"workspace-store","data":{"token":"workspace-credential"}})).unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let bundle = dir.join("bundle"); std::fs::write(&bundle, bytes).unwrap();
+        ws.push_company(&config, &reservation, &digest, &bundle, None).await.unwrap();
+        let publication = registry.company_deletions.workspace_head(&spec).unwrap().unwrap();
+        let target = dir.join("restored");
+        ws.fetch_company_publication(&reservation.identity, &publication, &target).await.unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), bytes);
+        registry.company_deletions.begin(reservation.identity.clone(), spec.id, 0).unwrap();
+        assert!(ws.erase_company_publication(&reservation).await.is_err());
+        assert!(!registry.company_deletions.resources(&reservation.identity).unwrap()[&reservation.id].erased);
+        shared.store(false, Ordering::SeqCst);
+        ws.erase_company_publication(&reservation).await.unwrap();
+        assert!(registry.company_deletions.resources(&reservation.identity).unwrap()[&reservation.id].erased);
+        server.abort(); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn company_directory_erasure_requires_exact_ownership_and_survives_restart() {
+        let (ws, registry, dir) = store("company-directory-erasure");
+        let mut spec = workspace_spec();
+        spec.account_id = Some("account-a".into());
+        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+            company: "trial".into(), role: "web".into(), ingress: vec![],
+        });
+        registry.upsert(spec.clone());
+        ws.ensure_directory_for(&spec).unwrap();
+        let path = ws.dir(&spec.id);
+        std::fs::write(path.join("private-data"), b"company data").unwrap();
+        let identity = crate::company_deletion::Store::identity(&spec).unwrap();
+        let mut other = identity.clone();
+        other.account_id = "account-b".into();
+        registry.company_deletions.begin(other.clone(), spec.id.clone(), 0).unwrap();
+        assert!(ws.erase_company_directory(&other, &spec.id).await.is_err());
+        assert!(path.join("private-data").exists());
+        // An unfinished producer cannot disappear merely because its directory
+        // has valid ownership. It might still be writing after the first call.
+        let writer = registry.company_deletions.reserve(&spec, "workspace_snapshot", "local",
+            vec![path.to_string_lossy().into_owned()]).unwrap().unwrap();
+        registry.company_deletions.begin(identity.clone(), spec.id.clone(), 0).unwrap();
+        assert!(ws.erase_company_directory(&identity, &spec.id).await.is_err());
+        registry.company_deletions.finish(&writer, &[]).unwrap();
+        assert!(ws.ensure_directory_for(&spec).is_err());
+        let (restarted, _, _) = store_at(dir.clone());
+        restarted.erase_company_directory(&identity, &spec.id).await.unwrap();
+        assert!(!path.exists());
+        restarted.erase_company_directory(&identity, &spec.id).await.unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("replacement"), b"must survive").unwrap();
+        assert!(restarted.erase_company_directory(&identity, &spec.id).await.is_err());
+        assert!(path.join("replacement").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn company_directory_erasure_preserves_legacy_shared_and_retained_data() {
+        for mode in ["legacy", "shared", "retained"] {
+            let (ws, registry, dir) = store(&format!("company-directory-{mode}"));
+            let mut spec = workspace_spec();
+            spec.account_id = Some("account-a".into());
+            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                company: "trial".into(), role: "web".into(), ingress: vec![],
+            });
+            registry.upsert(spec.clone());
+            let path = ws.dir(&spec.id);
+            if mode == "legacy" { std::fs::create_dir_all(&path).unwrap(); }
+            ws.ensure_directory_for(&spec).unwrap();
+            std::fs::write(path.join("keep"), b"retained").unwrap();
+            let identity = crate::company_deletion::Store::identity(&spec).unwrap();
+            if mode == "shared" {
+                let resources = registry.company_deletions.resources(&identity).unwrap();
+                let id = resources.iter().find(|(_, resource)| resource.kind == "workspace_directory").unwrap().0;
+                registry.company_deletions.preserve(&crate::company_deletion::Reservation {
+                    identity: identity.clone(), id: id.clone(),
+                }, "another consumer").unwrap();
+            }
+            registry.company_deletions.begin(identity.clone(), spec.id.clone(),
+                if mode == "retained" { now_secs() } else { 0 }).unwrap();
+            assert!(ws.erase_company_directory(&identity, &spec.id).await.is_err(), "{mode}");
+            assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"retained");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn company_seeds_are_isolated_and_erasure_preserves_other_owners() {
+        use axum::{extract::{Path as RoutePath, State}, response::IntoResponse, routing::get, Json, Router};
+        use axum::http::StatusCode;
+        let trees = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+        let app = Router::new().route("/trees", get({
+            let trees = trees.clone();
+            move || { let trees = trees.clone(); async move {
+                Json(trees.lock().unwrap().iter().map(|id| serde_json::json!({"id":id})).collect::<Vec<_>>())
+            }}
+        })).route("/trees/:id", get(|State(trees): State<Arc<Mutex<std::collections::BTreeSet<String>>>>, RoutePath(id): RoutePath<String>| async move {
+            if trees.lock().unwrap().contains(&id) { Json(serde_json::json!({"id":id})).into_response() }
+            else { StatusCode::NOT_FOUND.into_response() }
+        }).put(|State(trees): State<Arc<Mutex<std::collections::BTreeSet<String>>>>, RoutePath(id): RoutePath<String>, _body: axum::body::Bytes| async move {
+            trees.lock().unwrap().insert(id.clone());
+            Json(serde_json::json!({"id":id}))
+        }).delete(|State(trees): State<Arc<Mutex<std::collections::BTreeSet<String>>>>, RoutePath(id): RoutePath<String>| async move {
+            trees.lock().unwrap().remove(&id);
+            StatusCode::NO_CONTENT
+        })).with_state(trees.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (mut ws, registry, dir) = store("company-seeds");
+        Arc::get_mut(&mut ws).unwrap().vms = VmManager::new(Some(url), None,
+            crate::mounts::MountStore::new(dir.join("mounts"), 0)).unwrap();
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("data"), b"seed contents").unwrap();
+        let seed = crate::vm::WorkspaceSeed { tree_id: "same-source".into(), tree: source };
+        let mut spec = workspace_spec();
+        assert_eq!(ws.prepare_company_seed(&spec, &seed).await.unwrap().tree_id, seed.tree_id);
+        assert!(trees.lock().unwrap().is_empty());
+        spec.account_id = Some("account-a".into());
+        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+            company: "trial".into(), role: "web".into(), ingress: vec![],
+        });
+        let owner = crate::company_deletion::Store::identity(&spec).unwrap();
+        let first = ws.prepare_company_seed(&spec, &seed).await.unwrap();
+        assert_eq!(ws.prepare_company_seed(&spec, &seed).await.unwrap().tree_id, first.tree_id);
+        spec.account_id = Some("account-b".into());
+        let second = ws.prepare_company_seed(&spec, &seed).await.unwrap();
+        assert_ne!(first.tree_id, second.tree_id);
+        registry.company_deletions.begin(owner.clone(), spec.id.clone(), 0).unwrap();
+        assert!(ws.erase_company_seed(&owner, &second.tree_id).await.is_err());
+        ws.erase_company_seed(&owner, &first.tree_id).await.unwrap();
+        ws.erase_company_seed(&owner, &first.tree_id).await.unwrap();
+        assert_eq!(*trees.lock().unwrap(), std::collections::BTreeSet::from([second.tree_id]));
+        trees.lock().unwrap().insert(first.tree_id.clone());
+        assert!(ws.erase_company_seed(&owner, &first.tree_id).await.is_err());
+        assert!(trees.lock().unwrap().contains(&first.tree_id));
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

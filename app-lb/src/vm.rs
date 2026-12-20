@@ -861,7 +861,14 @@ impl VmManager {
 
         // Resolved before the request, so a deployment whose mounts have not
         // been pulled fails without asking the daemon for anything.
-        let mut resolved = self.guest_mounts(spec)?;
+        let company = spec.company_policy.as_ref().map(|policy| {
+            Ok::<_, VmError>(crate::erasure::CompanyIdentity {
+                account_id: owner.account_id.clone().ok_or_else(|| VmError::Runtime("company mount requires account identity".into()))?,
+                namespace: owner.namespace.clone().ok_or_else(|| VmError::Runtime("company mount requires namespace identity".into()))?,
+                company: policy.company.clone(),
+            })
+        }).transpose()?;
+        let mut resolved = self.guest_mounts_for(spec, company.as_ref())?;
         if let (Some(seed), Some(ws)) = (workspace, spec.workspace.as_ref()) {
             resolved.push(ResolvedMount {
                 tree_id: seed.tree_id.clone(),
@@ -871,8 +878,16 @@ impl VmManager {
         }
         // Every tree the daemon does not hold yet goes up first. Content-
         // addressed ids make the check cheap and the upload one-time.
-        for m in &resolved {
-            self.ensure_tree(&m.tree_id, &m.tree).await?;
+        if company.is_some() && !resolved.is_empty() {
+            // Company uploads are admitted and recorded by the autoscaler's
+            // seed preparation. This lower-level path must not create copies
+            // without that ownership reservation.
+            let trees = self.list_trees().await?;
+            if resolved.iter().any(|mount| !trees.iter().any(|tree| tree.id == mount.tree_id)) {
+                return Err(VmError::Runtime("company mount upload has not been confirmed".into()));
+            }
+        } else {
+            for m in &resolved { self.ensure_tree(&m.tree_id, &m.tree).await?; }
         }
         let mounts: Vec<DaemonMount> = resolved.into_iter().map(|m| m.mount).collect();
 
@@ -893,18 +908,25 @@ impl VmManager {
     /// … in exactly this order and mounts them in it, so two mounts swapping
     /// places between one create and the next would hand a restarted replica a
     /// different filesystem under the same path.
+    #[cfg(test)]
     fn guest_mounts(&self, spec: &VmSpec) -> Result<Vec<ResolvedMount>, VmError> {
+        self.guest_mounts_for(spec, None)
+    }
+
+    fn guest_mounts_for(&self, spec: &VmSpec, identity: Option<&crate::erasure::CompanyIdentity>) -> Result<Vec<ResolvedMount>, VmError> {
+        let store = identity.map_or_else(|| self.mounts.clone(), |identity| self.mounts.for_identity(identity));
         spec.mounts
             .iter()
             .map(|mount| {
                 let tree =
-                    self.mounts
+                    store
                         .resolve(mount)
                         .ok_or_else(|| VmError::MountNotPulled {
                             path: mount.guest_path().to_string(),
                             digest: mount.digest.clone(),
                         })?;
-                let tree_id = tree_id_of(&tree);
+                let tree_id = identity.map_or_else(|| tree_id_of(&tree), |identity|
+                    crate::company_deletion::Store::seed_id(identity, &tree_id_of(&tree)));
                 Ok(ResolvedMount {
                     mount: DaemonMount::from_tree(tree_id.clone(), mount.guest_path(), mount.read_only),
                     tree_id,
@@ -966,6 +988,10 @@ impl VmManager {
     /// `DELETE /trees/:id`.
     pub async fn delete_tree(&self, id: &str) -> Result<(), VmError> {
         Ok(self.daemon.delete_tree(id).await?)
+    }
+
+    pub async fn list_trees(&self) -> Result<Vec<TreeInfo>, VmError> {
+        Ok(self.daemon.list_trees().await?)
     }
 
     /// The daemon's catalog entry for an image, if it has one.

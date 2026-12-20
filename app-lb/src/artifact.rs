@@ -243,6 +243,7 @@ pub struct FetchedDockerfile {
 
 /// Materializes a store's blobs onto this host: rootfs images into one
 /// directory, site bundles into the directory each site is served from.
+#[derive(Clone)]
 pub struct Puller {
     /// The `art` CLI, for the local-store path.
     art_bin: String,
@@ -261,6 +262,8 @@ pub struct Puller {
     home: Option<String>,
     http: reqwest::Client,
     candidate: bool,
+    company_owner: Option<String>,
+    company_context: Option<(std::sync::Arc<crate::registry::Registry>, crate::config::DeploymentSpec)>,
     /// Rollout-owned, bounded stage codes; never URLs, credentials or bodies.
     pub(crate) preparation_progress: Option<tokio::sync::watch::Sender<String>>,
 }
@@ -273,6 +276,8 @@ impl Puller {
             vms,
             home,
             candidate: false,
+            company_owner: None,
+            company_context: None,
             preparation_progress: None,
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -282,12 +287,34 @@ impl Puller {
         }
     }
 
+    pub fn for_company(&self, spec: &crate::config::DeploymentSpec, registry: std::sync::Arc<crate::registry::Registry>) -> Self {
+        let mut puller = self.clone();
+        puller.company_owner = crate::company_deletion::Store::identity(spec)
+            .as_ref().map(crate::company_deletion::Store::key);
+        puller.company_context = Some((registry, spec.clone()));
+        puller
+    }
+
+    pub(crate) fn company_copy_root(&self) -> PathBuf {
+        self.scratch.join(".company-copies")
+    }
+
+    fn reserve_scratch(&self) -> Result<Option<(crate::company_deletion::Reservation, PathBuf)>, String> {
+        match &self.company_context {
+            Some((registry, spec)) => registry.company_deletions.reserve_directory(spec,
+                registry.fleet_host().unwrap_or("local"), &self.company_copy_root()),
+            None => Ok(None),
+        }
+    }
+
     /// Isolate rollout transport policy from legacy pulls. All candidate GET,
     /// HEAD and blob downloads use this client, never a redirect destination.
     pub fn for_candidate(&self) -> Result<Self, String> {
         Ok(Self {
             art_bin: self.art_bin.clone(), scratch: self.scratch.clone(),
             vms: self.vms.clone(), home: self.home.clone(), candidate: true,
+            company_owner: self.company_owner.clone(),
+            company_context: self.company_context.clone(),
             preparation_progress: None,
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT).read_timeout(READ_TIMEOUT)
@@ -329,12 +356,17 @@ impl Puller {
         force: bool,
         log: &mut (dyn FnMut(String) + Send),
     ) -> Result<Pulled, String> {
-        let dir = self.scratch.as_path();
+        let copy = self.reserve_scratch()?;
+        let dir = copy.as_ref().map(|(_, path)| path.as_path()).unwrap_or(&self.scratch);
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
 
-        self.pull_into(dir, deployment_id, None, spec, api_key, force, log).await
+        let pulled = self.pull_into(dir, deployment_id, None, spec, api_key, force, log).await?;
+        if let Some((reservation, _)) = copy {
+            self.company_context.as_ref().unwrap().0.company_deletions.finish(&reservation, &[])?;
+        }
+        Ok(pulled)
     }
 
     /// [`pull`](Self::pull), into the catalog name `image` rather than the
@@ -348,11 +380,16 @@ impl Puller {
         api_key: Option<&str>,
         log: &mut (dyn FnMut(String) + Send),
     ) -> Result<Pulled, String> {
-        let dir = self.scratch.as_path();
+        let copy = self.reserve_scratch()?;
+        let dir = copy.as_ref().map(|(_, path)| path.as_path()).unwrap_or(&self.scratch);
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        self.pull_into(dir, image, Some(image), spec, api_key, false, log).await
+        let pulled = self.pull_into(dir, image, Some(image), spec, api_key, false, log).await?;
+        if let Some((reservation, _)) = copy {
+            self.company_context.as_ref().unwrap().0.company_deletions.finish(&reservation, &[])?;
+        }
+        Ok(pulled)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,12 +473,31 @@ impl Puller {
         path: &Path,
         api_key: &str,
     ) -> Result<(String, u64), String> {
+        if let Some(owner) = &self.company_owner {
+            let (digest, size) = sha256_file(path).await?;
+            let file = tokio::fs::File::open(path).await.map_err(|error| error.to_string())?;
+            let upload = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
+                .timeout(Duration::from_secs(3600)).redirect(reqwest::redirect::Policy::none())
+                .build().map_err(|error| error.to_string())?;
+            let response = upload.put(format!("{}/blobs/{digest}", store.trim_end_matches('/')))
+                .header("x-api-key", api_key).header("x-art-company-owner", owner)
+                .body(reqwest::Body::from(file)).send().await.map_err(|error| error.to_string())?;
+            if !response.status().is_success() { return Err(format!("company artifact publication answered {}", response.status())); }
+            let receipt: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+            if receipt["digest"] != digest || receipt["company_owner"] != *owner
+                || !receipt["company_exclusive"].is_boolean() {
+                return Err("artifact store did not acknowledge company ownership; publication requires reconciliation".into());
+            }
+            // Ownership roots retain the immutable blob. A namespace-wide tag
+            // would deliberately turn it into a shared, undeletable resource.
+            self.verify_blob(store, &digest, Some(api_key), Some(size)).await?;
+            return Ok((digest, size));
+        }
         let repo = format!("{namespace}/app-lb-builds");
         let url = format!("{}/repos/{repo}", store.trim_end_matches('/'));
         let response = self.http.get(&url).header("x-api-key", api_key)
             .send().await.map_err(|e| format!("checking build repository: {e}"))?;
         match response.status() {
-            reqwest::StatusCode::NOT_FOUND => {}, // New repositories are private.
             status if status.is_success() => {
                 let metadata: serde_json::Value = response.json().await
                     .map_err(|e| format!("reading build repository visibility: {e}"))?;
@@ -922,6 +978,27 @@ impl Puller {
         api_key: Option<&str>,
         force: bool,
         log: &mut (dyn FnMut(String) + Send),
+    ) -> Result<PulledMount, String> {
+        let (store, reservation) = match &self.company_context {
+            Some((registry, spec)) => {
+                let owned = store.prepare_company(registry, spec)?;
+                let reservation = registry.company_deletions.reserve(spec, "mount_materialization_owned",
+                    registry.fleet_host().unwrap_or("local"), Vec::new())?;
+                (owned, reservation)
+            }
+            None => (store.clone(), None),
+        };
+        let pulled = self.pull_mount_into(mount, &store, api_key, force, log).await?;
+        if let Some(reservation) = reservation {
+            self.company_context.as_ref().unwrap().0.company_deletions.finish(&reservation,
+                &[pulled.tree.to_string_lossy().into_owned()])?;
+        }
+        Ok(pulled)
+    }
+
+    async fn pull_mount_into(
+        &self, mount: &crate::config::MountSpec, store: &crate::mounts::MountStore,
+        api_key: Option<&str>, force: bool, log: &mut (dyn FnMut(String) + Send),
     ) -> Result<PulledMount, String> {
         let remote = mount.is_remote();
         let base = mount.store.trim().trim_end_matches('/').to_string();
@@ -1692,11 +1769,18 @@ impl Puller {
             sha256: None,
             grow_gb,
         };
+        let reservation = if let Some((registry, spec)) = &self.company_context {
+            let preexisting = self.vms.image(image).await.map_err(|error| error.to_string())?.is_some();
+            registry.company_deletions.reserve_image(spec, registry.fleet_host().unwrap_or("local"), image, preexisting)?
+        } else { None };
         let info = self
             .vms
             .upload_image(image, tmp.path(), &opts)
             .await
             .map_err(|e| format!("could not upload {image} to the daemon: {e}"))?;
+        if let (Some((registry, _)), Some(reservation)) = (&self.company_context, &reservation) {
+            registry.company_deletions.finish(reservation, &[])?;
+        }
         if info.size_bytes > local {
             log(format!("grown on the daemon from {} to {}", human(local), human(info.size_bytes)));
         }
@@ -1722,6 +1806,10 @@ impl Puller {
     /// Bearer is the one that survives a proxy in between without a config
     /// change, since a custom header is the thing an intermediary strips.
     fn authed(&self, req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
+        let req = match (&self.company_owner, api_key) {
+            (Some(owner), Some(_)) => req.header("x-art-company-owner", owner),
+            _ => req,
+        };
         match api_key {
             Some(k) => req.bearer_auth(k),
             None => req,
@@ -2396,6 +2484,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn company_mount_copies_are_private_and_erase_without_removing_other_consumers() {
+        use axum::{Router, routing::get};
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        let bytes = b"private mount contents";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64); header.set_mode(0o600); header.set_cksum();
+        archive.append_data(&mut header, "data.txt", bytes.as_slice()).unwrap();
+        let body = archive.into_inner().unwrap();
+        let digest = format!("{:x}", Sha256::digest(&body));
+        let app = Router::new().route("/blobs/:digest", get(move || {
+            let body = body.clone(); async move { body }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let mounts = crate::mounts::MountStore::new(dir.path().join("mounts"), 0);
+        let vms = crate::vm::VmManager::new(Some(base.clone()), None, mounts.clone()).unwrap();
+        let puller = Puller::new("art".into(), dir.path().join("scratch"), None, vms);
+        let registry = std::sync::Arc::new(crate::registry::Registry::new(dir.path().join("state.json")));
+        let mut spec: crate::config::DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "id":"web","namespace":"room","account_id":"account-a","routes":[],
+            "vm":{"driver":"firecracker","port":8080,"company_policy":{"company":"trial","role":"web","ingress":[]}}
+        })).unwrap();
+        let mount: crate::config::MountSpec = serde_json::from_value(serde_json::json!({
+            "path":"/data","store":base,"ref":digest,"digest":digest
+        })).unwrap();
+        let ordinary = puller.pull_mount(&mount, &mounts, None, false, &mut |_| {}).await.unwrap();
+        let a = puller.for_company(&spec, registry.clone()).pull_mount(&mount, &mounts, None, false, &mut |_| {}).await.unwrap();
+        let owner = crate::company_deletion::Store::identity(&spec).unwrap();
+        spec.account_id = Some("account-b".into());
+        let b = puller.for_company(&spec, registry.clone()).pull_mount(&mount, &mounts, None, false, &mut |_| {}).await.unwrap();
+        assert_ne!(a.tree, b.tree); assert_ne!(a.tree, ordinary.tree);
+        assert_eq!(std::fs::read(a.tree.join("data.txt")).unwrap(), bytes);
+        let resources = registry.company_deletions.resources(&owner).unwrap();
+        let directory = resources.iter().find(|(_, resource)| resource.kind == "mount_directory").unwrap().0.clone();
+        let reservation = crate::company_deletion::Reservation { identity: owner.clone(), id: directory };
+        registry.company_deletions.begin(owner.clone(), "web".into(), 0).unwrap();
+        let restarted = crate::company_deletion::Store::new(&dir.path().join("state.json"));
+        restarted.erase_directory(&reservation, "local", &mounts.company_root()).unwrap();
+        restarted.erase_directory(&reservation, "local", &mounts.company_root()).unwrap();
+        assert!(!a.tree.exists());
+        assert_eq!(std::fs::read(b.tree.join("data.txt")).unwrap(), bytes);
+        assert_eq!(std::fs::read(ordinary.tree.join("data.txt")).unwrap(), bytes);
+        spec.account_id = Some("account-a".into());
+        assert!(puller.for_company(&spec, registry).pull_mount(&mount, &mounts, None, false, &mut |_| {}).await.is_err());
+        server.abort();
+    }
+
     /// The catalog's answer decides a reuse: at least the blob's length, and
     /// at least what a `grow_gb` asks for.
     #[test]
@@ -2618,7 +2756,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_sparse_body_is_rebuilt_with_its_holes_and_verified_against_the_logical_digest() {
-        use std::os::unix::fs::MetadataExt;
         let logical = sparse_image();
         let digest = hex(&Sha256::digest(&logical));
         let body = asp_encode(&logical, None);
@@ -2633,8 +2770,15 @@ mod tests {
         assert!(accepts.lock().unwrap()[0].contains("application/vnd.art.sparse.v1"));
         assert_eq!(moved, body.len() as u64, "what crossed the wire, not the logical size");
         assert_eq!(std::fs::read(&dest).unwrap(), logical);
-        let meta = std::fs::metadata(&dest).unwrap();
-        assert!(meta.blocks() * 512 < logical.len() as u64, "the holes stay holes: {} blocks", meta.blocks());
+        // Allocation is a Linux storage contract. macOS filesystems may allocate
+        // the holes; byte correctness and wire savings are still checked there.
+        // Linux container runs need a native filesystem, not a macOS bind mount.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&dest).unwrap();
+            assert!(meta.blocks() * 512 < logical.len() as u64, "the holes stay holes: {} blocks", meta.blocks());
+        }
         assert!(lines.iter().any(|l| l.contains("of data") && l.contains("2 extent(s)")), "{lines:?}");
     }
 

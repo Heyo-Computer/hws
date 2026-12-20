@@ -253,6 +253,7 @@ impl Autoscaler {
     /// [`kill_vm`](Self::kill_vm). True when the sandbox must be left alone.
     fn kill_protected(&self, d: &Arc<Deployment>, sandbox_id: &str) -> bool {
         self.registry.allocation_protects(sandbox_id)
+            || self.registry.company_deletions.blocks(&d.spec)
             || self.registry.retirement_protects(sandbox_id, Some(&d.spec.id))
             || self.workspaces.retirement_protects(sandbox_id)
             || self.workspaces.recovery_pinned(sandbox_id)
@@ -308,6 +309,7 @@ impl Autoscaler {
 
     pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
         let _permit = self.creates.acquire().await;
+        self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
         self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
             spec.scaling.idle_action == IdleAction::Suspend).await.map_err(|e| e.to_string())
@@ -422,6 +424,7 @@ impl Autoscaler {
     /// gone — use [`crate::runtime::Runtime::kill_unknown`] instead.
     async fn kill_vm(&self, d: &Arc<Deployment>, sandbox_id: &str) -> Result<(), vm::VmError> {
         if self.registry.allocation_protects(sandbox_id) {return Ok(());}
+        if self.registry.company_deletions.blocks(&d.spec) {return Ok(());}
         if self.registry.retirement_protects(sandbox_id,Some(&d.spec.id)) || self.workspaces.retirement_protects(sandbox_id) {return Ok(());}
         if self.workspaces.recovery_pinned(sandbox_id) { return Ok(()); }
         if Self::has_workspace(d) && self.workspaces.source_retained(sandbox_id) {
@@ -445,7 +448,7 @@ impl Autoscaler {
     fn is_live(&self, d: &Arc<Deployment>) -> bool {
         self.registry
             .get(&d.spec.id)
-            .is_some_and(|live| Arc::ptr_eq(&live, d) && live.state().retirement.is_none())
+            .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.retirement_frozen(&live.spec.id))
     }
 
     /// Which of `ids` no live deployment is tracking any more.
@@ -2040,6 +2043,20 @@ impl Autoscaler {
     async fn allocate_replica(&self, d: &Arc<Deployment>, name: String,
         seed: Option<&vm::WorkspaceSeed>, seed_digest: Option<String>, owner: &vm::VmOwner,
     ) -> Result<String, vm::VmError> {
+        self.registry.company_deletions.reference_backups(&d.spec).map_err(vm::VmError::Runtime)?;
+        let owned_seed = match seed {
+            Some(seed) => Some(self.workspaces.prepare_company_seed(&d.spec, seed).await.map_err(vm::VmError::Runtime)?),
+            None => None,
+        };
+        let seed = owned_seed.as_ref();
+        if crate::company_deletion::Store::identity(&d.spec).is_some() {
+            let mounts = self.vms().mount_store().for_spec(&d.spec);
+            for mount in &d.spec.vm_spec().mounts {
+                let tree = mounts.resolve(mount).ok_or_else(|| vm::VmError::Runtime("company mount has not been materialized".into()))?;
+                let tree_id = tree.file_name().ok_or_else(|| vm::VmError::Runtime("mount tree has no identity".into()))?.to_string_lossy().into_owned();
+                self.workspaces.prepare_company_seed(&d.spec, &vm::WorkspaceSeed { tree, tree_id }).await.map_err(vm::VmError::Runtime)?;
+            }
+        }
         let secret_env = self.secret_env(d.spec.vm_spec())?;
         let stateful = d.spec.scaling.idle_action == IdleAction::Suspend;
         let prepared = if d.spec.vm_spec().correlated_creates {
@@ -2959,6 +2976,8 @@ impl Autoscaler {
 
         for info in stopped {
             if self.registry.allocation_protects(&info.id) {continue;}
+            if vm::owner_of(&info.name).and_then(|id| self.registry.get(id))
+                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
             if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
             let Some(owner) = vm::owner_of(&info.name) else {
                 continue; // not ours
@@ -3100,6 +3119,8 @@ impl Autoscaler {
         }
         for info in &fleet {
             if self.registry.allocation_protects(&info.id) { continue; }
+            if vm::owner_of(&info.name).and_then(|id| deployments.get(id))
+                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
             if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
             if self.workspaces.recovery_pinned(&info.id) { continue; }
             let Some(owner) = vm::owner_of(&info.name) else {

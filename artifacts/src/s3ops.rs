@@ -383,6 +383,11 @@ async fn sweep(remote: &Remote, min_age: Duration, dry_run: bool) -> Result<Remo
     };
     // Mark.
     let mut live: HashSet<Digest> = HashSet::new();
+    // Company blobs have durable ownership roots rather than namespace-wide
+    // retention tags. Only their explicit erasure coordinator can purge them.
+    for (digest, record) in crate::ownership::Ledger::new(remote.clone()).records().await? {
+        if record.owner.is_some() { live.insert(digest); }
+    }
     for obj in remote.list(keys::TAGS).await? {
         let Fetched::Found { body, .. } = remote.get(&obj.key, None).await? else {
             continue;

@@ -652,6 +652,10 @@ impl Transfers {
         let now = now_secs();
         let records = self.records.lock().unwrap();
         for t in records.values().filter(|t| t.expires_at > now) {
+            if self.registry.get(&t.deployment)
+                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {
+                continue;
+            }
             if method_is_put {
                 if t.state == TransferState::AwaitingUpload
                     && matches(t.upload_token.as_ref(), &presented)
@@ -772,6 +776,9 @@ impl Transfers {
             .registry
             .get(&t.deployment)
             .ok_or(TransferError::NotFound)?;
+        if self.registry.company_deletions.blocks(&d.spec) {
+            return Err(TransferError::NotFound);
+        }
         if let Some(want) = &t.sandbox_id {
             return d
                 .backends()
