@@ -191,6 +191,8 @@ pub async fn merge(
     }
     let prepared_json = serde_json::to_value(&prepared).map_err(|e| e.to_string())?;
 
+    let _queue_guard = crate::submission_queue::publication_guard(store, &msg.run_id)
+        .await.map_err(|e| e.to_string())?;
     let mut tx = store.pool().begin().await.map_err(|e| e.to_string())?;
     sqlx::query(
         "INSERT INTO ci_release (run_id,request_hash,source_sha,base_sha,git_ref,versions,candidate_sha,prepared,status)

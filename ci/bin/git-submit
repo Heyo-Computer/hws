@@ -18,10 +18,13 @@ patch and verifies the resulting tree.
 Full submissions merge current trunk into a clean checked-out feature branch
 and push it before starting CI when it is behind. Conflicts stop locally.
 Dry runs, dirty submissions and explicit revisions never merge automatically.
+With --queue, an operator-enabled server integrates and validates the published
+source without changing your branch, including stale --ref and PR revisions.
 
 Options:
   pr<number>        fetch and submit that GitHub pull request's exact head
   --dirty          include uncommitted tracked changes
+  --queue          preserve the source head and require server-side integration
   --submit-empty   submit even when the target tree equals the default branch
   --archive        removed: full-repository archive uploads are not supported
   --ref <rev>      submit another commit (default HEAD)
@@ -48,11 +51,12 @@ Configuration (environment wins over git config):
 EOF
 }
 
-rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""; wait=1; follow=()
+rev=HEAD; ref_selected=0; pr_number=""; dirty=0; dry_run=0; submit_empty=0; workflow=""; only=(); since=""; wait=1; follow=(); queue=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --follow) [ $# -ge 2 ] || die "--follow needs a run id"; case "$2" in ""|*[!a-zA-Z0-9_-]*) die "invalid run id";; esac; follow+=("$2"); shift 2 ;;
     --dirty) dirty=1; shift ;;
+    --queue) queue=1; shift ;;
     --submit-empty) submit_empty=1; shift ;;
     --archive) die "--archive was removed: CI no longer accepts full-repository bundles or archives. Publish a base commit, then use $cmd (or $cmd --dirty)." ;;
     --dry-run) dry_run=1; shift ;;
@@ -73,6 +77,11 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1 (try --help)" ;;
   esac
 done
+
+if [ "$queue" -eq 1 ]; then
+  [ "$dirty" -eq 0 ] && [ -z "$workflow$since" ] && [ "${#only[@]}" -eq 0 ] && [ "${#follow[@]}" -eq 0 ] \
+    || die "--queue requires a clean, complete submission"
+fi
 
 if [ "${#follow[@]}" -gt 0 ]; then
   [ -z "$pr_number$workflow$since" ] && [ "$ref_selected$dirty$dry_run$submit_empty$wait" = 00001 ] && [ "${#only[@]}" -eq 0 ] || die "--follow cannot be combined with submission options"
@@ -171,7 +180,7 @@ fi
 if [ -n "$default_branch" ]; then
   release_base="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$default_branch^{commit}")" \
     || die "cannot resolve the current default branch $default_branch"
-  if [ "${#only[@]}" -eq 0 ]; then
+  if [ "${#only[@]}" -eq 0 ] && [ "$queue" -eq 0 ]; then
     if ! git --git-dir="$pack" merge-base --is-ancestor "$release_base" "$target_commit"; then
       stale="submitted revision does not contain current origin/$default_branch ($release_base)"
       [ "$dry_run$dirty$ref_selected" = 000 ] \
@@ -240,6 +249,8 @@ else
   done < "$work/remote-tips"
 fi
 [ -n "$base_revision" ] || die "no fetchable published commit is an ancestor of $rev. Push a base commit/branch to origin first; full-repository upload fallback is disabled"
+[ "$queue" -eq 0 ] || [ "$base_revision" = "$target_commit" ] \
+  || die "--queue requires an exact published commit; push the source branch first"
 git --git-dir="$pack" cat-file -e "$base_revision^{commit}" 2>/dev/null || die "selected base $base_revision could not be verified after fetching origin"
 
 patch="$work/source.patch"
@@ -324,15 +335,15 @@ PY
 
 payload="$work/payload.json"
 REPO_NAME="$repo_name" REPO_URL="$repo_url" DEFAULT_BRANCH="$default_branch" BRANCH="$branch" BEFORE="$before" AFTER="$after" \
-PUSHER_NAME="$pusher_name" PUSHER_EMAIL="$pusher_email" RELEASE_BASE="$release_base" WORKFLOW="$workflow" ONLY_FILE="$work/only" DESCRIPTOR="$descriptor" PAYLOAD="$payload" python3 - <<'PY'
+QUEUE="$queue" PUSHER_NAME="$pusher_name" PUSHER_EMAIL="$pusher_email" RELEASE_BASE="$release_base" WORKFLOW="$workflow" ONLY_FILE="$work/only" DESCRIPTOR="$descriptor" PAYLOAD="$payload" python3 - <<'PY'
 import base64,json,os
 open(os.environ['ONLY_FILE'],'w').write('')
 only=json.loads(os.environ.get('ONLY_JSON','[]')) if os.environ.get('ONLY_JSON') else []
 d=json.load(open(os.environ['DESCRIPTOR']))
 p={'repository':{'id':os.environ['REPO_NAME'],'name':os.environ['REPO_NAME'],'url':os.environ['REPO_URL'],'defaultBranch':os.environ['DEFAULT_BRANCH'] or None,'releaseBaseSha':os.environ['RELEASE_BASE'] or None},
-   'ref':'refs/heads/'+os.environ['BRANCH'],'before':os.environ['BEFORE'],'after':os.environ['AFTER'],'dryRun':False,
+   'ref':'refs/heads/'+os.environ['BRANCH'],'before':os.environ['BEFORE'],'after':os.environ['AFTER'],'dryRun':False,'queue':os.environ['QUEUE']=='1',
    'pusher':{'name':os.environ['PUSHER_NAME'],'email':os.environ['PUSHER_EMAIL']},'workflowId':os.environ['WORKFLOW'] or None,
-   'only':only,'source':{'format':'git-patch','contentBase64':base64.b64encode(json.dumps(d,separators=(',',':')).encode()).decode()}}
+   'only':only,'source':{'format':'git-patch-queued' if os.environ['QUEUE']=='1' else 'git-patch','contentBase64':base64.b64encode(json.dumps(d,separators=(',',':')).encode()).decode()}}
 open(os.environ['PAYLOAD'],'w').write(json.dumps(p,separators=(',',':')))
 PY
 # Inject --only without passing potentially large values through argv/env.

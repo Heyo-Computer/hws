@@ -16,6 +16,102 @@ use toml_edit::{DocumentMut, value};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Observe a branch without downloading its history on every queue tick.
+pub(crate) async fn tip(repository: &str, reference: &str, token: &str) -> Result<String, String> {
+    validate_repository(repository)?;
+    validate_ref(reference)?;
+    let home = TempDir::new().map_err(|e| e.to_string())?;
+    let home_s = home.path().to_string_lossy();
+    let key = format!("http.{repository}.extraHeader");
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let auth = format!("Authorization: Basic {basic}");
+    let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"), ("GIT_CONFIG_VALUE_0", ""),
+        ("GIT_CONFIG_KEY_1", "protocol.ext.allow"), ("GIT_CONFIG_VALUE_1", "never"),
+        ("GIT_CONFIG_KEY_2", key.as_str()), ("GIT_CONFIG_VALUE_2", auth.as_str())];
+    let output = git(home.path(), &env, &["ls-remote", "--refs", repository, reference], None)
+        .await.map_err(|e| redact_git_error(e, token))?;
+    parse_remote_refs(&output).remove(reference).ok_or_else(|| "queue target branch does not exist".into())
+}
+
+/// Construct an immutable, single-parent integration commit. No repository
+/// program or hook runs here; workers validate its exact tree afterward.
+pub(crate) async fn speculative_source(
+    repository: &str,
+    original: &crate::trigger::GitPatchSource,
+    original_base: &str,
+    base: &str,
+    candidate_ref: &str,
+    token: &str,
+    max_bytes: usize,
+) -> Result<crate::trigger::GitPatchSource, String> {
+    validate_sha(original_base)?;
+    validate_sha(base)?;
+    validate_ref(candidate_ref)?;
+    let dir = materialize(repository, original, token).await?;
+    let home = TempDir::new().map_err(|e| e.to_string())?;
+    let home_s = home.path().to_string_lossy();
+    let key = format!("http.{repository}.extraHeader");
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let auth = format!("Authorization: Basic {basic}");
+    let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "4"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"), ("GIT_CONFIG_VALUE_0", ""),
+        ("GIT_CONFIG_KEY_1", "protocol.ext.allow"), ("GIT_CONFIG_VALUE_1", "never"),
+        ("GIT_CONFIG_KEY_2", key.as_str()), ("GIT_CONFIG_VALUE_2", auth.as_str()),
+        ("GIT_CONFIG_KEY_3", "core.hooksPath"), ("GIT_CONFIG_VALUE_3", "/dev/null")];
+    let safe = |e| redact_git_error(e, token);
+    let source = &original.base_revision;
+    let fork = git(dir.path(), &env, &["merge-base", original_base, source], None).await.map_err(safe)?;
+    let patch = git_bytes(dir.path(), &env,
+        &["diff", "--binary", "--full-index", fork.trim(), source, "--"], None).await.map_err(safe)?;
+    git(dir.path(), &env, &["checkout", "--quiet", "--detach", base], None).await.map_err(safe)?;
+    if !patch.is_empty() {
+        git(dir.path(), &env, &["apply", "--3way", "--index", "--binary"], Some(&patch)).await
+            .map_err(|e| format!("candidate integration failed; resolve conflicts and resubmit: {}", safe(e)))?;
+    }
+    let tree = git(dir.path(), &env, &["write-tree"], None).await.map_err(safe)?;
+    let date = git(dir.path(), &env, &["show", "-s", "--format=%cI", source], None).await.map_err(safe)?;
+    let author = git(dir.path(), &env, &["show", "-s", "--format=%an", source], None).await.map_err(safe)?;
+    let email = git(dir.path(), &env, &["show", "-s", "--format=%ae", source], None).await.map_err(safe)?;
+    let subject = git(dir.path(), &env, &["show", "-s", "--format=%s", source], None).await.map_err(safe)?;
+    let mut commit_env = env.to_vec();
+    commit_env.extend([("GIT_AUTHOR_NAME", author.trim()), ("GIT_AUTHOR_EMAIL", email.trim()),
+        ("GIT_AUTHOR_DATE", date.trim()), ("GIT_COMMITTER_NAME", "Heyo CI"),
+        ("GIT_COMMITTER_EMAIL", "ci@heyo.computer"), ("GIT_COMMITTER_DATE", date.trim())]);
+    let message = format!("{}\n\nHeyo-Submission-Source: {source}\n", subject.trim());
+    let sha = git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
+        .await.map_err(safe)?;
+    let sha = sha.trim();
+    let remote = git(dir.path(), &env, &["ls-remote", "--refs", repository, candidate_ref], None).await.map_err(safe)?;
+    match parse_remote_refs(&remote).get(candidate_ref) {
+        Some(existing) if existing == sha => {},
+        Some(_) => return Err("immutable candidate ref already identifies another commit".into()),
+        None => {
+            git(dir.path(), &env, &["push", "--no-verify",
+                &format!("--force-with-lease={candidate_ref}:"), repository,
+                &format!("{sha}:{candidate_ref}")], None).await.map_err(safe)?;
+        }
+    }
+    // Read workflow definitions from the combined tree, including newly added
+    // definitions. Admission applies the repository's normal workflow globs.
+    let files = git(dir.path(), &env, &["ls-tree", "-r", "-z", "--name-only", sha], None).await.map_err(safe)?;
+    let mut workflows = BTreeMap::new();
+    let mut size = 0;
+    for path in files.split('\0').filter(|p| p.ends_with(".yml") || p.ends_with(".yaml") || original.workflows.contains_key(*p)) {
+        let text = git(dir.path(), &env, &["show", &format!("{sha}:{path}")], None).await.map_err(safe)?;
+        size += text.len() + path.len();
+        if size > max_bytes { return Err("speculative workflow definitions exceed source limit".into()); }
+        workflows.insert(path.to_string(), text);
+    }
+    Ok(crate::trigger::GitPatchSource { base_revision: sha.into(), target_tree: tree.trim().into(),
+        patch_base64: String::new(), workflows,
+        changes: crate::paths::Changes::unknown("speculative integrated revision; validate every component") })
+}
+
 /// Freeze a merged revision and its build definitions without checking out or
 /// executing repository files. An explicit cutoff must belong to the operator's
 /// branch; an omitted cutoff means the branch tip observed by this fetch.
@@ -900,6 +996,58 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command as SyncCommand;
+
+    #[tokio::test]
+    async fn speculation_integrates_stale_heads_without_changing_source_or_trunk() {
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        run(path, &["init", "-b", "main"]);
+        fs::write(path.join("shared"), "original\n").unwrap();
+        commit(path, "base");
+        let old = run(path, &["rev-parse", "HEAD"]);
+        run(path, &["checkout", "-b", "a"]);
+        fs::write(path.join("a"), "A\n").unwrap();
+        commit(path, "A");
+        let repository = path.to_str().unwrap();
+        let a = build_source(repository, "refs/heads/a", None, &[], "", 10000).await.unwrap();
+        run(path, &["checkout", "-b", "b", old.trim()]);
+        fs::write(path.join("b"), "B\n").unwrap();
+        fs::create_dir(path.join("custom-ci")).unwrap();
+        fs::write(path.join("custom-ci/new.yml"), "on: submit\njobs: {}\n").unwrap();
+        commit(path, "B");
+        let b = build_source(repository, "refs/heads/b", None, &[], "", 10000).await.unwrap();
+        run(path, &["checkout", "main"]);
+        fs::write(path.join("concurrent"), "new trunk\n").unwrap();
+        commit(path, "main moved");
+        let main = run(path, &["rev-parse", "HEAD"]);
+        let ac = speculative_source(repository, &a, main.trim(), main.trim(), "refs/heads/ci-candidates/a", "", 10000).await.unwrap();
+        let bc = speculative_source(repository, &b, main.trim(), main.trim(), "refs/heads/ci-candidates/b", "", 10000).await.unwrap();
+        let ab = speculative_source(repository, &b, main.trim(), &ac.base_revision, "refs/heads/ci-candidates/ab", "", 10000).await.unwrap();
+        assert_eq!(run(path, &["show", &format!("{}:a", ab.base_revision)]).trim(), "A");
+        assert_eq!(run(path, &["show", &format!("{}:b", ab.base_revision)]).trim(), "B");
+        assert_eq!(run(path, &["show", &format!("{}:concurrent", ab.base_revision)]).trim(), "new trunk");
+        assert_ne!(ab.target_tree, bc.target_tree);
+        assert!(ab.workflows.contains_key("custom-ci/new.yml"));
+        assert_eq!(run(path, &["show", "-s", "--format=%P", &ab.base_revision]).trim(), ac.base_revision);
+        let replay = speculative_source(repository, &b, main.trim(), &ac.base_revision, "refs/heads/ci-candidates/ab", "", 10000).await.unwrap();
+        assert_eq!(replay.base_revision, ab.base_revision);
+        assert_eq!(run(path, &["rev-parse", "main"]).trim(), main.trim());
+        assert_eq!(run(path, &["rev-parse", "a"]).trim(), a.base_revision);
+        assert_eq!(run(path, &["rev-parse", "b"]).trim(), b.base_revision);
+        // A real conflicting edit must not produce or publish a candidate.
+        run(path, &["checkout", "-b", "conflict", old.trim()]);
+        fs::write(path.join("shared"), "feature edit\n").unwrap();
+        commit(path, "conflicting feature");
+        let c = build_source(repository, "refs/heads/conflict", None, &[], "", 10000).await.unwrap();
+        run(path, &["checkout", "main"]);
+        fs::write(path.join("shared"), "trunk edit\n").unwrap();
+        commit(path, "conflicting trunk");
+        let changed = run(path, &["rev-parse", "HEAD"]);
+        let error = speculative_source(repository, &c, changed.trim(), changed.trim(), "refs/heads/ci-candidates/conflict", "", 10000).await.unwrap_err();
+        assert!(error.starts_with("candidate integration failed"), "{error}");
+        assert!(run(path, &["ls-remote", repository, "refs/heads/ci-candidates/conflict"]).is_empty());
+        assert_eq!(run(path, &["rev-parse", "main"]).trim(), changed.trim());
+    }
 
     #[tokio::test]
     async fn service_inputs_ignore_unrelated_changes_but_include_shared_inputs_and_definition() {

@@ -205,7 +205,15 @@ impl Dispatcher {
     ) -> Result<Submitted, DispatchError> {
         let _admission = self.executor.admission_permit().await
             .map_err(DispatchError::ControllerUnavailable)?;
-        self.submit_admitted(req, actor, repo).await
+        self.submit_admitted(req, actor, repo, None).await
+    }
+
+    pub(crate) async fn submit_candidate(
+        &self, req: &crate::trigger::SubmitRequest, repo: Option<&crate::store::Repo>, candidate: &str,
+    ) -> Result<Submitted, DispatchError> {
+        let _admission = self.executor.admission_permit().await
+            .map_err(DispatchError::ControllerUnavailable)?;
+        self.submit_admitted(req, None, repo, Some(candidate)).await
     }
 
     async fn submit_admitted(
@@ -213,6 +221,7 @@ impl Dispatcher {
         req: &crate::trigger::SubmitRequest,
         actor: Option<&crate::web::identity::Identity>,
         repo: Option<&crate::store::Repo>,
+        candidate: Option<&str>,
     ) -> Result<Submitted, DispatchError> {
         let run_seed = crate::vm::new_id();
         let workspace = crate::trigger::Workspace::for_run(&self.config, &run_seed);
@@ -220,8 +229,14 @@ impl Dispatcher {
             .await
             .map_err(|e| DispatchError::Checkout(e.to_string()))?;
 
+        // Older controllers reject this wire format rather than ignoring the
+        // new queue flag and accidentally publishing a direct submission.
+        let mut source = req.source.clone();
+        if req.queue && source.format == "git-patch-queued" {
+            source.format = "git-patch".into();
+        }
         let size =
-            crate::trigger::materialize(&req.source, &workspace, self.config.max_source_bytes)?;
+            crate::trigger::materialize(&source, &workspace, self.config.max_source_bytes)?;
         let source_bytes = tokio::fs::read(&workspace.descriptor).await
             .map_err(|e| DispatchError::Checkout(e.to_string()))?;
 
@@ -282,6 +297,10 @@ impl Dispatcher {
         let partial = req.only.iter().any(|s| !s.trim().is_empty())
             || req.workflow_id.is_some()
             || req.rerun.is_some();
+        if req.queue && (partial || !release_policy.as_ref().is_some_and(|policy|
+            policy.submission_mode == crate::release_policy::SubmissionMode::SpeculativeCandidates)) {
+            return Err(DispatchError::Workflow("--queue requires a full submission and an operator-enabled speculative queue".into()));
+        }
         let operator_plan = match release_policy.as_ref().filter(|_| !partial) {
             Some(policy) => Some(crate::release_policy::prepare(self, &repo_url, policy).await
                 .map_err(|e| DispatchError::Workflow(e.to_string()))?),
@@ -639,10 +658,23 @@ impl Dispatcher {
         // Reported whether or not anything else ran: with several workflows, the
         // interesting question is usually why the *other* one did not.
         warnings.extend(skipped.into_iter().map(|s| format!("no run started — {s}")));
+        if (req.queue || candidate.is_some()) && release_run_id.is_none() {
+            return Err(DispatchError::Workflow("queued submission must contain validation and publication workflows".into()));
+        }
+        if candidate.is_none()
+            && release_policy.as_ref().is_some_and(|p|
+                p.submission_mode == crate::release_policy::SubmissionMode::SpeculativeCandidates)
+            && let Some(release) = &release_run_id
+        {
+            let (_, request, plan) = planned.iter().find(|(id, _, _)| id == release).unwrap();
+            return crate::submission_queue::admit(self, req, request, plan,
+                release_policy.as_ref().unwrap(), &source_bytes).await
+                .map_err(|e| DispatchError::Workflow(e.to_string()));
+        }
         // Coalesce only identical in-flight admissions, never completed results
         // or explicit reruns. Hash the validated source and frozen plans, not
         // just the commit: --only, tenant scope and operator policy all matter.
-        let fingerprint = if req.rerun.is_none() && !planned.is_empty() {
+        let fingerprint = if candidate.is_none() && req.rerun.is_none() && !planned.is_empty() {
             let source: Value = serde_json::from_slice(&source_bytes)
                 .map_err(|e| DispatchError::Checkout(e.to_string()))?;
             let plans: Vec<_> = planned.iter().map(|(_, request, plan)|
@@ -691,6 +723,15 @@ impl Dispatcher {
             let validations = run_ids.iter().filter(|id| *id != release).cloned().collect::<Vec<_>>();
             crate::submission::record(&mut tx, release, &validations).await
                 .map_err(DispatchError::Workflow)?;
+            if let Some(candidate) = candidate {
+                let bound = sqlx::query("UPDATE ci_submission_candidate SET release_run_id=$2
+                    WHERE id=$1 AND release_run_id IS NULL AND NOT obsolete")
+                    .bind(candidate).bind(release).execute(&mut *tx).await
+                    .map_err(|e| DispatchError::Workflow(e.to_string()))?;
+                if bound.rows_affected() != 1 {
+                    return Err(DispatchError::Workflow("speculative candidate was already admitted or invalidated".into()));
+                }
+            }
         }
         if let Some(key) = &fingerprint {
             sqlx::query("INSERT INTO ci_active_submission(fingerprint,first_run_id,run_ids,release_run_id)
@@ -862,6 +903,7 @@ impl Dispatcher {
             before: run.before_sha.clone(),
             after: run.sha.clone(),
             dry_run: false,
+            queue: false,
             pusher: None,
             // Resolved by repository, as the original was; the run's own
             // `workflow_id` may be the repository-name fallback rather than a
@@ -879,7 +921,7 @@ impl Dispatcher {
                 changes: run.changes.clone(),
             }),
         };
-        let submitted = self.submit_admitted(&req, actor, repo.as_ref()).await?;
+        let submitted = self.submit_admitted(&req, actor, repo.as_ref(), None).await?;
         tracing::info!(
             "re-run of {run_id} ({}) by {}: {}",
             if failed_only {
@@ -1078,6 +1120,13 @@ impl Dispatcher {
     /// the job's own id (`Nats-Msg-Id`), and moving a job from `pending` to
     /// `queued` is conditional on it still being `pending`.
     pub async fn advance_run(&self, run_id: &str) -> Result<RunStatus, DispatchError> {
+        let parent: Option<String> = sqlx::query_scalar("SELECT r.status FROM ci_run r
+            JOIN ci_submission_queue q ON q.id=r.id WHERE r.id=$1")
+            .bind(run_id).fetch_optional(self.store.pool()).await
+            .map_err(|e| DispatchError::Workflow(e.to_string()))?;
+        if let Some(status) = parent {
+            return Ok(RunStatus::parse(&status).unwrap_or(RunStatus::Queued));
+        }
         match crate::submission::gate(&self.store, run_id).await.map_err(DispatchError::Workflow)? {
             crate::submission::Gate::Waiting => return Ok(RunStatus::Queued),
             crate::submission::Gate::Rejected(reason) => {

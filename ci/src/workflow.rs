@@ -1666,7 +1666,7 @@ mod repo_workflow {
             assert_eq!(absent.substitute(&expected[key]), "", "{key}");
         }
         for (file, phases) in [
-            ("ci", 3), ("app-lb", 3), ("app-obs", 2), ("art", 1),
+            ("ci", 3), ("app-lb", 5), ("app-obs", 2), ("art", 1),
             ("heyosecret", 2), ("orchestrator", 1),
             ("pg-fc", 1), ("queue", 1),
         ] {

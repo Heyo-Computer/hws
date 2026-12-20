@@ -1212,7 +1212,8 @@ pub async fn list(d: &Dispatcher) -> Result<Value> {
                     view["policy_editable"] = json!(d.config.release_service_environments_enabled
                         && submission_policies.iter().any(|(repo, policy)|
                             crate::repos::same_repo(repo, &resolved.repository)
-                            && policy.submission_mode == crate::release_policy::SubmissionMode::PublishCandidates));
+                            && matches!(policy.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates
+                                | crate::release_policy::SubmissionMode::SpeculativeCandidates)));
                     view["mode"] = view["state"]["deployment_mode"].as_str()
                         .map(|mode| json!(mode)).unwrap_or(json!(resolved.mode));
                     view["requires"] = json!(resolved.requires);
@@ -1240,7 +1241,8 @@ pub struct ModeRequest {
 
 fn publication_only(d: &Dispatcher, repository: &str) -> Result<bool> {
     Ok(crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
-        .is_some_and(|policy| policy.submission_mode == crate::release_policy::SubmissionMode::PublishCandidates))
+        .is_some_and(|policy| matches!(policy.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates
+            | crate::release_policy::SubmissionMode::SpeculativeCandidates)))
 }
 
 pub(crate) async fn effective_mode(store: &Store, environment: &str, service: &str, fallback: Mode) -> Result<Mode> {

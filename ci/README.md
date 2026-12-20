@@ -2197,6 +2197,41 @@ candidate publication, so the panel cannot promise manual-only deployment while
 new submissions still deploy directly. The example configuration is illustrative,
 not live infrastructure configuration.
 
+### Two-change speculative submissions
+
+`submission_mode: speculative_candidates` opts a fleet repository into a durable
+FIFO queue. It retains the same validated-artifact publication and environment-owned
+deployment contract as `publish_candidates`. Upgrade every CI executor before
+enabling this mode; namespace repository policies do not support it.
+
+Submit a published branch or PR with `git submit --queue`, including
+`git submit pr455 --queue` or `git submit --queue --ref <commit>`. The client leaves
+the source branch unchanged. Dirty, partial and unpublished submissions are rejected.
+Without `--queue`, the existing client-side trunk integration remains unchanged.
+Queued requests use the `git-patch-queued` wire format so older controllers reject
+them instead of silently ignoring the queue flag and publishing directly.
+
+For requests A and B on trunk M, the controller prepares immutable M+A, M+B and
+M+A+B commits under `refs/heads/ci-candidates/`. Ordinary CI workers validate each
+exact revision. Only the oldest unresolved request can publish against the actual
+trunk base. A failed combined prediction cannot reject B before A resolves. If A
+fails, B-alone can proceed; if A lands, B's combined candidate can proceed. All
+candidate workflows run with unknown changed paths, so path filters cannot reuse
+evidence from another combination. This first implementation spends more build
+capacity to avoid unsafe test-result reuse.
+
+Queue requests, candidate identities and validation membership survive controller
+restart. An unexpected trunk move invalidates affected predictions and schedules
+fresh validation. A newly submitted head supersedes the pending request for that
+source branch unless publication has begun. Cancellation and final publication
+are fenced in PostgreSQL. A merge conflict fails that request without advancing
+trunk. An uncertain publication outcome pauses the queue with an error and retains
+the exact candidate for operator recovery; CI does not guess whether a push landed.
+
+The returned submission run is the completion boundary, including artifact
+retention. Deployment remains a separate environment policy. Candidate Git refs
+are retained for source replay; this mode does not yet garbage-collect them.
+
 ### Immutable release catalog (foundation)
 
 The catalog is separate from `ci_release`, which records publication to Git.

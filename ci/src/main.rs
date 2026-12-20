@@ -65,6 +65,7 @@ mod service_archive;
 mod service_rollout;
 mod store;
 mod submission;
+mod submission_queue;
 mod tenancy;
 mod tenants;
 mod trigger;
@@ -538,6 +539,7 @@ async fn start_execution(dispatcher: Arc<Dispatcher>) {
     vm_cleanup::spawn(dispatcher.clone());
     debug_report::spawn(dispatcher.clone());
     release_build::spawn(dispatcher.clone());
+    submission_queue::spawn(dispatcher.clone());
     release_environment::spawn(dispatcher.clone());
 
     if let Err(e) = dispatcher.executor.mark_ready().await {
