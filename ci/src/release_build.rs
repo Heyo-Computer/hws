@@ -496,6 +496,7 @@ pub(crate) async fn publish_submission(
     sink: &dyn crate::artifacts::ArtifactSink,
     run_id: &str,
     selections: &BTreeMap<String, Selection>,
+    configured_builds: Option<&str>,
 ) -> Result<()> {
     if selections.is_empty() {
         return Ok(());
@@ -504,6 +505,16 @@ pub(crate) async fn publish_submission(
         .await.map_err(anyhow::Error::msg)?;
     let run = store.get_run(run_id).await?.ok_or_else(|| anyhow::anyhow!("missing submission"))?;
     ensure!(revision == run.sha, "candidate must use the exact published revision");
+    // A caller-selected submission target is not necessarily the operator's
+    // deployment trunk. Other targets may land, but cannot publish candidates.
+    let configured = policies(configured_builds)?;
+    let Some((_, trunk)) = configured.iter()
+        .find(|(repository, _)| crate::repos::same_repo(repository, &run.repo_url)) else {
+        return Ok(());
+    };
+    if git_ref != trunk.git_ref {
+        return Ok(());
+    }
     for (service, selection) in selections {
         let included: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_submission_validation m
             JOIN ci_run r ON r.id=m.validation_run_id WHERE m.release_run_id=$1 AND r.workflow_path=$2)")

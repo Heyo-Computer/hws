@@ -782,10 +782,23 @@ jobs:
                 workflow: "unchanged.yml".into(), job: "check".into(), artifact: "cloud".into(), hub: None,
             }),
         ]);
-        assert!(crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections).await.is_err());
+        let builds = serde_json::json!({"repo": {
+            "workflow_id":"test", "git_ref":"refs/heads/main", "components":selections
+        }}).to_string();
+        // Landing a disposable target must not produce deployable bundles,
+        // even though it used the same validation workflows as trunk.
+        sqlx::query("UPDATE ci_release SET git_ref='refs/heads/disposable', prepared=jsonb_set(prepared,'{git_ref}','\"refs/heads/disposable\"') WHERE run_id='release'")
+            .execute(store.pool()).await.unwrap();
+        crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, Some(&builds)).await.unwrap();
+        assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
+        sqlx::query("UPDATE ci_release SET git_ref='refs/heads/main', prepared=jsonb_set(prepared,'{git_ref}','\"refs/heads/main\"') WHERE run_id='release'")
+            .execute(store.pool()).await.unwrap();
+        crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, None).await.unwrap();
+        assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
+        assert!(crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, Some(&builds)).await.is_err());
         assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
         for _ in 0..2 {
-            crate::release_build::publish_submission(&store, &Sink { fail: false }, "release", &selections).await.unwrap();
+            crate::release_build::publish_submission(&store, &Sink { fail: false }, "release", &selections, Some(&builds)).await.unwrap();
         }
         let candidates = crate::release_catalog::list(&store, None).await.unwrap();
         assert_eq!(candidates.len(), 1);

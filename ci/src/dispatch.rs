@@ -3409,7 +3409,7 @@ impl Dispatcher {
                     &manifests, &tags, &required("token")?).await.map_err(DispatchError::StepFailed)?;
                 if let Some(policy) = &plan.release_policy {
                     crate::release_build::publish_submission(&self.store, self.artifacts.as_ref(),
-                        &msg.run_id, &policy.candidates).await
+                        &msg.run_id, &policy.candidates, self.config.release_builds.as_deref()).await
                         .map_err(|e| DispatchError::StepFailed(format!("publish release candidates: {e}")))?;
                 }
                 Ok((format!("[ci] merged and published release {} on {}\nVersions: {}\n",
