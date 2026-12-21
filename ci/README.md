@@ -2195,7 +2195,7 @@ candidate publication, so the panel cannot promise manual-only deployment while
 new submissions still deploy directly. The example configuration is illustrative,
 not live infrastructure configuration.
 
-### Two-change speculative submissions
+### Budgeted speculative submissions
 
 Full submissions with operator-granted publication authority enter a durable FIFO
 queue by default, for fleet and namespace repositories. Scheduling does not change
@@ -2211,14 +2211,33 @@ authority remain validation-only. `--queue` is still accepted as an explicit
 requirement for publication authority, but is not needed for speculative scheduling.
 Upgrade every CI controller before publishing the new default client.
 
-For requests A and B on trunk M, the controller prepares immutable M+A, M+B and
-M+A+B commits under `refs/heads/ci-candidates/`. Ordinary CI workers validate each
-exact revision. Only the oldest unresolved request can publish against the actual
-trunk base. A failed combined prediction cannot reject B before A resolves. If A
-fails, B-alone can proceed; if A lands, B's combined candidate can proceed. All
-candidate workflows run with unknown changed paths, so path filters cannot reuse
-evidence from another combination. This first implementation spends more build
-capacity to avoid unsafe test-result reuse.
+The service considers the next eight pending changes per repository/target lane
+(`CI_SPECULATION_LOOKAHEAD`, range 1–16) and funds at most four candidate validation
+sets at once (`CI_SPECULATION_BUDGET`, positive integer). These are service-wide
+settings, not repository opt-ins. One set may contain several workflow jobs;
+executor and host limits still bound VM concurrency. Different lanes have separate
+speculation budgets and share the existing executor capacity.
+
+A lazy best-first search ranks combinations by estimated predecessor outcomes.
+For A, B, C and D with no evidence yet, four slots fund M+A, M+A+B, M+A+B+C and
+M+A+B+C+D. Spare slots then fund failure alternatives such as M+B. Estimates are
+heuristics: 0.9 before evidence, 0.99 after the all-success-prefix validation passes,
+and 0.2 after it fails. They are not trained probabilities and never authorize a
+merge. A failed alternate path does not lower the estimate for a different tree.
+
+The design follows Uber SubmitQueue's [best-first generation](https://github.com/uber/submitqueue/blob/cfc886f3bf4125afdc541f76b02a623076ca6155/doc/rfc/submitqueue/speculation-generator-best-first.md)
+and [non-preempting allocation](https://github.com/uber/submitqueue/blob/cfc886f3bf4125afdc541f76b02a623076ca6155/submitqueue/extension/speculation/allocator/sticky/README.md).
+Valid running candidates survive ranking changes and budget reductions. Completed
+validations free slots; cancelled executions retain theirs until their host work,
+native leases, VM claims and cleanup handoffs are gone. Invalidated assumptions
+retire the affected predictions, including passed predictions of the wrong tree.
+
+Candidates are immutable commits under `refs/heads/ci-candidates/`. Ordinary CI
+workers validate each exact revision. Only the oldest unresolved request can
+publish against the actual trunk base. A failed combined prediction cannot reject
+B before A resolves. All candidate workflows run with unknown changed paths, so
+path filters cannot reuse evidence from another combination. Every earlier change
+is treated as a potential dependency; path-disjoint changes do not bypass FIFO.
 
 Queue requests, candidate identities and validation membership survive controller
 restart. An unexpected trunk move invalidates affected predictions and schedules

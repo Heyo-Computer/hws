@@ -312,6 +312,7 @@ jobs:
           export CI_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/ci_release_retry
           export CI_TEST_NATS_URL=nats://127.0.0.1:44222
           export CI_NATS_URL="$CI_TEST_NATS_URL"
+          cargo test --locked --bin ci submission_queue::tests::deeper_predictions_respect_budget_and_wait_for_cancelled_execution -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::active_submissions_coalesce_without_reusing_different_work_or_reruns -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::namespace_submission_checks_only_selected_workflows -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::queued_jobs_are_not_delivered_before_capacity_or_prefetched -- --ignored --exact --test-threads=1

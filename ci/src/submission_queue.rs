@@ -1,4 +1,4 @@
-//! Two-change lookahead. Workers validate immutable combinations; only the
+//! Budgeted best-first lookahead. Workers validate immutable combinations; only the
 //! oldest unresolved request may land against the currently observed trunk.
 use crate::{
     dispatch::{Dispatcher, Submitted},
@@ -12,7 +12,7 @@ use anyhow::{Result, ensure};
 use base64::Engine as _;
 use serde_json::Value;
 use sqlx::Row;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, sync::Arc, time::Duration};
 
 pub(crate) async fn admit(
     d: &Dispatcher,
@@ -111,7 +111,7 @@ pub(crate) async fn admit(
     };
     tx.commit().await?;
     Ok(Submitted { run_ids: vec![id.clone()], submission: Some(id),
-        warnings: vec!["queued for two-change speculation; source branch is unchanged; only an exact validated candidate can land".into()] })
+        warnings: vec!["queued for budgeted speculation; source branch is unchanged; only an exact validated candidate can land".into()] })
 }
 
 pub(crate) async fn gate(store: &Store, run: &str) -> Result<Gate> {
@@ -276,7 +276,7 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     let pending = sqlx::query(
         "SELECT q.*,r.status AS parent_status,r.workflow_id FROM ci_submission_queue q
         JOIN ci_run r ON r.id=q.id WHERE q.repository=$1 AND q.target_ref=$2 AND q.status='pending'
-        ORDER BY q.position LIMIT 2",
+        ORDER BY q.position",
     )
     .bind(repository)
     .bind(target)
@@ -328,9 +328,7 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     .bind(&head)
     .execute(d.store.pool())
     .await?;
-    let mut wanted = BTreeSet::new();
-    let mut first_sha = None;
-    for (index, row) in pending.iter().enumerate() {
+    for row in &pending {
         let id: &str = row.get("id");
         let succeeded: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM ci_submission_candidate c
@@ -367,16 +365,121 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
             finish(d, id, RunStatus::Cancelled, Some("submission cancelled")).await?;
             return Ok(());
         }
-        let req: SubmitRequest = serde_json::from_value(row.get("request"))?;
-        let root = prepare(d, id, &req, &head, &token).await?;
-        wanted.insert(root.id.clone());
+    }
+
+    // Keep every still-possible prediction, independent of its new rank or the
+    // configured window. A candidate is reachable only through earlier pending
+    // changes from the observed trunk. Failed/cancelled predecessors and external
+    // trunk movement disconnect their descendants; a landed prefix becomes trunk.
+    let rows = sqlx::query("SELECT c.*,q.position,q.status AS owner_status,
+        EXISTS(SELECT 1 FROM ci_submission_validation v JOIN ci_run r ON r.id=v.validation_run_id
+            WHERE v.release_run_id=c.release_run_id AND r.status IN ('failure','cancelled')) AS failed,
+        EXISTS(SELECT 1 FROM ci_submission_validation v WHERE v.release_run_id=c.release_run_id)
+        AND NOT EXISTS(SELECT 1 FROM ci_submission_validation v JOIN ci_run r ON r.id=v.validation_run_id
+            WHERE v.release_run_id=c.release_run_id AND r.status<>'success') AS passed
+        FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
+        WHERE q.repository=$1 AND q.target_ref=$2 AND NOT c.obsolete ORDER BY q.position")
+        .bind(repository).bind(target).fetch_all(d.store.pool()).await?;
+    let mut reachable = BTreeMap::from([(head.clone(), -1_i64)]);
+    let mut wanted = BTreeSet::new();
+    let mut existing = BTreeMap::new();
+    let mut outcomes = BTreeMap::new();
+    for row in rows {
+        let position: i64 = row.get("position");
+        let base: String = row.get("base_sha");
+        if row.get::<&str, _>("owner_status") != "pending"
+            || !reachable.get(&base).is_some_and(|parent| *parent < position) {
+            continue;
+        }
+        let candidate = Candidate {
+            id: row.get("id"), sha: row.get("sha"), run: row.get("release_run_id"), error: row.get("error"),
+        };
+        if !row.get::<bool, _>("failed") && candidate.error.is_none()
+            && let Some(sha) = &candidate.sha {
+            reachable.entry(sha.clone()).or_insert(position);
+        }
+        outcomes.insert(candidate.id.clone(), (row.get::<bool, _>("passed"), row.get::<bool, _>("failed")));
+        wanted.insert(candidate.id.clone());
+        existing.insert((row.get::<String, _>("request_id"), base), candidate);
+    }
+    retire(d, repository, target, &wanted).await?;
+
+    // Cancellation marks runs terminal before executors necessarily stop. Keep
+    // the slot until host work, VM leases and cleanup handoffs are gone as well.
+    // One slot is a candidate's validation set, not a VM; ordinary executor and
+    // host capacity limits continue to bound its individual workflow jobs.
+    let mut occupied: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate c
+        JOIN ci_submission_queue q ON q.id=c.request_id
+        WHERE q.repository=$1 AND q.target_ref=$2 AND (
+            (NOT c.obsolete AND c.error IS NULL AND c.release_run_id IS NULL)
+            OR EXISTS(SELECT 1 FROM ci_submission_validation v JOIN ci_run r ON r.id=v.validation_run_id
+                WHERE v.release_run_id=c.release_run_id AND r.status NOT IN ('success','failure','cancelled','skipped'))
+            OR EXISTS(SELECT 1 FROM ci_job j WHERE
+                (j.run_id=c.release_run_id OR j.run_id IN
+                    (SELECT validation_run_id FROM ci_submission_validation WHERE release_run_id=c.release_run_id))
+                AND (EXISTS(SELECT 1 FROM ci_host_work w WHERE w.job_id=j.id)
+                    OR EXISTS(SELECT 1 FROM ci_vm_cleanup w WHERE w.job_id=j.id)
+                    OR EXISTS(SELECT 1 FROM ci_vm_pool w WHERE w.claimed_by_job=j.id)
+                    OR EXISTS(SELECT 1 FROM ci_native_job w WHERE w.job_id=j.id AND w.state='leased'))))")
+        .bind(repository).bind(target).fetch_one(d.store.pool()).await?;
+    let budget = i64::from(d.config.speculation_budget);
+    let window = &pending[..pending.len().min(d.config.speculation_lookahead as usize)];
+
+    // Freeze evidence before ranking. Like Uber's evidence scorer, only the
+    // all-predecessors-succeed path prices that predecessor's outcome. These
+    // conservative heuristic estimates rank work; they never authorize landing.
+    let mut probabilities = vec![0.9_f64; window.len()];
+    let mut prefix = Some(head.clone());
+    for (index, row) in window.iter().enumerate() {
+        let candidate = prefix.as_ref().and_then(|base|
+            existing.get(&(row.get::<String, _>("id"), base.clone())));
+        if let Some(candidate) = candidate {
+            let (passed, failed) = outcomes[&candidate.id];
+            probabilities[index] = if failed || candidate.error.is_some() { 0.2 } else if passed { 0.99 } else { 0.9 };
+        }
+        prefix = candidate.and_then(|candidate| candidate.sha.clone());
+    }
+
+    // Lazy best-first traversal: each prefix offers the next change with and
+    // without this predecessor. No eager 2^N combinations, and no incorrect A+C
+    // shortcut where the likely candidate should be A+B+C. Positive f64 bit
+    // ordering is numeric ordering; ties favor earlier requests deterministically.
+    let mut frontier = BinaryHeap::from([(1.0_f64.to_bits(), Reverse(0_usize), head.clone())]);
+    let mut prepared = 0_i64;
+    while let Some((score, Reverse(index), base)) = frontier.pop() {
+        let row = &window[index];
+        let id: &str = row.get("id");
+        let key = (id.to_string(), base.clone());
+        let root = match existing.get(&key) {
+            Some(candidate) if candidate.run.is_some() || candidate.error.is_some() => candidate.clone(),
+            reserved => {
+                // A crash between reservation and admission already charged a
+                // slot. Resume it even when the budget has since filled.
+                if prepared >= budget { break; }
+                if reserved.is_none() && occupied >= budget {
+                    // A lower-ranked reservation may own the entire budget.
+                    // Walk past unfunded nodes so it can resume, rather than
+                    // waiting for a validation that has not been admitted yet.
+                    if index + 1 < window.len() {
+                        frontier.push(((f64::from_bits(score) * (1.0 - probabilities[index])).to_bits(), Reverse(index + 1), base));
+                    }
+                    continue;
+                }
+                let req: SubmitRequest = serde_json::from_value(row.get("request"))?;
+                let candidate = prepare(d, id, &req, &base, &token).await?;
+                prepared += 1;
+                if reserved.is_none() && candidate.error.is_none() { occupied += 1; }
+                if reserved.is_some() && candidate.error.is_some() { occupied -= 1; }
+                existing.insert(key, candidate.clone());
+                candidate
+            }
+        };
         if index == 0 {
             if let Some(error) = root.error.as_deref() {
                 finish(d, id, RunStatus::Failure, Some(error)).await?;
                 return Ok(());
             }
-            first_sha = root.sha;
-            if let Some(run) = root.run {
+            if let Some(run) = &root.run {
                 // Only the front request's actual-base result may reject it.
                 // A failed A+B prediction never rejects B while A is pending.
                 if let Some(run_row) = d.store.get_run(&run).await? {
@@ -398,12 +501,17 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
                 }
                 d.advance_run(&run).await?;
             }
-        } else if let Some(base) = &first_sha {
-            let combined = prepare(d, id, &req, base, &token).await?;
-            wanted.insert(combined.id);
+        }
+        if index + 1 == window.len() { continue; }
+        let score = f64::from_bits(score);
+        let probability = probabilities[index];
+        frontier.push(((score * (1.0 - probability)).to_bits(), Reverse(index + 1), base));
+        if root.error.is_none() && !outcomes.get(&root.id).is_some_and(|(_, failed)| *failed)
+            && let Some(sha) = root.sha {
+            frontier.push(((score * probability).to_bits(), Reverse(index + 1), sha));
         }
     }
-    retire(d, repository, target, &wanted).await
+    Ok(())
 }
 
 async fn retire(
@@ -433,6 +541,7 @@ async fn retire(
     Ok(())
 }
 
+#[derive(Clone)]
 struct Candidate {
     id: String,
     sha: Option<String>,
@@ -550,16 +659,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
     async fn admission_reconciliation_preserves_predictions_and_rebuilds_on_trunk_movement() {
-        exercise_queue("").await;
+        exercise_queue("", false).await;
     }
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
     async fn namespace_queue_preserves_registration_secrets_and_publication_isolation() {
-        exercise_queue("heyo-ci").await;
+        exercise_queue("heyo-ci", false).await;
     }
 
-    async fn exercise_queue(namespace: &str) {
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
+    async fn deeper_predictions_respect_budget_and_wait_for_cancelled_execution() {
+        exercise_queue("heyo-ci", true).await;
+    }
+
+    async fn exercise_queue(namespace: &str, deep: bool) {
         let root = tempfile::tempdir().unwrap();
         let repository = root.path().join("repository");
         std::fs::create_dir(&repository).unwrap();
@@ -588,7 +703,8 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-m", "base"]);
         let base = git(&["rev-parse", "HEAD"]);
-        for branch in ["a", "b"] {
+        let branches: &[&str] = if deep { &["a", "b", "c", "d"] } else { &["a", "b"] };
+        for &branch in branches {
             git(&["checkout", "-b", branch, &base]);
             std::fs::write(repository.join(branch), branch).unwrap();
             git(&["add", "."]);
@@ -662,7 +778,7 @@ mod tests {
         } else { None };
         let mut owners = Vec::new();
         let mut requests = Vec::new();
-        for branch in ["a", "b"] {
+        for &branch in branches {
             let source = crate::release_git::build_source(
                 repository,
                 &format!("refs/heads/{branch}"),
@@ -697,6 +813,9 @@ mod tests {
             assert_eq!(count, 0, "disabled registrations must stop before candidate creation");
             d.store.set_repo_enabled(&repo.id, true).await.unwrap();
         }
+        if deep {
+            exercise_budget(&mut d, &owners, &base, &git).await;
+        } else {
         reconcile(&d).await.unwrap();
         let predictions = sqlx::query("SELECT id,request_id,base_sha,release_run_id FROM ci_submission_candidate WHERE NOT obsolete ORDER BY id")
             .fetch_all(d.store.pool()).await.unwrap();
@@ -879,11 +998,132 @@ mod tests {
             let after: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate").fetch_one(d.store.pool()).await.unwrap();
             assert_eq!(after, count, "deleted registration must not fall back to the fleet or a replacement registration");
         }
+        }
         mock.abort();
         d.store.pool().close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
             .execute(&admin)
             .await
             .unwrap();
+    }
+
+    async fn exercise_budget(d: &mut Dispatcher, owners: &[String], base: &str, git: &impl Fn(&[&str]) -> String) {
+        let configured = |budget| {
+            let mut config = crate::config::Config::from_env().unwrap();
+            config.speculation_budget = budget;
+            Arc::new(config)
+        };
+        assert_eq!(d.config.speculation_budget, 4);
+        assert_eq!(d.config.speculation_lookahead, 8);
+        reconcile(d).await.unwrap();
+        let predictions = sqlx::query("SELECT c.sha,c.base_sha,c.release_run_id FROM ci_submission_candidate c
+            JOIN ci_submission_queue q ON q.id=c.request_id WHERE NOT c.obsolete ORDER BY q.position")
+            .fetch_all(d.store.pool()).await.unwrap();
+        assert_eq!(predictions.len(), 4, "four slots must produce A, A+B, A+B+C and A+B+C+D");
+        let mut prefix = base.to_string();
+        for (index, candidate) in predictions.iter().enumerate() {
+            assert_eq!(candidate.get::<String, _>("base_sha"), prefix);
+            prefix = candidate.get("sha");
+            let files = git(&["ls-tree", "--name-only", &prefix]);
+            for (position, name) in ["a", "b", "c", "d"].iter().enumerate() {
+                assert_eq!(files.lines().any(|file| file == *name), position <= index, "wrong integrated tree at {index}: {files}");
+            }
+        }
+        let original_ids: Vec<String> = predictions.iter().map(|row| row.get("release_run_id")).collect();
+        // Reconciliation reconstructs its state from SQL, including after a
+        // budget reduction. Valid work is sticky and must not be replaced.
+        d.config = configured(1);
+        reconcile(d).await.unwrap();
+        let retained: Vec<String> = sqlx::query_scalar("SELECT release_run_id FROM ci_submission_candidate WHERE NOT obsolete ORDER BY release_run_id")
+            .fetch_all(d.store.pool()).await.unwrap();
+        assert_eq!(retained.iter().collect::<BTreeSet<_>>(), original_ids.iter().collect());
+        d.config = configured(4);
+        // Completing the deepest validation frees one slot. The next-ranked
+        // alternative is B alone, not another build of the completed candidate.
+        sqlx::query("UPDATE ci_run SET status='success' WHERE id IN
+            (SELECT validation_run_id FROM ci_submission_validation WHERE release_run_id=$1)")
+            .bind(&original_ids[3]).execute(d.store.pool()).await.unwrap();
+        reconcile(d).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(count, 5);
+        let b_alone: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE request_id=$1 AND base_sha=$2 AND NOT obsolete")
+            .bind(&owners[1]).bind(base).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(git(&["ls-tree", "--name-only", &b_alone]), ".ci\nb");
+
+        // Failure of A+B invalidates only descendants of that exact prediction.
+        // B-alone stays funded; the next likely path is A+C, then A+C+D.
+        sqlx::query("UPDATE ci_run SET status='failure' WHERE id IN
+            (SELECT validation_run_id FROM ci_submission_validation WHERE release_run_id=$1)")
+            .bind(&original_ids[1]).execute(d.store.pool()).await.unwrap();
+        reconcile(d).await.unwrap();
+        let a_sha: String = predictions[0].get("sha");
+        let ac: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE request_id=$1 AND base_sha=$2 AND NOT obsolete")
+            .bind(&owners[2]).bind(&a_sha).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(git(&["ls-tree", "--name-only", &ac]), ".ci\na\nc");
+        let acd: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE request_id=$1 AND base_sha=$2 AND NOT obsolete")
+            .bind(&owners[3]).bind(&ac).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(git(&["ls-tree", "--name-only", &acd]), ".ci\na\nc\nd");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(count, 7);
+        let b_survives: bool = sqlx::query_scalar("SELECT NOT obsolete FROM ci_submission_candidate WHERE sha=$1")
+            .bind(&b_alone).fetch_one(d.store.pool()).await.unwrap();
+        assert!(b_survives, "a failure on another base must not discard B-alone");
+
+        // A cancelled run with live executor ownership still consumes a slot.
+        let held_job: String = sqlx::query_scalar("SELECT j.id FROM ci_job j JOIN ci_submission_validation v
+            ON j.run_id=v.validation_run_id WHERE v.release_run_id=$1 LIMIT 1")
+            .bind(&original_ids[0]).fetch_one(d.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_host_work(job_id,runner_hd_id,attempt) VALUES($1,'fixture-host',1)")
+            .bind(&held_job).execute(d.store.pool()).await.unwrap();
+        // Simulate a crash after retirement was persisted but before cancelling
+        // the executions. Reconciliation must repeat that unfinished handoff.
+        sqlx::query("UPDATE ci_submission_candidate SET obsolete=true WHERE release_run_id=$1")
+            .bind(&original_ids[0]).execute(d.store.pool()).await.unwrap();
+        finish(d, &owners[0], RunStatus::Failure, Some("fixture failure")).await.unwrap();
+        d.store.cancel_run(&owners[1]).await.unwrap();
+        d.config = configured(1);
+        reconcile(d).await.unwrap();
+        reconcile(d).await.unwrap();
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate WHERE NOT obsolete")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(active, 0, "invalid prefixes must retire, including a passed prediction");
+        let count_while_stopping: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(count_while_stopping, count, "terminal status alone must not free execution capacity");
+        sqlx::query("DELETE FROM ci_host_work WHERE job_id=$1").bind(&held_job).execute(d.store.pool()).await.unwrap();
+        // The only reserved slot may belong to a lower-ranked failure path.
+        // Missing C must not prevent D-alone from recovering its reservation.
+        let lower_reserved = crate::vm::new_id();
+        sqlx::query("INSERT INTO ci_submission_candidate(id,request_id,base_sha) VALUES($1,$2,$3)")
+            .bind(&lower_reserved).bind(&owners[3]).bind(base).execute(d.store.pool()).await.unwrap();
+        reconcile(d).await.unwrap();
+        let d_alone: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE id=$1")
+            .bind(&lower_reserved).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(git(&["ls-tree", "--name-only", &d_alone]), ".ci\nd");
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate WHERE NOT obsolete")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(active, 1, "recovering a reservation must not allocate another slot");
+        sqlx::query("UPDATE ci_submission_candidate SET obsolete=true WHERE id=$1")
+            .bind(&lower_reserved).execute(d.store.pool()).await.unwrap();
+        // A durable reservation left by a controller crash owns the only slot.
+        // Recovery must fill it, rather than wait forever for a second slot.
+        let reserved = crate::vm::new_id();
+        sqlx::query("INSERT INTO ci_submission_candidate(id,request_id,base_sha) VALUES($1,$2,$3)")
+            .bind(&reserved).bind(&owners[2]).bind(base).execute(d.store.pool()).await.unwrap();
+        reconcile(d).await.unwrap();
+        let c_alone: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE NOT obsolete")
+            .fetch_one(d.store.pool()).await.unwrap();
+        let recovered: String = sqlx::query_scalar("SELECT id FROM ci_submission_candidate WHERE NOT obsolete")
+            .fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(recovered, reserved);
+        assert_eq!(git(&["ls-tree", "--name-only", &c_alone]), ".ci\nc");
+        d.config = configured(2);
+        reconcile(d).await.unwrap();
+        let cd: String = sqlx::query_scalar("SELECT sha FROM ci_submission_candidate WHERE request_id=$1 AND base_sha=$2 AND NOT obsolete")
+            .bind(&owners[3]).bind(&c_alone).fetch_one(d.store.pool()).await.unwrap();
+        assert_eq!(git(&["ls-tree", "--name-only", &cd]), ".ci\nc\nd");
+        assert_eq!(git(&["rev-parse", "main"]), base, "predictions must not publish before validation");
     }
 }

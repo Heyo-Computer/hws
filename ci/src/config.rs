@@ -251,6 +251,11 @@ pub struct Config {
     /// still enforces resource capacity; pinned runner queues stay serial.
     pub network_concurrency: u32,
 
+    /// Candidate validation sets in flight per repository/target lane.
+    pub speculation_budget: u32,
+    /// Pending changes considered by one lane's best-first search.
+    pub speculation_lookahead: u32,
+
     /// Postgres connection string. Not dialed until the store is built.
     pub database_url: String,
     /// Bound on every statement, so a database that accepts a connection and
@@ -700,6 +705,17 @@ impl Config {
             nats,
             nats_prefix,
             network_concurrency: positive_u32("CI_NETWORK_CONCURRENCY", 4)?,
+            speculation_budget: positive_u32("CI_SPECULATION_BUDGET", 4)?,
+            speculation_lookahead: {
+                let value = positive_u32("CI_SPECULATION_LOOKAHEAD", 8)?;
+                if value > 16 {
+                    return Err(ConfigError::BadValue {
+                        var: "CI_SPECULATION_LOOKAHEAD", value: value.to_string(),
+                        reason: "must not exceed 16 changes".into(),
+                    });
+                }
+                value
+            },
             database_url,
             // 30s is far past any query this makes — the heaviest is the
             // `/vms` inventory join over a table with one row per pooled VM —
