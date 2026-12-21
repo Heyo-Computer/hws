@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "heyo": {
+      "type": "http",
+      "url": "${HEYO_MCP_URL:-https://mcp.heyo.work/mcp}"
+    }
+  }
+}

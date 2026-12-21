@@ -24,6 +24,7 @@ import { sandboxTools } from "./tools/sandbox.js";
 import { feedTools } from "./tools/feed.js";
 import { artifactTools } from "./tools/artifacts.js";
 import { repoTools } from "./tools/repos.js";
+import { postgresTools } from "./tools/postgres.js";
 import { explainFailure, guideTool } from "./tools/guide.js";
 
 /**
@@ -45,6 +46,7 @@ export function buildTools(config: Config): Tool[] {
     ...feedTools(clients),
     ...actions,
     ...artifactTools(clients, config),
+    ...postgresTools(clients),
     // `repo_deploy` finishes by handing a spec to `applb_deploy`, so the two
     // cannot disagree about how a deployment is registered and built.
     ...repoTools(clients, config, actions.find((t) => t.name === "applb_deploy")),
@@ -52,8 +54,36 @@ export function buildTools(config: Config): Tool[] {
   // A hosted server lists only what it can reach. Over stdio the operator's own
   // config decides, and a tool that explains what to set is worth keeping.
   const usable = config.http ? all.filter((t) => reachable(t.name, config)) : all;
-  return workflowFirst(usable).map(validated);
+  const offered = config.connector ? usable.filter((t) => !CONNECTOR_HIDDEN.has(t.name)) : usable;
+  return workflowFirst(offered).map(validated);
 }
+
+/**
+ * Tools a signed-in connector caller is not offered.
+ *
+ * Two reasons, both about a listing a directory reviewer runs tool by tool as
+ * a customer holding one namespace. The `*_request` tools take an HTTP method,
+ * so one tool is both a read and a delete and no annotation describes it. The
+ * rest call routes app-lb refuses to a namespace-confined caller (`/certs`,
+ * `/feeds`, the disk purges and sweep: none is in `narrows_itself` in
+ * `app-lb/src/admin.rs`), or app-obs directly (`fleet_overview`), which such a
+ * caller has no credential for. `applb_security_events` does answer, narrowed,
+ * but what it proposes is a fleet-wide rule posted with `applb_request`.
+ *
+ * Operators keep all of them: over stdio, and over HTTP with an `applb_…` token.
+ */
+export const CONNECTOR_HIDDEN = new Set([
+  "applb_request",
+  "obs_request",
+  "ci_request",
+  "fleet_overview",
+  "applb_feeds",
+  "applb_certs",
+  "applb_security_events",
+  "applb_purge_disk",
+  "applb_purge_orphan_disks",
+  "applb_sweep_disks",
+]);
 
 /** Tools that do nothing but call ci, or app-obs. */
 const CI_ONLY = new Set([
@@ -112,6 +142,8 @@ export const WORKFLOW_FIRST = [
   "repo_list",
   "repo_get",
   "repo_token",
+  "pg_create_database",
+  "pg_list_databases",
   "applb_spec_schema",
   "applb_deploy",
   "applb_list_deployments",
@@ -172,6 +204,8 @@ App with a Dockerfile: repo_create, repo_write_files including the Dockerfile, t
 Never set site.root or an update block: app-lb assigns the root, and update is operator-only.
 
 applb_spec_schema has the full deployment spec. On a 401 or 403 run heyo_whoami; on any other failure, heyo_guide with the error, then diagnose_deployment.
+
+Postgres: pg_create_database makes a database and stores its credentials in the secret pg-<name>; give a deployment the connection string with "env_from": [{"secret": "pg-<name>", "key": "url", "as": "DATABASE_URL"}].
 
 Telemetry for your namespace (requests, errors, latency, logs): namespace_telemetry, then deployment_logs. It needs the obs plugin installed in the namespace; the error says how when it is not.`;
 
@@ -318,6 +352,7 @@ const READ_ONLY = new Set([
   "art_get_manifest",
   "repo_list",
   "repo_get",
+  "pg_list_databases",
 ]);
 
 /**
@@ -355,10 +390,42 @@ const READ_ONLY = new Set([
  * about 4 KB on every connect, but the reason to do it is that the short form is
  * the accurate one.
  */
-function annotationsFor(tool: Tool): Record<string, boolean> {
-  if (tool.description.startsWith(DESTRUCTIVE_PREFIX)) return { destructiveHint: true };
-  if (READ_ONLY.has(tool.name)) return { readOnlyHint: true };
-  return { destructiveHint: false };
+function annotationsFor(tool: Tool): Record<string, boolean | string> {
+  const title = titleFor(tool.name);
+  if (tool.description.startsWith(DESTRUCTIVE_PREFIX)) return { title, destructiveHint: true };
+  if (READ_ONLY.has(tool.name)) return { title, readOnlyHint: true };
+  return { title, destructiveHint: false };
+}
+
+/** How each tool family is named to a person, where the prefix is not a word. */
+const FAMILY: Record<string, string> = {
+  applb: "app-lb",
+  art: "Artifacts",
+  ci: "CI",
+  heyo: "Heyo",
+  obs: "app-obs",
+  pg: "Postgres",
+  repo: "Git repo",
+  sandbox: "Sandbox",
+};
+
+/**
+ * The name a host shows a person in a tool list or an approval dialog.
+ *
+ * Derived from the tool's name, for the reason `destructiveHint` is derived
+ * from its description: a second hand-written label per tool is one more thing
+ * to drift, and the names are already `family_verb_object`. Claude's connector
+ * directory requires a title on every tool, so a tool added without thinking
+ * about this still has one.
+ */
+export function titleFor(name: string): string {
+  const [head, ...rest] = name.split("_");
+  const family = FAMILY[head!];
+  if (!family || rest.length === 0) {
+    const words = name.split("_").join(" ");
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+  return `${family}: ${rest.join(" ")}`;
 }
 
 /**

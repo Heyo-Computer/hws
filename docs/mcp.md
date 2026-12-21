@@ -90,6 +90,10 @@ After connecting, call `heyo_status` first. It reports which services the server
 | `HEYO_MCP_HTTP_PORT` | unset | Set this to serve HTTP instead of stdio. |
 | `HEYO_MCP_HTTP_HOST` | `127.0.0.1` | HTTP bind address. |
 | `HEYO_MCP_REQUIRE_IDENTITY` | on | HTTP mode: refuse requests without an app-lb forwarded identity. Set `0` to disable (see [Hosted mode](#hosted-mode)). |
+| `HEYO_MCP_PUBLIC_URL` | unset | HTTP mode: the server's public origin, without a path, for example `https://mcp.heyo.work`. Used for [sign-in](#sign-in-oauth). |
+| `HEYO_MCP_AUTH_SERVER` | unset | HTTP mode: the OAuth authorization server's issuer URL. Setting it together with `HEYO_MCP_PUBLIC_URL` turns [sign-in](#sign-in-oauth) on. |
+| `HEYO_MCP_SCOPES` | unset | HTTP mode: scopes to advertise, separated by spaces. |
+| `HEYO_MCP_REGIONS` | unset | HTTP mode: JSON mapping a region id to that region's `applb` and `remote` URLs, for signed-in callers. |
 
 ### Minimal configurations
 
@@ -136,7 +140,7 @@ When a call returns 401 or 403, run `heyo_whoami`. It reports the current creden
 
 ## Tools
 
-65 tools in total. **Read-only** tools only issue `GET` requests, which is checked by a test. **Destructive** tools have descriptions starting with `DESTRUCTIVE`, and that prefix is what sets `destructiveHint`. The full generated list with descriptions is in [the component README](../mcp/README.md#tools) (`npm run catalogue` regenerates it).
+80 tools in total. Every tool carries a `title` annotation, derived from its name. **Read-only** tools only issue `GET` requests, which is checked by a test. **Destructive** tools have descriptions starting with `DESTRUCTIVE`, and that prefix is what sets `destructiveHint`. The full generated list with descriptions is in [the component README](../mcp/README.md#tools) (`npm run catalogue` regenerates it).
 
 ### Diagnostics
 
@@ -176,7 +180,7 @@ When a call returns 401 or 403, run `heyo_whoami`. It reports the current creden
 | `applb_drain_upstream` | destructive. Take a static upstream out of rotation. |
 | `applb_uncordon_upstream` | Put it back. |
 | `applb_evict_vm` | destructive. Destroy one pool VM. |
-| `applb_exec` | destructive. Run a command in a deployment's guest. Args `id`, `command`, `cwd`, `env`, `timeout_secs`, `wake`, `sandbox_id`, `max_chars` (output returned, default 12,000, max 200,000). |
+| `applb_exec` | destructive. Run a command in a deployment's guest. Args `id`, `command`, `cwd`, `env`, `timeout_secs`, `wake`, `sandbox_id`, `max_chars` (output returned, default 12,000, max 100,000). |
 | `applb_purge_disk`, `applb_purge_orphan_disks`, `applb_sweep_disks` | destructive. "Orphaned" is app-lb's inference, so review before purging. |
 
 ### Sandboxes
@@ -194,6 +198,18 @@ A sandbox is an app-lb deployment with no route: a Firecracker VM from a hub ima
 | `sandbox_stop`, `sandbox_start`, `sandbox_restart` | Pause and resume; `/workspace` is kept. `restart {fresh: true}` boots a new VM with an empty disk. |
 | `sandbox_kill` | destructive. Deletes the sandbox and its disk. |
 | `heyo_capacity` | read-only. Host CPU, memory and disk, and your sandboxes' VMs. |
+
+### Postgres
+
+Databases on the region's [pg-fc](pg-fc.md) pool, through app-lb's [`postgres` plugin](plugins.md#postgres) with the caller's own app-lb credential. The plugin is opt-in per namespace.
+
+| Tool | Notes |
+|---|---|
+| `pg_list_databases` | read-only. Each database, its `pg-<name>` secret, whether it is live, and the pooler's host, port and sslmode. Never a password. |
+| `pg_create_database` | Args `name`, `namespace`, `secret` (default true), `reveal` (default false), `install_plugin` (default false). Credentials go to the namespace secret `pg-<name>`; the password is in the result only with `reveal: true`. `secret: false` without `reveal: true` is refused, because the password would then exist nowhere. |
+| `pg_delete_database` | destructive. Revokes the credential. The data and the secret stay. |
+
+A deployment reads the connection string with `"env_from": [{"secret": "pg-<name>", "key": "url", "as": "DATABASE_URL"}]`.
 
 ### Artifact store
 
@@ -293,6 +309,41 @@ A hosted instance can act as each caller rather than as itself:
 This prevents a narrowly scoped app token from borrowing the server's broader credential. app-lb re-checks the caller's scope on every request.
 
 For forwarding to app-lb, `APPLB_URL` must still be set (with no token), so the server knows where app-lb is.
+
+### Sign-in (OAuth)
+
+Claude's web, desktop and mobile apps connect to a remote server by signing the person in, not by taking a pasted token. With sign-in on, one URL serves every region: the person chooses a namespace and a region when they sign in, and the server routes each call there.
+
+```sh
+HEYO_MCP_PUBLIC_URL=https://mcp.heyo.work
+HEYO_MCP_AUTH_SERVER=https://auth.heyo.computer     # the Heyo auth service, as issuer
+HEYO_MCP_REGIONS='{"us5":{"applb":"https://admin.us5.heyo.work","remote":"https://git.us5.heyo.work"},
+                   "us2":{"applb":"https://admin.us2.heyo.work","remote":"https://git.us2.heyo.work"}}'
+```
+
+Sign-in is on when the first two are set. The region ids must be the ones the auth service offers (`MCP_OAUTH_REGIONS` there). Without `HEYO_MCP_REGIONS`, every sign-in uses `APPLB_URL` and `REMOTE_URL`.
+
+A signed-in caller is a customer holding one namespace, and is offered fewer tools than an operator. The raw request tools (`applb_request`, `obs_request`, `ci_request`) are withheld, and so are the tools app-lb refuses to a namespace-confined caller: `fleet_overview`, `applb_feeds`, `applb_certs`, `applb_security_events`, `applb_purge_disk`, `applb_purge_orphan_disks` and `applb_sweep_disks`. The ci tools are withheld too, because a signed-in caller never uses this server's own ci or app-obs credential. Over stdio, or over HTTP with an `applb_…` token, nothing changes.
+
+What the server then does:
+
+- **Discovery.** It serves [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) protected resource metadata at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`. Its `resource` is `<public url>/mcp`, which Claude requires to equal the URL the person entered. A `/mcp` request with no `Authorization` header gets `401` and `WWW-Authenticate: Bearer resource_metadata="…"`, which is what starts a client's sign-in.
+- **Checking a token.** A bearer starting with `heyo_mcp_at_` came from a sign-in. The server posts it, with its own resource URL, to the auth service's `/oauth/mcp/introspect` and is told the namespace and region and given a short-lived namespace token. app-lb and the git remote receive that namespace token; the caller's own token is never sent upstream. A live answer is reused for up to a minute.
+- **Refusing one.** A token that is expired, revoked or issued for another server gets `401` with `error="invalid_token"`, on which a client refreshes. If the auth service cannot be reached, or the sign-in names a region missing from `HEYO_MCP_REGIONS`, the answer is `503`, so an outage does not sign everyone out.
+
+Any other bearer is forwarded as described under [Credential forwarding](#credential-forwarding), so a pasted `applb_…` token keeps working beside sign-in, against the region in `APPLB_URL`.
+
+Deployment requirements:
+
+| Requirement | Why |
+|---|---|
+| `/mcp` and both well-known paths are public at the deployment's gate | A client reads them before it has a credential |
+| The server can reach the auth service and every region's app-lb and git remote | It calls them on each caller's behalf |
+| Every region's app-lb and git remote resolve Heyo bearers through the same auth service (`APP_LB_AUTH_URL`) | The namespace token is minted by one auth service and must be accepted in whichever region the person chose |
+
+app-lb's security feed labels an anonymous request for `/.well-known/oauth-protected-resource` as an `agent.mcp-probe` finding. On this deployment those requests are clients starting a sign-in.
+
+The auth service is the authorization server: it registers clients (RFC 7591), signs people in or up, asks which namespace and region the connector may act in, and issues and rotates tokens. Its settings (`MCP_OAUTH_*`) are in its own `env.example`.
 
 ### Behind an app-lb gate
 
