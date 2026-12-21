@@ -3,6 +3,16 @@
 Versioned with the [`hws`](https://crates.io/crates/hws) crate; the two
 releases share a wire contract and are checked against the same app-lb fixtures.
 
+## 0.7.0 — 2026-12-21
+
+### Added
+
+- `PoolStatus.boot_failure_history` keeps the last 20 boot/create failures,
+  oldest first; it survives recovery, spec edits and host restarts.
+- `AutoscaleCounts.boot_errors` counts terminal errors reported before a VM
+  became ready, and `AutoscaleCounts.last_scheduling_failure_at` gives the
+  Unix time of the latest scheduling failure. Both are absent until non-zero.
+
 ## 0.6.0 — 2026-12-18
 
 ### Added

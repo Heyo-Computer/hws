@@ -1,6 +1,6 @@
 [package]
 name = "hws"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Heyo Web Services SDK: create and manage workloads on app-lb, read their telemetry, and the `heyctl` CLI"
 license = "Apache-2.0"

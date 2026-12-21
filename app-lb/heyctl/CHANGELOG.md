@@ -4,6 +4,23 @@ All notable changes to the `hws` crate (the Heyo Web Services SDK and the
 `heyctl` CLI). The crate follows [semantic versioning](https://semver.org/);
 while it is `0.x`, a minor bump may break the API.
 
+## 0.7.0 — 2026-12-21
+
+### Added
+
+- `PoolStatus::boot_failure_history` keeps the last 20 boot/create failures
+  (`BootError`), oldest first; it survives recovery, spec edits and host
+  restarts.
+- `AutoscaleCounts::boot_errors` counts terminal errors reported before a VM
+  became ready, and `AutoscaleCounts::last_scheduling_failure_at` gives the
+  Unix time of the latest scheduling failure (zero until one occurs).
+
+### Compatibility
+
+- Code constructing `PoolStatus` or `AutoscaleCounts` with a struct literal
+  must set the new fields or use `..Default::default()`. Deserialization is
+  unchanged: older servers that omit them yield the defaults.
+
 ## 0.6.0 — 2026-12-18
 
 ### Added
