@@ -592,6 +592,10 @@ pub struct DeploymentState {
     /// Irreversible controller freeze; neither reload nor ordinary updates clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement: Option<crate::retirement::Operation>,
+    /// Host acknowledgement of a durable company tombstone. Storage remains
+    /// pinned until the company cleanup worker reaches its purge deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_deleted_at: Option<u64>,
     /// Write-ahead evidence for ordinary allocation attempts. Unknown outcomes
     /// remain here across restart and prevent a retirement success receipt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

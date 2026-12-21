@@ -421,6 +421,12 @@ impl Fleet {
             .cloned()
     }
 
+    /// Include offline members when accounting for destructive operations.
+    /// A missing heartbeat cannot establish that a host's data is gone.
+    pub fn known_hosts(&self) -> Vec<String> {
+        lock(&self.members).1.iter().map(|member| member.host.clone()).collect()
+    }
+
     /// Set `host`'s lifecycle state, and this host's copy of it at once.
     pub async fn set_host_state(&self, host: &str, state: &str) -> Result<bool, PgFailure> {
         let found = self.pg.set_host_state(host, state).await?;

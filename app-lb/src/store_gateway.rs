@@ -143,6 +143,49 @@ impl GlobalStore {
         self.api_key.is_some()
     }
 
+    /// Only the configured authority receives the service credential. Historical
+    /// URLs are checked by the caller, never followed as redirect destinations.
+    pub async fn company_cleanup(&self, owner: &str, purge: bool) -> Result<serde_json::Value, String> {
+        if !is_digest(owner) { return Err("invalid company ownership identity".into()); }
+        let key = self.key().ok_or("artifact cleanup requires the configured store credential")?;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60))
+            .build().map_err(|error| error.to_string())?;
+        let phase = if purge { "erasure" } else { "revocation" };
+        let mut response = client.post(format!("{}/companies/{owner}/{phase}", self.base))
+            .bearer_auth(key).json(&serde_json::json!({"confirm_owner":owner}))
+            .send().await.map_err(|_| "artifact cleanup authority is unavailable")?;
+        let status = response.status();
+        if status != StatusCode::OK && !(purge && status == StatusCode::CONFLICT) {
+            return Err(format!("artifact cleanup authority answered {status}"));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "artifact cleanup receipt was interrupted")? {
+            if bytes.len() + chunk.len() > 4 << 20 { return Err("artifact cleanup receipt exceeds limit".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "invalid artifact cleanup receipt")?;
+        if receipt["owner"] != owner { return Err("artifact cleanup receipt has a different owner".into()); }
+        if purge {
+            let rows = receipt["resources"].as_array().ok_or("artifact cleanup receipt omitted resources")?;
+            let mut seen = std::collections::BTreeSet::new();
+            for row in rows {
+                let digest = row["digest"].as_str().filter(|digest| is_digest(digest))
+                    .ok_or("invalid artifact cleanup digest")?;
+                if !seen.insert(digest) || !matches!(row["status"].as_str(), Some("erased" | "pending" | "blocked")) {
+                    return Err("invalid artifact cleanup resource result".into());
+                }
+            }
+            let complete = rows.iter().all(|row| row["status"] == "erased");
+            if receipt["recorded_blobs_erased"] != complete || (status == StatusCode::OK) != complete {
+                return Err("artifact cleanup receipt contradicts its resources".into());
+            }
+        } else if receipt["revoked"] != true {
+            return Err("artifact cleanup authority did not acknowledge revocation".into());
+        }
+        Ok(receipt)
+    }
+
     /// The key itself, so the plugin can reuse the environment's for the same
     /// store. Never leaves app-lb.
     pub(crate) fn key(&self) -> Option<&str> {
@@ -611,6 +654,32 @@ mod tests {
     use reqwest::Method;
 
     const D: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn company_cleanup_rejects_missing_mismatched_and_contradictory_receipts() {
+        use serde_json::json;
+        for (status, receipt, valid) in [
+            (StatusCode::OK, json!({"owner":D,"resources":[],"recorded_blobs_erased":true}), true),
+            (StatusCode::CONFLICT, json!({"owner":D,"resources":[{"digest":D,"status":"blocked"}],"recorded_blobs_erased":false}), true),
+            (StatusCode::OK, json!({"owner":"f".repeat(64),"resources":[],"recorded_blobs_erased":true}), false),
+            (StatusCode::OK, json!({"owner":D,"recorded_blobs_erased":true}), false),
+            (StatusCode::OK, json!({"owner":D,"resources":[{"digest":D,"status":"pending"}],"recorded_blobs_erased":true}), false),
+            (StatusCode::OK, json!({"owner":D,"resources":[{"digest":"invalid","status":"erased"}],"recorded_blobs_erased":true}), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route(&format!("/companies/{D}/erasure"), axum::routing::post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer service-key");
+                    assert_eq!(body["confirm_owner"], D);
+                    (status, axum::Json(receipt))
+                }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let store = GlobalStore::new(&url, Some("service-key".into())).unwrap();
+            assert_eq!(store.company_cleanup(D, true).await.is_ok(), valid);
+            server.abort();
+        }
+    }
 
     #[test]
     fn a_namespace_owns_only_its_own_prefix() {

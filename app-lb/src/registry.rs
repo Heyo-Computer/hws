@@ -242,6 +242,7 @@ type ForeignRoutes = (RouteTable, HashMap<Arc<str>, Arc<Deployment>>);
 pub struct Registry {
     deployments: ArcSwap<HashMap<Arc<str>, Arc<Deployment>>>,
     routes: ArcSwap<RouteTable>,
+    pub(crate) company_deletions: crate::company_deletion::Store,
     persist_path: PathBuf,
     /// One record per deployment (`app-lb-state.d/<key>.json` on disk).
     records: Arc<dyn Collection>,
@@ -315,10 +316,12 @@ impl Registry {
         records: Arc<dyn Collection>,
         retired: Arc<dyn Collection>,
     ) -> Self {
+        let persist_path = persist_path.into();
         Self {
             deployments: ArcSwap::from_pointee(HashMap::new()),
             routes: ArcSwap::from_pointee(RouteTable::default()),
-            persist_path: persist_path.into(),
+            company_deletions: crate::company_deletion::Store::new(&persist_path),
+            persist_path,
             records,
             retired,
             fleet: None,
@@ -343,6 +346,11 @@ impl Registry {
     pub fn with_fleet(mut self, fleet: Arc<dyn Collection>, host: &str) -> Self {
         self.fleet = Some(fleet);
         self.fleet_host = Some(host.to_string());
+        self
+    }
+
+    pub fn with_company_deletion_store(mut self, pg: Arc<crate::fleet_pg::PgStore>) -> Self {
+        self.company_deletions = self.company_deletions.with_shared(pg);
         self
     }
 
@@ -376,7 +384,7 @@ impl Registry {
     pub fn route_foreign(&self, host: Option<&str>, path: &str) -> Option<Arc<Deployment>> {
         let table = self.foreign_routes.load();
         let id = table.0.resolve(host, path)?;
-        table.1.get(id).cloned()
+        table.1.get(id).filter(|d| !self.company_deletions.blocks(&d.spec)).cloned()
     }
 
     /// Stand in for the fleet feed: these deployments run on other hosts.
@@ -551,6 +559,29 @@ impl Registry {
         specs
     }
 
+    /// Cleanup must preserve historical restore sources too. An unreadable
+    /// retired record is not proof that its backups have no other consumer.
+    pub(crate) fn backup_consumer_specs(&self) -> std::io::Result<Vec<DeploymentSpec>> {
+        self.require_complete_load()?;
+        let mut specs: Vec<_> = self.all_specs().into_iter().map(|spec| (*spec).clone()).collect();
+        let mut states: Vec<_> = self.deployments().values().map(|d| (*d.state()).clone()).collect();
+        for collection in [&self.records, &self.retired] {
+            for entry in collection.list()? {
+                let record: StoredDeployment = serde_json::from_slice(&entry.body?)?;
+                specs.push(record.spec);
+                states.push(record.state);
+            }
+        }
+        for state in states {
+            for rollout in state.rollouts {
+                specs.push(rollout.spec);
+                specs.extend(rollout.prepared);
+            }
+            if let Some(handoff) = state.route_handoff { specs.push(handoff.staged_spec); }
+        }
+        Ok(specs)
+    }
+
     /// Carry a published image's immutable source when another deployment in
     /// the same namespace names it. Fleet snapshots include remote builders.
     pub(crate) fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
@@ -580,7 +611,8 @@ impl Registry {
     }
 
     pub fn retirement_frozen(&self, id: &str) -> bool {
-        self.get(id).is_some_and(|d| d.state().retirement.is_some())
+        self.get(id).is_some_and(|d| d.state().retirement.is_some()
+            || d.state().company_deleted_at.is_some() || self.company_deletions.blocks(&d.spec))
     }
 
     /// Unknown receipt identity cannot be excluded from any cleanup inventory.
@@ -592,7 +624,7 @@ impl Registry {
     }
 
     pub fn retirement_protects(&self, sandbox: &str, deployment: Option<&str>) -> bool {
-        deployment.is_some_and(|id| self.retirement_frozen(id)) || self.deployments().values().any(|d|
+        deployment.and_then(|id| self.get(id)).is_some_and(|d| d.state().retirement.is_some()) || self.deployments().values().any(|d|
             d.state().retirement.as_ref().is_some_and(|o|
                 o.request.targets.iter().any(|t|t.backend_sandbox_id==sandbox)
                 || o.inventory.iter().any(|id|id==sandbox)
@@ -746,7 +778,7 @@ impl Registry {
             let routes = self.routes.load();
             routes.resolve(host, path)?.to_string()
         };
-        self.get(&id)
+        self.get(&id).filter(|d| !self.company_deletions.blocks(&d.spec))
     }
 
     /// Register or replace a deployment.
@@ -760,7 +792,7 @@ impl Registry {
     pub fn upsert(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
         self.inherit_image_artifact(&mut spec);
         let previous = self.get(&spec.id);
-        if let Some(old)=previous.as_ref().filter(|d|d.state().retirement.is_some()) {return old.clone();}
+        if let Some(old)=previous.as_ref().filter(|d| self.retirement_frozen(&d.spec.id)) {return old.clone();}
         if previous.as_ref().is_some_and(|old|
             old.spec.discovery.as_ref().and_then(|d| d.region.as_ref())
                 != spec.discovery.as_ref().and_then(|d| d.region.as_ref()))
@@ -930,7 +962,7 @@ impl Registry {
     /// that decision.
     pub fn update(&self, spec: DeploymentSpec) -> Option<Arc<Deployment>> {
         let old = self.get(&spec.id)?;
-        if old.state().retirement.is_some() {return None;}
+        if self.retirement_frozen(&old.spec.id) || self.company_deletions.blocks(&spec) {return None;}
         let new = Arc::new(Deployment::new(spec));
         // Runtime state is carried for the same reason the pool is: an edit is
         // not a reset. Dropping it here would strand every sandbox this
@@ -1096,7 +1128,7 @@ impl Registry {
 
     pub fn remove(&self, id: &str) -> Option<Arc<Deployment>> {
         let removed = self.get(id)?;
-        if removed.state().retirement.is_some() {return None;}
+        if self.retirement_frozen(id) {return None;}
         if removed.state().create_attempts.iter().any(|a| a.allocation.is_some()) {return None;}
         if removed.spec.discovery.is_some() {
             self.fence_discovery_removals(&removed, &[]);
@@ -1180,6 +1212,9 @@ impl Registry {
         deployment: &Deployment,
         state: &DeploymentState,
     ) -> std::io::Result<()> {
+        if state.company_deleted_at.is_none() {
+            self.company_deletions.reference_backups(&deployment.spec).map_err(std::io::Error::other)?;
+        }
         let record = StoredDeployment {
             spec: deployment.spec.clone(),
             state: state.clone(),

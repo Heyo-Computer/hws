@@ -21,11 +21,13 @@ mod autoscale;
 mod bot_auth;
 mod bots;
 mod cli;
+mod company_deletion;
 mod config;
 mod deployment;
 mod discovery;
 mod disks;
 mod dns;
+mod erasure;
 mod federated;
 mod fleet;
 mod fleet_store;
@@ -636,7 +638,8 @@ fn main() {
     // anything loads. See `fleet_sync`.
     let fleet_stores = fleet_mode(&cfg);
     let registry = Arc::new(match &fleet_stores {
-        Some(fs) => Registry::new(&cfg.state_path).with_fleet(fs.deployments.clone(), &fs.host),
+        Some(fs) => Registry::new(&cfg.state_path).with_fleet(fs.deployments.clone(), &fs.host)
+            .with_company_deletion_store(fs.fleet.pg()),
         None => Registry::new(&cfg.state_path),
     });
     let _controller_lock = registry.controller_lock().unwrap_or_else(|e| {

@@ -285,6 +285,58 @@ The daemon refuses to start unless the bucket honours conditional writes (`If-No
 
 Bucket requirements: **versioning on** (tag history and undelete for free) and a lifecycle rule that **aborts incomplete multipart uploads after one day**.
 
+### Deletion is not an all-copies erasure receipt
+
+Deleting a tag removes the reference; it does not delete its blobs. Garbage
+collection removes unreferenced current objects, but the S3 backend issues
+ordinary object deletes without a version ID. On a versioned bucket these
+create delete markers and leave historical versions recoverable. The one-day
+multipart rule above does not expire those versions.
+
+Company erasure requires identifying its owned tags, workspace snapshots and
+archives, checking shared references, and accounting for regional caches,
+materialized images, historical object versions, replication and external
+backups. A deployment's artifact reference alone does not establish exclusive
+ownership: several deployments can use the same immutable image. Do not delete
+a shared blob merely because one deployment references it, or issue an
+all-copies receipt based only on tag deletion, image offload or a GC result.
+Explicit company-deletion requests tombstone the company in HWS and retain its
+disks for seven days before the dedicated Cloud worker attempts permanent erasure
+of resources whose exclusive ownership is verified. HWS also requests revocation
+from its configured artifact authority; a missing acknowledgment keeps cleanup
+blocked. This does not revoke previously issued external capabilities or copies
+outside the enrolled artifact caches.
+Shared or uncertain resources remain reported blockers. This policy does not
+change routine GC or `retain`, and is not a guarantee of completion by a fixed
+deadline when ownership, retention locks or backup inventory remain unresolved.
+
+Company artifact ownership is disabled by default. Upgrade and inventory every
+regional artifact daemon before setting `ART_COMPANY_ERASURE_ENABLED=1` on the
+fleet. Mixed-version writers or caches cannot participate in this protocol.
+Authenticated service uploads may then supply `x-art-company-owner`, the HWS
+hash of the exact account, namespace and company identity. New exclusive blobs
+are retained by their ownership records without a shared tag. Ordinary uploads,
+pre-existing bytes and independently consumed bytes are never reassigned to the
+company. Tags, manifests and unscoped downloads record shared use.
+
+The service-only `POST /companies/{owner}/revocation` endpoint accepts
+`{"confirm_owner":"<owner>"}` and denies subsequent company reads and writes
+without removing bytes. After retention and host freeze acknowledgments, HWS
+calls `POST /companies/{owner}/erasure` with the same confirmation. The response
+reports each recorded digest as `erased`, `pending` or `blocked`. An erased
+receipt requires drained readers and writers, permanent remote deletion
+(including S3 versions and multipart uploads), and every enrolled cache's
+durable acknowledgment. Restarted caches resume that cleanup. Reappeared cache
+bytes invalidate the receipt and require reconciliation; retries do not delete
+them automatically. Company-owned HTTP responses use `private, no-store`.
+
+`recorded_blobs_erased` covers only this store and its enrolled caches. It does
+not certify removal of HWS image materializations, workspace trees, independent
+archives or provider backups. HWS reports those separately and must not turn an
+empty artifact receipt into a whole-company deletion certificate. Historical
+stores without a currently configured authority remain explicit blockers; HWS
+does not forward its service credential to an arbitrary recorded URL.
+
 ### Bucket layout
 
 ```text
