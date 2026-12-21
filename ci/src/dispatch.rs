@@ -417,7 +417,7 @@ impl Dispatcher {
             let mut files = crate::trigger::find_workflows(&workspace.root, &source.pattern)?;
             if let Some(policy) = &release_policy {
                 files = crate::release_policy::workflows(files, policy, source_index == 0)
-                    .map_err(|e| DispatchError::Workflow(e.to_string()))?;
+                    .map_err(|e| DispatchError::BadPlan(e.to_string()))?;
             }
             patterns_tried.push(source.pattern.clone());
             if files.is_empty() {
@@ -432,7 +432,7 @@ impl Dispatcher {
 
             for (path, text) in &files {
                 let wf = crate::workflow::Workflow::parse(path, text)
-                    .map_err(|e| DispatchError::Workflow(e.to_string()))?;
+                    .map_err(|e| DispatchError::BadPlan(e.to_string()))?;
                 let is_release = wf.on.iter().any(|t| t == "release");
                 if is_release && wf.on.len() != 1 {
                     return Err(DispatchError::Workflow(format!(
@@ -512,7 +512,7 @@ impl Dispatcher {
                 let mut plan = match operator_plan.as_ref().filter(|_| is_release) {
                     Some(plan) => plan.clone(),
                     None => crate::plan::Plan::build(&wf)
-                        .map_err(|e| DispatchError::Workflow(e.to_string()))?,
+                        .map_err(|e| DispatchError::BadPlan(e.to_string()))?,
                 };
                 if is_release {
                     crate::release_policy::validate_frozen_release_plan(&plan)
@@ -636,7 +636,7 @@ impl Dispatcher {
             for (id, _, plan) in &planned {
                 if Some(id) != release_run_id.as_ref() {
                     crate::submission::validate_validation_plan(plan)
-                        .map_err(DispatchError::Workflow)?;
+                        .map_err(DispatchError::BadPlan)?;
                 }
             }
             // Partial runs and diagnostic reruns can never authorize publication.
@@ -658,7 +658,7 @@ impl Dispatcher {
         // interesting question is usually why the *other* one did not.
         warnings.extend(skipped.into_iter().map(|s| format!("no run started — {s}")));
         if (req.queue || candidate.is_some()) && release_run_id.is_none() {
-            return Err(DispatchError::Workflow("queued submission must contain validation and publication workflows".into()));
+            return Err(DispatchError::BadPlan("queued submission must contain validation and publication workflows".into()));
         }
         if candidate.is_none()
             && release_policy.is_some()
@@ -876,6 +876,12 @@ impl Dispatcher {
                     "full release reruns are unsupported because they could publish the merge again; use Re-run failed jobs on the latest failed release attempt".into(),
                 ));
             }
+            if crate::submission_queue::recover_publication(self, run_id).await
+                .map_err(|e| DispatchError::Workflow(e.to_string()))? {
+                self.advance_run(run_id).await?;
+                return Ok(Submitted { run_ids: vec![run_id.into()], submission: Some(run_id.into()),
+                    warnings: vec!["resuming the exact persisted publication; validations are unchanged".into()] });
+            }
             let submitted = self.retry_published_release(run_id, actor).await?;
             for id in &submitted.run_ids {
                 self.advance_run(id).await?;
@@ -1021,9 +1027,9 @@ impl Dispatcher {
 
         sqlx::query(
             "INSERT INTO ci_run(id,workflow_id,workflow_path,workflow_name,repo_url,git_ref,sha,before_sha,
-                                actor_subject,actor_email,source,status,repo_id,changes,rerun_of,default_branch,release_base_sha)
+                                actor_subject,actor_email,source,status,repo_id,changes,rerun_of,default_branch,release_base_sha,namespace)
              SELECT $2,workflow_id,workflow_path,workflow_name,repo_url,git_ref,sha,before_sha,$3,$4,
-                    'rerun','queued',repo_id,changes,$1,default_branch,release_base_sha FROM ci_run WHERE id=$1",
+                    'rerun','queued',repo_id,changes,$1,default_branch,release_base_sha,namespace FROM ci_run WHERE id=$1",
         ).bind(run_id).bind(&retry).bind(actor.map(|a| &a.subject)).bind(actor.map(|a| &a.email))
             .execute(&mut *tx).await.map_err(|e| DispatchError::Workflow(format!("create release retry: {e}")))?;
         let copied_source = sqlx::query("INSERT INTO ci_run_source(run_id,descriptor) SELECT $2,descriptor FROM ci_run_source WHERE run_id=$1")
@@ -1652,6 +1658,11 @@ impl Dispatcher {
         }
         let mut preparation_quiescent = false;
         let result = async {
+        // Resolve before remote effects, then retain this scope for the entire
+        // attempt, including source replay, checkout, steps and diagnostics.
+        preparation_quiescent = true;
+        let resolved = self.resolve_job_secrets(msg, &plan).await?;
+        preparation_quiescent = false;
         tracing::info!(job = %plan.key, runner = %runner, attempt, "acquiring a VM");
 
         // CI owns disposable job machines, not a stopped VM cache. Keep parsing
@@ -1662,7 +1673,7 @@ impl Dispatcher {
         let needs_source = existing_vm.is_none()
             && (plan.vm.build.is_some() || !plan.vm.cache_key_files.is_empty());
         let prepared = if needs_source {
-            match self.prepare_source(&runner, &plan, msg, Duration::from_secs(40 * 60)).await {
+            match self.prepare_source(&runner, &plan, msg, Duration::from_secs(40 * 60), &resolved).await {
                 Ok(source) => Some(source),
                 Err(error) => {
                     // At this first preparation call no image request exists.
@@ -1690,13 +1701,23 @@ impl Dispatcher {
         let disk_requirement = runner_disk_requirement(&plan.vm);
         if existing_vm.is_none() && let Some(build) = plan.vm.build.clone() {
             let image = match self
-                .ensure_image(&runner, &plan, &build, prepared.as_ref().expect("build requires preparation"), msg)
+                .ensure_image(&runner, &plan, &build, prepared.as_ref().expect("build requires preparation"), msg, &resolved)
                 .await {
                     Ok(image) => image,
                     Err(error) => {
                         // Only the daemon's terminal build response settles
                         // image work. Source replay failures do not settle it.
                         preparation_quiescent = matches!(&error, DispatchError::Image(crate::image::ImageError::Build { .. }));
+                        // Source preparation has returned, and every image
+                        // POST/replay records intent first. A cancelled waiter
+                        // with no such intent owns no remote image operation.
+                        if !preparation_quiescent {
+                            preparation_quiescent = sqlx::query_scalar("SELECT image_submission IS NULL FROM ci_host_work
+                                WHERE job_id=$1 AND runner_hd_id=$2 AND attempt=$3 AND executor_boot=$4 AND phase='preparing'")
+                                .bind(&msg.job_id).bind(&runner).bind(attempt).bind(self.executor.boot_id())
+                                .fetch_optional(self.store.pool()).await
+                                .map_err(|e| DispatchError::Workflow(e.to_string()))?.unwrap_or(false);
+                        }
                         return Err(error);
                     }
                 };
@@ -1782,12 +1803,12 @@ impl Dispatcher {
         let prepared_vm = async {
             boot?;
             self.ensure_sized(&plan, &runner, &vm).await?;
-            self.checkout(msg, &plan, &vm).await
+            self.checkout(msg, &plan, &vm, &resolved).await
         }.await;
         let infra_failure = !plan.target.is_existing_vm()
             && prepared_vm.as_ref().err().is_some_and(DispatchError::is_infrastructure_before_steps);
         let outcome = match prepared_vm {
-            Ok(()) => self.run_steps(msg, &plan, Some(&vm), attempt).await,
+            Ok(()) => self.run_steps(msg, &plan, Some(&vm), attempt, &resolved).await,
             Err(e) => Err(e),
         };
         // Durable maintenance owns strict VM stop/release and final job status.
@@ -1800,7 +1821,7 @@ impl Dispatcher {
         // Before the release, always: a VM with `reuse: false` is destroyed on
         // the next line, and the console of the boot that just failed is exactly
         // what somebody wants when a job dies before its first step.
-        self.capture_vm_log(msg, &plan, &vm).await;
+        self.capture_vm_log(msg, &plan, &vm, &resolved).await;
         let guest_corrupted = outcome
             .as_ref()
             .err()
@@ -1885,14 +1906,22 @@ impl Dispatcher {
         result
     }
 
-    /// Reconstruct this run's immutable source on a runner. This owns secret
-    /// resolution so every replay gets a fresh job-scoped checkout credential.
+    async fn resolve_job_secrets(&self, msg: &JobMessage, plan: &JobPlan) -> Result<crate::secrets::Resolved, DispatchError> {
+        let run = self.store.get_run(&msg.run_id).await?
+            .ok_or_else(|| DispatchError::Secrets("run disappeared before secret resolution".into()))?;
+        let environment = plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default");
+        self.secrets.resolve_run(&self.store, &run, environment).await
+            .map_err(|e| DispatchError::Secrets(format!("resolving job credentials: {e}")))
+    }
+
+    /// Reconstruct this run's immutable source using this attempt's credentials.
     async fn prepare_source(
         &self,
         runner: &str,
         plan: &JobPlan,
         msg: &JobMessage,
         deadline: Duration,
+        resolved: &crate::secrets::Resolved,
     ) -> Result<crate::image::PreparedSource, DispatchError> {
         let descriptor = self.store.source_descriptor(&msg.run_id).await?;
         let run = self.store.get_run(&msg.run_id).await?.ok_or_else(|| {
@@ -1904,9 +1933,6 @@ impl Dispatcher {
         let workflow_hashes = descriptor.workflows.iter().map(|(path, yaml)| {
             (path.clone(), hex::encode(sha2::Sha256::digest(yaml.as_bytes())))
         }).collect();
-        let environment = plan.env.get("CI_ENVIRONMENT").cloned().unwrap_or_else(|| "default".into());
-        let resolved = self.secrets.resolve_run(&self.store, &run, &environment)
-            .await.map_err(|e| DispatchError::Secrets(format!("resolving source credential: {e}")))?;
         let git_auth_token = resolved.secrets.get("CI_GIT_AUTH_TOKEN")
             .or_else(|| resolved.secrets.get("GITHUB_TOKEN")).cloned();
         let mut cache_key_files = plan.vm.cache_key_files.clone();
@@ -2073,13 +2099,14 @@ impl Dispatcher {
         build: &crate::vm::ImageBuild,
         prepared: &crate::image::PreparedSource,
         msg: &JobMessage,
+        resolved: &crate::secrets::Resolved,
     ) -> Result<String, DispatchError> {
         /// How long to wait — for somebody else's build of the same image, and
         /// for one this job runs itself. One bound for both, because a waiter
         /// that gives up before the builder finishes fails a job the next
         /// delivery would have found ready.
         const BUILD_BUDGET: Duration = Duration::from_secs(40 * 60);
-        const WAIT_POLL: Duration = Duration::from_secs(10);
+        const WAIT_POLL: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(10) };
 
         let prepared_image = prepared.image.as_ref().ok_or_else(|| crate::image::ImageError::Protocol(
             "source preparation omitted image metadata".into()))?;
@@ -2088,6 +2115,9 @@ impl Dispatcher {
 
         let deadline = std::time::Instant::now() + BUILD_BUDGET;
         loop {
+            if self.store.is_job_cancelled(&msg.job_id).await? {
+                return Err(DispatchError::Cancelled(plan.key.clone()));
+            }
             match self
                 .images
                 .claim(
@@ -2163,7 +2193,7 @@ impl Dispatcher {
             if remaining.is_zero() {
                 break Err(crate::image::ImageError::BuildTimeout { name: name.clone(), after: BUILD_BUDGET });
             }
-            let replay = self.prepare_source(runner, plan, msg, remaining);
+            let replay = self.prepare_source(runner, plan, msg, remaining, resolved);
             tokio::pin!(replay);
             let replayed = loop {
                 tokio::select! {
@@ -2611,7 +2641,7 @@ impl Dispatcher {
     /// **Never fails the job.** By the time this runs the steps have already
     /// decided the outcome, and a job that passed must not be reported as failed
     /// because a diagnostic could not be fetched.
-    async fn capture_vm_log(&self, msg: &JobMessage, plan: &JobPlan, vm: &Vm) {
+    async fn capture_vm_log(&self, msg: &JobMessage, plan: &JobPlan, vm: &Vm, resolved: &crate::secrets::Resolved) {
         let sid = format!("{}.vmlog", msg.job_id);
         if let Err(e) = self
             .store
@@ -2623,10 +2653,6 @@ impl Dispatcher {
         }
 
         let capture = async {
-            let run = self.store.get_run(&msg.run_id).await?
-                .ok_or_else(|| anyhow::anyhow!("run no longer exists"))?;
-            let environment = plan.env.get("CI_ENVIRONMENT").map(String::as_str).unwrap_or("default");
-            let resolved = self.secrets.resolve_run(&self.store, &run, environment).await?;
             let masker = resolved.masker();
             let mut text = match vm.info().await {
                 Ok(info) => format!("[ci] VM {} status={:?} size={:?}\n", info.id, info.status, info.size_class),
@@ -2804,6 +2830,7 @@ impl Dispatcher {
         msg: &JobMessage,
         plan: &JobPlan,
         vm: &Vm,
+        resolved: &crate::secrets::Resolved,
     ) -> Result<(), DispatchError> {
         let sid = format!("{}.checkout", msg.job_id);
         // A redelivery starts from the submitted source again. Do not retain
@@ -2879,9 +2906,6 @@ impl Dispatcher {
         // Checkout credentials use the same job-scoped HeyoSecret namespace as
         // steps. They travel only in exec env; neither the persisted command nor
         // the descriptor contains them.
-        let environment = plan.env.get("CI_ENVIRONMENT").cloned().unwrap_or_else(|| "default".into());
-        let resolved = self.secrets.resolve_run(&self.store, &run, &environment)
-            .await.map_err(|e| DispatchError::Secrets(format!("resolving checkout credential: {e}")))?;
         let masker = resolved.masker();
         let mut checkout_env = HashMap::new();
         if let Some(token) = resolved.secrets.get("CI_GIT_AUTH_TOKEN").or_else(|| resolved.secrets.get("GITHUB_TOKEN")) {
@@ -3017,7 +3041,8 @@ impl Dispatcher {
             if !source.patch_base64.is_empty() || bundle["manifest"]["revision"].as_str() != Some(source.base_revision.as_str()) {
                 return Err(DispatchError::BadPlan("promotion source differs from retained revision".into()));
             }
-            self.run_steps(msg, plan, None, attempt).await
+            let resolved = self.resolve_job_secrets(msg, plan).await?;
+            self.run_steps(msg, plan, None, attempt, &resolved).await
         };
         // Keep the advisory-lock connection alive. On loss, stop this local
         // execution; a replacement reconciles the same durable remote intent.
@@ -3058,17 +3083,11 @@ impl Dispatcher {
         plan: &JobPlan,
         vm: Option<&Vm>,
         attempt: i32,
+        resolved: &crate::secrets::Resolved,
     ) -> Result<Value, DispatchError> {
         let needs = self.store.needs_context(&msg.run_id).await?;
 
-        // Once per job, not per step: heyosecret has no batch read, so N secrets
-        // is N round trips and doing that per step would multiply it by the step
-        // count.
         let run = self.store.get_run(&msg.run_id).await?;
-        let workflow_id = run
-            .as_ref()
-            .map(|r| r.workflow_id.clone())
-            .unwrap_or_default();
         let namespace = run
             .as_ref()
             .map(|r| r.namespace.clone())
@@ -3077,21 +3096,6 @@ impl Dispatcher {
         // a step condition and a job condition cannot disagree about which
         // commit they are looking at.
         let ci = Self::ci_scope(run.as_ref());
-        let environment = plan
-            .env
-            .get("CI_ENVIRONMENT")
-            .cloned()
-            .unwrap_or_else(|| "default".to_string());
-        let resolved = self
-            .secrets
-            .resolve_run(&self.store, run.as_ref().ok_or_else(||
-                DispatchError::Secrets("run disappeared before secret resolution".into()))?, &environment)
-            .await
-            .map_err(|e| {
-                DispatchError::Secrets(format!(
-                    "resolving the secrets of {workflow_id}/{environment}: {e}"
-                ))
-            })?;
         let masker = resolved.masker();
         let (secret_scope, vars_scope) = resolved.scopes();
 
@@ -8375,6 +8379,52 @@ jobs:
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; fake source builder"]
+    async fn cancelled_image_waiter_releases_preparation_without_touching_the_builder() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let prepared = Arc::new(tokio::sync::Notify::new());
+        let ready = prepared.clone();
+        let unexpected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = unexpected.clone();
+        let name = "ci-img-012345abcdef";
+        let app = Router::new().route("/sources/prepare", post(move || {
+            ready.notify_one();
+            async move { Json(json!({"sourceId":"src-waiter","status":"ready","cacheKeys":{},
+                "image":{"name":name,"inputDigest":"0".repeat(64)}})) }
+        })).fallback(move || { calls.fetch_add(1, Ordering::SeqCst); async { StatusCode::INTERNAL_SERVER_ERROR } });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        unsafe { std::env::set_var("CI_TEST_DAEMON", format!("http://{}", listener.local_addr().unwrap())); }
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let workspace = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(workspace.path()).await;
+        let yaml = "jobs:\n  build:\n    vm:\n      driver: firecracker\n      build: {dockerfile: Dockerfile}\n    steps: [{run: echo test}]\n";
+        let plan = crate::plan::Plan::build(&crate::workflow::Workflow::parse("wait.yml", yaml).unwrap()).unwrap();
+        let run = crate::vm::new_id();
+        let mut tx = d.store.pool().begin().await.unwrap();
+        Store::create_run_in(&mut tx, &run, &crate::store::RunRequest {
+            repo_url: "https://github.com/example/ci-test.git".into(), ..Default::default()
+        }, &plan).await.unwrap();
+        Store::record_source_in(&mut tx, &run, &serde_json::to_vec(&json!({
+            "baseRevision":"a".repeat(40),"targetTree":"b".repeat(40),"patchBase64":"", "workflows":{"wait.yml":yaml}
+        })).unwrap()).await.unwrap();
+        tx.commit().await.unwrap();
+        let job = d.store.jobs_of(&run).await.unwrap().remove(0);
+        d.images.claim(name, "hd-local", "other", "another-job", crate::image::BUILD_LEASE).await.unwrap();
+        let msg = JobMessage { run_id:run.clone(), job_id:job.id.clone(), job_key:job.job_key.clone() };
+        let cancel = async { prepared.notified().await; d.store.cancel_run(&run).await.unwrap(); };
+        let (result, ()) = tokio::join!(d.run_claimed(&msg, 1, plan.jobs[0].clone(), "hd-local".into(), None), cancel);
+        assert_eq!(result.unwrap(), JobStatus::Cancelled);
+        assert!(!d.store.has_host_work(&job.id).await.unwrap());
+        assert_eq!(unexpected.load(Ordering::SeqCst), 0, "a waiter must never create an image or VM");
+        assert_eq!(d.images.status_of(name, "hd-local").await.unwrap().as_deref(), Some("building"));
+        d.images.forget(name, "hd-local").await.unwrap();
+        sqlx::query("DELETE FROM ci_run WHERE id=$1").bind(&run).execute(d.store.pool()).await.unwrap();
+        d.bus.js_delete_streams().await.unwrap();
+        server.abort();
+        unsafe { std::env::remove_var("CI_TEST_DAEMON"); }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; fake source builder"]
     async fn cached_image_is_rebuilt_before_the_current_job_creates_a_vm() {
         use axum::{Json, Router, routing::post};
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8404,14 +8454,14 @@ jobs:
             image: Some(crate::image::PreparedImage { name: name.into(), input_digest: "0".repeat(64) }) };
         let build = serde_json::from_value(json!({"dockerfile":"Dockerfile"})).unwrap();
         let msg = JobMessage { run_id: run.clone(), job_id: job.id.clone(), job_key: job.job_key.clone() };
-        let resolved = d.ensure_image("hd-local", &plan.jobs[0], &build, &prepared, &msg).await.unwrap();
+        let resolved = d.ensure_image("hd-local", &plan.jobs[0], &build, &prepared, &msg, &crate::secrets::Resolved::default()).await.unwrap();
         assert_eq!(resolved, name);
         assert_eq!(posts.load(Ordering::SeqCst), 1, "a ready DB row must not bypass the daemon");
         assert_eq!(d.images.inventory(&["hd-local".into()]).await.unwrap()[0].size_bytes, 8192);
         // Active executor evidence blocks retention even with a zero window.
         d.images.evict_one("hd-local", Duration::ZERO, d.runners.options_for("hd-local").await.unwrap()).await.unwrap();
         assert_eq!(d.images.status_of(name, "hd-local").await.unwrap().as_deref(), Some("ready"));
-        d.ensure_image("hd-local", &plan.jobs[0], &build, &prepared, &msg).await.unwrap();
+        d.ensure_image("hd-local", &plan.jobs[0], &build, &prepared, &msg, &crate::secrets::Resolved::default()).await.unwrap();
         assert_eq!(posts.load(Ordering::SeqCst), 2);
         assert_eq!(d.images.inventory(&["hd-local".into()]).await.unwrap()[0].size_bytes, 8192,
             "a ready receipt without size must not erase known accounting");

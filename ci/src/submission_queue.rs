@@ -117,6 +117,9 @@ pub(crate) async fn admit(
 pub(crate) async fn gate(store: &Store, run: &str) -> Result<Gate> {
     let row = sqlx::query("SELECT c.obsolete,c.base_sha,q.status,r.status AS parent_status,
         EXISTS(SELECT 1 FROM ci_release WHERE run_id=$1 AND status='published') AS published,
+        EXISTS(SELECT 1 FROM ci_release p WHERE p.run_id=$1 AND p.status IN ('prepared','unknown')
+            AND p.candidate_sha=c.sha AND p.source_sha=c.sha AND p.base_sha=c.base_sha
+            AND p.git_ref=q.target_ref AND l.sha=p.candidate_sha) AS exact_replay,
         NOT EXISTS(SELECT 1 FROM ci_submission_queue p WHERE p.repository=q.repository
             AND p.target_ref=q.target_ref AND p.status='pending' AND p.position<q.position) AS first,
         l.sha AS tip
@@ -127,12 +130,14 @@ pub(crate) async fn gate(store: &Store, run: &str) -> Result<Gate> {
     let Some(row) = row else {
         return Ok(Gate::Ready);
     };
+    if row.get::<&str, _>("parent_status") == "cancelled" {
+        return Ok(Gate::Rejected("speculative submission was cancelled".into()));
+    }
     if row.get::<bool, _>("published") {
         return Ok(Gate::Ready);
     }
     if row.get::<bool, _>("obsolete")
         || row.get::<&str, _>("status") != "pending"
-        || row.get::<&str, _>("parent_status") == "cancelled"
     {
         return Ok(Gate::Rejected(
             "speculative candidate was invalidated or cancelled".into(),
@@ -140,8 +145,8 @@ pub(crate) async fn gate(store: &Store, run: &str) -> Result<Gate> {
     }
     Ok(
         if row.get::<bool, _>("first")
-            && row.get::<Option<String>, _>("tip").as_deref()
-                == Some(row.get::<&str, _>("base_sha"))
+            && (row.get::<Option<String>, _>("tip").as_deref()
+                == Some(row.get::<&str, _>("base_sha")) || row.get::<bool, _>("exact_replay"))
         {
             Gate::Ready
         } else {
@@ -182,6 +187,62 @@ pub(crate) async fn publication_guard(
         "speculative publication is no longer eligible"
     );
     Ok(Some(tx))
+}
+
+/// Explicit failed-only retry of the exact queued publication. Replay the
+/// normal merge action (including artifact publication), never synthesize its
+/// success from a Git ref. Cancelled owners and unresolved workers stay fenced.
+pub(crate) async fn recover_publication(d: &Dispatcher, run: &str) -> Result<bool> {
+    let Some(mut tx) = publication_guard(&d.store, run).await? else { return Ok(false) };
+    // publication_guard holds share locks for cancellation. Upgrade the release
+    // row before admitting a retry so two callers cannot both reset its jobs.
+    let status: String = sqlx::query_scalar("SELECT status FROM ci_run WHERE id=$1 FOR UPDATE")
+        .bind(run).fetch_one(&mut *tx).await?;
+    if status != "failure" { return Ok(false); }
+    let receipt: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release WHERE run_id=$1
+        AND status IN ('prepared','unknown','published'))")
+        .bind(run).fetch_one(&mut *tx).await?;
+    if !receipt { return Ok(false); }
+    ensure!(!d.store.has_unresolved_execution(run).await?, "publication still owns unresolved execution");
+    let jobs = sqlx::query("SELECT id,status,plan FROM ci_job WHERE run_id=$1 FOR UPDATE")
+        .bind(run).fetch_all(&mut *tx).await?;
+    let mut merge = None;
+    for job in &jobs {
+        let plan: crate::plan::JobPlan = serde_json::from_value(job.get("plan"))?;
+        let is_merge = plan.steps.iter().any(|s| s.uses.as_deref() == Some("ci/merge-release"));
+        if is_merge {
+            if job.get::<&str,_>("status") == "success" { return Ok(false); }
+            ensure!(merge.is_none() && plan.steps.len() == 1 && job.get::<&str,_>("status") == "failure",
+                "publication recovery requires one failed merge-only job");
+            merge = Some(job.get::<String,_>("id"));
+        }
+    }
+    let merge = merge.ok_or_else(|| anyhow::anyhow!("publication has no merge job"))?;
+    ensure!(jobs.iter().all(|job| job.get::<&str,_>("id") == merge
+        || matches!(job.get::<&str,_>("status"), "success" | "skipped")),
+        "other release work must settle before publication recovery");
+    let owner = sqlx::query("SELECT q.status,r.status AS parent_status,q.policy,q.repository
+        FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
+        JOIN ci_run r ON r.id=q.id WHERE c.release_run_id=$1")
+        .bind(run).fetch_one(&mut *tx).await?;
+    ensure!(owner.get::<&str,_>("status") == "pending" && owner.get::<&str,_>("parent_status") != "cancelled",
+        "cancelled or completed submissions cannot recover publication");
+    let policy = crate::release_policy::select(d.config.release_policies.as_deref(), owner.get("repository"))?
+        .ok_or_else(|| anyhow::anyhow!("publication policy was removed"))?;
+    ensure!(owner.get::<Value,_>("policy") == serde_json::to_value(policy)?, "publication policy changed");
+    ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ci_submission WHERE retry_of=$1)")
+        .bind(run).fetch_one(&mut *tx).await?, "publication already has a retry descendant");
+    sqlx::query("UPDATE ci_step SET status='pending',finished_at=NULL,exit_code=NULL,error=NULL
+        WHERE job_id=$1").bind(&merge).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_job SET status='pending',finished_at=NULL,error=NULL,executor_boot=NULL,
+        runner_hd_id=NULL,sandbox_id=NULL,fingerprint=NULL WHERE run_id=$1 AND (id=$2 OR status='skipped')")
+        .bind(run).bind(&merge).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_run SET status='queued',finished_at=NULL,error=NULL WHERE id=$1")
+        .bind(run).execute(&mut *tx).await?;
+    Store::add_event(&mut tx, run, Some(&merge), None, None, "ci.run.status.v1", "queued",
+        Some("explicit recovery replays the exact persisted publication")).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub(crate) fn spawn(d: Arc<Dispatcher>) {
@@ -270,6 +331,22 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
 }
 
 async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Result<()> {
+    // Cancellation must not depend on a policy or credential that an operator
+    // has removed. A recorded publication still requires reconciliation.
+    let cancelled: Vec<String> = sqlx::query_scalar("SELECT q.id FROM ci_submission_queue q
+        JOIN ci_run r ON r.id=q.id WHERE q.repository=$1 AND q.target_ref=$2
+        AND q.status='pending' AND r.status='cancelled'
+        AND NOT EXISTS(SELECT 1 FROM ci_submission_candidate c JOIN ci_release p
+            ON p.run_id=c.release_run_id WHERE c.request_id=q.id)")
+        .bind(repository).bind(target).fetch_all(d.store.pool()).await?;
+    for id in cancelled {
+        finish(d, &id, RunStatus::Cancelled, Some("submission cancelled")).await?;
+    }
+    let retained: BTreeSet<String> = sqlx::query_scalar("SELECT c.id FROM ci_submission_candidate c
+        JOIN ci_submission_queue q ON q.id=c.request_id WHERE q.repository=$1 AND q.target_ref=$2
+        AND q.status='pending' AND NOT c.obsolete")
+        .bind(repository).bind(target).fetch_all(d.store.pool()).await?.into_iter().collect();
+    retire(d, repository, target, &retained).await?;
     let policy =
         crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
             .ok_or_else(|| anyhow::anyhow!("queue repository no longer has a release policy"))?;
@@ -330,34 +407,23 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     .await?;
     for row in &pending {
         let id: &str = row.get("id");
-        let succeeded: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ci_submission_candidate c
-            JOIN ci_run r ON r.id=c.release_run_id JOIN ci_release rel ON rel.run_id=r.id
-            WHERE c.request_id=$1 AND r.status='success' AND rel.status='published')",
-        )
-        .bind(id)
-        .fetch_one(d.store.pool())
-        .await?;
-        if succeeded {
-            finish(d, id, RunStatus::Success, None).await?;
-            return Ok(());
-        }
-        // A publication in flight or with an uncertain outcome must be
-        // resolved before constructing another candidate for this request.
-        let publishing: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ci_submission_candidate c
-            JOIN ci_release r ON r.run_id=c.release_run_id WHERE c.request_id=$1)",
-        )
-        .bind(id)
-        .fetch_one(d.store.pool())
-        .await?;
-        if publishing {
-            let failed: Option<String> = sqlx::query_scalar("SELECT COALESCE(r.error,'publication needs operator recovery')
-                FROM ci_submission_candidate c JOIN ci_run r ON r.id=c.release_run_id
-                JOIN ci_release p ON p.run_id=r.id WHERE c.request_id=$1 AND r.status IN ('failure','cancelled') LIMIT 1")
-                .bind(id).fetch_optional(d.store.pool()).await?;
-            if let Some(error) = failed {
-                anyhow::bail!("{error}; request {id} retains its exact publication candidate");
+        // Only admitted release retries may complete a candidate. Generic
+        // reruns do not carry its frozen validations and publication receipt.
+        let publication = sqlx::query("WITH RECURSIVE attempts(id) AS (
+            SELECT release_run_id FROM ci_submission_candidate WHERE request_id=$1
+            UNION ALL SELECT s.release_run_id FROM ci_submission s JOIN attempts a ON s.retry_of=a.id)
+            SELECT r.id,r.status,r.error,p.status AS publication_status FROM attempts a
+            JOIN ci_run r ON r.id=a.id JOIN ci_release p ON p.run_id=r.id
+            WHERE NOT EXISTS(SELECT 1 FROM ci_submission s WHERE s.retry_of=r.id)")
+            .bind(id).fetch_optional(d.store.pool()).await?;
+        if let Some(publication) = publication {
+            if publication.get::<&str,_>("status") == "success"
+                && publication.get::<&str,_>("publication_status") == "published" {
+                finish(d, id, RunStatus::Success, None).await?;
+            } else if matches!(publication.get::<&str,_>("status"), "failure" | "cancelled") {
+                let error = publication.get::<Option<String>,_>("error")
+                    .unwrap_or_else(|| "publication needs operator recovery".into());
+                anyhow::bail!("{error}; request {id} retains publication attempt {}", publication.get::<String,_>("id"));
             }
             return Ok(());
         }
@@ -642,7 +708,16 @@ async fn prepare(
     };
     let run = d.store.get_run(owner).await?.ok_or_else(|| anyhow::anyhow!("queue owner is missing"))?;
     let repo = registration(d, owner, &run.namespace).await?;
-    let accepted = d.submit_candidate(&req, repo.as_ref(), &id).await?;
+    let accepted = match d.submit_candidate(&req, repo.as_ref(), &id).await {
+        Ok(accepted) => accepted,
+        Err(crate::dispatch::DispatchError::BadPlan(error)) => {
+            sqlx::query("UPDATE ci_submission_candidate SET error=$2 WHERE id=$1")
+                .bind(&id).bind(&error).execute(d.store.pool()).await?;
+            candidate.error = Some(error);
+            return Ok(candidate);
+        }
+        Err(error) => return Err(error.into()),
+    };
     candidate.run = accepted.submission;
     ensure!(
         candidate.run.is_some(),
@@ -872,6 +947,10 @@ mod tests {
             moved
         );
         d.store.cancel_run(&owners[1]).await.unwrap();
+        let original_config = d.config.clone();
+        let mut no_policy = crate::config::Config::from_env().unwrap();
+        no_policy.release_policies = None;
+        d.config = Arc::new(no_policy);
         reconcile(&d).await.unwrap();
         reconcile(&d).await.unwrap();
         assert_eq!(
@@ -883,6 +962,8 @@ mod tests {
             .unwrap(),
             0
         );
+        assert_eq!(d.store.get_run(&owners[1]).await.unwrap().unwrap().status, "cancelled");
+        d.config = original_config;
         // Both passing changes must publish the prevalidated A+B prediction,
         // without rebuilding B or publishing its B-alone prediction.
         owners.clear();
@@ -965,11 +1046,48 @@ mod tests {
             .unwrap();
             assert_eq!(&release.release_sha, expected_sha);
             assert_eq!(&git(&["rev-parse", "main"]), expected_sha);
+            // Simulate losing the receipt after the exact Git push. A changed
+            // lane tip must permit replay only with matching persisted intent.
+            for status in ["prepared", "unknown"] {
+                sqlx::query("UPDATE ci_release SET status=$2 WHERE run_id=$1")
+                    .bind(run).bind(status).execute(d.store.pool()).await.unwrap();
+                reconcile(&d).await.unwrap();
+                assert_eq!(gate(&d.store, run).await.unwrap(), Gate::Ready);
+                sqlx::query("UPDATE ci_release SET candidate_sha=$2 WHERE run_id=$1")
+                    .bind(run).bind("0".repeat(40)).execute(d.store.pool()).await.unwrap();
+                assert_eq!(gate(&d.store, run).await.unwrap(), Gate::Waiting);
+                sqlx::query("UPDATE ci_release SET candidate_sha=$2 WHERE run_id=$1")
+                    .bind(run).bind(expected_sha).execute(d.store.pool()).await.unwrap();
+                sqlx::query("UPDATE ci_job SET status='failure' WHERE id=$1")
+                    .bind(&job.id).execute(d.store.pool()).await.unwrap();
+                sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1")
+                    .bind(run).execute(d.store.pool()).await.unwrap();
+                assert!(recover_publication(&d, run).await.unwrap());
+                assert_eq!(d.store.get_run(run).await.unwrap().unwrap().status, "queued");
+                let replay = crate::release::merge(&d.store, &msg, &plan, &[], &Default::default(), "fixture").await.unwrap();
+                assert_eq!(replay, release);
+                assert_eq!(&git(&["rev-parse", "main"]), expected_sha);
+            }
             sqlx::query("UPDATE ci_run SET status='success' WHERE id=$1")
                 .bind(run)
                 .execute(d.store.pool())
                 .await
                 .unwrap();
+            if owner == &owners[0] {
+                let step = crate::store::step_id(&job.id, 0);
+                d.store.create_step(&step, &job.id, 0, "merge", Some("ci/merge-release")).await.unwrap();
+                d.store.finish_step(&step, crate::store::StepStatus::Success, Some(0), None).await.unwrap();
+                d.store.set_job_status(&job.id, crate::store::JobStatus::Success, None).await.unwrap();
+                let mut latest = run.clone();
+                for _ in 0..2 {
+                    sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1")
+                        .bind(&latest).execute(d.store.pool()).await.unwrap();
+                    latest = d.rerun(&latest, true, None).await.unwrap().submission.unwrap();
+                }
+                assert_ne!(&latest, run);
+                assert_eq!(d.store.get_run(run).await.unwrap().unwrap().status, "failure");
+                assert_eq!(d.store.get_run(&latest).await.unwrap().unwrap().status, "success");
+            }
             reconcile(&d).await.unwrap();
             assert_eq!(
                 d.store.get_run(owner).await.unwrap().unwrap().status,
@@ -997,7 +1115,37 @@ mod tests {
             reconcile(&d).await.unwrap();
             let after: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate").fetch_one(d.store.pool()).await.unwrap();
             assert_eq!(after, count, "deleted registration must not fall back to the fleet or a replacement registration");
+        } else {
+            let invalid = d.submit(&requests[0], None, None).await.unwrap().submission.unwrap();
+            git(&["checkout", "main"]);
+            std::fs::write(std::path::Path::new(repository).join(".ci/workflows/build.yml"), "jobs: [invalid").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", "invalid workflow on moved target"]);
+            reconcile(&d).await.unwrap();
+            assert_eq!(d.store.get_run(&invalid).await.unwrap().unwrap().status, "failure");
+            let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate WHERE request_id=$1 AND error IS NOT NULL")
+                .bind(&invalid).fetch_one(d.store.pool()).await.unwrap();
+            assert_eq!(failed, 1, "deterministic planning failure must settle its reservation");
         }
+        let published_tip = git(&["rev-parse", "main"]);
+        // Model artifact failure after the Git receipt was saved, then cancel
+        // the owner after recovery admission but before normal advancement.
+        sqlx::query("UPDATE ci_submission_queue SET status='pending' WHERE id=$1")
+            .bind(&owners[1]).execute(d.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET status='queued' WHERE id=$1")
+            .bind(&owners[1]).execute(d.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1")
+            .bind(&ab_run).execute(d.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_job SET status='failure' WHERE run_id=$1")
+            .bind(&ab_run).execute(d.store.pool()).await.unwrap();
+        assert!(recover_publication(&d, &ab_run).await.unwrap());
+        assert!(d.store.cancel_run(&owners[1]).await.unwrap().is_some());
+        assert!(matches!(gate(&d.store, &ab_run).await.unwrap(), Gate::Rejected(_)));
+        assert!(publication_guard(&d.store, &ab_run).await.is_err());
+        assert_eq!(d.advance_run(&ab_run).await.unwrap(), crate::store::RunStatus::Failure);
+        assert!(d.store.jobs_of(&ab_run).await.unwrap().iter().all(|job|
+            job.status == "failure" && job.error.as_deref().unwrap_or("").contains("cancelled")));
+        assert_eq!(git(&["rev-parse", "main"]), published_tip);
         }
         mock.abort();
         d.store.pool().close().await;

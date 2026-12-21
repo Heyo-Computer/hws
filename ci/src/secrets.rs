@@ -197,6 +197,24 @@ impl Secrets {
         self.base_url.is_some() && self.token.is_some()
     }
 
+    // These endpoints only read values. Retry transport failures and server
+    // errors, never authentication/authorization or decoding failures. Each
+    // request retains its original tenant scope and has a bounded deadline.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+        for attempt in 0..4 {
+            let result = request.try_clone().expect("secret reads have replayable bodies").send().await;
+            let transient = match &result {
+                Ok(response) => response.status().is_server_error(),
+                Err(error) => error.is_timeout() || error.is_connect(),
+            };
+            if !transient || attempt == 3 { return result; }
+            tracing::warn!(attempt = attempt + 1, "secret service temporarily unavailable; retrying read");
+            tokio::time::sleep(if cfg!(test) { Duration::from_millis(10) }
+                else { Duration::from_secs(2 << attempt) }).await;
+        }
+        unreachable!()
+    }
+
     /// The path prefix a workflow's secrets live under.
     ///
     /// heyosecret's `list` prefix match is `path = $1 OR path LIKE $1 || '/%'`,
@@ -259,16 +277,14 @@ impl Secrets {
         let (Some(base), Some(token)) = (&self.app_lb_url, &self.plugin_token) else {
             return Ok(Resolved::default());
         };
-        let response = self
-            .http
+        let response = self.send(self.http
             .post(format!("{base}/api/plugins/ci/machine/secrets/resolve"))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "namespace": namespace,
                 "workflow": workflow_id,
                 "environment": environment,
-            }))
-            .send()
+            })))
             .await
             .map_err(|e| {
                 SecretsError::AppLb(format!("could not reach app-lb: {:?}", e.without_url()))
@@ -307,12 +323,10 @@ impl Secrets {
             return Ok(Resolved::default());
         };
 
-        let list: ListResponse = self
-            .http
+        let list: ListResponse = self.send(self.http
             .get(format!("{base}/v1/secrets"))
             .query(&[("prefix", prefix)])
-            .bearer_auth(token)
-            .send()
+            .bearer_auth(token))
             .await
             // Display omits the underlying timeout/TLS/connection cause.
             // Keep that cause without logging URLs or secret-prefix queries.
@@ -379,12 +393,10 @@ impl Secrets {
         let (Some(base), Some(token)) = (&self.base_url, &self.token) else {
             return Ok(String::new());
         };
-        let response: SecretValue = self
-            .http
+        let response: SecretValue = self.send(self.http
             .post(format!("{base}/v1/secrets/read"))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "path": meta.path }))
-            .send()
+            .json(&serde_json::json!({ "path": meta.path })))
             .await
             .map_err(|e| SecretsError::Transport(format!("read: {:?}", e.without_url())))?
             .error_for_status()
@@ -926,6 +938,28 @@ mod tests {
             m.mask("url=postgres://real region=eu-west-1"),
             "url=*** region=eu-west-1"
         );
+    }
+
+    #[tokio::test]
+    async fn transient_reads_recover_but_authentication_errors_do_not_retry() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        for (status, failures, expected_calls, succeeds) in [(503, 2, 3, true), (500, 9, 4, false), (401, 1, 1, false), (403, 1, 1, false)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let app = axum::Router::new().route("/v1/secrets", axum::routing::get(move || {
+                let prior = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if prior < failures { axum::http::StatusCode::from_u16(status).unwrap().into_response() }
+                    else { axum::Json(serde_json::json!({"secrets":[]})).into_response() }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            assert_eq!(client(&base).resolve("ci/example/default").await.is_ok(), succeeds);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            server.abort();
+        }
     }
 
     /// heyosecret's prefix match is segment-wise. If this app ever assumed a

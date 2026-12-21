@@ -333,6 +333,7 @@ jobs:
           cargo test --locked --bin ci store::tests::preparation_failure_releases_instance_without_erasing_runner_work -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci store::tests::preparation_boundary_cannot_release_execution_or_legacy_claims -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::failed_preparation_does_not_block_ci_app_drain -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::cancelled_image_waiter_releases_preparation_without_touching_the_builder -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::delivery_racing_instance_drain_returns_to_shared_queue -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci bus::tests::an_existing_consumer_is_updated_without_losing_pending_delivery -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::durable_vm_cleanup_recovers_without_guessing_ownership -- --ignored --exact --test-threads=1
