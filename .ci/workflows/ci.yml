@@ -319,6 +319,7 @@ jobs:
           cargo test --locked --bin ci submission::tests::ordinary_deployment_retains_a_promotable_release_before_completion -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci submission::tests::speculative_publication_obeys_fifo_actual_base_and_cancellation_after_restart -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci submission_queue::tests::admission_reconciliation_preserves_predictions_and_rebuilds_on_trunk_movement -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci submission_queue::tests::namespace_queue_preserves_registration_secrets_and_publication_isolation -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci release_environment::tests::promotion_persistence_is_idempotent_scoped_and_tracks_completion -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci release_history::tests::history_preserves_real_revisions_across_import_deployment_and_retry -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::published_release_failed_only_retry_preserves_identity_and_single_flight -- --ignored --exact --test-threads=1

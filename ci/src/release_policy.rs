@@ -145,7 +145,7 @@ pub fn select(raw: Option<&str>, repository: &str) -> Result<Option<Policy>> {
             if let Some(namespace) = &policy.namespace {
                 ensure!(!namespace.is_empty() && namespace.trim() == namespace,
                     "namespace release policy requires an exact nonempty namespace");
-                ensure!(policy.submission_mode == SubmissionMode::PublishCandidates,
+                ensure!(matches!(policy.submission_mode, SubmissionMode::PublishCandidates | SubmissionMode::SpeculativeCandidates),
                     "namespace release policies may only publish candidates");
                 ensure!(plan.jobs.iter().all(|job| job.steps.iter().all(|step|
                     step.run.is_none() && step.uses.as_deref() == Some("ci/merge-release")
@@ -451,6 +451,8 @@ mod tests {
             assert!(select_for_namespace(Some(&raw), REPO, namespace).unwrap().is_none());
         }
         assert!(select_for_namespace(Some(&raw), "https://github.com/example/other.git", "heyo-ci").unwrap().is_none());
+        policy.submission_mode = SubmissionMode::SpeculativeCandidates;
+        assert!(selected(&policy).unwrap().is_some());
         policy.workflow = policy.workflow.replace("manifests: '[]'", "manifests: '[deploy.json]'");
         assert!(selected(&policy).is_err());
     }

@@ -23,8 +23,8 @@ pub(crate) async fn admit(
     source: &[u8],
 ) -> Result<Submitted> {
     ensure!(
-        run.namespace.is_empty(),
-        "speculative admission is fleet-only"
+        policy.namespace.as_deref().unwrap_or("") == run.namespace,
+        "speculative admission requires an operator policy for the submitting namespace"
     );
     let descriptor: GitPatchSource = serde_json::from_slice(source)?;
     ensure!(
@@ -68,10 +68,10 @@ pub(crate) async fn admit(
         // different queued change. Publication holds the same lane lock.
         let superseded = sqlx::query("UPDATE ci_submission_queue q SET status='cancelled',error='superseded by a newer source head'
             FROM ci_run r WHERE q.id=r.id AND q.repository=$1 AND q.target_ref=$2
-            AND q.status='pending' AND r.git_ref=$3 AND r.sha<>$4
+            AND q.status='pending' AND r.git_ref=$3 AND r.sha<>$4 AND r.namespace=$5
             AND NOT EXISTS(SELECT 1 FROM ci_submission_candidate c JOIN ci_release p ON p.run_id=c.release_run_id WHERE c.request_id=q.id)
             RETURNING q.id")
-            .bind(&run.repo_url).bind(&target).bind(&run.git_ref).bind(&run.sha).fetch_all(&mut *tx).await?;
+            .bind(&run.repo_url).bind(&target).bind(&run.git_ref).bind(&run.sha).bind(&run.namespace).fetch_all(&mut *tx).await?;
         for row in superseded {
             let old: &str = row.get("id");
             sqlx::query("UPDATE ci_run SET status='cancelled',finished_at=now(),error='superseded by a newer source head' WHERE id=$1")
@@ -289,12 +289,20 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     let Some(first) = pending.first() else {
         return retire(d, repository, target, &BTreeSet::new()).await;
     };
+    // Validate authority before reading credentials or pushing candidate refs.
+    // A queued tenant must never fall back to the fleet registration for its URL.
+    for row in &pending {
+        ensure!(row.get::<Value, _>("policy") == serde_json::to_value(&policy)?,
+            "queued operator policy changed; cancel and resubmit rather than widening its authority");
+        registration(d, row.get("id"), policy.namespace.as_deref().unwrap_or("")).await?;
+    }
     let secrets = d
         .secrets
-        .resolve(&crate::secrets::Secrets::prefix(
+        .resolve_for(
+            policy.namespace.as_deref().unwrap_or(""),
             first.get("workflow_id"),
             "default",
-        ))
+        )
         .await?;
     let wf = crate::workflow::Workflow::parse(&policy.workflow_path, &policy.workflow)?;
     let plan = Plan::build(&wf)?;
@@ -328,10 +336,6 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     let mut first_sha = None;
     for (index, row) in pending.iter().enumerate() {
         let id: &str = row.get("id");
-        ensure!(
-            row.get::<Value, _>("policy") == serde_json::to_value(&policy)?,
-            "queued operator policy changed; cancel and resubmit rather than widening its authority"
-        );
         let succeeded: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM ci_submission_candidate c
             JOIN ci_run r ON r.id=c.release_run_id JOIN ci_release rel ON rel.run_id=r.id
@@ -440,6 +444,20 @@ struct Candidate {
     error: Option<String>,
 }
 
+async fn registration(d: &Dispatcher, owner: &str, namespace: &str) -> Result<Option<crate::store::Repo>> {
+    let run = d.store.get_run(owner).await?.ok_or_else(|| anyhow::anyhow!("queue owner is missing"))?;
+    ensure!(run.namespace == namespace, "queue namespace changed");
+    let repo = match &run.repo_id {
+        Some(id) => Some(d.store.get_repo(id).await?.ok_or_else(|| anyhow::anyhow!("queue registration was deleted"))?),
+        None => d.store.repo_by_url(&run.repo_url).await?,
+    };
+    ensure!(repo.as_ref().map(|r| r.namespace.as_str()).unwrap_or("") == namespace
+        && repo.as_ref().is_none_or(|r| r.enabled && crate::repos::same_repo(&r.url, &run.repo_url)),
+        "queue repository disabled or scope changed");
+    ensure!(namespace.is_empty() || d.tenants.is_installed(namespace), "queue namespace no longer has CI installed");
+    Ok(repo)
+}
+
 async fn prepare(
     d: &Dispatcher,
     owner: &str,
@@ -517,12 +535,8 @@ async fn prepare(
             .encode(serde_json::to_vec(&source)?),
         bytes: None,
     };
-    let repo = d.store.repo_by_url(&req.repository.url).await?;
-    ensure!(
-        repo.as_ref()
-            .is_none_or(|r| r.enabled && r.namespace.is_empty()),
-        "queue repository disabled or scope changed"
-    );
+    let run = d.store.get_run(owner).await?.ok_or_else(|| anyhow::anyhow!("queue owner is missing"))?;
+    let repo = registration(d, owner, &run.namespace).await?;
     let accepted = d.submit_candidate(&req, repo.as_ref(), &id).await?;
     candidate.run = accepted.submission;
     ensure!(
@@ -540,6 +554,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
     async fn admission_reconciliation_preserves_predictions_and_rebuilds_on_trunk_movement() {
+        exercise_queue("").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
+    async fn namespace_queue_preserves_registration_secrets_and_publication_isolation() {
+        exercise_queue("heyo-ci").await;
+    }
+
+    async fn exercise_queue(namespace: &str) {
         let root = tempfile::tempdir().unwrap();
         let repository = root.path().join("repository");
         std::fs::create_dir(&repository).unwrap();
@@ -578,11 +602,13 @@ mod tests {
         let repository = repository.to_str().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let secret_url = format!("http://{}", listener.local_addr().unwrap());
+        let tenant = !namespace.is_empty();
         let mock = tokio::spawn(async move {
             let app = axum::Router::new()
                 .route(
                     "/v1/secrets",
-                    axum::routing::get(|| async {
+                    axum::routing::get(move || async move {
+                        assert!(!tenant, "namespace queue must never read fleet credentials");
                         axum::Json(
                             json!({"secrets":[{"path":"ci/fixture/default/GIT_TOKEN","tags":[]}]}),
                         )
@@ -592,6 +618,14 @@ mod tests {
                     "/v1/secrets/read",
                     axum::routing::post(|| async {
                         axum::Json(json!({"valueBase64":"Zml4dHVyZQ=="}))
+                    }),
+                )
+                .route(
+                    "/api/plugins/ci/machine/secrets/resolve",
+                    axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                        assert_eq!(body["namespace"], "heyo-ci");
+                        assert_eq!(body["environment"], "default");
+                        axum::Json(json!({"secrets":{"GIT_TOKEN":"namespace-fixture"}}))
                     }),
                 );
             axum::serve(listener, app).await.unwrap();
@@ -608,16 +642,28 @@ mod tests {
             .append_pair("options", &format!("-c search_path={schema}"));
         unsafe {
             std::env::set_var("CI_TEST_DATABASE_URL", url.as_str());
-            std::env::set_var("CI_HEYOSECRET_URL", secret_url);
+            std::env::set_var("CI_HEYOSECRET_URL", &secret_url);
             std::env::set_var("CI_HEYOSECRET_TOKEN", "fixture");
+            std::env::set_var("CI_APP_LB_URL", &secret_url);
+            std::env::set_var("CI_PLUGIN_API_TOKEN", "fixture");
+            std::env::set_var("CI_TENANT_ONLY", if tenant { "true" } else { "false" });
             std::env::set_var("CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED", "true");
-            std::env::set_var("CI_RELEASE_POLICIES", json!({repository:{"workflow_path":".ci/workflows/release.yml",
+            std::env::set_var("CI_RELEASE_POLICIES", json!({repository:{"namespace": if tenant {Some(namespace)} else {None}, "workflow_path":".ci/workflows/release.yml",
                 "workflow":"on: release\njobs:\n  merge:\n    steps:\n      - uses: ci/merge-release\n        with:\n          manifests: '[]'\n          token: '${{ secrets.MISSING_TOKEN || secrets.GIT_TOKEN }}'\n",
                 "submission_mode":"speculative_candidates"}}).to_string());
             std::env::set_var("CI_RELEASE_BUILDS", json!({repository:{"workflow_id":"fixture","git_ref":"refs/heads/main",
                 "components":{"fixture":{"workflow":".ci/workflows/build.yml","job":"build","artifact":"fixture"}}}}).to_string());
         }
-        let d = crate::dispatch::tests::test_dispatcher(&root.path().join("work")).await;
+        let mut d = Arc::try_unwrap(crate::dispatch::tests::test_dispatcher(&root.path().join("work")).await).ok().unwrap();
+        let repo = if tenant {
+            d.tenants = Arc::new(crate::tenants::Tenants::fixed(crate::tenants::TenantSet {
+                enabled: true, installed_in: vec![namespace.into(), "other".into()],
+                tenant_network: Some("local".into()), ..Default::default()
+            }, true));
+            // The same URL in the fleet must not supply a tenant's candidate registration.
+            d.store.register_repo(repository, "fleet", None, None, None).await.unwrap();
+            Some(d.store.register_repo_in(namespace, repository, "fixture", None, None, None).await.unwrap())
+        } else { None };
         let mut owners = Vec::new();
         let mut requests = Vec::new();
         for branch in ["a", "b"] {
@@ -636,11 +682,22 @@ mod tests {
                 "ref":format!("refs/heads/{branch}"),"after":source.base_revision,"queue":true,
                 "source":{"format":"git-patch-queued","contentBase64":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&source).unwrap())}
             })).unwrap();
-            let first = d.submit(&req, None, None).await.unwrap();
-            let again = d.submit(&req, None, None).await.unwrap();
+            if tenant {
+                let other = d.store.register_repo_in("other", repository, "other", None, None, None).await.unwrap();
+                assert!(d.submit(&req, None, Some(&other)).await.is_err(), "another namespace cannot inherit this queue policy");
+            }
+            let first = d.submit(&req, None, repo.as_ref()).await.unwrap();
+            let again = d.submit(&req, None, repo.as_ref()).await.unwrap();
             assert_eq!(first.submission, again.submission);
             owners.push(first.submission.unwrap());
             requests.push(req);
+        }
+        if let Some(repo) = &repo {
+            d.store.set_repo_enabled(&repo.id, false).await.unwrap();
+            reconcile(&d).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate").fetch_one(d.store.pool()).await.unwrap();
+            assert_eq!(count, 0, "disabled registrations must stop before candidate creation");
+            d.store.set_repo_enabled(&repo.id, true).await.unwrap();
         }
         reconcile(&d).await.unwrap();
         let predictions = sqlx::query("SELECT id,request_id,base_sha,release_run_id FROM ci_submission_candidate WHERE NOT obsolete ORDER BY id")
@@ -713,7 +770,7 @@ mod tests {
         // without rebuilding B or publishing its B-alone prediction.
         owners.clear();
         for req in &requests {
-            owners.push(d.submit(req, None, None).await.unwrap().submission.unwrap());
+            owners.push(d.submit(req, None, repo.as_ref()).await.unwrap().submission.unwrap());
         }
         reconcile(&d).await.unwrap();
         let a = sqlx::query("SELECT sha,release_run_id FROM ci_submission_candidate WHERE request_id=$1 AND NOT obsolete")
@@ -813,6 +870,17 @@ mod tests {
         assert_eq!(git(&["show", "main:a"]), "a");
         assert_eq!(git(&["show", "main:b"]), "b");
         assert_eq!(git(&["show", "main:new-trunk"]), "new");
+        if let Some(repo) = &repo {
+            let wrong_scope: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_run WHERE namespace<>$1 OR repo_id IS DISTINCT FROM $2")
+                .bind(namespace).bind(&repo.id).fetch_one(d.store.pool()).await.unwrap();
+            assert_eq!(wrong_scope, 0, "parents, validations and publications must retain the tenant registration");
+            d.submit(&requests[0], None, Some(repo)).await.unwrap();
+            d.store.delete_repo(&repo.id).await.unwrap();
+            d.store.register_repo_in(namespace, repository, "replacement", None, None, None).await.unwrap();
+            reconcile(&d).await.unwrap();
+            let after: i64 = sqlx::query_scalar("SELECT count(*) FROM ci_submission_candidate").fetch_one(d.store.pool()).await.unwrap();
+            assert_eq!(after, count, "deleted registration must not fall back to the fleet or a replacement registration");
+        }
         mock.abort();
         d.store.pool().close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
