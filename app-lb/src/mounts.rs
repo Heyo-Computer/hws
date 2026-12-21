@@ -98,6 +98,66 @@ impl MountStore {
         Self { root, ttl_secs }
     }
 
+    pub fn company_root(&self) -> PathBuf { self.root.join(".company-mounts") }
+
+    pub fn for_identity(&self, identity: &crate::erasure::CompanyIdentity) -> Self {
+        Self::new(self.company_root().join(crate::company_deletion::Store::key(identity)).join("data"), self.ttl_secs)
+    }
+
+    pub fn for_spec(&self, spec: &crate::config::DeploymentSpec) -> Self {
+        crate::company_deletion::Store::identity(spec).map_or_else(|| self.clone(), |identity| self.for_identity(&identity))
+    }
+
+    /// A mount namespace is private to a full company identity. Legacy shared
+    /// trees stay outside it and are never retroactively adopted.
+    pub fn prepare_company(&self, registry: &Registry, spec: &crate::config::DeploymentSpec) -> Result<Self, String> {
+        let Some(identity) = crate::company_deletion::Store::identity(spec) else {
+            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+                return Err("company mount requires account ownership".into());
+            }
+            return Ok(self.clone());
+        };
+        let root = self.company_root();
+        self.ensure_root()?;
+        crate::tls::create_dir_private(&root).map_err(|e| e.to_string())?;
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(root.join(".ownership.lock")).map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        if registry.company_deletions.blocks(spec) { return Err("company deletion forbids mount writes".into()); }
+        let path = root.join(crate::company_deletion::Store::key(&identity));
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("company mount root changed identity".into()); }
+                let marker: (crate::erasure::CompanyIdentity, String) = serde_json::from_slice(
+                    &std::fs::read(path.join(".company-owner.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                let resources = registry.company_deletions.resources(&identity)?;
+                if marker.0 != identity || !resources.get(&marker.1).is_some_and(|resource|
+                    resource.kind == "mount_directory" && resource.host == registry.fleet_host().unwrap_or("local")
+                        && resource.locations == [path.to_string_lossy().as_ref()] && resource.writer_finished
+                        && !resource.erased && resource.shared_with.is_empty()) {
+                    return Err("company mount ownership is unconfirmed".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let reservation = registry.company_deletions.reserve(spec, "mount_directory",
+                    registry.fleet_host().unwrap_or("local"), vec![path.to_string_lossy().into_owned()])?.ok_or("missing company identity")?;
+                std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path.join(".company-owner.json"))
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&serde_json::to_vec(&(identity, reservation.id.clone())).map_err(|e| e.to_string())?)
+                    .and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+                std::fs::create_dir(path.join("data")).map_err(|e| e.to_string())?;
+                std::fs::File::open(&path).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+                std::fs::File::open(&root).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+                registry.company_deletions.finish(&reservation, &[])?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(Self::new(path.join("data"), self.ttl_secs))
+    }
+
     /// The directory a given blob unpacks to under this store.
     ///
     /// A pure function of the two things that decide the tree's contents, which
@@ -540,7 +600,7 @@ mod tests {
     fn the_sweep_removes_only_trees_nothing_names() {
         let root = scratch("sweep");
         let store = MountStore::new(root.clone(), 1);
-        let now = crate::deployment::now_secs();
+        let now = 1_000;
 
         for name in [DIGEST, OTHER, &format!("{DIGEST}-s1")] {
             std::fs::create_dir_all(root.join(name)).unwrap();
@@ -551,11 +611,17 @@ mod tests {
         // A file at the root is not a tree and must be left alone.
         std::fs::write(root.join("README"), b"x").unwrap();
 
-        // Use the captured clock so setup crossing a second cannot expire trees.
+        // Guest time and shared-filesystem mtimes can use different clocks.
+        // Set every tree's timestamp explicitly, including the staging tree.
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+        for path in [root.join(DIGEST), root.join(OTHER), root.join(format!("{DIGEST}-s1")), staging.clone()] {
+            std::fs::File::open(path).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        }
         assert_eq!(store.sweep_at(&HashSet::from([DIGEST.to_string()]), now).0, 0);
 
-        // An hour later, everything here is past a one-second window.
-        let later = crate::deployment::now_secs() + 3600;
+        // At the one-second boundary, only unreferenced trees expire.
+        let later = now + 1;
         let (removed, _) = store.sweep_at(&HashSet::from([DIGEST.to_string()]), later);
         assert_eq!(removed, 3, "the other tree, the stripped tree and the staging dir");
         assert!(root.join(DIGEST).is_dir(), "the referenced tree stays");

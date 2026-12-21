@@ -2197,6 +2197,41 @@ candidate publication, so the panel cannot promise manual-only deployment while
 new submissions still deploy directly. The example configuration is illustrative,
 not live infrastructure configuration.
 
+### Two-change speculative submissions
+
+`submission_mode: speculative_candidates` opts a fleet repository into a durable
+FIFO queue. It retains the same validated-artifact publication and environment-owned
+deployment contract as `publish_candidates`. Upgrade every CI executor before
+enabling this mode; namespace repository policies do not support it.
+
+Submit a published branch or PR with `git submit --queue`, including
+`git submit pr455 --queue` or `git submit --queue --ref <commit>`. The client leaves
+the source branch unchanged. Dirty, partial and unpublished submissions are rejected.
+Without `--queue`, the existing client-side trunk integration remains unchanged.
+Queued requests use the `git-patch-queued` wire format so older controllers reject
+them instead of silently ignoring the queue flag and publishing directly.
+
+For requests A and B on trunk M, the controller prepares immutable M+A, M+B and
+M+A+B commits under `refs/heads/ci-candidates/`. Ordinary CI workers validate each
+exact revision. Only the oldest unresolved request can publish against the actual
+trunk base. A failed combined prediction cannot reject B before A resolves. If A
+fails, B-alone can proceed; if A lands, B's combined candidate can proceed. All
+candidate workflows run with unknown changed paths, so path filters cannot reuse
+evidence from another combination. This first implementation spends more build
+capacity to avoid unsafe test-result reuse.
+
+Queue requests, candidate identities and validation membership survive controller
+restart. An unexpected trunk move invalidates affected predictions and schedules
+fresh validation. A newly submitted head supersedes the pending request for that
+source branch unless publication has begun. Cancellation and final publication
+are fenced in PostgreSQL. A merge conflict fails that request without advancing
+trunk. An uncertain publication outcome pauses the queue with an error and retains
+the exact candidate for operator recovery; CI does not guess whether a push landed.
+
+The returned submission run is the completion boundary, including artifact
+retention. Deployment remains a separate environment policy. Candidate Git refs
+are retained for source replay; this mode does not yet garbage-collect them.
+
 ### Immutable release catalog (foundation)
 
 The catalog is separate from `ci_release`, which records publication to Git.
@@ -2241,8 +2276,9 @@ presented as a complete daily platform release. The build-only path below
 freezes the revision and builds the configured component set independently.
 Environment promotion must reuse those exact artifacts.
 Stage automatic policy and production manual policy will be operator-owned;
-manual deployment in an automatic environment needs an explicit hold/resume so
-automation cannot immediately overwrite the operator's selected version.
+manual deployment does not pause future automatic deployments. An operator who
+wants to pin a selected version must explicitly hold automation and resume it
+when that version no longer needs to remain pinned.
 
 ### Importing validated namespace artifacts
 
@@ -2589,8 +2625,10 @@ These endpoints use the same admin identity and origin checks as release builds.
 
 Automatic mode selects this service's latest ready build by **build admission time**, not
 completion time. An older slow build cannot displace a newer completed build.
-Manual promotion holds automation, including in automatic environments. Failure
-also holds automation and leaves the last successful bundle unchanged. A failed
+Manual promotion does not create an automation hold. The active run prevents
+overlapping promotions; after success, automatic deployment can continue.
+Explicit operator holds and existing failure holds remain in place. Failure
+holds automation and leaves the last successful bundle unchanged. A failed
 partial rollout may leave mixed service revisions: inspect its deployment records;
 the current bundle is the last complete success, not a live inventory claim.
 Existing managed rollout recovery must settle before the active run is cleared.

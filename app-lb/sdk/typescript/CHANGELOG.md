@@ -3,6 +3,32 @@
 Versioned with the [`hws`](https://crates.io/crates/hws) crate; the two
 releases share a wire contract and are checked against the same app-lb fixtures.
 
+## 0.7.0 — 2026-12-21
+
+### Added
+
+- `PoolStatus.boot_failure_history` keeps the last 20 boot/create failures,
+  oldest first; it survives recovery, spec edits and host restarts.
+- `AutoscaleCounts.boot_errors` counts terminal errors reported before a VM
+  became ready, and `AutoscaleCounts.last_scheduling_failure_at` gives the
+  Unix time of the latest scheduling failure. Both are absent until non-zero.
+
+## 0.6.0 — 2026-12-18
+
+### Added
+
+- `privateNetworks(namespace)` supports listing, creating, reading, updating,
+  deleting and reconciling private networks. Updates and deletion require the
+  network's current revision to prevent overwriting concurrent changes.
+- Private-network types cover subnets, security groups, ingress/egress rules,
+  members and reconciliation status. `VmSpec.private_network` selects a network
+  and its security groups for a deployment.
+- `HealthCheck.replace_after_secs` configures unhealthy-replica replacement.
+
+### Fixed
+
+- The wire-contract check now includes the existing `replace_after_secs` field.
+
 ## 0.5.0 — 2026-12-11
 
 ### Added

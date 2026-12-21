@@ -512,6 +512,7 @@ fn populated_metrics() -> crate::metrics::Metrics {
     m.record_cold_start_hit("sandbox");
     m.record_cold_start_timeout("sandbox");
     m.record_boot_timeout("sandbox");
+    m.record_boot_error("sandbox");
     m.record_rollout_stall("sandbox");
     // A refused create, with the daemon's own words. Recorded in the fixture
     // rather than left at zero so `last_create_error` appears in the wire shape
@@ -707,6 +708,13 @@ fn usage_report_is_stable() {
 fn metrics_response_is_stable() {
     let m = populated_metrics();
     let spec = vm_spec();
+    let mut global = m.global_snapshot();
+    let mut deployment = m.deployment_snapshot(&spec.id);
+    // Failure recording uses wall-clock time; pin it just like generated_at.
+    assert!(global.autoscale.last_scheduling_failure_at > 0);
+    assert_eq!(global.autoscale.last_scheduling_failure_at, deployment.autoscale.last_scheduling_failure_at);
+    global.autoscale.last_scheduling_failure_at = 1_722_400_000;
+    deployment.autoscale.last_scheduling_failure_at = 1_722_400_000;
 
     golden(
         "metrics-response",
@@ -721,7 +729,7 @@ fn metrics_response_is_stable() {
                 pending: 1,
                 total_in_flight: 7,
             },
-            global: m.global_snapshot(),
+            global,
             obs: Some(crate::obs::ObsSnapshot {
                 queued: 12_004,
                 dropped: 3,
@@ -778,6 +786,7 @@ fn metrics_response_is_stable() {
                     boot_failures: 3,
                     boot_backoff_secs: Some(240),
                     last_boot_error: None,
+                    boot_failure_history: vec![],
                     image_wait: None,
                     schedules: vec![ScheduleStatus {
                         name: "weekday-agents".into(),
@@ -805,7 +814,7 @@ fn metrics_response_is_stable() {
                     age_secs: 7,
                     status: Some(heyo_sdk::SandboxStatus::Provisioning),
                 }],
-                metrics: m.deployment_snapshot(&spec.id),
+                metrics: deployment,
                 rollout: Some(RolloutView {
                     revision: "3f9a0c1d2e4b5a6c".into(),
                     strategy: "rolling",
@@ -877,6 +886,7 @@ fn a_site_view_carries_its_root_and_spa_flag() {
                 boot_failures: 0,
                 boot_backoff_secs: None,
                 last_boot_error: None,
+                boot_failure_history: vec![],
                 image_wait: None,
                 schedules: Vec::new(),
                 woken_until: None,
@@ -900,6 +910,7 @@ fn job_records_are_stable() {
         status: JobStatus::Succeeded,
         started_at: 1_722_400_000,
         finished_at: Some(1_722_400_123),
+        history_sequence: 0,
         operation_id: None,
         target_namespace: None,
         intent_fingerprint: None,
@@ -1777,6 +1788,7 @@ fn disk_inventory_is_stable() {
             },
             disks: vec![running, orphan, pinned],
             archives: vec![],
+            archive_objects: Default::default(),
         },
     );
 }

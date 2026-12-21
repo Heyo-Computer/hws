@@ -1491,6 +1491,8 @@ pub struct PoolStatus {
     /// The last failed boot's reason, in the daemon's words, until a VM
     /// passes its health check.
     pub last_boot_error: Option<BootError>,
+    /// Last 20 boot/create failures, oldest first; survives recovery and restart.
+    pub boot_failure_history: Vec<BootError>,
     /// What the pool waits on before it can create a VM: its image being
     /// pulled or built on this host.
     pub image_wait: Option<String>,
@@ -1591,6 +1593,10 @@ pub struct AutoscaleCounts {
     /// silent drift `extra` exists to catch, and the reason `describe` could not
     /// tell "the guest never became healthy" from "no VM was ever created".
     pub boot_timeouts: u64,
+    /// Terminal errors reported before a VM became ready.
+    pub boot_errors: u64,
+    /// Unix seconds of the latest scheduling failure; zero until one occurs.
+    pub last_scheduling_failure_at: u64,
     /// Creates the daemon refused outright. The distinguishing counter: with
     /// `vms_created` and `boot_timeouts` both zero, a non-zero value here means
     /// no VM ever existed, so the guest image is not the thing to debug.

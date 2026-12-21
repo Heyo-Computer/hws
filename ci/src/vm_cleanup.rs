@@ -62,6 +62,19 @@ async fn handoff_inner(d: &Dispatcher, job: &str, runner: &str, attempt: i32,
     ensure!(j.get::<i32,_>("attempt") == attempt, "cleanup attempt changed");
     ensure!(j.get::<Option<uuid::Uuid>,_>("executor_boot") == Some(d.executor.boot_id()),
         "cleanup executor ownership changed");
+    // Creation recovery may win between attaching the VM and start_job_for_boot.
+    // The losing executor must leave that exact cleanup (including its retry
+    // decision) intact rather than inserting it again or cancelling the job.
+    if reason.is_none() {
+        if let Some(existing) = sqlx::query("SELECT job_id,runner_hd_id,attempt,destroy FROM ci_vm_cleanup WHERE sandbox_id=$1")
+            .bind(sandbox).fetch_optional(&mut *tx).await? {
+            ensure!(existing.get::<String,_>("job_id") == job
+                && existing.get::<String,_>("runner_hd_id") == runner
+                && existing.get::<i32,_>("attempt") == attempt
+                && existing.get::<bool,_>("destroy"), "cleanup handoff identity changed");
+            return Ok(None);
+        }
+    }
     let p = sqlx::query("SELECT status,claimed_by_job,runner_hd_id,leased_by FROM ci_vm_pool WHERE sandbox_id=$1 FOR UPDATE")
         .bind(sandbox).fetch_one(&mut *tx).await?;
     ensure!(p.get::<String,_>("status") == "claimed"

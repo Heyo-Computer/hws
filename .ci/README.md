@@ -35,6 +35,40 @@ environment promotion deploys the retained artifact through the managed
 application lifecycle. `ci/deploy/ci.json` configures discovery-backed ingress,
 not compilation or process restarts on an ingress host.
 
+## SDK validation
+
+`sdk.yml` validates Rust and TypeScript registry packages in separate jobs.
+SDK-only changes do not build app-lb, run gateway/drain integration tests, or
+replace staging services. Mixed SDK/server changes retain both sets of checks;
+wire-fixture changes run both SDK jobs and the server tests. Unknown change sets
+keep all gates enabled.
+
+The Rust SDK in `app-lb/heyctl` owns its version and Cargo.lock. Bump its
+Cargo.toml for an SDK release, not `app-lb/Cargo.toml`. Its job runs tests with
+`test-util`, checks the library without CLI features, and verifies the crate
+with `cargo package`. TypeScript runs `npm ci`, tests, `npm pack`, and an import
+from an installed tarball. Node is installed only when missing from the reusable
+runner; both jobs reuse the existing CI image rather than building a new image.
+
+Rust validation omits debugger symbols in the CI job's dev and test profiles
+to reduce compiler output and shared-cache transfers. Debug assertions and
+overflow checks retain their normal defaults. Tests, the library-only check,
+and package verification run as separate steps with separate timings and logs;
+none is skipped. Published manifests and release build profiles are unchanged.
+
+These jobs upload packages for review; they do not publish to npm/crates.io or
+update the binary installer. Server releases still bundle a separately built
+`heyctl` binary.
+
+## Gateway validation
+
+The app-lb protocol job omits debugger symbols in both dev and test profiles,
+including the orchestrator test binary. Assertions, overflow checks, test
+features and the release job remain unchanged. App-lb tests, protocol binary
+compilation, gateway test compilation and gateway execution have separate step
+timings. The gateway scenario still exercises the real discovery-expiry wait,
+draining, crash recovery and rollback; no checks or deadlines are shortened.
+
 ## Shared Rust compiler cache
 
 All active Linux Rust build/test workflows use [`rust-cache.sh`](rust-cache.sh)

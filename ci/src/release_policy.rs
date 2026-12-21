@@ -30,6 +30,8 @@ pub enum SubmissionMode {
     MergeOnly,
     /// Publish validated candidates; environment policy owns every deployment.
     PublishCandidates,
+    /// Validate up to two queued changes speculatively and land exact tested commits.
+    SpeculativeCandidates,
     /// Build, store, tag and deploy the validated submission, then fast-forward
     /// trunk last. Any branch based on trunk can deploy; trunk only ever moves to
     /// a revision whose rollout succeeded. See
@@ -143,7 +145,7 @@ pub fn select(raw: Option<&str>, repository: &str) -> Result<Option<Policy>> {
             if let Some(namespace) = &policy.namespace {
                 ensure!(!namespace.is_empty() && namespace.trim() == namespace,
                     "namespace release policy requires an exact nonempty namespace");
-                ensure!(policy.submission_mode == SubmissionMode::PublishCandidates,
+                ensure!(matches!(policy.submission_mode, SubmissionMode::PublishCandidates | SubmissionMode::SpeculativeCandidates),
                     "namespace release policies may only publish candidates");
                 ensure!(plan.jobs.iter().all(|job| job.steps.iter().all(|step|
                     step.run.is_none() && step.uses.as_deref() == Some("ci/merge-release")
@@ -243,7 +245,7 @@ pub(crate) async fn prepare_plan(d: &Dispatcher, repository: &str, policy: &Poli
             .and_then(|s| s.with.get("token").cloned());
         ensure!(snapshot.merge_token.is_some(), "deploy_then_merge needs the merge step's token");
     }
-    if policy.submission_mode == SubmissionMode::PublishCandidates {
+    if matches!(policy.submission_mode, SubmissionMode::PublishCandidates | SubmissionMode::SpeculativeCandidates) {
         ensure!(d.config.release_service_environments_enabled, "enable service environments before candidate publication");
         let builds = crate::release_build::policies(d.config.release_builds.as_deref())?;
         snapshot.candidates = builds.iter().find(|(repo, _)| crate::repos::same_repo(repo, repository))
@@ -300,7 +302,7 @@ fn submission_plan(policy: &Policy) -> Result<Plan> {
     ensure!(policy.placements.keys().all(|id| plan.jobs.iter().any(|j| &j.base_id == id)),
         "release placement names an unknown job");
     validate_service_deployments(&plan, &policy.service_deployments)?;
-    if matches!(policy.submission_mode, SubmissionMode::MergeOnly | SubmissionMode::PublishCandidates) {
+    if matches!(policy.submission_mode, SubmissionMode::MergeOnly | SubmissionMode::PublishCandidates | SubmissionMode::SpeculativeCandidates) {
         ensure!(policy.service_deployments.is_empty(),
             "publication-only policy cannot declare deployment obligations; use environment rollout policies instead");
         // validate_release_plan proves this is one unconditional, single-step
@@ -449,6 +451,8 @@ mod tests {
             assert!(select_for_namespace(Some(&raw), REPO, namespace).unwrap().is_none());
         }
         assert!(select_for_namespace(Some(&raw), "https://github.com/example/other.git", "heyo-ci").unwrap().is_none());
+        policy.submission_mode = SubmissionMode::SpeculativeCandidates;
+        assert!(selected(&policy).unwrap().is_some());
         policy.workflow = policy.workflow.replace("manifests: '[]'", "manifests: '[deploy.json]'");
         assert!(selected(&policy).is_err());
     }
@@ -533,7 +537,7 @@ mod tests {
     fn merge_only_excludes_deployment_but_preserves_publication_validation() {
         let mut policy = policy();
         assert_eq!(submission_plan(&policy).unwrap().jobs.len(), 3);
-        for mode in [SubmissionMode::MergeOnly, SubmissionMode::PublishCandidates] {
+        for mode in [SubmissionMode::MergeOnly, SubmissionMode::PublishCandidates, SubmissionMode::SpeculativeCandidates] {
             policy.submission_mode = mode;
             let plan = submission_plan(&policy).unwrap();
             assert_eq!(plan.jobs.len(), 1);

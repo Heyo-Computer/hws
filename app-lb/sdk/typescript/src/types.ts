@@ -723,6 +723,10 @@ export interface AutoscaleCounts {
   cold_start_hits: number;
   cold_start_timeouts: number;
   boot_timeouts: number;
+  /** Terminal errors before readiness; absent while zero. */
+  boot_errors?: number;
+  /** Unix seconds of the latest scheduling failure; absent until one occurs. */
+  last_scheduling_failure_at?: number;
   /** Creates the daemon refused or that failed client-side, since app-lb started. */
   create_failures: number;
   /** What the most recent failed create said; absent until one has failed. */
@@ -837,6 +841,8 @@ export interface PoolStatus {
    * its health check. Absent while nothing is failing.
    */
   last_boot_error?: { at: number; error: string };
+  /** Last 20 boot/create failures, oldest first; survives recovery, edits and host restarts. */
+  boot_failure_history?: { at: number; error: string }[];
   /** What the pool waits on before it can create a VM: its image being pulled or built. */
   image_wait?: string;
   /** `scaling.schedules` with each one's next wake; absent when there are none. */

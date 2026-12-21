@@ -30,8 +30,13 @@ name: app-lb
 on:
   submit:
     paths:
-      # app-lb's subtree covers `app-lb/heyctl/` too — `**` crosses segments.
-      - 'app-lb/**'
+      # SDKs have independent validation and do not deploy the server.
+      - 'app-lb/*'
+      - 'app-lb/src/**'
+      - 'app-lb/deploy/**'
+      - 'app-lb/schema/**'
+      - 'app-lb/testdata/**'
+      - 'app-lb/examples/**'
       # The one path dependency outside it: the pg-fc plugin's wire types.
       - 'pg-fc/api/**'
       # This workflow and the image it builds in — named precisely rather than
@@ -165,11 +170,10 @@ jobs:
         # the login shell's home directory and the step dies on `cd: no such
         # file`. /workspace is where the source is extracted.
         working-directory: /workspace/app-lb
-        # `--workspace --bins`, and both halves matter. Without `--workspace`,
-        # cargo builds only the root package in a workspace that has one, so
-        # `heyctl` — a member, and a shipped product in its own right — would
-        # silently not be built. Without `--bins`, the build also compiles the
-        # `[[example]]` and test targets, none of which ship.
+        # Build the server and the independently versioned CLI explicitly.
+        # Keep both binaries in the existing server release artifact.
+        # Preserve the JSON ordering and native trust roots that the combined
+        # workspace build previously enabled through hws feature unification.
         #
         # `--locked` because the VM is fingerprinted on `Cargo.lock`: resolving
         # a different dependency set than the one the fingerprint was taken from
@@ -201,7 +205,7 @@ jobs:
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           cargo fetch --locked
           df -P / "$CARGO_TARGET_DIR"
-          if ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --workspace --bins; then
+          if ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --workspace --bins --features serde_json/preserve_order,reqwest/rustls-tls-native-roots || ! sh /workspace/.ci/rust-cache.sh cargo build --release --locked --manifest-path heyctl/Cargo.toml --bin heyctl; then
             echo "=== build failed; guest kernel log tail ==="
             dmesg | tail -100 || true
             df -P / "$CARGO_TARGET_DIR"
@@ -270,9 +274,8 @@ jobs:
           # submit would have neither, which is why `ci.sha` is recorded beside
           # it rather than instead of it.
           describe="$(git -C /workspace describe --tags --always --dirty 2>/dev/null || echo 'no-git')"
-          # `heyctl --version` reports the workspace version, which app-lb
-          # shares (`version.workspace = true`), so this one line stamps both.
-          # app-lb itself takes no arguments and cannot be asked.
+          # The CLI has an independent SDK version. The commit identifies the
+          # server build; app-lb itself takes no version argument.
           cat > dist/BUILD-INFO <<EOF
           version   $(dist/heyctl --version)
           describe  $describe
@@ -330,6 +333,10 @@ jobs:
     vm: *apps_vm
     env:
       CARGO_TERM_COLOR: never
+      # Keep assertions and overflow checks, without debugger symbols in
+      # disposable test binaries. The release job is unchanged.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     timeout-minutes: 150
     steps:
       - *guard_cache_disk
@@ -343,13 +350,21 @@ jobs:
 
       # Keep the disposable CA feature out of the shipped release binary.
       # Unit, protocol and drain tests share this job's debug compilation.
-      - name: Test app-lb and build protocol test binary
+      - name: Test app-lb
         working-directory: /workspace
         env: *rust_cache_env
         run: |
           set -eu
           export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --bin app-lb --bin app-lb-fleet-import
+        timeout-minutes: 60
+
+      - name: Build protocol test binary
+        working-directory: /workspace
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
           sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --bin app-lb --features reqwest/rustls-tls-native-roots
         timeout-minutes: 60
 
@@ -357,6 +372,15 @@ jobs:
         working-directory: /workspace
         run: APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb" python3 -u -B app-lb/testdata/gateway_smoke.py
         timeout-minutes: 3
+
+      - name: Compile gateway integration tests
+        working-directory: /workspace/orchestrator
+        timeout-minutes: 75
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin orchestrator --no-run
 
       - name: Verify real gateway drain and stale-authority rejection
         working-directory: /workspace/orchestrator

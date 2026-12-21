@@ -51,6 +51,8 @@ pub mod labels;
 pub mod lock;
 pub mod manifest;
 #[cfg(feature = "daemon")]
+pub mod ownership;
+#[cfg(feature = "daemon")]
 pub mod registry;
 #[cfg(feature = "daemon")]
 pub mod remote;

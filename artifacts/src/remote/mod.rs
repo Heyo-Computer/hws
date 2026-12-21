@@ -155,6 +155,26 @@ impl Remote {
         dispatch!(self, b => b.delete(key).await)
     }
 
+    /// Only the ownership coordinator may permanently erase a fenced object.
+    pub async fn erase(&self, key: &str) -> Result<()> {
+        match &*self.backend {
+            Backend::Fs(backend) => { backend.delete(key).await?; self.verify_absent(key).await }
+            #[cfg(feature = "s3")]
+            Backend::S3(backend) => backend.erase(key).await,
+        }
+    }
+
+    pub async fn verify_absent(&self, key: &str) -> Result<()> {
+        match &*self.backend {
+            Backend::Fs(backend) => {
+                if backend.head(key).await?.is_some() { return Err(Error::Remote("object remains after erasure".into())); }
+                Ok(())
+            }
+            #[cfg(feature = "s3")]
+            Backend::S3(backend) => backend.verify_absent(key).await,
+        }
+    }
+
     /// Every object whose key starts with `prefix`, in key order.
     pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let mut out = dispatch!(self, b => b.list(prefix).await)?;

@@ -35,6 +35,7 @@
 pub mod config;
 pub mod delivery;
 pub mod engine;
+pub mod operator;
 mod routes;
 #[cfg(test)]
 mod tests;
@@ -94,7 +95,7 @@ impl Store {
         };
         if let Some(e) = &broken {
             tracing::error!(path = %file.location(), error = %e,
-                "the alerting plugin's state cannot be read; alerts still fire, but acks and silences are refused until it is fixed");
+                "alert state cannot be read; state writes are disabled until it is repaired");
         }
         Self {
             file,
@@ -240,16 +241,12 @@ impl AlertingPlugin {
                 } else {
                     Vec::new()
                 };
-                let counters = metrics
-                    .map(|m| {
-                        let a = m.deployment_snapshot(&d.spec.id).autoscale;
-                        Counters {
-                            create_failures: a.create_failures,
-                            boot_timeouts: a.boot_timeouts,
-                            cold_start_timeouts: a.cold_start_timeouts,
-                        }
-                    })
-                    .unwrap_or_default();
+                let autoscale = metrics.map(|m| m.deployment_snapshot(&d.spec.id).autoscale).unwrap_or_default();
+                let counters = Counters {
+                    create_failures: autoscale.create_failures,
+                    boot_timeouts: autoscale.boot_timeouts,
+                    cold_start_timeouts: autoscale.cold_start_timeouts,
+                };
                 (
                     d.spec.id.clone(),
                     Observation {
@@ -258,6 +255,10 @@ impl AlertingPlugin {
                         unhealthy_upstreams,
                         counters,
                         rollout_stall: self.rollout_stall_reason(d),
+                        desired: d.spec.is_managed().then(|| d.desired_replicas()),
+                        waiters: d.waiters(),
+                        last_scheduling_failure_at: autoscale.last_scheduling_failure_at,
+                        last_boot_error: d.last_boot_error(),
                     },
                 )
             })

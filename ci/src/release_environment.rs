@@ -812,6 +812,14 @@ pub async fn admit(
     ensure!(!automatic || policy.mode == Mode::Automatic, "environment requires manual promotion");
     let bundle = bundle(&d.store, &request.bundle_id).await?;
     authorize_branch(&bundle["manifest"], &request.environment, &policy, automatic)?;
+    if bundle["manifest"]["branch"].is_null() {
+        let builds = crate::release_build::policies(d.config.release_builds.as_deref())?;
+        let trunk = builds.iter()
+            .find(|(repository, _)| crate::repos::same_repo(repository, &policy.repository))
+            .map(|(_, build)| build.git_ref.as_str());
+        ensure!(trunk.is_some() && bundle["git_ref"].as_str() == trunk,
+            "release candidate is not from the configured deployment trunk");
+    }
     request.service = Some(candidate_service(
         &bundle["manifest"],
         (!selected.is_empty()).then_some(selected.as_str()),
@@ -1069,8 +1077,8 @@ async fn persist(
     .bind(&service)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE ci_release_service_environment SET active_run=$2,automation_held=automation_held OR $3,updated_at=now() WHERE name=$1 AND service=$4")
-        .bind(&request.environment).bind(&run_id).bind(!automatic).bind(&service).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_release_service_environment SET active_run=$2,updated_at=now() WHERE name=$1 AND service=$3")
+        .bind(&request.environment).bind(&run_id).bind(&service).execute(&mut *tx).await?;
     let scopes = crate::release_history::scopes(plan)?;
     crate::release_history::enroll(
         &mut tx,
@@ -1212,7 +1220,8 @@ pub async fn list(d: &Dispatcher) -> Result<Value> {
                     view["policy_editable"] = json!(d.config.release_service_environments_enabled
                         && submission_policies.iter().any(|(repo, policy)|
                             crate::repos::same_repo(repo, &resolved.repository)
-                            && policy.submission_mode == crate::release_policy::SubmissionMode::PublishCandidates));
+                            && matches!(policy.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates
+                                | crate::release_policy::SubmissionMode::SpeculativeCandidates)));
                     view["mode"] = view["state"]["deployment_mode"].as_str()
                         .map(|mode| json!(mode)).unwrap_or(json!(resolved.mode));
                     view["requires"] = json!(resolved.requires);
@@ -1240,7 +1249,8 @@ pub struct ModeRequest {
 
 fn publication_only(d: &Dispatcher, repository: &str) -> Result<bool> {
     Ok(crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
-        .is_some_and(|policy| policy.submission_mode == crate::release_policy::SubmissionMode::PublishCandidates))
+        .is_some_and(|policy| matches!(policy.submission_mode, crate::release_policy::SubmissionMode::PublishCandidates
+            | crate::release_policy::SubmissionMode::SpeculativeCandidates)))
 }
 
 pub(crate) async fn effective_mode(store: &Store, environment: &str, service: &str, fallback: Mode) -> Result<Mode> {
@@ -1449,11 +1459,12 @@ pub fn spawn(d: Arc<Dispatcher>) {
     });
 }
 
-async fn latest_ready(store: &Store, repository: &str, service: &str) -> Result<Option<String>> {
+async fn latest_ready(store: &Store, repository: &str, service: &str, git_ref: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT c.id FROM ci_release_bundle c JOIN ci_release_build b ON b.id=c.build_id
         WHERE c.repository=$1 AND b.status='ready' AND c.manifest->>'retained'='true'
         AND c.manifest->>'version'='2'
+        AND b.git_ref=$3
         AND jsonb_typeof(c.manifest->'components')='object'
         AND (SELECT count(*) FROM jsonb_object_keys(CASE WHEN jsonb_typeof(c.manifest->'components')='object' THEN c.manifest->'components' ELSE '{}'::jsonb END))=1
         AND c.manifest->'components' ? $2
@@ -1462,6 +1473,7 @@ async fn latest_ready(store: &Store, repository: &str, service: &str) -> Result<
     )
     .bind(repository)
     .bind(service)
+    .bind(git_ref)
     .fetch_optional(store.pool())
     .await?)
 }
@@ -1488,7 +1500,12 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
             if held {
                 continue;
             }
-            let id = latest_ready(&d.store, &resolved.repository, &service).await?;
+            let builds = crate::release_build::policies(d.config.release_builds.as_deref())?;
+            let Some((_, build)) = builds.iter()
+                .find(|(repository, _)| crate::repos::same_repo(repository, &resolved.repository)) else {
+                continue;
+            };
+            let id = latest_ready(&d.store, &resolved.repository, &service, &build.git_ref).await?;
             let Some(id) = id else { continue };
             let attempted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release_service_deployment WHERE environment=$1 AND bundle_id=$2 AND service=$3) OR EXISTS(SELECT 1 FROM ci_release_service_promotion WHERE environment=$1 AND bundle_id=$2 AND service=$3)")
             .bind(&environment).bind(&id).bind(&service).fetch_one(d.store.pool()).await?;
@@ -2238,7 +2255,7 @@ mod tests {
         sqlx::query("UPDATE ci_release_bundle SET created_at=CASE WHEN id='old' THEN now() ELSE now()-interval '30 minutes' END")
             .execute(store.pool()).await.unwrap();
         assert_eq!(
-            latest_ready(&store, "repo", "api")
+            latest_ready(&store, "repo", "api", "refs/heads/main")
                 .await
                 .unwrap()
                 .as_deref(),
@@ -2258,8 +2275,16 @@ mod tests {
             sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES('preview','repo','preview',$1,$2,'admin','preview')")
                 .bind(&preview).bind(hex::encode(Sha256::digest(serde_json::to_vec(&preview).unwrap())))
                 .execute(store.pool()).await.unwrap();
-            assert_eq!(latest_ready(&store, "repo", "api").await.unwrap().as_deref(), Some("new"),
+            assert_eq!(latest_ready(&store, "repo", "api", "refs/heads/main").await.unwrap().as_deref(), Some("new"),
                 "a newer branch candidate must not displace an automatic merged candidate");
+            // Old controllers could retain a version-2 bundle for a disposable
+            // target. Ignore it too; manifest version alone does not prove trunk.
+            sqlx::query("UPDATE ci_release_bundle SET manifest=jsonb_set(manifest - 'branch','{version}','2') WHERE id='preview'")
+                .execute(store.pool()).await.unwrap();
+            assert_eq!(latest_ready(&store, "repo", "api", "refs/heads/main").await.unwrap().as_deref(), Some("new"));
+            assert_eq!(latest_ready(&store, "repo", "api", "refs/heads/feature").await.unwrap().as_deref(), Some("preview"));
+            sqlx::query("UPDATE ci_release_bundle SET manifest=$1 WHERE id='preview'")
+                .bind(&preview).execute(store.pool()).await.unwrap();
             let preview = super::bundle(&store, "preview").await.unwrap();
             let mut target = policy.clone();
             target.allow_branch_builds = true;
@@ -2488,7 +2513,8 @@ mod tests {
         .unwrap();
         assert_eq!(state.get::<String, _>("current_bundle"), "old");
         assert!(state.get::<Option<String>, _>("previous_bundle").is_none());
-        assert!(state.get::<bool, _>("automation_held"));
+        assert!(!state.get::<bool, _>("automation_held"),
+            "a successful manual promotion must not pause automatic deployment");
         request.environment = "stage".into();
         request.bundle_id = "new".into();
         bundle = super::bundle(&store, "new").await.unwrap();
@@ -2499,8 +2525,12 @@ mod tests {
             .await
             .is_err()
         );
+        let automatic = Policy {
+            mode: Mode::Automatic,
+            ..policy.clone()
+        };
         let next = persist(
-            &store, &request, &policy, &bundle, &plan, &source, "alice", false,
+            &store, &request, &automatic, &bundle, &plan, &source, "policy", true,
         )
         .await
         .unwrap();
@@ -2550,10 +2580,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        let automatic = Policy {
-            mode: Mode::Automatic,
-            ..policy.clone()
-        };
         set_automation(&store, &automatic, toggle(false))
             .await
             .unwrap();
@@ -2610,6 +2636,8 @@ mod tests {
             previous, "old",
             "redeploying current must preserve rollback target"
         );
+        assert!(service_view(&store, "stage", "api").await.unwrap()["state"]["automation_held"]
+            .as_bool().unwrap(), "a successful deployment must preserve an explicit operator hold");
         set_automation(&store, &automatic, toggle(false))
             .await
             .unwrap();
@@ -2895,14 +2923,14 @@ mod tests {
             service_view(&store, "stage", "api").await.unwrap()
         );
         assert_eq!(
-            latest_ready(&store, "repo", "api")
+            latest_ready(&store, "repo", "api", "refs/heads/main")
                 .await
                 .unwrap()
                 .as_deref(),
             Some("new")
         );
         assert_eq!(
-            latest_ready(&store, "repo", "worker")
+            latest_ready(&store, "repo", "worker", "refs/heads/main")
                 .await
                 .unwrap()
                 .as_deref(),

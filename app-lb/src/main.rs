@@ -21,11 +21,13 @@ mod autoscale;
 mod bot_auth;
 mod bots;
 mod cli;
+mod company_deletion;
 mod config;
 mod deployment;
 mod discovery;
 mod disks;
 mod dns;
+mod erasure;
 mod federated;
 mod fleet;
 mod fleet_store;
@@ -129,6 +131,11 @@ fn config_from_env() -> LbConfig {
     }
     if let Ok(v) = std::env::var("APP_LB_DAEMON_URL") {
         cfg.daemon_url = Some(v);
+    }
+    if let Ok(v) = std::env::var("APP_LB_PRIVATE_NETWORK_CONTROLLER") {
+        cfg.private_network_controller = Some(serde_json::from_str(&v).unwrap_or_else(|_| {
+            panic!("APP_LB_PRIVATE_NETWORK_CONTROLLER must be JSON containing url and an auth secret reference")
+        }));
     }
     if let Ok(v) = std::env::var("APP_LB_DASHBOARD_USER") {
         cfg.dashboard_user = Some(v);
@@ -631,7 +638,8 @@ fn main() {
     // anything loads. See `fleet_sync`.
     let fleet_stores = fleet_mode(&cfg);
     let registry = Arc::new(match &fleet_stores {
-        Some(fs) => Registry::new(&cfg.state_path).with_fleet(fs.deployments.clone(), &fs.host),
+        Some(fs) => Registry::new(&cfg.state_path).with_fleet(fs.deployments.clone(), &fs.host)
+            .with_company_deletion_store(fs.fleet.pg()),
         None => Registry::new(&cfg.state_path),
     });
     let _controller_lock = registry.controller_lock().unwrap_or_else(|e| {
@@ -807,6 +815,13 @@ fn main() {
     let github_runners_plugin = plugins::github_runners::GithubRunnersPlugin::new(
         registry.clone(), secrets.clone(),
     );
+    let scheduling_alerts = plugins::alerting::operator::SchedulingAlerts::new(
+        registry.clone(), secrets.clone(), plugin_store.dir().join("state"),
+        registry.fleet_host().map(str::to_owned)
+            .or_else(|| std::env::var("APP_LB_FLEET_HOST").ok())
+            .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
+            .unwrap_or_else(|| "local".into()),
+    );
     let plugin_host = Arc::new(plugins::PluginHost::new(
         vec![
             plugins::pgfc::PgFcPlugin::new(secrets.clone()),
@@ -847,6 +862,7 @@ fn main() {
                 ),
             },
             alerting_plugin.clone(),
+            scheduling_alerts.clone(),
         ],
         plugin_store,
     ).with_host(fleet_stores.as_ref().map(|fs| fs.host.clone())));
@@ -1192,6 +1208,7 @@ fn main() {
     // (which serves the dashboard from it).
     let metrics = Arc::new(Metrics::new());
     alerting_plugin.attach(metrics.clone());
+    scheduling_alerts.attach(metrics.clone());
 
     // Note: nothing above may spawn threads or build a runtime — `run_forever`
     // may fork for daemonization and anything created before it would be lost.
@@ -1373,6 +1390,11 @@ fn main() {
         jobs.spawn_publish_backfill();
     }
     autoscaler.set_images(image_catalog.clone());
+    // Each fleet host pulls its own copy of every `spread` site placed on it.
+    let site_sync = registry
+        .fleet_host()
+        .is_some()
+        .then(|| jobs::SiteSync(jobs.clone()));
 
     // ACME runs only when a contact address is configured. Its `Notify` goes to
     // the admin API so registering a deployment starts issuance immediately
@@ -1712,6 +1734,9 @@ fn main() {
     if let Some(t) = transfers {
         server.add_service(background_service("transfers", transfers::Sweeper(t)));
     }
+    if let Some(s) = site_sync {
+        server.add_service(background_service("site-sync", s));
+    }
     // Mount-tree reclamation, on the same terms. Cheaper than the disk sweep —
     // it reads one directory and compares names against the registry — but it
     // unlinks gigabytes when it does act, which is not work for the proxy's
@@ -1760,4 +1785,44 @@ fn main() {
     proxy_handle.add_dependency(&autoscaler_handle);
 
     server.run_forever();
+}
+
+#[cfg(test)]
+mod startup_tests {
+    #[test]
+    fn private_network_authority_configuration() {
+        const SETTING: &str = "APP_LB_PRIVATE_NETWORK_CONTROLLER";
+        const CHILD: &str = "APP_LB_TEST_NETWORK_CONFIG";
+        if std::env::var_os(CHILD).is_some() {
+            let config = super::config_from_env();
+            if std::env::var_os(SETTING).is_some() {
+                let authority = config.private_network_controller.expect("configured authority");
+                assert_eq!(authority.url, "https://authority.example");
+                assert_eq!(authority.auth.secret, "network-authority");
+                assert_eq!(authority.auth.key, "token");
+                assert_eq!(authority.auth.namespace(), "default");
+            } else {
+                assert!(config.private_network_controller.is_none());
+            }
+            return;
+        }
+        for (value, succeeds) in [
+            (None, true),
+            (Some(r#"{"url":"https://authority.example","auth":{"secret":"network-authority","key":"token"}}"#), true),
+            (Some(""), false),
+            (Some("null"), false),
+            (Some(r#"{"url":"https://authority.example","token":"not-a-secret-reference"}"#), false),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "startup_tests::private_network_authority_configuration", "--nocapture"])
+                .env(CHILD, "1").env_remove(SETTING);
+            if let Some(value) = value { command.env(SETTING, value); }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.success(), succeeds, "{} {}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            if !succeeds {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("must be JSON containing url and an auth secret reference"));
+            }
+        }
+    }
 }

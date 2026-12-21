@@ -145,6 +145,9 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
         // only the first member's figures for a spread deployment.
         ["metrics"] if method == Method::GET && query_has(query, "scope", "host") => Route::Local,
         ["metrics"] if method == Method::GET => Route::Metrics,
+        // The erasure handler admits this shard request only from a verified
+        // peer, then re-authorizes the original caller. It must never recurse.
+        ["deployments", _, "erasure"] if method == Method::POST && query_has(query, "scope", "host") => Route::Local,
         ["deployments", id] => Route::Deployment { id: id.to_string(), vm: None, owner: None, body_vm: false },
         ["deployments", id, rest @ ..] => {
             let vm = match rest {
@@ -363,6 +366,19 @@ impl FleetAdmin {
         &self.host
     }
 
+    /// Every known peer, including offline members and explicitly placed
+    /// homes no longer in membership. None may disappear from an erasure report.
+    pub fn erasure_peers(&self) -> Result<Vec<String>, &'static str> {
+        if !self.hop.forwards() { return Err("fleet forwarding is disabled"); }
+        let mut hosts = self.fleet.known_hosts();
+        hosts.extend(self.registry.all_specs().iter().filter_map(|spec|
+            spec.placement.as_ref().and_then(|p| p.home.clone())));
+        hosts.retain(|host| host != &self.host);
+        hosts.sort();
+        hosts.dedup();
+        Ok(hosts)
+    }
+
     fn plugin_target(&self, id: &str) -> Option<String> {
         self.plugins.home_of(id).filter(|h| h != &self.host)
     }
@@ -546,10 +562,17 @@ impl FleetAdmin {
         let bytes = bytes::Bytes::from(serde_json::to_vec(&spec).expect("a parsed spec serializes"));
         parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
         if home == self.host {
-            next.run(rebuilt(parts, bytes)).await
-        } else {
-            self.forward(&home, rebuilt(parts, bytes)).await
+            return next.run(rebuilt(parts, bytes)).await;
         }
+        let placed: Option<crate::config::DeploymentSpec> = serde_json::from_slice(&bytes).ok();
+        let response = self.forward(&home, rebuilt(parts, bytes)).await;
+        if response.status().is_success()
+            && let Some(mut placed) = placed
+        {
+            placed.normalize();
+            self.registry.note_foreign(placed);
+        }
+        response
     }
 
     /// Homes chosen here in the last [`PLACED_WINDOW`], per host.

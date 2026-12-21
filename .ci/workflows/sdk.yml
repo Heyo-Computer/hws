@@ -1,0 +1,91 @@
+# Validate registry packages without building or deploying platform services.
+name: sdk
+on:
+  submit:
+    paths:
+      - 'app-lb/heyctl/**'
+      - 'app-lb/sdk/typescript/**'
+      - 'app-lb/testdata/wire/**'
+      - '.ci/workflows/sdk.yml'
+      - '.ci/rust-cache.sh'
+      - '.ci/image/ci/**'
+jobs:
+  rust:
+    if: ${{ changed('app-lb/heyctl/**', 'app-lb/testdata/wire/**', '.ci/workflows/sdk.yml', '.ci/rust-cache.sh', '.ci/image/ci/**') }}
+    vm: &sdk_vm
+      driver: firecracker
+      build:
+        dockerfile: .ci/image/ci/Dockerfile
+        context: .ci/image/ci
+        size_mb: 6144
+      size_class: medium
+      disk_size_gb: 10
+      ttl_seconds: 1800
+      cache_key_files: [app-lb/heyctl/rust-toolchain.toml]
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+      # Validation needs assertions, not debugger symbols. Smaller compiler
+      # outputs also reduce shared-cache upload/download time. These overrides
+      # apply only to this job, never to the published crate or release builds.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Test Rust SDK
+        working-directory: /workspace/app-lb/heyctl
+        env: &sdk_rust_cache_env
+          CI_RUST_CACHE_MODE: ${{ vars.CI_RUST_CACHE_MODE || secrets.CI_RUST_CACHE_MODE }}
+          SCCACHE_BUCKET: ${{ vars.CI_RUST_CACHE_BUCKET || secrets.CI_RUST_CACHE_BUCKET }}
+          SCCACHE_ENDPOINT: ${{ vars.CI_RUST_CACHE_ENDPOINT || secrets.CI_RUST_CACHE_ENDPOINT }}
+          SCCACHE_REGION: ${{ vars.CI_RUST_CACHE_REGION || secrets.CI_RUST_CACHE_REGION }}
+          SCCACHE_S3_KEY_PREFIX: ${{ vars.CI_RUST_CACHE_PREFIX || secrets.CI_RUST_CACHE_PREFIX }}
+          CI_RUST_CACHE_ACCESS_KEY_ID: ${{ secrets.CI_RUST_CACHE_ACCESS_KEY_ID }}
+          CI_RUST_CACHE_SECRET_ACCESS_KEY: ${{ secrets.CI_RUST_CACHE_SECRET_ACCESS_KEY }}
+        run: sh /workspace/.ci/rust-cache.sh cargo test --locked --features test-util
+      - name: Check library-only SDK
+        working-directory: /workspace/app-lb/heyctl
+        env: *sdk_rust_cache_env
+        run: sh /workspace/.ci/rust-cache.sh cargo check --locked --no-default-features
+      - name: Verify Rust package
+        working-directory: /workspace/app-lb/heyctl
+        env: *sdk_rust_cache_env
+        run: |
+          set -eu
+          sh /workspace/.ci/rust-cache.sh cargo package --locked
+          mkdir -p /workspace/sdk-packages/rust
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          cp "$CARGO_TARGET_DIR/package/hws-$version.crate" /workspace/sdk-packages/rust/
+      - uses: ci/upload-artifact
+        with:
+          name: sdk-rust
+          path: sdk-packages/rust
+
+  typescript:
+    if: ${{ changed('app-lb/sdk/typescript/**', 'app-lb/testdata/wire/**', '.ci/workflows/sdk.yml', '.ci/image/ci/**') }}
+    vm: *sdk_vm
+    timeout-minutes: 10
+    steps:
+      - name: Prepare Node on the reusable runner
+        run: |
+          set -eu
+          if ! command -v npm >/dev/null || ! command -v node >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends nodejs npm
+          fi
+      - name: Test and package TypeScript SDK
+        working-directory: /workspace/app-lb/sdk/typescript
+        run: |
+          set -eu
+          npm ci --no-audit --no-fund
+          npm test
+          mkdir -p /workspace/sdk-packages/typescript
+          npm pack --pack-destination /workspace/sdk-packages/typescript
+          consumer=$(mktemp -d)
+          trap 'rm -rf "$consumer"' EXIT HUP INT TERM
+          npm install --prefix "$consumer" --ignore-scripts --no-audit --no-fund /workspace/sdk-packages/typescript/*.tgz
+          cd "$consumer"
+          node --input-type=module -e 'import { Hws } from "@heyocomputer/hws"; if (typeof Hws !== "function") throw new Error("SDK export missing")'
+      - uses: ci/upload-artifact
+        with:
+          name: sdk-typescript
+          path: sdk-packages/typescript

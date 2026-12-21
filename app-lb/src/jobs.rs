@@ -65,9 +65,10 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How many jobs are remembered **per deployment**. Records are in memory only:
-/// a job is a transient event, and the durable outcome of a successful one is
-/// either the `image` in the persisted spec or the state of the host itself.
+mod company;
+
+/// How many ordinary jobs are remembered **per deployment**, on disk and in
+/// memory. Submission and terminal outcomes survive process restarts.
 ///
 /// Per-deployment rather than global, because a global cap is not a retention
 /// policy at fleet scale — it is a race. One deployment pulling images in a loop
@@ -92,6 +93,13 @@ const SKIP_DIRS: [&str; 6] = [".git", "node_modules", "target", "vendor", "dist"
 const VERIFY_SETTLE: Duration = Duration::from_secs(2);
 /// Gap between verification probes.
 const VERIFY_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a fleet host checks that each `spread` site placed on it serves
+/// the digest its spec names (`Jobs::sync_spread_sites`).
+const SITE_SYNC_INTERVAL: Duration = Duration::from_secs(20);
+/// After a failed sync pull, how long before the same reference is retried.
+/// The failure is in the job history either way; this keeps an unreachable
+/// store from getting a pull every interval.
+const SITE_SYNC_RETRY_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -166,6 +174,9 @@ pub struct JobRecord {
     pub status: JobStatus,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+    /// Host-local submission order, including jobs started in the same second.
+    #[serde(default, skip_serializing_if = "sequence_is_zero")]
+    pub history_sequence: u64,
     /// Caller correlation for durable, idempotent pulls. Absent for legacy jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
@@ -311,6 +322,7 @@ impl JobRecord {
         Self {
             id,
             deployment,
+            history_sequence: 0,
             kind,
             status: JobStatus::Running,
             started_at: now_secs(),
@@ -519,16 +531,16 @@ fn deployment_config_fingerprint(spec: &crate::config::DeploymentSpec) -> String
 }
 
 fn persist_job(dir: &Path, record: &JobRecord) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.json", record.id));
-    let temporary = dir.join(format!("{}.json.tmp", record.id));
+    use crate::fleet_store::{Document, Expect, FileDocument, FileOptions};
     let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
-    std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())
+    FileDocument::new(
+        dir.join(format!("{}.json", record.id)),
+        FileOptions { private: true, ..FileOptions::SYNCED },
+    ).write(&bytes, Expect::Any).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn sequence_is_zero(sequence: &u64) -> bool {
+    *sequence == 0
 }
 
 fn load_durable_jobs(dir: &Path) -> Result<Vec<JobRecord>, String> {
@@ -546,7 +558,7 @@ fn load_durable_jobs(dir: &Path) -> Result<Vec<JobRecord>, String> {
         let bytes = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
         records.push(serde_json::from_slice(&bytes).map_err(|e| format!("unreadable durable job {}: {e}", entry.path().display()))?);
     }
-    records.sort_by_key(|r: &JobRecord| r.started_at);
+    records.sort_by_key(|r: &JobRecord| (r.history_sequence, r.started_at));
     Ok(records)
 }
 
@@ -646,8 +658,8 @@ impl Jobs {
     ) -> Self {
         let durable_dir = registry.state_dir().join("jobs");
         let (mut history, mut durable_error) = match load_durable_jobs(&durable_dir) {
-            Ok(history) => (history, None),
-            Err(error) => (Vec::new(), Some(error)),
+            Ok(history) => (VecDeque::from(history), None),
+            Err(error) => (VecDeque::new(), Some(error)),
         };
         for record in &mut history {
             if record.status == JobStatus::Running {
@@ -655,14 +667,18 @@ impl Jobs {
                 record.finished_at = Some(now_secs());
                 record.reconciliation_required = true;
                 record.readiness_verified = Some(false);
-                record.error = Some("app-lb restarted while this rollout was running; outcome is uncertain and reconciliation is required; destructive work was not replayed".into());
+                record.error = Some("app-lb restarted while this job was running; outcome is uncertain and reconciliation is required; work was not replayed".into());
                 if let Err(error) = persist_job(&durable_dir, record) {
                     durable_error = Some(error);
                 }
             }
         }
+        let deployments: HashSet<_> = history.iter().map(|r| r.deployment.clone()).collect();
+        for deployment in deployments {
+            trim_durable_history(&durable_dir, &mut history, &deployment);
+        }
         if let Some(error) = &durable_error {
-            tracing::error!(%error, "correlated pulls disabled: durable job history needs repair");
+            tracing::error!(%error, "new jobs disabled: durable job history needs repair");
         }
         Self {
             puller: Puller::new(
@@ -675,7 +691,7 @@ impl Jobs {
             registry,
             autoscaler,
             secrets,
-            history: Mutex::new(history.into()),
+            history: Mutex::new(history),
             durable_dir,
             durable_error,
             running: Mutex::new(HashSet::new()),
@@ -700,6 +716,7 @@ impl Jobs {
     /// [`Registry::record_image_artifact`]).
     pub async fn publish_host_image(self: &Arc<Self>, deployment_id: &str) -> Result<Option<String>, String> {
         let Some(deployment) = self.registry.get(deployment_id) else { return Ok(None) };
+        if self.registry.company_deletions.blocks(&deployment.spec) { return Ok(None); }
         let Some(image) = host_only_image(&deployment.spec).map(str::to_string) else { return Ok(None) };
         // Recording is refused mid-rollout, so do not upload gigabytes for it.
         if deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active()) {
@@ -716,6 +733,8 @@ impl Jobs {
             }
         }
         let _slot = JobSlot { jobs: self.clone(), deployment: deployment_id.to_string() };
+        self.registry.company_deletions.reference_image(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &image)?;
         let Some(info) = self.autoscaler.vms().image(&image).await.map_err(|e| format!("heyvm: {e}"))? else {
             return Ok(None);
         };
@@ -725,9 +744,15 @@ impl Jobs {
         tracing::info!(deployment = %deployment_id, %image, bytes = size,
             "publishing a host-only image to the private artifact store");
         let namespace = deployment.spec.namespace.clone();
-        let (digest, _) = self.puller
+        let reservation = self.registry.company_deletions.reserve(&deployment.spec, "image_publication",
+            self.registry.fleet_host().unwrap_or("local"), vec![image.clone(), store.base().to_string()])?;
+        let (digest, _) = self.puller.for_company(&deployment.spec, self.registry.clone())
             .publish_build(store.base(), &namespace, &path, store.key().unwrap_or_default())
             .await?;
+        if let Some(reservation) = &reservation {
+            self.registry.company_deletions.finish_artifact(reservation, store.base(), &digest)?;
+            self.registry.company_deletions.finish(reservation, std::slice::from_ref(&digest))?;
+        }
         let artifact = ArtifactSpec {
             store: store.base().to_string(), artifact_ref: digest.clone(),
             image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
@@ -765,6 +790,7 @@ impl Jobs {
         }
         if self.is_busy(deployment_id)
             || crate::rollout::reserved(&deployment)
+            || self.registry.company_deletions.blocks(spec)
             || deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active())
         {
             return Err(StartError::AlreadyRunning(deployment_id.to_string()));
@@ -987,6 +1013,72 @@ impl Jobs {
         }
     }
 
+    /// Start a pull for each `spread` site on this host that is not serving its
+    /// spec's `artifact.ref`, and return the ids it started one for.
+    ///
+    /// A spread site is every listed host's own (see `Registry`), so an edit
+    /// made on any of them — a new `ref`, a first placement here — arrives as a
+    /// spec change and nothing else. This is what turns that into files: each
+    /// host fetches the same digest into its own `site.root`.
+    ///
+    /// "Serving" is judged from this host's job history rather than the digest
+    /// marker beside the root, because the two name different things: the
+    /// marker records the bundle blob a pull unpacked, while the `ref` is
+    /// usually the manifest digest that pointed at it. A pull of exactly this
+    /// `ref` that succeeded, with the tree still on disk, is in sync. A fresh
+    /// process has no history, so its first pass re-resolves each site once;
+    /// the puller finds the tree already serving and writes nothing.
+    pub fn sync_spread_sites(self: &Arc<Self>) -> Vec<String> {
+        let now = now_secs();
+        let mut started = Vec::new();
+        for deployment in self.registry.deployments().values() {
+            let spec = &deployment.spec;
+            let (Some(site), Some(artifact)) = (&spec.site, &spec.artifact) else {
+                continue;
+            };
+            let spread = spec
+                .placement
+                .as_ref()
+                .is_some_and(|p| p.mode == crate::config::PlacementMode::Spread);
+            if !spread || !self.registry.placed_here(spec) || !artifact.is_remote() {
+                continue;
+            }
+            let tree_present =
+                crate::unpack::deployed_digest(Path::new(site.root.trim())).is_some();
+            let last = self
+                .history
+                .lock()
+                .expect("job history mutex poisoned")
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.deployment == spec.id
+                        && r.kind == JobKind::ArtifactPull
+                        && r.artifact_ref.as_deref() == Some(artifact.artifact_ref.as_str())
+                })
+                .map(|r| (r.status, r.finished_at.unwrap_or(r.started_at)));
+            let due = match last {
+                Some((JobStatus::Running, _)) => false,
+                Some((JobStatus::Succeeded, _)) => !tree_present,
+                Some((JobStatus::Failed, at)) => now.saturating_sub(at) >= SITE_SYNC_RETRY_SECS,
+                None => true,
+            };
+            if !due {
+                continue;
+            }
+            match self.start_pull(&spec.id, None, false) {
+                Ok(_) => started.push(spec.id.clone()),
+                // Another pull — an operator's, or a rollout — holds the slot.
+                // The next pass looks again.
+                Err(StartError::AlreadyRunning(_)) => {}
+                Err(e) => {
+                    tracing::warn!(deployment = %spec.id, error = %e, "could not start a spread site's pull")
+                }
+            }
+        }
+        started
+    }
+
     /// Pull a managed deployment's guest rootfs from an artifact store, then
     /// roll the pool onto it.
     ///
@@ -1013,6 +1105,7 @@ impl Jobs {
             });
         };
         if let Some(r) = ref_override {
+            refuse_off_spec_ref_on_spread_site(&deployment.spec, &r)?;
             spec.artifact_ref = r;
             // The stored spec was validated on registration; an override was not.
             let probe = crate::config::DeploymentSpec {
@@ -1065,6 +1158,7 @@ impl Jobs {
         if deployment.spec.vm.is_some() && deployment.desired_replicas() == 0 {
             return Err(StartError::BadRef("correlated pulls require a non-zero desired replica target; app-lb will not invent scaling demand".into()));
         }
+        refuse_off_spec_ref_on_spread_site(&deployment.spec, &digest)?;
         let Some(mut artifact) = deployment.spec.artifact.clone() else {
             return Err(StartError::NoSpec { id: deployment_id.into(), kind: JobKind::ArtifactPull });
         };
@@ -1099,8 +1193,14 @@ impl Jobs {
         record.source_spec_fingerprint = Some(fingerprint(&deployment.spec));
         record.store = Some(self.display_store(&artifact));
         record.artifact_ref = Some(digest.clone());
+        let reservation = match self.registry.company_deletions.reserve(&deployment.spec, "artifact-pull",
+            self.registry.fleet_host().unwrap_or("local"), vec![format!("job:{}", record.id), artifact.store.clone(), digest.clone()]) {
+            Ok(reservation) => reservation,
+            Err(error) => { running.remove(deployment_id); return Err(StartError::Persistence(error)); }
+        };
+        record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
         history.push_back(record.clone());
-        trim_history(&mut history, deployment_id);
+        trim_durable_history(&self.durable_dir, &mut history, deployment_id);
         if let Err(e) = persist_job(&self.durable_dir, &record) {
             // Rename may have succeeded before directory sync failed. Keep
             // the identity reserved even though no worker will be started.
@@ -1121,7 +1221,15 @@ impl Jobs {
         let deployment_id = deployment_id.to_string();
         tokio::spawn(async move {
             let _slot = JobSlot { jobs: jobs.clone(), deployment: deployment_id.clone() };
-            let result = jobs.run_pull(&job_id, &deployment_id, &artifact, force).await;
+            let result = async {
+                let result = jobs.run_pull(&job_id, &deployment_id, &artifact, force).await?;
+                if let Some(reservation) = &reservation {
+                    let locations = jobs.record(&job_id).map(|record|
+                        [record.image, record.site_root].into_iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
+                    jobs.registry.company_deletions.finish(reservation, &locations)?;
+                }
+                Ok::<_, String>(result)
+            }.await;
             match result {
                 Ok(_) => jobs.finish(&job_id, JobStatus::Succeeded, None),
                 Err(e) => jobs.finish(&job_id, JobStatus::Failed, Some(e)),
@@ -1205,7 +1313,7 @@ impl Jobs {
     pub fn mounts_need_pulling(&self, spec: &crate::config::DeploymentSpec) -> bool {
         spec.vm
             .as_ref()
-            .is_some_and(|vm| vm.mounts.iter().any(|m| self.cfg.mounts.resolve(m).is_none()))
+            .is_some_and(|vm| vm.mounts.iter().any(|m| self.cfg.mounts.for_spec(spec).resolve(m).is_none()))
     }
 
     pub fn with_rollout_slot<T>(&self, id: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -1217,10 +1325,15 @@ impl Jobs {
     /// Materialize privately: never install a spec or recycle its serving pool.
     /// Force verification rather than trusting catalog name/size reuse.
     pub async fn prepare_candidate(&self, spec: &crate::config::DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<crate::config::DeploymentSpec, String> {
-        let mut puller = self.puller.for_candidate()?;
+        if self.registry.company_deletions.blocks(spec) {
+            return Err("company deletion forbids preparing new resource copies".into());
+        }
+        let mut puller = self.puller.for_company(spec, self.registry.clone()).for_candidate()?;
         puller.preparation_progress = Some(progress.clone());
         let mut prepared = spec.clone();
         let artifact = spec.artifact.clone().ok_or("pinned rootfs artifact required")?;
+        let reservation = self.registry.company_deletions.reserve(spec, "candidate_materialization_owned",
+            self.registry.fleet_host().unwrap_or("local"), vec![format!("rollout-{generation}"), artifact.store.clone(), artifact.artifact_ref.clone()])?;
         progress.send_replace("rootfs_credentials".into());
         let (mut artifact, key) = self.artifact_source(&artifact, &spec.namespace)?;
         artifact.image_name = Some(format!("rollout-{}", generation));
@@ -1241,6 +1354,9 @@ impl Jobs {
             progress.send_replace("mount_materialization".into());
             let pulled = puller.pull_mount(mount, &self.cfg.mounts, key.as_deref(), true, &mut log).await?;
             if Some(&pulled.digest) != mount.digest.as_ref() { return Err("mount digest differs from requested artifact".into()); }
+        }
+        if let Some(reservation) = &reservation {
+            self.registry.company_deletions.finish(reservation, &[])?;
         }
         Ok(prepared)
     }
@@ -1284,6 +1400,9 @@ impl Jobs {
         let Some(deployment) = self.registry.get(deployment_id) else {
             return Err(StartError::NoDeployment(deployment_id.to_string()));
         };
+        if self.registry.company_deletions.blocks(&deployment.spec) {
+            return Err(StartError::BadRef("company deletion forbids new jobs".into()));
+        }
         if crate::rollout::reserved(&deployment) { return Err(StartError::AlreadyRunning(deployment_id.into())); }
         let backend = deployment.spec.backend();
         if !kind.applies_to(backend) {
@@ -1312,6 +1431,9 @@ impl Jobs {
         F: FnOnce(Arc<Self>, String, String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send,
     {
+        if let Some(error) = &self.durable_error {
+            return Err(StartError::Persistence(error.clone()));
+        }
         {
             let mut running = self.running.lock().expect("job slot mutex poisoned");
             if self.registry.get(deployment_id).is_some_and(|d| crate::rollout::reserved(&d)) {
@@ -1323,11 +1445,34 @@ impl Jobs {
         }
 
         let mut record = JobRecord::new(new_job_id(), deployment_id.to_string(), kind);
+        record.target_namespace = self.registry.get(deployment_id).map(|d| d.spec.namespace.clone());
         describe(&mut record);
+        let reservation = self.registry.get(deployment_id).map(|d|
+            self.registry.company_deletions.reserve(&d.spec, match (kind, d.spec.site.is_none()) {
+                (JobKind::ImageBuild, true) => "build_owned",
+                (JobKind::ArtifactPull, true) => "pull_owned",
+                (JobKind::MountPull, _) => "mounts_owned",
+                _ => kind.label(),
+            },
+                self.registry.fleet_host().unwrap_or("local"), vec![format!("job:{}", record.id)]))
+            .transpose();
+        let reservation = match reservation {
+            Ok(reservation) => reservation.flatten(),
+            Err(error) => {
+                self.running.lock().expect("job slot mutex poisoned").remove(deployment_id);
+                return Err(StartError::Persistence(error));
+            }
+        };
         {
             let mut history = self.history.lock().expect("job history mutex poisoned");
+            record.history_sequence = history.iter().map(|r| r.history_sequence).max().unwrap_or(0) + 1;
+            if let Err(error) = persist_job(&self.durable_dir, &record) {
+                drop(history);
+                self.running.lock().expect("job slot mutex poisoned").remove(deployment_id);
+                return Err(StartError::Persistence(error));
+            }
             history.push_back(record.clone());
-            trim_history(&mut history, deployment_id);
+            trim_durable_history(&self.durable_dir, &mut history, deployment_id);
         }
 
         let jobs = self.clone();
@@ -1355,6 +1500,22 @@ impl Jobs {
             let started = std::time::Instant::now();
             match run(jobs.clone(), job_id.clone(), deployment_id.clone()).await {
                 Ok(outcome) => {
+                    if let Some(reservation) = &reservation {
+                        if let Some(record) = jobs.record(&job_id)
+                            && let (Some(store), Some(digest)) = (&record.store, &record.digest) {
+                            if let Err(error) = jobs.registry.company_deletions.finish_artifact(reservation, store, digest) {
+                                jobs.finish(&job_id, JobStatus::Failed, Some(format!("artifact ownership receipt: {error}")));
+                                return;
+                            }
+                        }
+                        let locations = jobs.record(&job_id).map(|record|
+                            [record.image, record.store, record.digest, record.site_root]
+                                .into_iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
+                        if let Err(error) = jobs.registry.company_deletions.finish(reservation, &locations) {
+                            jobs.finish(&job_id, JobStatus::Failed, Some(format!("resource ownership receipt: {error}")));
+                            return;
+                        }
+                    }
                     tracing::info!(
                         deployment = %deployment_id,
                         job = %job_id,
@@ -1389,12 +1550,18 @@ impl Jobs {
                 return;
             }
             f(r);
-            if r.operation_id.is_some() && let Err(e) = persist_job(&self.durable_dir, r) {
-                tracing::error!(job = %job_id, error = %e, "failed to persist correlated job update");
+            // Ordinary jobs checkpoint at submission and completion rather
+            // than fsyncing every output line. Their terminal record includes
+            // the bounded log tail; a crash leaves an explicit interrupted job.
+            if (r.operation_id.is_some() || r.status != JobStatus::Running)
+                && let Err(e) = persist_job(&self.durable_dir, r)
+            {
+                tracing::error!(job = %job_id, error = %e, "failed to persist job update");
                 r.status = JobStatus::Failed;
                 r.reconciliation_required = true;
                 r.readiness_verified = Some(false);
-                r.error = Some(format!("could not persist rollout status; reconciliation required: {e}"));
+                let outcome = r.error.take().unwrap_or_else(|| "worker finished".into());
+                r.error = Some(format!("{outcome}; could not persist job status; reconciliation required: {e}"));
             }
         }
     }
@@ -1425,6 +1592,10 @@ impl Jobs {
             r.finished_at = Some(now_secs());
             r.error = error;
         });
+        let mut history = self.history.lock().expect("job history mutex poisoned");
+        if let Some(deployment) = history.iter().find(|r| r.id == job_id).map(|r| r.deployment.clone()) {
+            trim_durable_history(&self.durable_dir, &mut history, &deployment);
+        }
     }
 
     // -- image builds ------------------------------------------------------
@@ -1449,8 +1620,13 @@ impl Jobs {
         if let Some(site) = self.registry.get(deployment_id).and_then(|d| d.spec.site.clone()) {
             return self.run_site_build(job_id, deployment_id, spec, &site).await;
         }
-        let namespace = self.registry.get(deployment_id)
-            .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?.spec.namespace.clone();
+        let deployment = self.registry.get(deployment_id)
+            .ok_or_else(|| format!("deployment {deployment_id:?} was removed"))?;
+        let copy = self.registry.company_deletions.reserve_directory(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &self.company_copy_root())?;
+        let private = copy.as_ref().map(|(_, path)| path.as_path());
+        let namespace = deployment.spec.namespace.clone();
+        let company_puller = self.puller.for_company(&deployment.spec, self.registry.clone());
         // A private global store with a key publishes the build for the
         // fleet. Without one the build stays on this host, as every build did
         // before publishing existed: a host that is not configured for the
@@ -1464,9 +1640,9 @@ impl Jobs {
                  `store` set, so there is no Dockerfile to build"
             )
         })? {
-            BuildSource::Git { .. } => self.prepare_git_build(job_id, deployment_id, spec).await?,
+            BuildSource::Git { .. } => self.prepare_git_build(job_id, deployment_id, spec, private).await?,
             BuildSource::Dockerfile { store, reference } => {
-                self.prepare_store_build(job_id, deployment_id, spec, store, reference)
+                self.prepare_store_build(job_id, deployment_id, spec, store, reference, private)
                     .await?
             }
         };
@@ -1493,6 +1669,7 @@ impl Jobs {
                 ),
             );
             self.update_record(job_id, |r| { r.reused = true; r.image = Some(image.clone()); });
+            if let Some((reservation, _)) = &copy { self.registry.company_deletions.finish(reservation, &[])?; }
             return Ok(image);
         }
 
@@ -1539,14 +1716,27 @@ impl Jobs {
         // The CLI installs its result under `$MVM_DATA_DIR/images/firecracker`.
         // Pointed at app-lb's own scratch, not the daemon's data directory:
         // the image reaches the daemon by upload, not by sharing a filesystem.
-        cmd.env("MVM_DATA_DIR", &self.cfg.images_dir);
+        let images_dir = private.map(|path| path.join("runtime")).unwrap_or_else(|| self.cfg.images_dir.clone());
+        cmd.env("MVM_DATA_DIR", &images_dir);
+        let builder = if let Some(private) = private {
+            let temp = private.join("tmp");
+            crate::tls::create_dir_private(&temp).map_err(|e| e.to_string())?;
+            cmd.env("TMPDIR", &temp);
+            let builder = self.create_company_builder(job_id, &deployment.spec).await?;
+            cmd.arg("--isolated-builder").arg(&builder.1);
+            Some(builder)
+        } else { None };
         self.log(job_id, format!("image build limit: {}s", build_timeout.as_secs()));
-        self.step(job_id, "heyvm", cmd, build_timeout).await?;
+        let built_result = self.step(job_id, "heyvm", cmd, build_timeout).await;
+        // Even a failed build may leave layers. Remove its dedicated BuildKit
+        // state and verify absence before finishing the cache writer receipt.
+        if let Some((reservation, builder)) = builder {
+            self.remove_company_builder(job_id, &reservation, &builder).await?;
+        }
+        built_result?;
 
         // -- upload ----------------------------------------------------------
-        let built = self
-            .cfg
-            .images_dir
+        let built = images_dir
             .join("images")
             .join("firecracker")
             .join(format!("{image}.ext4"));
@@ -1566,7 +1756,7 @@ impl Jobs {
         let published = match &store {
             Some(store) => {
                 self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
-                match self.puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
+                match company_puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
                     Ok((digest, _)) => Some((store.base().to_string(), digest)),
                     Err(e) => {
                         tracing::warn!(deployment = %deployment_id, job = %job_id, error = %e,
@@ -1603,12 +1793,18 @@ impl Jobs {
             }
         });
         self.log(job_id, format!("uploading {image} to the daemon"));
+        let preexisting = self.autoscaler.vms().image(&image).await.map_err(|error| error.to_string())?.is_some();
+        let image_reservation = self.registry.company_deletions.reserve_image(&deployment.spec,
+            self.registry.fleet_host().unwrap_or("local"), &image, preexisting)?;
         let installed = self
             .autoscaler
             .vms()
             .upload_image(&image, &built, &heyo_sdk::ImageUploadOptions::default())
             .await
             .map_err(|e| format!("could not upload {image} to the daemon: {e}"))?;
+        if let Some(reservation) = &image_reservation {
+            self.registry.company_deletions.finish(reservation, &[])?;
+        }
         let _ = tokio::fs::remove_file(&built).await;
         self.log(job_id, format!("installed as {} on the daemon", installed.path));
         if let Some(images) = self.images.get() {
@@ -1620,6 +1816,7 @@ impl Jobs {
 
         // -- roll out --------------------------------------------------------
         self.roll_out(job_id, deployment_id, &image, artifact.map(|a| (namespace.as_str(), a))).await?;
+        if let Some((reservation, _)) = &copy { self.registry.company_deletions.finish(reservation, &[])?; }
         Ok(image)
     }
 
@@ -1756,9 +1953,11 @@ impl Jobs {
         job_id: &str,
         deployment_id: &str,
         spec: &BuildSpec,
+        private: Option<&Path>,
     ) -> Result<Prepared, String> {
         let repo = spec.repo.as_deref().expect("a git source has a repo");
-        let checkout = self.cfg.work_dir.join(sanitize_dir(deployment_id));
+        let checkout = private.map(|path| path.join("checkout"))
+            .unwrap_or_else(|| self.cfg.work_dir.join(sanitize_dir(deployment_id)));
         crate::tls::create_dir_private(&checkout)
             .map_err(|e| format!("could not create {}: {e}", checkout.display()))?;
 
@@ -1806,6 +2005,7 @@ impl Jobs {
         spec: &BuildSpec,
         store: &str,
         reference: &str,
+        private: Option<&Path>,
     ) -> Result<Prepared, String> {
         // Inside the deployment's own work directory, not beside it: a sibling
         // called `<id>-recipe` would collide with a deployment actually named
@@ -1818,7 +2018,8 @@ impl Jobs {
         // is exactly what `git clean -xffdq` exists to prevent on the other
         // path. Switching the other way needs nothing: `git clean` removes this
         // directory along with everything else it did not put there.
-        let deployment_dir = self.cfg.work_dir.join(sanitize_dir(deployment_id));
+        let deployment_dir = private.map(|path| path.join("checkout"))
+            .unwrap_or_else(|| self.cfg.work_dir.join(sanitize_dir(deployment_id)));
         // `0700` here rather than in the puller: a build context holds whatever
         // the person who pushed it put in it, and the mode is a property of
         // where app-lb stages work, not of how the bytes were fetched.
@@ -2089,8 +2290,10 @@ impl Jobs {
         }
 
         let mut log = |line: String| self.log(job_id, line);
+        let deployment = self.registry.get(deployment_id).ok_or("deployment disappeared before artifact read")?;
         let pulled = self
             .puller
+            .for_company(&deployment.spec, self.registry.clone())
             .pull(deployment_id, spec, api_key.as_deref(), force, &mut log)
             .await?;
 
@@ -2279,6 +2482,8 @@ impl Jobs {
         let mut resolved: Vec<(String, String)> = Vec::with_capacity(mounts.len());
         let mut moved = 0u64;
         let mut reused = 0usize;
+        let deployment = self.registry.get(deployment_id).ok_or("deployment disappeared before mount read")?;
+        let puller = self.puller.for_company(&deployment.spec, self.registry.clone());
 
         for (index, mount) in mounts.iter().enumerate() {
             // Resolved per mount rather than once: each names its own store, and
@@ -2286,7 +2491,7 @@ impl Jobs {
             let api_key = self.store_key(mount.auth.as_ref())?;
             let pulled = {
                 let mut log = |line: String| self.log(job_id, line);
-                self.puller
+                puller
                     .pull_mount(mount, &self.cfg.mounts, api_key.as_deref(), force, &mut log)
                     .await
                     .map_err(|e| format!("mount {}: {e}", mount.guest_path()))?
@@ -2834,28 +3039,43 @@ async fn probe_peer(
 /// global [`HISTORY_LIMIT`] apply, and by construction it almost never bites.
 ///
 /// Oldest-first order is preserved, so `records` still reads newest-first.
-fn trim_history(history: &mut VecDeque<JobRecord>, deployment: &str) {
+fn trim_history(history: &mut VecDeque<JobRecord>, deployment: &str) -> Vec<String> {
+    let mut removed = Vec::new();
     // Correlation records are the retry ledger, not expendable log history.
-    // Keep them until an explicit operation-retention policy exists.
-    let mut mine = history.iter().filter(|r| r.deployment == deployment && r.operation_id.is_none()).count();
+    // Running jobs must also stay until they can record a terminal outcome.
+    let evictable = |r: &JobRecord| r.operation_id.is_none() && r.status != JobStatus::Running;
+    let mut mine = history.iter().filter(|r| r.deployment == deployment && evictable(r)).count();
     if mine > HISTORY_PER_DEPLOYMENT {
         history.retain(|r| {
-            if r.operation_id.is_some() || r.deployment != deployment || mine <= HISTORY_PER_DEPLOYMENT {
+            if !evictable(r) || r.deployment != deployment || mine <= HISTORY_PER_DEPLOYMENT {
                 return true;
             }
             mine -= 1;
+            removed.push(r.id.clone());
             false
         });
     }
-    let mut excess = history.iter().filter(|r| r.operation_id.is_none()).count().saturating_sub(HISTORY_LIMIT);
+    let mut excess = history.iter().filter(|r| evictable(r)).count().saturating_sub(HISTORY_LIMIT);
     history.retain(|r| {
-        if r.operation_id.is_none() && excess > 0 {
+        if evictable(r) && excess > 0 {
             excess -= 1;
+            removed.push(r.id.clone());
             false
         } else {
             true
         }
     });
+    removed
+}
+
+fn trim_durable_history(dir: &Path, history: &mut VecDeque<JobRecord>, deployment: &str) {
+    for id in trim_history(history, deployment) {
+        if let Err(error) = std::fs::remove_file(dir.join(format!("{id}.json"))) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(job = %id, %error, "failed to prune expired job history");
+            }
+        }
+    }
 }
 
 /// Whether a site's root still holds something worth serving.
@@ -3076,6 +3296,33 @@ fn describe(cmd: &tokio::process::Command) -> String {
     out
 }
 
+/// A spread site serves its spec's `artifact.ref` on every host
+/// (`Jobs::sync_spread_sites`). A pull of any other `ref` would change this
+/// host's files only: the fleet would serve two builds under one name, and
+/// this host would go back to the spec's `ref` after its next restart. So a
+/// different build is rolled out by editing `artifact.ref`, never by a one-off
+/// pull on one host.
+fn refuse_off_spec_ref_on_spread_site(
+    spec: &crate::config::DeploymentSpec,
+    requested: &str,
+) -> Result<(), StartError> {
+    let spread = spec
+        .placement
+        .as_ref()
+        .is_some_and(|p| p.mode == crate::config::PlacementMode::Spread);
+    let current = spec.artifact.as_ref().map(|a| a.artifact_ref.as_str());
+    if spec.site.is_some() && spread && current != Some(requested) {
+        return Err(StartError::BadRef(format!(
+            "`{}` is a spread site, so every host serves its artifact.ref; a pull of another \
+             ref would change this host only. Set artifact.ref to {requested} instead, and \
+             each host pulls it within {}s",
+            spec.id,
+            SITE_SYNC_INTERVAL.as_secs()
+        )));
+    }
+    Ok(())
+}
+
 fn new_job_id() -> String {
     let mut bytes = [0u8; 6];
     if openssl::rand::rand_bytes(&mut bytes).is_err() {
@@ -3088,17 +3335,41 @@ fn new_job_id() -> String {
     crate::fleet_admin::scoped(format!("job-{hex}"))
 }
 
+/// Keeps every `spread` site placed on this host serving what its spec names
+/// ([`Jobs::sync_spread_sites`]). Fleet mode only: a `spread` placement means
+/// nothing on a single server.
+pub struct SiteSync(pub Arc<Jobs>);
+
+#[async_trait::async_trait]
+impl pingora_core::services::background::BackgroundService for SiteSync {
+    async fn start(&self, mut shutdown: pingora_core::server::ShutdownWatch) {
+        let mut interval = tokio::time::interval(SITE_SYNC_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    for id in self.0.sync_spread_sites() {
+                        tracing::info!(deployment = %id, "pulling a spread site's artifact onto this host");
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod retention {
     use super::*;
 
     fn push(history: &mut VecDeque<JobRecord>, deployment: &str, n: usize) {
         for i in 0..n {
-            history.push_back(JobRecord::new(
+            let mut record = JobRecord::new(
                 format!("{deployment}-{i}"),
                 deployment.to_string(),
                 JobKind::ImageBuild,
-            ));
+            );
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(history, deployment);
         }
     }
@@ -3143,7 +3414,9 @@ mod retention {
         // One job each from more deployments than the ceiling allows.
         for i in 0..HISTORY_LIMIT + 10 {
             let id = format!("d{i}");
-            history.push_back(JobRecord::new(format!("{id}-0"), id.clone(), JobKind::ImageBuild));
+            let mut record = JobRecord::new(format!("{id}-0"), id.clone(), JobKind::ImageBuild);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, &id);
         }
         assert_eq!(history.len(), HISTORY_LIMIT);
@@ -3208,6 +3481,82 @@ mod tests {
         jobs_with_timeout(dir, Duration::ZERO)
     }
 
+    #[tokio::test]
+    async fn ordinary_build_failures_survive_restart_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_with_timeout(dir.path(), Duration::from_secs(5));
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(BuildSpec {
+            repo: Some(dir.path().join("missing-repository").display().to_string()),
+            ..build_spec()
+        });
+        jobs.registry.upsert(spec);
+        let mut ids = Vec::new();
+        for _ in 0..HISTORY_PER_DEPLOYMENT + 2 {
+            let job = jobs.start_build("web", None, false, None).unwrap();
+            ids.push(job.id.clone());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while jobs.is_busy("web") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            let finished = jobs.record(&job.id).unwrap();
+            assert_eq!(finished.status, JobStatus::Failed);
+            assert!(finished.error.as_ref().is_some_and(|e| e.contains("git exited")), "{finished:?}");
+            assert!(!finished.log.is_empty());
+        }
+        let last = jobs.record(ids.last().unwrap()).unwrap();
+        let restored = jobs_at(dir.path());
+        assert_eq!(restored.records(Some("web")).len(), HISTORY_PER_DEPLOYMENT);
+        assert!(restored.record(&ids[0]).is_none());
+        let saved = restored.record(&last.id).unwrap();
+        assert_eq!(saved.status, JobStatus::Failed);
+        assert_eq!(saved.error, last.error);
+        assert_eq!(saved.log, last.log);
+        assert_eq!(saved.target_namespace.as_deref(), Some("ci"));
+        assert_eq!(saved.finished_at, last.finished_at);
+        assert!(!saved.reconciliation_required);
+    }
+
+    #[test]
+    fn ordinary_job_interrupted_before_execution_is_reported_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let id = {
+            let _entered = runtime.enter();
+            let jobs = jobs_at(dir.path());
+            let mut spec = deployment_spec();
+            spec.artifact = None;
+            spec.build = Some(build_spec());
+            jobs.registry.upsert(spec);
+            jobs.start_build("web", None, false, None).unwrap().id
+        };
+        // No worker was polled and no network request was sent.
+        drop(runtime);
+        let restored = jobs_at(dir.path());
+        let saved = restored.record(&id).unwrap();
+        assert_eq!(saved.status, JobStatus::Failed);
+        assert!(saved.reconciliation_required);
+        assert!(saved.error.unwrap().contains("outcome is uncertain"));
+        assert!(!restored.is_busy("web"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_job_rejects_an_unwritable_history_before_starting_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = jobs_at(dir.path());
+        let mut spec = deployment_spec();
+        spec.artifact = None;
+        spec.build = Some(build_spec());
+        jobs.registry.upsert(spec);
+        std::fs::create_dir_all(dir.path().join("state.d")).unwrap();
+        std::fs::write(dir.path().join("state.d/jobs"), "not a directory").unwrap();
+        assert!(matches!(jobs.start_build("web", None, false, None), Err(StartError::Persistence(_))));
+        assert!(!jobs.is_busy("web"));
+        assert!(jobs.records(None).is_empty());
+    }
+
     fn jobs_with_timeout(dir: &Path, timeout: Duration) -> Arc<Jobs> {
         jobs_with_daemon(dir, timeout, "http://127.0.0.1:1")
     }
@@ -3235,6 +3584,155 @@ mod tests {
             timeout, max_build_timeout: timeout.max(Duration::from_secs(4 * 3600)),
             home: None, sites_dir: Some(dir.join("sites")),
         }, registry, autoscaler, secrets, None))
+    }
+
+    /// Wait until no job for `deployment` is running, so the next sync pass is
+    /// judged on finished history rather than a slot that is still taken.
+    async fn idle(jobs: &Arc<Jobs>, deployment: &str) {
+        for _ in 0..200 {
+            if !jobs.running.lock().unwrap().contains(deployment) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{deployment}'s job never finished");
+    }
+
+    fn finished(jobs: &Arc<Jobs>, id: &str, artifact_ref: &str, status: JobStatus, at: u64) {
+        let mut r = JobRecord::new(
+            format!("job-{}", jobs.history.lock().unwrap().len()),
+            id.into(),
+            JobKind::ArtifactPull,
+        );
+        r.artifact_ref = Some(artifact_ref.into());
+        r.status = status;
+        r.started_at = at;
+        r.finished_at = Some(at);
+        jobs.history.lock().unwrap().push_back(r);
+    }
+
+    /// The fleet half of serving a site from every host: each host pulls the
+    /// `ref` a spread site names until a pull of exactly that `ref` has
+    /// succeeded here and the tree is still on disk. Pinned sites are left to
+    /// their operator, a failure waits out the retry window, and a new `ref`
+    /// is pulled even though the old one succeeded.
+    #[tokio::test]
+    async fn a_spread_site_is_pulled_until_this_ref_has_succeeded_here() {
+        let dir = scratch("site-sync");
+        let jobs = jobs_at(&dir);
+        let root = dir.join("sites").join("default").join("retail");
+        let first = "4bb6eee246fcdfeff9d9467caec81df044e95d58777cdfebb830b1c58f03c1e2";
+        let second = "19bdaff1dc422fa861ec9f0a227ca8e327ce66b5783e8cd2b8b88b253f6f57ed";
+        let site =
+            |id: &str, r: &str, placement: serde_json::Value| -> crate::config::DeploymentSpec {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "namespace": "default", "routes": [{"host": format!("{id}.example")}],
+                    "site": {"root": root.display().to_string()},
+                    // Nothing listens here: every pull this test starts fails fast.
+                    "artifact": {"store": "http://127.0.0.1:1", "ref": r},
+                    "placement": placement,
+                }))
+                .unwrap()
+            };
+        let spread = serde_json::json!({"mode": "spread"});
+        let retail = site("retail", first, spread.clone());
+        assert_eq!(retail.validate(), Ok(()));
+        jobs.registry.upsert(retail);
+        jobs.registry.upsert(site(
+            "docs",
+            first,
+            serde_json::json!({"mode": "pinned", "home": "us5"}),
+        ));
+
+        // Nothing pulled yet: the spread site is due, the pinned one is not.
+        assert_eq!(jobs.sync_spread_sites(), vec!["retail".to_string()]);
+        // While that pull runs, and after it fails, nothing new starts.
+        assert!(jobs.sync_spread_sites().is_empty());
+        idle(&jobs, "retail").await;
+        assert!(
+            jobs.sync_spread_sites().is_empty(),
+            "a fresh failure waits out the retry window"
+        );
+
+        // A failure older than the window is retried.
+        finished(
+            &jobs,
+            "retail",
+            first,
+            JobStatus::Failed,
+            now_secs() - SITE_SYNC_RETRY_SECS - 1,
+        );
+        assert_eq!(jobs.sync_spread_sites(), vec!["retail".to_string()]);
+        idle(&jobs, "retail").await;
+
+        // Succeeded with the tree on disk: in sync, even though the marker
+        // names the blob rather than the manifest digest in `ref`.
+        std::fs::create_dir_all(&root).unwrap();
+        crate::unpack::record_digest(&root, second).unwrap();
+        finished(&jobs, "retail", first, JobStatus::Succeeded, now_secs());
+        assert!(jobs.sync_spread_sites().is_empty());
+
+        // Somebody removed the tree: pull it back.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(jobs.sync_spread_sites(), vec!["retail".to_string()]);
+        idle(&jobs, "retail").await;
+
+        // A new `ref` from any host's edit is pulled here too.
+        std::fs::create_dir_all(&root).unwrap();
+        crate::unpack::record_digest(&root, second).unwrap();
+        finished(&jobs, "retail", first, JobStatus::Succeeded, now_secs());
+        jobs.registry.upsert(site("retail", second, spread));
+        assert_eq!(jobs.sync_spread_sites(), vec!["retail".to_string()]);
+        idle(&jobs, "retail").await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A one-off `ref` on one host of a spread site would leave the fleet
+    /// serving two builds under one name, and that host would go back to the
+    /// spec's `ref` after a restart. Both pull forms refuse it and name the
+    /// edit to make instead; the spec's own `ref`, and any pinned site, still
+    /// take a one-off pull.
+    #[tokio::test]
+    async fn a_spread_site_pulls_only_its_specs_ref() {
+        let dir = scratch("site-one-off");
+        let jobs = jobs_at(&dir);
+        let root = dir.join("sites").join("default").join("retail");
+        let current = "4bb6eee246fcdfeff9d9467caec81df044e95d58777cdfebb830b1c58f03c1e2";
+        let other = "19bdaff1dc422fa861ec9f0a227ca8e327ce66b5783e8cd2b8b88b253f6f57ed";
+        let site = |id: &str, placement: serde_json::Value| -> crate::config::DeploymentSpec {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "namespace": "default", "routes": [{"host": format!("{id}.example")}],
+                "site": {"root": root.display().to_string()},
+                "artifact": {"store": "http://127.0.0.1:1", "ref": current},
+                "placement": placement,
+            }))
+            .unwrap()
+        };
+        jobs.registry
+            .upsert(site("retail", serde_json::json!({"mode": "spread"})));
+        jobs.registry.upsert(site(
+            "docs",
+            serde_json::json!({"mode": "pinned", "home": "us5"}),
+        ));
+
+        let refused = |r: Result<JobRecord, StartError>| match r {
+            Err(StartError::BadRef(m)) => {
+                assert!(m.contains("spread site") && m.contains(other), "{m}")
+            }
+            other => panic!("expected a refusal naming artifact.ref, got {other:?}"),
+        };
+        refused(jobs.start_pull("retail", Some(other.into()), false));
+        refused(jobs.start_correlated_pull("retail", "op-1".into(), other.into(), true));
+        assert!(!jobs.is_busy("retail"), "a refused pull takes no slot");
+
+        // The spec's own ref is what every host serves anyway.
+        jobs.start_pull("retail", Some(current.into()), false)
+            .unwrap();
+        idle(&jobs, "retail").await;
+        // A pinned site is one host's, so a one-off pull there is a rollback tool.
+        jobs.start_pull("docs", Some(other.into()), false).unwrap();
+        idle(&jobs, "docs").await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Regression: a deploy that changed only `start_command` rebuilt a 2.2 GB
@@ -3992,17 +4490,23 @@ mod tests {
         let mut durable = JobRecord::new("durable".into(), "web".into(), JobKind::ArtifactPull);
         durable.operation_id = Some("run-1".into());
         history.push_back(durable);
+        history.push_back(JobRecord::new("running".into(), "active".into(), JobKind::ImageBuild));
         for i in 0..HISTORY_PER_DEPLOYMENT + 10 {
-            history.push_back(JobRecord::new(format!("web-{i}"), "web".into(), JobKind::ArtifactPull));
+            let mut record = JobRecord::new(format!("web-{i}"), "web".into(), JobKind::ArtifactPull);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, "web");
         }
         for i in 0..HISTORY_LIMIT + 10 {
             let id = format!("other-{i}");
-            history.push_back(JobRecord::new(id.clone(), id.clone(), JobKind::ArtifactPull));
+            let mut record = JobRecord::new(id.clone(), id.clone(), JobKind::ArtifactPull);
+            record.status = JobStatus::Succeeded;
+            history.push_back(record);
             trim_history(&mut history, &id);
         }
         assert_eq!(history.front().unwrap().id, "durable");
-        assert_eq!(history.len(), HISTORY_LIMIT + 1);
+        assert!(history.iter().any(|r| r.id == "running"));
+        assert_eq!(history.len(), HISTORY_LIMIT + 2);
     }
 
     #[test]

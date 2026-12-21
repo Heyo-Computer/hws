@@ -154,6 +154,9 @@ pub struct SubmitRequest {
     pub after: String,
     #[serde(default)]
     pub dry_run: bool,
+    /// Require server-side integration; never silently use direct publication.
+    #[serde(default)]
+    pub queue: bool,
     #[serde(default)]
     pub pusher: Option<GitIdentity>,
     /// Which workflow object this run belongs to. Absent means "every workflow
@@ -1557,6 +1560,7 @@ mod tests {
             before: String::new(),
             after: String::new(),
             dry_run: false,
+            queue: false,
             pusher: None,
             workflow_id: None,
             only: Vec::new(),

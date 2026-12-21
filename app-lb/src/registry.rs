@@ -242,6 +242,7 @@ type ForeignRoutes = (RouteTable, HashMap<Arc<str>, Arc<Deployment>>);
 pub struct Registry {
     deployments: ArcSwap<HashMap<Arc<str>, Arc<Deployment>>>,
     routes: ArcSwap<RouteTable>,
+    pub(crate) company_deletions: crate::company_deletion::Store,
     persist_path: PathBuf,
     /// One record per deployment (`app-lb-state.d/<key>.json` on disk).
     records: Arc<dyn Collection>,
@@ -264,6 +265,9 @@ pub struct Registry {
     /// local ones, over deployments that hold no backends. Only the fleet hop
     /// (`fleet_hop`) reads it, to forward such a request to its home host.
     foreign_routes: ArcSwap<ForeignRoutes>,
+    /// Serializes writers of [`Self::foreign`]: the fleet feed and
+    /// [`Self::note_foreign`] each read, change and store the whole map.
+    foreign_write: std::sync::Mutex<()>,
     /// Serializes compound admin mutations by deployment identity. Deployment
     /// objects are replaceable, so a mutex stored on one object cannot protect
     /// a drain from racing a spec replacement.
@@ -315,16 +319,19 @@ impl Registry {
         records: Arc<dyn Collection>,
         retired: Arc<dyn Collection>,
     ) -> Self {
+        let persist_path = persist_path.into();
         Self {
             deployments: ArcSwap::from_pointee(HashMap::new()),
             routes: ArcSwap::from_pointee(RouteTable::default()),
-            persist_path: persist_path.into(),
+            company_deletions: crate::company_deletion::Store::new(&persist_path),
+            persist_path,
             records,
             retired,
             fleet: None,
             fleet_host: None,
             foreign: ArcSwap::from_pointee(HashMap::new()),
             foreign_routes: ArcSwap::from_pointee((RouteTable::default(), HashMap::new())),
+            foreign_write: std::sync::Mutex::new(()),
             change_lock: tokio::sync::Mutex::new(()),
             retirement_gate: Arc::new(tokio::sync::RwLock::new(())),
             persist_lock: std::sync::Mutex::new(()),
@@ -346,6 +353,11 @@ impl Registry {
         self
     }
 
+    pub fn with_company_deletion_store(mut self, pg: Arc<crate::fleet_pg::PgStore>) -> Self {
+        self.company_deletions = self.company_deletions.with_shared(pg);
+        self
+    }
+
     /// This host's fleet name, in fleet mode.
     pub fn fleet_host(&self) -> Option<&str> {
         self.fleet_host.as_deref()
@@ -361,6 +373,11 @@ impl Registry {
     }
 
     fn set_foreign(&self, foreign: HashMap<String, Arc<DeploymentSpec>>) {
+        let _writer = self.foreign_write.lock().unwrap_or_else(|e| e.into_inner());
+        self.store_foreign(foreign);
+    }
+
+    fn store_foreign(&self, foreign: HashMap<String, Arc<DeploymentSpec>>) {
         let deployments: HashMap<Arc<str>, Arc<Deployment>> = foreign
             .values()
             .map(|spec| (Arc::from(spec.id.as_str()), Arc::new(Deployment::new((**spec).clone()))))
@@ -376,13 +393,33 @@ impl Registry {
     pub fn route_foreign(&self, host: Option<&str>, path: &str) -> Option<Arc<Deployment>> {
         let table = self.foreign_routes.load();
         let id = table.0.resolve(host, path)?;
-        table.1.get(id).cloned()
+        table.1.get(id).filter(|d| !self.company_deletions.blocks(&d.spec)).cloned()
     }
 
     /// Stand in for the fleet feed: these deployments run on other hosts.
     #[cfg(test)]
     pub fn set_foreign_for_test(&self, specs: Vec<DeploymentSpec>) {
         self.set_foreign(specs.into_iter().map(|s| (s.id.clone(), Arc::new(s))).collect());
+    }
+
+    /// Read-your-writes for a deployment this host just placed on another
+    /// member. The fleet feed learns of it only at its next poll, and a call
+    /// naming it before then (a client's build right after its register) would
+    /// be answered here as unknown: a 404, or a confined token's 403. Noted
+    /// here, that call is forwarded home like any other. The feed's next read
+    /// replaces the whole view, this entry included.
+    pub fn note_foreign(&self, spec: DeploymentSpec) {
+        if self.get(&spec.id).is_some() {
+            return;
+        }
+        let _writer = self.foreign_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.foreign.load_full();
+        if current.contains_key(&spec.id) {
+            return;
+        }
+        let mut foreign = (*current).clone();
+        foreign.insert(spec.id.clone(), Arc::new(spec));
+        self.store_foreign(foreign);
     }
 
     /// Fleet deployments this host keeps but does not run.
@@ -551,6 +588,29 @@ impl Registry {
         specs
     }
 
+    /// Cleanup must preserve historical restore sources too. An unreadable
+    /// retired record is not proof that its backups have no other consumer.
+    pub(crate) fn backup_consumer_specs(&self) -> std::io::Result<Vec<DeploymentSpec>> {
+        self.require_complete_load()?;
+        let mut specs: Vec<_> = self.all_specs().into_iter().map(|spec| (*spec).clone()).collect();
+        let mut states: Vec<_> = self.deployments().values().map(|d| (*d.state()).clone()).collect();
+        for collection in [&self.records, &self.retired] {
+            for entry in collection.list()? {
+                let record: StoredDeployment = serde_json::from_slice(&entry.body?)?;
+                specs.push(record.spec);
+                states.push(record.state);
+            }
+        }
+        for state in states {
+            for rollout in state.rollouts {
+                specs.push(rollout.spec);
+                specs.extend(rollout.prepared);
+            }
+            if let Some(handoff) = state.route_handoff { specs.push(handoff.staged_spec); }
+        }
+        Ok(specs)
+    }
+
     /// Carry a published image's immutable source when another deployment in
     /// the same namespace names it. Fleet snapshots include remote builders.
     pub(crate) fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
@@ -580,7 +640,8 @@ impl Registry {
     }
 
     pub fn retirement_frozen(&self, id: &str) -> bool {
-        self.get(id).is_some_and(|d| d.state().retirement.is_some())
+        self.get(id).is_some_and(|d| d.state().retirement.is_some()
+            || d.state().company_deleted_at.is_some() || self.company_deletions.blocks(&d.spec))
     }
 
     /// Unknown receipt identity cannot be excluded from any cleanup inventory.
@@ -592,7 +653,7 @@ impl Registry {
     }
 
     pub fn retirement_protects(&self, sandbox: &str, deployment: Option<&str>) -> bool {
-        deployment.is_some_and(|id| self.retirement_frozen(id)) || self.deployments().values().any(|d|
+        deployment.and_then(|id| self.get(id)).is_some_and(|d| d.state().retirement.is_some()) || self.deployments().values().any(|d|
             d.state().retirement.as_ref().is_some_and(|o|
                 o.request.targets.iter().any(|t|t.backend_sandbox_id==sandbox)
                 || o.inventory.iter().any(|id|id==sandbox)
@@ -746,7 +807,7 @@ impl Registry {
             let routes = self.routes.load();
             routes.resolve(host, path)?.to_string()
         };
-        self.get(&id)
+        self.get(&id).filter(|d| !self.company_deletions.blocks(&d.spec))
     }
 
     /// Register or replace a deployment.
@@ -760,7 +821,7 @@ impl Registry {
     pub fn upsert(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
         self.inherit_image_artifact(&mut spec);
         let previous = self.get(&spec.id);
-        if let Some(old)=previous.as_ref().filter(|d|d.state().retirement.is_some()) {return old.clone();}
+        if let Some(old)=previous.as_ref().filter(|d| self.retirement_frozen(&d.spec.id)) {return old.clone();}
         if previous.as_ref().is_some_and(|old|
             old.spec.discovery.as_ref().and_then(|d| d.region.as_ref())
                 != spec.discovery.as_ref().and_then(|d| d.region.as_ref()))
@@ -816,6 +877,11 @@ impl Registry {
                 s.adopted = previous.state().adopted.clone();
                 s.rollouts = previous.state().rollouts.clone();
                 s.create_attempts = previous.state().create_attempts.clone();
+                s.boot_failure_history = if previous.spec.namespace == deployment.spec.namespace {
+                    previous.state().boot_failure_history.clone()
+                } else {
+                    Vec::new()
+                };
                 s.allocation_history_complete = previous.state().allocation_history_complete;
                 s.rollout_revision = crate::rollout::revision();
             });
@@ -925,7 +991,7 @@ impl Registry {
     /// that decision.
     pub fn update(&self, spec: DeploymentSpec) -> Option<Arc<Deployment>> {
         let old = self.get(&spec.id)?;
-        if old.state().retirement.is_some() {return None;}
+        if self.retirement_frozen(&old.spec.id) || self.company_deletions.blocks(&spec) {return None;}
         let new = Arc::new(Deployment::new(spec));
         // Runtime state is carried for the same reason the pool is: an edit is
         // not a reset. Dropping it here would strand every sandbox this
@@ -1091,7 +1157,7 @@ impl Registry {
 
     pub fn remove(&self, id: &str) -> Option<Arc<Deployment>> {
         let removed = self.get(id)?;
-        if removed.state().retirement.is_some() {return None;}
+        if self.retirement_frozen(id) {return None;}
         if removed.state().create_attempts.iter().any(|a| a.allocation.is_some()) {return None;}
         if removed.spec.discovery.is_some() {
             self.fence_discovery_removals(&removed, &[]);
@@ -1175,6 +1241,9 @@ impl Registry {
         deployment: &Deployment,
         state: &DeploymentState,
     ) -> std::io::Result<()> {
+        if state.company_deleted_at.is_none() {
+            self.company_deletions.reference_backups(&deployment.spec).map_err(std::io::Error::other)?;
+        }
         let record = StoredDeployment {
             spec: deployment.spec.clone(),
             state: state.clone(),
@@ -1200,10 +1269,20 @@ impl Registry {
         Ok(())
     }
 
+    /// Archive before unlinking, then remove the in-memory registration. Unlike
+    /// ordinary removal this preserves correlated receipts. The caller must
+    /// hold the registry/lifecycle guards and verify empty runtime/disk inventories.
+    pub fn archive_and_remove(&self, deployment: &Deployment) -> std::io::Result<()> {
+        self.archive_record(deployment)?;
+        self.forget(&deployment.spec.id)?;
+        self.install(None, &deployment.spec.id);
+        Ok(())
+    }
+
     /// Save the exact spec and completed history outside the startup registry.
     /// Content addressing makes retries idempotent without rewriting old reports.
     /// Caller holds the registry and lifecycle guards through record removal.
-    pub fn archive_record(&self, deployment: &Deployment) -> std::io::Result<()> {
+    fn archive_record(&self, deployment: &Deployment) -> std::io::Result<()> {
         let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_snapshot_inner(deployment, &deployment.state())?;
         let Some((bytes, _)) = self.records.get(&state_key(&deployment.spec.id))? else {
@@ -1885,12 +1964,21 @@ mod tests {
         for _ in 0..12 {
             before.note_boot_failure(crate::deployment::now_secs());
         }
+        for at in 0..23 {
+            before.set_last_boot_error(at, format!("failure {at}"));
+        }
         assert_eq!(before.boot_failure_streak(), 12);
         assert!(before.boot_backoff_remaining(crate::deployment::now_secs()).is_some());
 
         let after = r.upsert(spec("web", vec![]));
         assert_eq!(after.boot_failure_streak(), 0);
         assert_eq!(after.boot_backoff_remaining(crate::deployment::now_secs()), None);
+        assert_eq!(after.state().boot_failure_history.len(), 20);
+        assert_eq!(after.state().boot_failure_history[0].error, "failure 3");
+        assert_eq!(after.state().boot_failure_history[19].error, "failure 22");
+        let mut reassigned = after.spec.clone();
+        reassigned.namespace = "other-tenant".into();
+        assert!(r.upsert(reassigned).state().boot_failure_history.is_empty());
     }
 
     #[test]

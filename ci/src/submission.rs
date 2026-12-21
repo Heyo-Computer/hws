@@ -404,7 +404,11 @@ pub async fn gate(store: &Store, release_run_id: &str) -> Result<Gate, String> {
             }
         }
     }
-    Ok(if waiting { Gate::Waiting } else { Gate::Ready })
+    if waiting {
+        Ok(Gate::Waiting)
+    } else {
+        crate::submission_queue::gate(store, release_run_id).await.map_err(|e| e.to_string())
+    }
 }
 
 /// Select the one frozen validation run that produced a workflow's artifacts.
@@ -601,6 +605,55 @@ jobs:
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
+    async fn speculative_publication_obeys_fifo_actual_base_and_cancellation_after_restart() {
+        let (store, url, dir) = fixture().await;
+        store.migrate().await.unwrap(); // Migrations must survive every boot.
+        for id in ["A", "B"] {
+            add_run(&store, id, "release.yml", "queued").await;
+            sqlx::query("INSERT INTO ci_submission_queue(id,repository,target_ref,request,policy)
+                VALUES($1,'repo','refs/heads/main','{}','{}')")
+                .bind(id).execute(store.pool()).await.unwrap();
+        }
+        for (id, owner, base) in [("a-root", "A", "M"), ("b-root", "B", "M"), ("ab", "B", "MA")] {
+            add_run(&store, id, "release.yml", "queued").await;
+            let validation = format!("{id}-test");
+            add_run(&store, &validation, "build.yml", "success").await;
+            let mut tx = store.pool().begin().await.unwrap();
+            record(&mut tx, id, &[validation]).await.unwrap();
+            tx.commit().await.unwrap();
+            sqlx::query("INSERT INTO ci_submission_candidate(id,request_id,base_sha,release_run_id)
+                VALUES($1,$2,$3,$1)").bind(id).bind(owner).bind(base).execute(store.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO ci_submission_lane VALUES('repo','refs/heads/main','M')")
+            .execute(store.pool()).await.unwrap();
+        assert_eq!(gate(&store, "a-root").await.unwrap(), Gate::Ready);
+        assert_eq!(gate(&store, "b-root").await.unwrap(), Gate::Waiting);
+        assert_eq!(gate(&store, "ab").await.unwrap(), Gate::Waiting);
+        drop(store);
+        let store = Store::connect(&url, dir.path().join("restart"), std::time::Duration::from_secs(10)).await.unwrap();
+        // B-alone is usable if A fails; successful A+B is not usable on M.
+        sqlx::query("UPDATE ci_submission_queue SET status='failure' WHERE id='A'").execute(store.pool()).await.unwrap();
+        assert_eq!(gate(&store, "b-root").await.unwrap(), Gate::Ready);
+        assert_eq!(gate(&store, "ab").await.unwrap(), Gate::Waiting);
+        // If A landed, only the exact combined revision may publish.
+        sqlx::raw_sql("UPDATE ci_submission_queue SET status='success' WHERE id='A';
+            UPDATE ci_submission_lane SET sha='MA'").execute(store.pool()).await.unwrap();
+        assert_eq!(gate(&store, "b-root").await.unwrap(), Gate::Waiting);
+        assert_eq!(gate(&store, "ab").await.unwrap(), Gate::Ready);
+        // Moving trunk invalidates both already-green predictions.
+        sqlx::query("UPDATE ci_submission_lane SET sha='unrelated'").execute(store.pool()).await.unwrap();
+        assert_eq!(gate(&store, "ab").await.unwrap(), Gate::Waiting);
+        assert_eq!(gate(&store, "b-root").await.unwrap(), Gate::Waiting);
+        sqlx::query("UPDATE ci_submission_lane SET sha='MA'").execute(store.pool()).await.unwrap();
+        let guard = crate::submission_queue::publication_guard(&store, "ab").await.unwrap();
+        drop(guard);
+        store.cancel_run("B").await.unwrap();
+        assert!(matches!(gate(&store, "ab").await.unwrap(), Gate::Rejected(_)));
+        assert!(crate::submission_queue::publication_guard(&store, "ab").await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
     async fn frozen_gate_handles_reverse_completion_restart_and_artifact_scope() {
         let (store, url, dir) = fixture().await;
         add_run(&store, "release", "release.yml", "running").await;
@@ -729,10 +782,23 @@ jobs:
                 workflow: "unchanged.yml".into(), job: "check".into(), artifact: "cloud".into(), hub: None,
             }),
         ]);
-        assert!(crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections).await.is_err());
+        let builds = serde_json::json!({"repo": {
+            "workflow_id":"test", "git_ref":"refs/heads/main", "components":selections
+        }}).to_string();
+        // Landing a disposable target must not produce deployable bundles,
+        // even though it used the same validation workflows as trunk.
+        sqlx::query("UPDATE ci_release SET git_ref='refs/heads/disposable', prepared=jsonb_set(prepared,'{git_ref}','\"refs/heads/disposable\"') WHERE run_id='release'")
+            .execute(store.pool()).await.unwrap();
+        crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, Some(&builds)).await.unwrap();
+        assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
+        sqlx::query("UPDATE ci_release SET git_ref='refs/heads/main', prepared=jsonb_set(prepared,'{git_ref}','\"refs/heads/main\"') WHERE run_id='release'")
+            .execute(store.pool()).await.unwrap();
+        crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, None).await.unwrap();
+        assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
+        assert!(crate::release_build::publish_submission(&store, &Sink { fail: true }, "release", &selections, Some(&builds)).await.is_err());
         assert!(crate::release_catalog::list(&store, None).await.unwrap().is_empty());
         for _ in 0..2 {
-            crate::release_build::publish_submission(&store, &Sink { fail: false }, "release", &selections).await.unwrap();
+            crate::release_build::publish_submission(&store, &Sink { fail: false }, "release", &selections, Some(&builds)).await.unwrap();
         }
         let candidates = crate::release_catalog::list(&store, None).await.unwrap();
         assert_eq!(candidates.len(), 1);

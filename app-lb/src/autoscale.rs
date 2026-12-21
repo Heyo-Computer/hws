@@ -253,6 +253,7 @@ impl Autoscaler {
     /// [`kill_vm`](Self::kill_vm). True when the sandbox must be left alone.
     fn kill_protected(&self, d: &Arc<Deployment>, sandbox_id: &str) -> bool {
         self.registry.allocation_protects(sandbox_id)
+            || self.registry.company_deletions.blocks(&d.spec)
             || self.registry.retirement_protects(sandbox_id, Some(&d.spec.id))
             || self.workspaces.retirement_protects(sandbox_id)
             || self.workspaces.recovery_pinned(sandbox_id)
@@ -308,6 +309,7 @@ impl Autoscaler {
 
     pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
         let _permit = self.creates.acquire().await;
+        self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
         self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
             spec.scaling.idle_action == IdleAction::Suspend).await.map_err(|e| e.to_string())
@@ -422,6 +424,7 @@ impl Autoscaler {
     /// gone — use [`crate::runtime::Runtime::kill_unknown`] instead.
     async fn kill_vm(&self, d: &Arc<Deployment>, sandbox_id: &str) -> Result<(), vm::VmError> {
         if self.registry.allocation_protects(sandbox_id) {return Ok(());}
+        if self.registry.company_deletions.blocks(&d.spec) {return Ok(());}
         if self.registry.retirement_protects(sandbox_id,Some(&d.spec.id)) || self.workspaces.retirement_protects(sandbox_id) {return Ok(());}
         if self.workspaces.recovery_pinned(sandbox_id) { return Ok(()); }
         if Self::has_workspace(d) && self.workspaces.source_retained(sandbox_id) {
@@ -445,7 +448,7 @@ impl Autoscaler {
     fn is_live(&self, d: &Arc<Deployment>) -> bool {
         self.registry
             .get(&d.spec.id)
-            .is_some_and(|live| Arc::ptr_eq(&live, d) && live.state().retirement.is_none())
+            .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.retirement_frozen(&live.spec.id))
     }
 
     /// Which of `ids` no live deployment is tracking any more.
@@ -1748,7 +1751,8 @@ impl Autoscaler {
                         error = %e,
                         "giving up on VM",
                     );
-                    d.set_last_boot_error(now_secs(), format!("VM {} after {age}s: {e}", p.sandbox_id));
+                    self.metrics.record_boot_error(&d.spec.id);
+                    self.record_boot_failure(d, format!("VM {} after {age}s: {e}", p.sandbox_id));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM failed to boot", d.spec.id),
@@ -1833,8 +1837,8 @@ impl Autoscaler {
                      can try again",
                 );
                 self.metrics.record_boot_timeout(&d.spec.id);
-                d.set_last_boot_error(
-                    now_secs(),
+                self.record_boot_failure(
+                    d,
                     format!("VM {} never became ready inside its {boot_timeout}s boot timeout", p.sandbox_id),
                 );
                 self.feed.issue(
@@ -2039,6 +2043,20 @@ impl Autoscaler {
     async fn allocate_replica(&self, d: &Arc<Deployment>, name: String,
         seed: Option<&vm::WorkspaceSeed>, seed_digest: Option<String>, owner: &vm::VmOwner,
     ) -> Result<String, vm::VmError> {
+        self.registry.company_deletions.reference_backups(&d.spec).map_err(vm::VmError::Runtime)?;
+        let owned_seed = match seed {
+            Some(seed) => Some(self.workspaces.prepare_company_seed(&d.spec, seed).await.map_err(vm::VmError::Runtime)?),
+            None => None,
+        };
+        let seed = owned_seed.as_ref();
+        if crate::company_deletion::Store::identity(&d.spec).is_some() {
+            let mounts = self.vms().mount_store().for_spec(&d.spec);
+            for mount in &d.spec.vm_spec().mounts {
+                let tree = mounts.resolve(mount).ok_or_else(|| vm::VmError::Runtime("company mount has not been materialized".into()))?;
+                let tree_id = tree.file_name().ok_or_else(|| vm::VmError::Runtime("mount tree has no identity".into()))?.to_string_lossy().into_owned();
+                self.workspaces.prepare_company_seed(&d.spec, &vm::WorkspaceSeed { tree, tree_id }).await.map_err(vm::VmError::Runtime)?;
+            }
+        }
         let secret_env = self.secret_env(d.spec.vm_spec())?;
         let stateful = d.spec.scaling.idle_action == IdleAction::Suspend;
         let prepared = if d.spec.vm_spec().correlated_creates {
@@ -2359,7 +2377,7 @@ impl Autoscaler {
                     // sent every investigation to the guest image, which in this
                     // failure mode never runs at all.
                     self.metrics.record_create_failure(&d.spec.id, &e.to_string());
-                    d.set_last_boot_error(now_secs(), format!("create failed: {e}"));
+                    self.record_boot_failure(d, format!("create failed: {e}"));
                     self.feed.issue(
                         &d.spec,
                         format!("{}: VM create failed", d.spec.id),
@@ -2723,6 +2741,15 @@ impl Autoscaler {
         }
     }
 
+    /// Save the reason before failed VMs are removed or a healthy boot clears
+    /// the active error. Failure history does not depend on feed opt-in.
+    fn record_boot_failure(&self, d: &Deployment, error: String) {
+        d.set_last_boot_error(now_secs(), error);
+        if let Err(error) = self.registry.persist_one(&d.spec.id) {
+            tracing::error!(deployment = %d.spec.id, %error, "failed to persist boot failure history");
+        }
+    }
+
     /// Record sandboxes we stopped, and persist that immediately.
     ///
     /// Immediately, and not on some later flush, because between the stop and
@@ -2949,6 +2976,8 @@ impl Autoscaler {
 
         for info in stopped {
             if self.registry.allocation_protects(&info.id) {continue;}
+            if vm::owner_of(&info.name).and_then(|id| self.registry.get(id))
+                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
             if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
             let Some(owner) = vm::owner_of(&info.name) else {
                 continue; // not ours
@@ -3090,6 +3119,8 @@ impl Autoscaler {
         }
         for info in &fleet {
             if self.registry.allocation_protects(&info.id) { continue; }
+            if vm::owner_of(&info.name).and_then(|id| deployments.get(id))
+                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
             if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
             if self.workspaces.recovery_pinned(&info.id) { continue; }
             let Some(owner) = vm::owner_of(&info.name) else {
@@ -4789,6 +4820,38 @@ mod tests {
 
     fn pending(id: &str) -> PendingVm {
         PendingVm::new(id.into())
+    }
+
+    #[tokio::test]
+    async fn terminal_boot_errors_remain_observable_after_recovery() {
+        let (a, reg) = autoscaler();
+        let d = reg.get("demo").unwrap();
+        d.set_pending(vec![pending("sb-failed")]);
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "id": "sb-failed", "name": "failed-test", "status": "stopped",
+            "image": "img", "guest_ip": "127.0.0.1", "uptime_secs": 0,
+            "error_message": "guest init failed",
+            "is_deployed": true, "status_changed_at": "", "urls": []
+        })).unwrap();
+        let fleet = vm::index_by_id(vec![info]);
+        a.promote_pending(&d, &fleet).await;
+        assert!(d.pending().is_empty());
+        assert!(d.last_boot_error().is_some());
+        d.note_boot_success();
+        a.promote_pending(&d, &fleet).await;
+        let counts = a.metrics.deployment_snapshot("demo").autoscale;
+        assert_eq!(counts.boot_errors, 1, "recovery must not erase the failure, nor a later poll recount it");
+        assert_eq!(counts.boot_timeouts, 0, "an immediate terminal error is not a boot timeout");
+        assert!(counts.last_scheduling_failure_at > 0);
+        assert!(d.last_boot_error().is_none(), "recovery still clears the active error");
+        let restarted = Registry::new(reg.state_dir().with_extension("json"));
+        assert_eq!(restarted.load().unwrap(), 1);
+        let restored = restarted.get("demo").unwrap();
+        let state = restored.state();
+        assert_eq!(state.boot_failure_history.len(), 1);
+        assert!(state.boot_failure_history[0].error.contains("sb-failed"));
+        assert!(state.boot_failure_history[0].error.contains("guest init failed"));
+        assert!(state.boot_failure_history[0].at > 0);
     }
 
     #[tokio::test]

@@ -557,8 +557,18 @@ pub struct Adoption {
     pub adopted_at: u64,
 }
 
+/// A boot or create failure retained after recovery, oldest first in host state.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct BootFailure {
+    pub at: u64,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct DeploymentState {
+    /// The last 20 failures on this host, independent of the active backoff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_failure_history: Vec<BootFailure>,
     /// Durable managed GitHub runner launch; contains no credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_runner_session: Option<crate::plugins::github_runners::Session>,
@@ -582,6 +592,10 @@ pub struct DeploymentState {
     /// Irreversible controller freeze; neither reload nor ordinary updates clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement: Option<crate::retirement::Operation>,
+    /// Host acknowledgement of a durable company tombstone. Storage remains
+    /// pinned until the company cleanup worker reaches its purge deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_deleted_at: Option<u64>,
     /// Write-ahead evidence for ordinary allocation attempts. Unknown outcomes
     /// remain here across restart and prevent a retirement success receipt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1167,6 +1181,11 @@ impl Deployment {
 
     /// Record why a VM failed to boot. Kept until a VM passes its health check.
     pub fn set_last_boot_error(&self, now: u64, error: String) {
+        self.mutate_state(|state| {
+            state.boot_failure_history.push(BootFailure { at: now, error: error.clone() });
+            let excess = state.boot_failure_history.len().saturating_sub(20);
+            state.boot_failure_history.drain(..excess);
+        });
         *self.last_boot_error.lock().unwrap() = Some((now, error));
     }
 

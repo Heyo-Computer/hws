@@ -12,9 +12,11 @@ POST to `/:id/reconcile` finishes pending intent. Reads require namespace view,
 mutations require admin. Account scope comes from recorded namespace ownership,
 never the request body. Host enrollment and address reservation are internal-only.
 
-Configure `private_network_controller: {"url":"https://network-authority.example",
-"auth":{"secret":"network-authority","key":"token"}}` in app-lb's operator
-configuration. All gateways must reference the same authority. Provision its
+Set `APP_LB_PRIVATE_NETWORK_CONTROLLER` to the JSON object
+`{"url":"https://network-authority.example","auth":{"secret":"network-authority","key":"token"}}`
+in app-lb's managed host environment. Invalid JSON or a missing field prevents
+startup; leaving the variable unset keeps customer networking disabled.
+All gateways must reference the same authority. Provision its
 credential in the managed secret store; do not place it in customer deployment
 specifications. HTTPS is required except for loopback HTTP. This setting does
 not install or enroll OVN hosts. HWS must be upgraded before the matching Cloud
@@ -254,6 +256,30 @@ creates through Incus itself (`APP_LB_LXC_*`), not through heyvm.
   unix socket when the daemon publishes a live one (`heyvmd --socket`), and
   otherwise uses `http://127.0.0.1:34099`
 - `cmake` — a hard build dependency of `pingora-core`, via `flate2`'s `zlib-ng` backend
+
+## Tests
+
+Run `cargo test --locked --manifest-path app-lb/Cargo.toml` from the repository
+root. Linux is required for the complete suite, including the worker process
+identity/exit tests and the fake guest's operation-liveness test: they execute
+real `/proc` probes. On other operating systems those three tests report an
+explicit ignored reason; they still run normally on Linux.
+
+The sparse-download test checks reconstructed bytes, digest verification and
+wire savings on every platform. Its physical-allocation assertion runs on Linux,
+where the storage path must preserve holes. For container runs, keep `TMPDIR`
+and `CARGO_TARGET_DIR` on the container's native Linux filesystem (for example,
+`/tmp` and `/tmp/app-lb-target`), not a macOS bind mount. The source checkout can
+be mounted read-only. Linux CI uses `.ci/workflows/app-lb.yml` and the build
+dependencies in `.ci/image/apps/Dockerfile`; passing macOS tests alone is not a
+replacement for that Linux run.
+
+Run containers with `--init` and an image native to the host's architecture.
+Without init, killed subprocesses can remain as zombies and fail process-group
+cleanup assertions. On ARM hosts, x86 emulation also changes Rust's failed-exec
+behavior: executing a script held open for writing can produce exit status 127
+instead of the expected `ETXTBSY` spawn error. Fix the container setup rather than
+skipping these Linux tests.
 
 ## Rolling updates (the default)
 
@@ -1311,7 +1337,7 @@ First withdraw routes, scale to zero, drain, and explicitly clean up the approve
 VM generations through the runtime/disk APIs. This endpoint never performs that
 resource cleanup. Both ownership names and historical sandbox IDs must be absent
 from complete runtime and disk inventories. Running, uncertain or unsettled
-rollouts, correlated allocations, workspace state and job history remain blockers.
+rollouts, unresolved correlated allocations, workspace state and job history remain blockers.
 Before removing the registration it durably archives the exact spec and state to
 `<state-dir>/retired/<sha256>.json`; these reports are not loaded as deployments.
 Archive failure preserves the registration. Export this report to the operator's
@@ -1795,11 +1821,17 @@ everything that has changed a backend.
 Builds are asynchronous — a `docker build` takes minutes, so `POST` returns `202`
 with a record and the outcome is polled from `GET /jobs/:id`. One job runs per
 deployment at a time; a second request while one is in flight is a `409`. Job
-records live in memory, so they do not survive a restart — the durable outcome of
-a build is the `image` in the persisted spec.
+records are synced to `app-lb-state.d/jobs/` before work starts and when it
+finishes. Terminal records include the error and the last 400 log lines. After
+a restart, an unfinished job reports `failed` with `reconciliation_required:
+true` and an uncertain-outcome error; app-lb does not replay it. Progress logs
+from an interrupted ordinary job may be lost. If submission cannot be persisted,
+the API refuses the job before starting work.
 
-Retention is **per deployment**: the 20 most recent jobs each, under a 2000-job
-ceiling for the whole LB. Per-deployment rather than one global cap, because a
+Retention is **per deployment**: the 20 most recent finished ordinary jobs each,
+under a 2000-job ceiling for the whole LB, on disk and in memory. Running jobs
+and correlated operation records are not evicted by these limits.
+Per-deployment rather than one global cap, because a
 global cap is a race and not a policy — one deployment pulling images in a loop
 would evict everybody else's history, and the job you came to investigate is the
 one already gone.
@@ -1855,9 +1887,14 @@ deployment's `vm.image` is not on its host and nothing can supply it (no
 finishes. That covers a host-only build from another fleet host, or one from
 before builds were published. If that build does not produce the image, creates
 go ahead and fail with the daemon's reason; no second build starts for the same
-image. `GET /deployments/:id` says what the pool is waiting on (`pool.image_wait`)
-and why the last VM failed to boot (`pool.last_boot_error`, until a VM passes
-its health check), and `heyctl get` prints both.
+image. `GET /metrics?namespace=<namespace>` says what each pool is waiting on
+(`pool.image_wait`) and why the last VM failed to boot (`pool.last_boot_error`,
+until a VM passes its health check). `pool.boot_failure_history` retains the
+last 20 boot/create failures on that host, oldest first, as `{at, error}` entries.
+It survives recovery, same-namespace spec edits and process restarts without
+enabling the optional event feed. This is bounded diagnostic history, not an
+unlimited audit log; it follows the deployment's host-local state and is removed
+with that state. Failures before this feature was installed cannot be recovered.
 
 **Builds need the `docker` group.** `heyvm mvm build` shells out to `docker`,
 whose socket is `root:docker` at `0660`, and the
@@ -2044,10 +2081,11 @@ rollout automatically.
 
 Records are synced to `jobs/` beneath the configured per-deployment state
 directory (for example `app-lb-state.d/jobs/`). Correlation records are not
-evicted by the ordinary in-memory history limits. An unreadable ledger disables
-new correlated pulls until repaired and app-lb restarted; it is never treated
+evicted by the ordinary history limits. An unreadable ledger disables
+new jobs until repaired and app-lb restarted; it is never treated
 as an empty ledger. Status persistence failures require reconciliation, not a
-successful CI result. Legacy pulls retain their existing behavior.
+successful CI result. Ordinary pulls also persist submission and terminal status,
+but do not gain correlated pulls' idempotency or readiness verification.
 
 **Two transports, chosen by how `store` is spelled.** They are not fallbacks for
 each other — they are different situations:
@@ -2508,6 +2546,13 @@ allocation. Unknown outcomes block ordinary deployment mutations and cleanup;
 receipt-backed pending allocations remain reserved until the exact runtime is
 observed running. Resolved request bodies and secrets are not written to the
 allocation journal. Deployment deletion cannot discard correlated receipts.
+For a plain Firecracker deployment with complete allocation history, matching
+receipts and observed runtimes, stop it with `idle_action: destroy` and remove
+its routes before `DELETE /deployments/:id`. Deletion checks complete runtime
+and disk inventories, then durably archives the exact spec and receipts before
+removing the registration. Remaining resources, unresolved allocations and
+archive failures preserve the registration. Retained disks must be explicitly
+deleted first; deletion does not bypass retention or workspace recovery.
 
 This option covers **autoscaler creates only**, not rollout candidate creation.
 It does not repair historical allocation completeness or prove that old queued
@@ -4022,6 +4067,8 @@ Conditions, by `type`:
 | `create_failures` `{n, window_secs}` | At least `n` VM creates were refused in the window (60–86400s) |
 | `boot_timeouts` `{n, window_secs}` | At least `n` VMs never passed their health check in the window |
 | `cold_start_timeouts` `{n, window_secs}` | At least `n` requests gave up waiting for a cold start in the window |
+| `scheduling_pending` | A managed pool has a nonzero autoscaler target and fewer ready replicas than its target, or requests waiting. Use `for_secs` to allow normal boots |
+| `scheduling_failures` `{window_secs}` | Any create, boot or cold-start failure in the window (60–86400s), including the most recent boot error |
 | `upstream_unhealthy` | A static deployment has an upstream failing its health check |
 | `rollout_stalled` | A rolling rollout of the deployment stopped making progress |
 | `check_failing` `{check}` | The named check is failing (it probes its own deployment) |
@@ -4104,6 +4151,93 @@ Alerts, acknowledgements and silences persist in
 `app-lb-plugins.d/state/alerting.json` (the `alerting-state` document in a
 fleet). If it cannot be read, alerts still fire but acks and silences are
 refused, and the file is left for an operator to fix.
+
+### Operator scheduling alerts (`scheduling-alerts`)
+
+This separate, opt-in plugin alerts Heyo operators about managed deployments
+in **every namespace on each app-lb host**, even namespaces without an
+`alerting` install. It runs on every fleet member, rather than only the plugin's
+home. Existing customer alert rules, receivers, acknowledgements and silences
+remain isolated. Customers cannot install this plugin or read its alerts through
+the namespace API.
+
+The operator's plugin configuration uses the same receivers and signing format
+as `alerting`. Every receiver must reference a signing secret. For example:
+
+```json
+{
+  "secret_namespace": "operators",
+  "receivers": [{
+    "id": "security-agent",
+    "url": "https://operator-receiver.example/alerts",
+    "secret": {"secret": "operator-alerts", "key": "key"}
+  }],
+  "pending_secs": 300,
+  "repeat_secs": 3600
+}
+```
+
+Keep `secret_namespace` operator-owned: customer administrators must not have
+write access to those secrets. Signing always resolves in this namespace,
+regardless of the receiver reference's namespace or the affected customer's
+namespace. The webhook's `namespace` identifies the affected customer;
+`alert.labels.host` identifies the fleet host and `alert.labels.scope` is
+`operator`. Use stable, unique host identities (`APP_LB_FLEET_HOST` in a fleet;
+otherwise the machine hostname). Receiver rules can map US1, US4 and US5 host
+identities to regions. No region is inferred from a customer's name.
+
+Every 15 seconds, two fixed critical rules evaluate all local managed pools:
+
+- `scheduling_failed` fires on any observed create failure, boot timeout,
+  terminal/unroutable boot error or cold-start timeout within a ten-minute
+  window. Failures before the first poll also count. Repeated failures in the
+  same host/namespace/deployment are grouped into one incident.
+- `scheduling_pending` fires when ready capacity stays below the autoscaler's
+  actual target, or requests remain waiting with a nonzero target, for
+  `pending_secs` (15–86400, default 300). Booting replicas do not count as ready.
+  This covers image waits, create backoff and an unreachable runtime before
+  any create attempt. The target includes request waiters and external demand
+  leases, and follows fleet placement. Idle scale-to-zero and explicitly paused
+  pools whose target is zero do not fire this rule; static upstreams and sites
+  are excluded. A prolonged ordinary boot or capacity saturation can fire too:
+  the rule reports unavailable demanded capacity, not a diagnosis of its cause.
+
+`repeat_secs` defaults to 3600, is at least 60, or is 0 to disable repeats.
+Recovery sends a resolve. Host identity participates in each fingerprint, so a
+spread deployment's failures on different hosts are distinct incidents. State
+persists locally in `app-lb-plugins.d/state/scheduling-alerts.json`; hosts must
+not share this file. Observed failure times, pending deadlines and notification timestamps survive
+restarts. An unreadable file stops evaluation and reports `state_error` in
+operator plugin status; a write failure suppresses that tick's delivery and
+retries persistence on a later tick.
+
+Delivery reuses the bounded queue, five-attempt backoff and URL/DNS protections
+described above, including `allow_private` and `allow_insecure`. The operator
+plugin owns its own queue and logs, separate from customer alerting. Delivery
+queues are in memory, and a failure lost before the next poll is not durable:
+this is grouped operational notification, not a per-VM event audit.
+A crash between saving notification state and sending
+can lose that notification until the next repeat; a lost HTTP acknowledgement
+can duplicate delivery. Receivers should deduplicate `delivery_id` and group by
+fingerprint. Monitor failed/dropped delivery counters and plugin `state_error`
+through the operator plugin status, plus host availability independently.
+
+**Coverage boundary and production rollout:** deploying and configuring this
+plugin on every production app-lb in US1, US4 and US5 is still required. A shared
+fleet record reaches every member; independent installations each need the
+operator configuration and secret. Enabling `alerting` in `default` does not
+provide this coverage. Test signed delivery, pre-create waits, failure, recovery
+and isolation on each host before treating production coverage as active.
+
+App-lb cannot observe Cloud VM admission/placement requests that have not yet
+created a managed deployment or demand lease here, or VM creates made directly
+through Cloud/heyvmd outside these pools. Full production VM coverage therefore
+also needs an operator-owned observer in `Heyo-Computer/heyo` at the authoritative
+scheduling request store: capture failed/rejected requests and age accepted
+pending requests even when no host or create attempt exists, retain request,
+customer and region identity, and deduplicate/recover with durable state. That
+Cloud integration is not implemented here. App-lb downtime likewise needs an
+external observer. This change does not deploy or configure production alerts.
 
 ### Namespace hosts
 
@@ -5379,6 +5513,21 @@ home on another host is forwarded there rather than refused. Static, site and
 tunnel deployments keep the receiving host: their upstreams and files are
 that host's. A replace of an existing deployment goes to the host that runs it.
 
+**A site can be `spread`** when every host can fetch the same tree: its
+`artifact` names a URL store and its `ref` is a digest. Each listed host then
+pulls that digest into its own copy of `site.root`. A fleet host checks every
+20 s, starts a pull for each spread site it is not yet serving, and retries a
+failed one after 5 minutes. Any host can then answer the site's routes, and DNS
+can name all of them. Rolling out a new build is one edit of `artifact.ref`, on
+any host; each host's next check pulls it. A one-off `pull` of any other `ref`
+is refused on a spread site, because it would change one host only. A site
+whose files got there any other way, or one that names a tag, stays `pinned`:
+
+```json
+"artifact": {"store": "https://art.example", "ref": "4bb6eee2…c1e2", "strip_components": 1},
+"placement": {"mode": "spread"}
+```
+
 ### One admin name on every host
 
 1. Each host keeps its own host-scoped static admin deployment
@@ -5473,9 +5622,9 @@ configuration must not be able to take the data plane down.
   `APP_LB_OBS_DEPLOYMENT` (`_lb` by default).
 - **Deploy-job output** — every line an image build or host update writes,
   attributed to the deployment being deployed and tagged `source=job`. The job
-  record served by `GET /jobs/:id` holds only a bounded tail, in memory, until the
-  process restarts; this is the copy that survives, and the one to read when a
-  build *hangs* rather than fails.
+  record served by `GET /jobs/:id` holds a bounded tail, persisted at completion.
+  The collector holds the longer transcript, including progress from jobs that
+  were interrupted, subject to log-delivery and collector-retention limits.
 
 - **Security alerts** — one record per finding from
   [security monitoring](#security-monitoring), tagged `source=security`, with the

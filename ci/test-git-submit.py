@@ -329,6 +329,34 @@ class GitSubmitTest(unittest.TestCase):
         self.assertEqual(payload['after'], merged)
         self.assertEqual(payload['repository']['releaseBaseSha'], advanced)
 
+    def test_queue_preserves_a_stale_published_revision(self):
+        self.git("push", "-q", "origin", "feature")
+        self.git("switch", "main")
+        (self.repo / "concurrent.txt").write_text("new trunk content\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "advance trunk")
+        advanced = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "feature")
+        before = self.git("ls-remote", "origin").stdout
+        self.run_client("--queue", "--ref", self.feature_sha,
+                        env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN})
+        payload = json.loads(SubmitHandler.requests[-1][2])
+        descriptor = json.loads(base64.b64decode(payload['source']['contentBase64']))
+        self.assertTrue(payload['queue'])
+        self.assertEqual(payload['source']['format'], 'git-patch-queued')
+        self.assertEqual(payload['after'], self.feature_sha)
+        self.assertEqual(payload['repository']['releaseBaseSha'], advanced)
+        self.assertEqual(descriptor['baseRevision'], self.feature_sha)
+        self.assertEqual(descriptor['patchBase64'], '')
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.feature_sha)
+        self.assertEqual(self.git("ls-remote", "origin").stdout, before)
+        for flags in [("--dirty",), ("--only", "build"), ("--workflow", "build")]:
+            result = self.run_client("--queue", *flags,
+                env={"CI_ENDPOINT": self.base, "CI_TOKEN": TOKEN}, check=False)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(SubmitHandler.requests), 1)
+
     def test_conflicting_trunk_stops_before_push_or_ci(self):
         self.git("switch", "main")
         (self.repo / "file.txt").write_text("conflicting trunk\n")

@@ -487,6 +487,188 @@ impl S3Remote {
         Err(self.fail("DELETE", key, resp).await)
     }
 
+    /// Permanently remove one exclusively owned object. The caller must fence
+    /// readers and writers before entering this path. Ordinary GC and tag
+    /// deletion deliberately keep using `delete`, with their existing policy.
+    pub async fn erase(&self, key: &str) -> Result<()> {
+        // Validate both inventories before the first effect. A prefix listing
+        // also returns neighbours; history() selects only the exact key.
+        let uploads = self.history(key, true).await?;
+        self.history(key, false).await?;
+        for id in uploads {
+            self.delete_history(key, "uploadId", id).await?;
+        }
+        // Hide the current value before removing old versions, so deleting a
+        // version cannot briefly expose an earlier copy to an external reader.
+        self.delete(key).await?;
+        // Version rows precede delete markers, including the one just created.
+        for id in self.history(key, false).await? {
+            self.delete_history(key, "versionId", id).await?;
+        }
+        self.verify_absent(key).await
+    }
+
+    /// A saved erasure receipt is replayed by inspection, never by deleting
+    /// bytes that may have reappeared under a different ownership context.
+    pub async fn verify_absent(&self, key: &str) -> Result<()> {
+        if !self.history(key, false).await?.is_empty()
+            || !self.history(key, true).await?.is_empty()
+            || self.head(key).await?.is_some()
+        {
+            return Err(Error::Remote("object copies remain after erasure".into()));
+        }
+        Ok(())
+    }
+
+    async fn delete_history(&self, key: &str, parameter: &'static str, id: String) -> Result<()> {
+        let mut req = Req::new(reqwest::Method::DELETE, key);
+        req.query.push((parameter, id));
+        let response = self.send(req).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        // In particular, retention locks and missing permissions are not
+        // absence. Leave the operation retryable rather than certify erasure.
+        Err(self.fail("permanent erasure", key, response).await)
+    }
+
+    async fn history(&self, key: &str, uploads: bool) -> Result<Vec<String>> {
+        if key.is_empty()
+            || key.starts_with('/')
+            || key
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(Error::Remote("erasure requires an exact object key".into()));
+        }
+        let full_key = self.full_key(key);
+        let (query, root, row, id, marker, next) = if uploads {
+            (
+                "uploads",
+                "ListMultipartUploadsResult",
+                "Upload",
+                "UploadId",
+                "upload-id-marker",
+                "NextUploadIdMarker",
+            )
+        } else {
+            (
+                "versions",
+                "ListVersionsResult",
+                "Version",
+                "VersionId",
+                "version-id-marker",
+                "NextVersionIdMarker",
+            )
+        };
+        let mut cursor: Option<(String, String)> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut versions = Vec::new();
+        let mut delete_markers = Vec::new();
+        loop {
+            let mut req = Req::new(reqwest::Method::GET, "");
+            req.query.push((query, String::new()));
+            req.query.push(("prefix", full_key.clone()));
+            if let Some((key_marker, id_marker)) = &cursor {
+                req.query.push(("key-marker", key_marker.clone()));
+                req.query.push((marker, id_marker.clone()));
+            }
+            let response = self.send(req).await?;
+            if !response.status().is_success() {
+                return Err(self.fail("erasure inventory", key, response).await);
+            }
+            let body = response
+                .text()
+                .await
+                .map_err(|e| Error::Remote(format!("erasure inventory: {e}")))?;
+            let invalid = || {
+                Error::Remote(
+                    "incomplete erasure inventory; no absence receipt is available".into(),
+                )
+            };
+            let document = roxmltree::Document::parse(&body).map_err(|_| invalid())?;
+            let element = document.root_element();
+            if element.tag_name().name() != root {
+                return Err(invalid());
+            }
+            let field = |node: roxmltree::Node<'_, '_>, name: &str| {
+                let mut matches = node
+                    .children()
+                    .filter(|child| child.is_element() && child.tag_name().name() == name);
+                let first = matches.next()?;
+                if matches.next().is_some() || first.children().any(|child| child.is_element()) {
+                    return None;
+                }
+                first
+                    .text()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            };
+            if field(element, if uploads { "Bucket" } else { "Name" }).as_deref()
+                != Some(self.cfg.bucket.as_str())
+                || field(element, "Prefix").as_deref() != Some(full_key.as_str())
+                || element
+                    .children()
+                    .any(|child| child.is_element() && child.tag_name().name() == "EncodingType")
+            {
+                // We did not request URL-encoded keys. Comparing an encoded
+                // inventory with raw keys could overlook the exact object.
+                return Err(invalid());
+            }
+            let truncated = match field(element, "IsTruncated").as_deref() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return Err(invalid()),
+            };
+            for item in element.children().filter(|child| child.is_element()) {
+                let tag = item.tag_name().name();
+                if tag == row || !uploads && tag == "DeleteMarker" {
+                    let item_key = field(item, "Key").ok_or_else(invalid)?;
+                    let item_id = field(item, id).ok_or_else(invalid)?;
+                    if item_key == full_key {
+                        if tag == "DeleteMarker" {
+                            delete_markers.push(item_id);
+                        } else {
+                            versions.push(item_id);
+                        }
+                    }
+                } else if !matches!(
+                    tag,
+                    "Name"
+                        | "Bucket"
+                        | "Prefix"
+                        | "KeyMarker"
+                        | "UploadIdMarker"
+                        | "VersionIdMarker"
+                        | "MaxKeys"
+                        | "MaxUploads"
+                        | "Delimiter"
+                        | "EncodingType"
+                        | "IsTruncated"
+                        | "NextKeyMarker"
+                        | "NextVersionIdMarker"
+                        | "NextUploadIdMarker"
+                ) {
+                    // No delimiter was requested: grouped or unfamiliar rows
+                    // cannot be treated as an empty inventory.
+                    return Err(invalid());
+                }
+            }
+            if !truncated {
+                versions.extend(delete_markers);
+                return Ok(versions);
+            }
+            let key_marker = field(element, "NextKeyMarker").ok_or_else(invalid)?;
+            let id_marker = field(element, next).ok_or_else(invalid)?;
+            if !seen.insert((key_marker.clone(), id_marker.clone())) {
+                return Err(Error::Remote(
+                    "erasure inventory pagination did not advance".into(),
+                ));
+            }
+            cursor = Some((key_marker, id_marker));
+        }
+    }
+
     pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let full_prefix = self.full_key(prefix);
         let mut out = Vec::new();
@@ -638,6 +820,203 @@ mod tests {
             .unwrap();
         let request = server.await.unwrap();
         assert!(request.contains("\r\ncontent-length: 0\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn permanent_erasure_removes_exact_versions_and_uploads_and_replay_only_inspects() {
+        use axum::{
+            extract::{Query, State},
+            http::{Method, StatusCode, Uri},
+            response::IntoResponse,
+        };
+        use std::{collections::HashMap, sync::Mutex};
+        #[derive(Default)]
+        struct Bucket {
+            // Key, version/upload ID, XML row type. Keep neighbouring keys in
+            // every prefix inventory to catch accidental prefix-wide deletion.
+            versions: Vec<(String, String, String)>,
+            uploads: Vec<(String, String, String)>,
+            writes: usize,
+            malformed: Option<String>,
+            locked: bool,
+        }
+        async fn handle(
+            State(state): State<Arc<Mutex<Bucket>>>,
+            method: Method,
+            uri: Uri,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> axum::response::Response {
+            let mut bucket = state.lock().unwrap();
+            let key = uri.path().strip_prefix("/wb/").unwrap_or("");
+            if method == Method::DELETE {
+                bucket.writes += 1;
+                if bucket.locked {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if let Some(id) = query.get("uploadId") {
+                    bucket.uploads.retain(|(k, v, _)| k != key || v != id);
+                } else if let Some(id) = query.get("versionId") {
+                    bucket.versions.retain(|(k, v, _)| k != key || v != id);
+                } else {
+                    bucket
+                        .versions
+                        .insert(0, (key.into(), "new-marker".into(), "DeleteMarker".into()));
+                }
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            if method == Method::HEAD {
+                return if bucket
+                    .versions
+                    .iter()
+                    .find(|(k, _, _)| k == key)
+                    .is_some_and(|(_, _, kind)| kind != "DeleteMarker")
+                {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+                .into_response();
+            }
+            let uploads = query.contains_key("uploads");
+            let (root, field, marker, next) = if uploads {
+                (
+                    "ListMultipartUploadsResult",
+                    "UploadId",
+                    "upload-id-marker",
+                    "NextUploadIdMarker",
+                )
+            } else {
+                (
+                    "ListVersionsResult",
+                    "VersionId",
+                    "version-id-marker",
+                    "NextVersionIdMarker",
+                )
+            };
+            if let Some(body) = &bucket.malformed {
+                return body.clone().into_response();
+            }
+            let rows = if uploads {
+                &bucket.uploads
+            } else {
+                &bucket.versions
+            };
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|(k, _, _)| k.starts_with(query.get("prefix").unwrap()))
+                .collect();
+            let start = query
+                .get(marker)
+                .map(|id| {
+                    rows.iter()
+                        .position(|(k, v, _)| Some(k) == query.get("key-marker") && v == id)
+                        .unwrap()
+                        + 1
+                })
+                .unwrap_or(0);
+            // One row per page, including a delete marker before older versions.
+            let page = rows.get(start);
+            let truncated = start + 1 < rows.len();
+            let mut xml =
+                format!("<{root} xmlns:s=\"urn:s3\"><IsTruncated>{truncated}</IsTruncated>");
+            let bucket_field = if uploads { "Bucket" } else { "Name" };
+            xml.push_str(&format!(
+                "<{bucket_field}>wb</{bucket_field}><Prefix>{}</Prefix>",
+                query.get("prefix").unwrap()
+            ));
+            if let Some((k, id, kind)) = page {
+                xml.push_str(&format!(
+                    "<s:{kind}><s:Key>{k}</s:Key><s:{field}>{id}</s:{field}></s:{kind}>"
+                ));
+                if truncated {
+                    xml.push_str(&format!(
+                        "<NextKeyMarker>{k}</NextKeyMarker><{next}>{id}</{next}>"
+                    ));
+                }
+            }
+            xml.push_str(&format!("</{root}>"));
+            xml.into_response()
+        }
+        let key = "art/blobs/aa/a";
+        let neighbour = "art/blobs/aa/ab";
+        let state = Arc::new(Mutex::new(Bucket {
+            versions: vec![
+                (key.into(), "v2".into(), "Version".into()),
+                (key.into(), "old-marker".into(), "DeleteMarker".into()),
+                (key.into(), "v1".into(), "Version".into()),
+                (neighbour.into(), "other-version".into(), "Version".into()),
+            ],
+            uploads: vec![
+                (key.into(), "u1".into(), "Upload".into()),
+                (neighbour.into(), "other-upload".into(), "Upload".into()),
+            ],
+            ..Bucket::default()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(handle)
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote = S3Remote::new(settings(Some(&endpoint))).unwrap();
+        for invalid_key in ["", "../other", "blobs/../other", "/blobs/a", "blobs//a"] {
+            assert!(remote.erase(invalid_key).await.is_err());
+        }
+        assert_eq!(state.lock().unwrap().writes, 0);
+        for body in [
+            "<Error>AccessDenied</Error>",
+            "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated></ListMultipartUploadsResult>",
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload></ListMultipartUploadsResult>",
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><UnknownRow/></ListMultipartUploadsResult>",
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated></ListMultipartUploadsResult>",
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType></ListMultipartUploadsResult>",
+        ] {
+            state.lock().unwrap().malformed = Some(body.replace(
+                "<ListMultipartUploadsResult>",
+                "<ListMultipartUploadsResult><Bucket>wb</Bucket><Prefix>art/blobs/aa/a</Prefix>",
+            ));
+            assert!(remote.erase("blobs/aa/a").await.is_err());
+            assert_eq!(
+                state.lock().unwrap().writes,
+                0,
+                "incomplete inventories cannot authorize effects"
+            );
+        }
+        state.lock().unwrap().malformed = None;
+        state.lock().unwrap().locked = true;
+        assert!(
+            remote.erase("blobs/aa/a").await.is_err(),
+            "provider retention must remain a blocker"
+        );
+        state.lock().unwrap().locked = false;
+        remote.erase("blobs/aa/a").await.unwrap();
+        let writes = {
+            let bucket = state.lock().unwrap();
+            assert_eq!(
+                bucket.versions,
+                vec![(neighbour.into(), "other-version".into(), "Version".into())]
+            );
+            assert_eq!(
+                bucket.uploads,
+                vec![(neighbour.into(), "other-upload".into(), "Upload".into())]
+            );
+            bucket.writes
+        };
+        remote.verify_absent("blobs/aa/a").await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .versions
+            .push((key.into(), "reappeared".into(), "Version".into()));
+        assert!(remote.verify_absent("blobs/aa/a").await.is_err());
+        assert_eq!(
+            state.lock().unwrap().writes,
+            writes,
+            "replay must not erase reappeared content"
+        );
+        server.abort();
     }
 
     #[test]

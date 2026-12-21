@@ -11,16 +11,13 @@ edition.workspace = true
 # the two would always be the same build. `testdata/wire/` is the contract
 # instead — this crate writes those fixtures, heyctl reads them.
 [workspace]
-members = ["heyctl"]
+exclude = ["heyctl"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
-# Hoisted so the two crates cannot drift onto different major versions of a
-# shared dependency. Features stay per-crate — a member adds what it needs with
-# `features = [...]` alongside `workspace = true`, and cargo unifies them across
-# the workspace build anyway.
+# Server dependencies. The SDK owns its manifest and lockfile separately.
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

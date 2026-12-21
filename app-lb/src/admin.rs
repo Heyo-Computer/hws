@@ -740,6 +740,7 @@ fn visible_ids(state: &AdminState, caller: Option<&Caller>) -> Option<Vec<String
                 .deployments()
                 .values()
                 .filter(|d| caller.may_view(&d.spec.id, &d.spec.namespace))
+                .filter(|d| !state.registry.company_deletions.blocks(&d.spec))
                 .map(|d| d.spec.id.clone())
                 .collect(),
         );
@@ -778,6 +779,7 @@ fn narrows_itself(matched: &str) -> bool {
             | "/auth-providers"
             | "/whoami"
             | "/onboarding"
+            | "/disks"
     )
 }
 
@@ -1219,8 +1221,12 @@ async fn authorize(
     let target_namespace = matched
         .as_deref()
         .and_then(|m| deployment_of(m, &path))
-        .and_then(|id| state.registry.get(id))
-        .map(|d| d.spec.namespace.clone())
+        .and_then(|id| state.registry.get(id).map(|d| d.spec.namespace.clone()).or_else(|| {
+            // An erasure shard can use an anchor placed on another host. Its
+            // namespace still comes from the registry, never the request body.
+            (matched.as_deref() == Some("/deployments/:id/erasure"))
+                .then(|| state.registry.foreign().get(id).map(|s| s.namespace.clone())).flatten()
+        }))
         // A namespace's plugin routes act on the namespace in their path, so
         // a federated grant's tier is measured there — view in one namespace
         // must not post alerts in it because it is admin in another.
@@ -1763,6 +1769,10 @@ struct PoolStatus {
     /// health check. Absent for a pool with nothing failing.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_boot_error: Option<BootErrorView>,
+    /// Last 20 boot/create failures on this host, oldest first. Survives
+    /// recovery, spec edits and restarts; independent of feed opt-in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boot_failure_history: Vec<crate::deployment::BootFailure>,
     /// What the pool waits on before it can create a VM: its image being
     /// pulled from the namespace's hub copy or built on this host.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2091,6 +2101,7 @@ fn pool_status_of(d: &Arc<crate::deployment::Deployment>) -> PoolStatus {
         boot_failures: d.boot_failure_streak(),
         boot_backoff_secs: d.boot_backoff_remaining(now_secs()),
         last_boot_error: d.last_boot_error().map(|(at, error)| BootErrorView { at, error }),
+        boot_failure_history: d.state().boot_failure_history.clone(),
         image_wait: d.image_wait(),
         schedules: schedule_status_of(d),
         woken_until: d.demand_lease_until(crate::schedule::MANUAL_LEASE),
@@ -2784,15 +2795,895 @@ fn disk_error(e: crate::disks::DiskError) -> Response {
 
 /// `GET /disks` — every per-sandbox disk on this host.
 ///
-/// View tier, like `/metrics` and `/security`: the console renders it, so the
-/// browser's cached view credentials have to work. Fleet-wide, so a
-/// deployment-scoped token is refused — a disk inventory spans deployments and
-/// includes sandboxes no deployment owns any more.
-async fn disks(State(state): State<AdminState>) -> Response {
+/// Scoped callers see only disks identified by their deployments' recorded VM
+/// IDs, never by a sandbox's name. Unattributed residue remains operator-only.
+async fn disks(State(state): State<AdminState>, caller: Option<axum::Extension<Caller>>) -> Response {
     let Some(store) = state.disks.as_ref() else {
         return disks_off();
     };
-    Json(store.inventory().await).into_response()
+    let inventory = store.inventory().await;
+    let Some(caller) = caller.as_ref().map(|c| &c.0).filter(|c| !c.covers_fleet()) else {
+        return Json(inventory).into_response();
+    };
+    let deployments = state.registry.deployments();
+    let mut totals = crate::disks::Totals::default();
+    let disks: Vec<_> = inventory.disks.iter().filter_map(|disk| {
+        let d = deployments.values().find(|d| caller.may_view(&d.spec.id, &d.spec.namespace)
+            && caller.satisfies_in(crate::tokens::AdminScope::View, Some(&d.spec.namespace))
+            && !state.registry.company_deletions.blocks(&d.spec)
+            && crate::disks::DiskStore::owns_disk(d, &disk.sandbox_id))?;
+        totals.disks += 1;
+        totals.bytes += disk.bytes;
+        totals.apparent_bytes += disk.apparent_bytes;
+        match disk.state {
+            crate::disks::DiskState::Running => totals.running += 1,
+            crate::disks::DiskState::Stopped => totals.stopped += 1,
+            crate::disks::DiskState::Orphan => totals.orphan += 1,
+            crate::disks::DiskState::Unknown => {}
+        }
+        totals.retained += usize::from(disk.retain);
+        if disk.expired(now_secs(), inventory.ttl_secs, inventory.orphan_ttl_secs) {
+            totals.expiring_now += 1;
+            totals.reclaimable_bytes += disk.bytes;
+        }
+        Some(serde_json::json!({
+            "sandbox_id": disk.sandbox_id, "deployment": d.spec.id, "namespace": d.spec.namespace,
+            "state": disk.state, "claimed": disk.claimed, "retain": disk.retain,
+            "bytes": disk.bytes, "apparent_bytes": disk.apparent_bytes,
+            "modified_at": disk.modified_at, "expires_at": disk.expires_at, "held_by": disk.held_by,
+        }))
+    }).collect();
+    Json(serde_json::json!({
+        "complete": inventory.complete,
+        "incomplete_reason": (!inventory.complete).then_some("disk inventory is unavailable or incomplete"),
+        "ttl_secs": inventory.ttl_secs, "sweep_secs": inventory.sweep_secs,
+        "orphan_ttl_secs": inventory.orphan_ttl_secs,
+        "scope": "recorded deployment VMs only; unattributed disks require an operator",
+        "totals": totals,
+        "disks": disks,
+    })).into_response()
+}
+
+/// Explicit disk deletion never means deleting published images or backups.
+async fn purge_deployment_disk(
+    State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, sandbox_id)): Path<(String, String)>,
+) -> Response {
+    let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller, &d.spec)
+        && crate::disks::DiskStore::owns_disk(d, &sandbox_id)) else {
+        return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
+    };
+    let Some(store) = state.disks.as_ref() else { return disks_off(); };
+    match store.purge_deployment_disk(&id, &d.spec.namespace, &sandbox_id).await {
+        Ok(outcome) => (if outcome.failed.is_empty() { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR },
+            Json(serde_json::json!({"sandbox_id": sandbox_id, "complete": outcome.failed.is_empty(),
+                "bytes": outcome.bytes, "failed_paths": outcome.failed.len(),
+                "scope": "local sandbox disks only; published images and backups are not deleted"}))).into_response(),
+        Err(crate::disks::DiskError::Held { reason, .. }) => err(StatusCode::CONFLICT, reason).into_response(),
+        Err(crate::disks::DiskError::NotFound(_)) => err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response(),
+        Err(e) => {
+            tracing::warn!(deployment = %id, sandbox = %sandbox_id, error = %e, "disk deletion incomplete");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "disk deletion incomplete; retry or contact an operator").into_response()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanyErasureRequest {
+    confirm_company_deletion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_identity: Option<crate::erasure::CompanyIdentity>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanyErasureQuery {
+    scope: Option<String>,
+    #[serde(default)]
+    process: bool,
+    #[serde(default)]
+    backups: bool,
+}
+
+/// Select every company role within the anchor's account and namespace.
+/// Ordinary deployment deletion and retention never invoke this operation.
+async fn erase_company(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>,
+    Query(query): Query<CompanyErasureQuery>,
+    headers: HeaderMap,
+    Json(request): Json<CompanyErasureRequest>,
+) -> Response {
+    let host_only = query.scope.as_deref() == Some("host");
+    if query.scope.is_some() && !host_only {
+        return err(StatusCode::BAD_REQUEST, "unknown erasure scope").into_response();
+    }
+    if host_only && !state.fleet_admin.as_ref().is_some_and(|fleet|
+        matches!(fleet.inbound(&headers), crate::fleet_hop::Inbound::Valid { .. })) {
+        return forbidden("host-local erasure requires an authenticated fleet hop");
+    }
+    if query.backups && (!host_only || !query.process) {
+        return forbidden("backup cleanup requires an authenticated fleet cleanup phase");
+    }
+    if query.process && (!caller.covers_fleet() || matches!(caller, Caller::Ungated)) {
+        return forbidden("permanent cleanup is restricted to the service worker");
+    }
+    let Some(d) = state
+        .registry
+        .get(&id)
+        .or_else(|| (host_only || query.process).then(|| state.registry.foreign().get(&id)
+            .map(|spec| Arc::new(Deployment::new((**spec).clone())))).flatten())
+        .filter(|d| recovery_authorized(&caller, &d.spec))
+    else {
+        return err(StatusCode::NOT_FOUND, "deployment not found").into_response();
+    };
+    if request.confirm_company_deletion != id {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "explicit company-deletion confirmation must match the deployment ID",
+        )
+        .into_response();
+    }
+    let Some(store) = &state.disks else {
+        return disks_off();
+    };
+    let _coordination = if host_only { None } else { Some(store.coordination_gate.lock().await) };
+    let _erasure = store.erasure_gate.lock().await;
+    let Some(account) = d
+        .spec
+        .account_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err(
+            StatusCode::CONFLICT,
+            "company deletion requires a recorded account identity",
+        )
+        .into_response();
+    };
+    let Some(company) = d
+        .spec
+        .vm
+        .as_ref()
+        .and_then(|vm| vm.company_policy.as_ref())
+        .map(|policy| policy.company.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err(
+            StatusCode::CONFLICT,
+            "company deletion requires a recorded company identity",
+        )
+        .into_response();
+    };
+    if state.registry.require_complete_load().is_err() {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "company role inventory is incomplete",
+        )
+        .into_response();
+    }
+    let identity = crate::erasure::CompanyIdentity {
+        account_id: account.to_string(), namespace: d.spec.namespace.clone(), company: company.to_string(),
+    };
+    if (host_only && request.expected_identity.is_none())
+        || request.expected_identity.as_ref().is_some_and(|expected| expected != &identity) {
+        return err(StatusCode::CONFLICT, "company identity differs from the erasure request").into_response();
+    }
+    let mut roles: Vec<_> = state
+        .registry
+        .all_specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.namespace == d.spec.namespace
+                && spec.account_id.as_deref() == Some(account)
+                && spec
+                    .vm
+                    .as_ref()
+                    .and_then(|vm| vm.company_policy.as_ref())
+                    .is_some_and(|policy| policy.company == company)
+        })
+        .collect();
+    roles.sort_by(|a, b| a.id.cmp(&b.id));
+    if roles.iter().any(|spec| !recovery_authorized(&caller, spec)) {
+        return forbidden("company deletion requires admin access to every company role");
+    }
+    if !roles.iter().any(|spec| **spec == d.spec) {
+        return err(
+            StatusCode::CONFLICT,
+            "company identity changed; retry with the current deployment",
+        )
+        .into_response();
+    }
+    let backups = match store.company_backups(&identity) {
+        Ok(backups) => backups,
+        Err(reason) => return err(StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
+    };
+    // Historical roles can have disappeared from the registry. Their recorded
+    // namespace still confines access; a current-role-only token cannot reach them.
+    if backups.iter().any(|backup| !caller.may_touch(&backup.deployment, Some(&identity.namespace))) {
+        return forbidden("company deletion requires admin access to historical company roles");
+    }
+    let operation = match state.registry.company_deletions.begin_authorized(identity.clone(), id.clone(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+        |deployment| caller.may_touch(deployment, Some(&identity.namespace))) {
+        Ok(operation) => operation,
+        Err(error) if error == crate::company_deletion::ROLE_ACCESS_REQUIRED => return forbidden(&error),
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    let owned_resources = match state.registry.company_deletions.resources(&identity) {
+        Ok(resources) => resources,
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    let mut soft_blockers = soft_delete_company_local(&state, &roles, operation.requested_at).await;
+    if let Err(error) = state.autoscaler.workspaces().revoke_company_publications(&identity).await {
+        soft_blockers.push(format!("workspace publication revocation remains unconfirmed: {error}"));
+    }
+    let artifact_store = state.artifact_store.current();
+    let artifact_owner = crate::company_deletion::Store::key(&identity);
+    if let Some(authority) = &artifact_store {
+        if let Err(error) = authority.company_cleanup(&artifact_owner, false).await {
+            soft_blockers.push(format!("artifact access revocation remains unconfirmed: {error}"));
+        }
+    }
+    for artifact in owned_resources.values().flat_map(|resource| &resource.artifacts) {
+        if artifact_store.as_ref().is_none_or(|authority| !authority.is_this(&artifact.store)) {
+            soft_blockers.push(format!("historical artifact store {} requires its own cleanup authority", artifact.store));
+        }
+    }
+    if let Err(error) = store.preserve_backup_consumers(&identity) {
+        soft_blockers.push(format!("existing backup consumers could not be reconciled: {error}"));
+    }
+    for (resource_id, resource) in &owned_resources {
+        if !resource.writer_finished {
+            soft_blockers.push(format!("{}: resource writer {resource_id} remains unconfirmed", resource.deployment));
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut deployment_ids: std::collections::BTreeSet<String> = roles.iter().map(|spec| spec.id.clone()).collect();
+    deployment_ids.extend(backups.iter().map(|backup| backup.deployment.clone()));
+    deployment_ids.extend(owned_resources.values().map(|resource| resource.deployment.clone()));
+    let local_host = state.fleet_admin.as_ref().map_or("local", |fleet| fleet.host());
+    let mut peers = Vec::new();
+    if !host_only && let Some(fleet) = &state.fleet_admin {
+        peers = match fleet.erasure_peers() {
+            Ok(peers) => peers,
+            Err(reason) => return err(StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
+        };
+    }
+    if !host_only {
+        peers.extend(owned_resources.values().map(|resource| resource.host.clone()).filter(|host| host != local_host));
+        peers.sort(); peers.dedup();
+    }
+    // The worker first freezes every current and historical host. Only that
+    // complete durable phase can authorize destructive shared-storage effects.
+    let backup_cleanup_allowed = if host_only { query.backups && soft_blockers.is_empty() } else {
+        match crate::erasure::Journal::inspect(store.config(), &identity,
+            state.fleet_store.as_ref().map(|fleet| fleet.pg())) {
+            Ok(receipts) => soft_blockers.is_empty() && peers.iter().map(String::as_str)
+                .chain(std::iter::once(local_host)).chain(receipts.keys().map(String::as_str)).all(|host|
+                    receipts.get(host).is_some_and(|receipt| receipt.confirmed && receipt.receipt.as_ref().is_some_and(|report|
+                        report["state"] == "retained_pending_purge" && report["account_id"] == account
+                        && report["namespace"] == identity.namespace && report["company"] == identity.company
+                        && report["requested_at"] == operation.requested_at
+                        && report["blockers"].as_array().is_some_and(|blockers| blockers.is_empty())))),
+            Err(_) => false,
+        }
+    };
+    let mut journal = if host_only { None } else {
+        let mut targets = peers.clone(); targets.push(local_host.to_string());
+        match crate::erasure::Journal::begin(store.config(), identity.clone(), targets,
+            state.fleet_store.as_ref().map(|fleet| fleet.pg())) {
+            Ok(journal) => {
+                // Membership changes must not erase a previously attempted host.
+                peers = journal.hosts().keys().filter(|host| host.as_str() != local_host).cloned().collect();
+                Some(journal)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "company erasure dispatch journal unavailable");
+                return err(StatusCode::SERVICE_UNAVAILABLE, "company erasure journal unavailable; no deletion attempted").into_response();
+            }
+        }
+    };
+    if !query.process || now < operation.purge_after {
+        // Never hold the host mutation gate across fleet calls: simultaneous
+        // coordinators must be able to enter each other's host-local phase.
+        drop(_erasure);
+        let mut hosts = Vec::new();
+        if let Some(fleet) = state.fleet_admin.as_ref().filter(|_| !host_only) {
+            let body = serde_json::to_vec(&CompanyErasureRequest {
+                confirm_company_deletion: id.clone(), expected_identity: Some(identity.clone()),
+            }).expect("company request serializes");
+            let mut url = url::Url::parse("http://fleet.invalid").unwrap();
+            url.path_segments_mut().unwrap().extend(["deployments", &id, "erasure"]);
+            for host in &peers {
+                let mut request = Request::builder().method("POST").uri(format!("{}?scope=host", url.path()))
+                    .header(header::CONTENT_TYPE,"application/json")
+                    .body(axum::body::Body::from(body.clone())).unwrap();
+                for name in [header::AUTHORIZATION, header::COOKIE, header::HOST] {
+                    if let Some(value) = headers.get(&name) { request.headers_mut().insert(name,value.clone()); }
+                }
+                let report = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    let response = fleet.forward(host, request).await;
+                    if response.status() != StatusCode::ACCEPTED { return None; }
+                    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.ok()?;
+                    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                }).await.ok().flatten().filter(|v| v["host_local"] == true && v["serving_host"] == *host
+                    && v["deployment"] == id && v["account_id"] == account
+                    && v["namespace"] == identity.namespace && v["company"] == identity.company);
+                match report {
+                    Some(report) => {
+                        if let Some(journal) = &mut journal {
+                            if let Err(error) = journal.record(host, report.clone()) {
+                                soft_blockers.push(format!("{host}: receipt persistence failed: {error}"));
+                            }
+                        }
+                        if report["state"] != "retained_pending_purge" {
+                            soft_blockers.push(format!("{host}: company workloads remain unconfirmed"));
+                        }
+                        hosts.push(report);
+                    }
+                    None => soft_blockers.push(format!("{host}: company deletion has not been acknowledged")),
+                }
+            }
+        } else if !host_only && !peers.is_empty() {
+            soft_blockers.push("historical hosts require fleet reconciliation".into());
+        }
+        let report = serde_json::json!({
+            "deployment":id,"account_id":account,"namespace":identity.namespace,"company":identity.company,
+            "host_local":host_only,"serving_host":local_host,
+            "state":if soft_blockers.is_empty() {"retained_pending_purge"} else {"quiescing"},
+            "requested_at":operation.requested_at,"purge_after":operation.purge_after,
+            "company_erasure_complete":false,"blockers":soft_blockers,"hosts":hosts,
+            "scope":"company deployment routes and admission revoked; shared resources and external copies require reconciliation"
+        });
+        if let Some(journal) = &mut journal {
+            if let Err(error) = journal.record(local_host, report.clone()) {
+                return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response();
+            }
+        }
+        return (StatusCode::ACCEPTED, Json(report)).into_response();
+    }
+    let inventory = store.inventory().await;
+    if !inventory.complete {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "erasure requires complete disk inventory",
+        )
+        .into_response();
+    }
+    let backup_results = store.erase_company_backups(&identity, backup_cleanup_allowed).await;
+    let backups = match store.company_backups(&identity) {
+        Ok(backups) => backups,
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    let mut results: Vec<serde_json::Value> = backups.iter().map(|backup| serde_json::json!({
+        "kind":"disk_backup","deployment":backup.deployment,"sandbox_id":backup.sandbox_id,
+        "objects":backup.objects,"status":"blocked",
+        "reason":"recorded source identity is not exclusive ownership; cross-host backup references require reconciliation",
+    })).collect();
+    results.extend(backup_results);
+    if let Some(authority) = &artifact_store {
+        if backup_cleanup_allowed {
+            match authority.company_cleanup(&artifact_owner, true).await {
+                Ok(receipt) => {
+                    let rows = receipt["resources"].as_array().expect("validated artifact receipt");
+                    for resource in owned_resources.values() {
+                        for artifact in &resource.artifacts {
+                            if authority.is_this(&artifact.store) && !rows.iter().any(|row| row["digest"] == artifact.digest) {
+                                results.push(serde_json::json!({"kind":"published_artifact","deployment":resource.deployment,
+                                    "digest":artifact.digest,"status":"blocked","reason":"artifact authority omitted recorded bytes; ownership requires reconciliation"}));
+                            }
+                        }
+                    }
+                    for mut row in rows.clone() {
+                        row["kind"] = serde_json::json!("published_artifact");
+                        row["store"] = serde_json::json!(authority.base());
+                        results.push(row);
+                    }
+                }
+                Err(error) => results.push(serde_json::json!({"kind":"artifact_store","status":"blocked","reason":error})),
+            }
+        } else {
+            results.push(serde_json::json!({"kind":"artifact_store","status":"blocked",
+                "reason":"current and historical hosts must acknowledge writer freeze before artifact erasure"}));
+        }
+    }
+    let owned_images: std::collections::BTreeSet<_> = owned_resources.values()
+        .filter(|resource| resource.kind == "local_image" && resource.host == local_host)
+        .filter_map(|resource| resource.locations.first().cloned()).collect();
+    let owned_directories: std::collections::BTreeSet<_> = owned_resources.values()
+        .filter(|resource| resource.kind == "workspace_directory" && resource.host == local_host)
+        .map(|resource| resource.deployment.clone()).collect();
+    let archive_receipt = match state.registry.company_deletions.archive_receipt(&identity) {
+        Ok(receipt) => receipt,
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    if let Some(receipt) = &archive_receipt {
+        results.push(serde_json::json!({"kind":"cloud_archives",
+            "status":if receipt["archive_erasure_complete"] == true {"erased"} else {"blocked"},
+            "resource_count":receipt["resources"].as_array().map(Vec::len),
+            "reason":if receipt["archive_erasure_complete"] == true {None}
+                else {Some("Cloud archives remain retained, shared, or unconfirmed; operator reconciliation required")}}));
+    }
+    let mut plans = Vec::new();
+    for spec in &roles {
+        let Some(role) = state
+            .registry
+            .get(&spec.id)
+            .filter(|role| role.spec == **spec)
+        else {
+            if !host_only && state.fleet_admin.is_none() {
+                results.push(serde_json::json!({"kind":"deployment","deployment":spec.id,"status":"blocked",
+                    "reason":"role is remote or changed during inventory; no fleet coordinator is configured"}));
+            } else if state.registry.get(&spec.id).is_some() {
+                results.push(serde_json::json!({"kind":"deployment","deployment":spec.id,"status":"blocked",
+                    "reason":"role changed during inventory; retry with current ownership"}));
+            }
+            continue;
+        };
+        let previous = match store.erasure_records(spec) {
+            Ok(records) => records,
+            Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+        };
+        let mut targets: std::collections::BTreeSet<String> = previous.keys().cloned().collect();
+        targets.extend(
+            inventory
+                .disks
+                .iter()
+                .filter(|disk| crate::disks::DiskStore::references_disk(&role, &disk.sandbox_id))
+                .map(|disk| disk.sandbox_id.clone()),
+        );
+        targets.extend(
+            inventory
+                .archive_objects
+                .keys()
+                .filter(|sandbox| crate::disks::DiskStore::references_disk(&role, sandbox))
+                .cloned(),
+        );
+        plans.push((role, previous, targets));
+    }
+    // Save the entire target set before the first effect. Purge removes live
+    // claims, so rediscovering targets after a restart would omit completed work.
+    for (role, previous, targets) in &plans {
+        for sandbox in targets
+            .iter()
+            .filter(|sandbox| !previous.contains_key(*sandbox))
+        {
+            if let Err(e) = store.record_erasure(&role.spec, sandbox, "pending", None) {
+                return err(StatusCode::SERVICE_UNAVAILABLE, e).into_response();
+            }
+        }
+    }
+    for (d, previous, targets) in plans {
+        let id = &d.spec.id;
+        for sandbox in targets {
+            if let Some(record) = previous.get(&sandbox).filter(|r| r.status == "erased") {
+                let remains = inventory
+                    .disks
+                    .iter()
+                    .any(|disk| disk.sandbox_id == sandbox)
+                    || inventory.archive_objects.contains_key(&sandbox);
+                results.push(serde_json::json!({"deployment":id,"sandbox_id":sandbox,
+                "status":if remains { "blocked" } else { "erased" },
+                "reason":if remains { Some("resource reappeared after erasure; reconcile its identity before deleting") } else { record.reason.as_deref() }}));
+                continue;
+            }
+            let outcome = store.erase_deployment_disk(&d.spec, &sandbox).await;
+            let (status, reason) = match outcome {
+                Ok(o) if o.failed.is_empty() => ("erased", None),
+                Ok(_) => ("failed", Some("local cleanup was incomplete")),
+                Err(crate::disks::DiskError::Held { reason, .. }) => ("blocked", Some(reason)),
+                Err(crate::disks::DiskError::NotFound(_)) => {
+                    ("blocked", Some("exclusive ownership is not established"))
+                }
+                Err(crate::disks::DiskError::AlreadyArchiving(_)) => {
+                    ("blocked", Some("backup upload or erasure is in progress"))
+                }
+                Err(e) => {
+                    tracing::warn!(deployment = %id, sandbox = %sandbox, error = %e, "company erasure incomplete");
+                    (
+                        "failed",
+                        Some(
+                            "backup or disk erasure could not be verified; retry or request operator review",
+                        ),
+                    )
+                }
+            };
+            if let Err(e) = store.record_erasure(&d.spec, &sandbox, status, reason) {
+                tracing::error!(deployment = %id, error = %e, "erasure result could not be saved");
+                return err(StatusCode::SERVICE_UNAVAILABLE,
+                "erasure may have performed destructive work, but its result could not be saved; reconcile before retrying").into_response();
+            }
+            results.push(serde_json::json!({"deployment":id,"sandbox_id":sandbox,"status":status,"reason":reason}));
+        }
+        // The local registry is not authority for image ownership, other regions,
+        // forgotten historical archives or provider backups. Never turn an empty
+        // local list into an all-copies deletion certificate.
+        if let Some(vm) = &d.spec.vm {
+            if let Some(image) = &vm.image && !owned_images.contains(image) {
+                let shared = state.registry.deployments().values().any(|other| {
+                    other.spec.id != *id
+                        && other
+                            .spec
+                            .vm
+                            .as_ref()
+                            .is_some_and(|vm| vm.image.as_ref() == Some(image))
+                });
+                results.push(serde_json::json!({"kind":"image","deployment":id,"image":image,"status":"blocked",
+                "reason":if shared { "shared resource: another deployment references this local image" }
+                    else { "image ownership, historical versions and cross-host copies are not established" }}));
+            }
+            if vm.workspace.is_some() && !owned_directories.contains(id) {
+                results.push(serde_json::json!({"kind":"workspace_snapshots","deployment":id,"status":"blocked",
+                "reason":"historical snapshot ownership and all published copies require reconciliation"}));
+            }
+            if let Some(archive) = &vm.workspace_archive {
+                let erased = archive_receipt.as_ref().is_some_and(|receipt|
+                    receipt["archive_erasure_complete"] == true && receipt["resources"].as_array().is_some_and(|rows|
+                        rows.iter().any(|row| archive.archive_id.as_deref().is_some_and(|id| row["archive_id"] == id)
+                            && row["erased"] == true)));
+                results.push(serde_json::json!({"kind":"workspace_archive","deployment":id,"archive_id":archive.archive_id,
+                    "status":if erased {"erased"} else {"blocked"},
+                    "reason":if erased {None} else {Some("cloud archive authority has not confirmed exclusive erasure")}}));
+            }
+        }
+        for artifact in d
+            .spec
+            .artifact
+            .iter()
+            .chain(d.spec.vm.iter().filter_map(|vm| vm.image_artifact.as_ref()))
+        {
+            if artifact_store.as_ref().is_some_and(|authority| authority.is_this(&artifact.store)
+                && results.iter().any(|row| row["kind"] == "published_artifact"
+                    && row["store"] == authority.base() && row["digest"] == artifact.artifact_ref
+                    && row["status"] == "erased")) {
+                continue;
+            }
+            results.push(serde_json::json!({"kind":"published_artifact","deployment":id,"ref":artifact.artifact_ref,"status":"blocked",
+            "reason":"a reference is not exclusive ownership; shared blobs and historical versions require store-wide reconciliation"}));
+        }
+    }
+    for image in owned_images {
+        let outcome = if !backup_cleanup_allowed {
+            Err("current and historical hosts must acknowledge writer freeze before image erasure".to_string())
+        } else if let Some(images) = &state.images {
+            images.erase_company_image(&identity, &image).await
+        } else { Err("image inventory is unavailable".to_string()) };
+        results.push(serde_json::json!({"kind":"image","image":image,
+            "status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+    }
+    // Seeds can still be attached to retained disks. Do not delete their backing
+    // trees until all local disk cleanup succeeded and every host froze writers.
+    let workspace_cleanup_allowed = backup_cleanup_allowed && results.iter()
+        .filter(|row| row.get("sandbox_id").is_some())
+        .all(|row| row["status"] == "erased");
+    let seeds: std::collections::BTreeSet<_> = owned_resources.values()
+        .filter(|resource| resource.kind == "workspace_seed" && resource.host == local_host)
+        .filter_map(|resource| resource.locations.first().cloned()).collect();
+    for seed in seeds {
+        let outcome = if workspace_cleanup_allowed {
+            state.autoscaler.workspaces().erase_company_seed(&identity, &seed).await
+        } else { Err("workspace cleanup requires host freeze and confirmed disk erasure".to_string()) };
+        results.push(serde_json::json!({"kind":"workspace_seed","seed":seed,
+            "status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+    }
+    for deployment in &owned_directories {
+        let outcome = if workspace_cleanup_allowed {
+            state.autoscaler.workspaces().erase_company_directory(&identity, deployment).await
+        } else { Err("workspace cleanup requires host freeze and confirmed disk erasure".to_string()) };
+        results.push(serde_json::json!({"kind":"workspace_directory","deployment":deployment,
+            "status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+    }
+    let mut remaining: Vec<_> = owned_resources.iter().filter(|(_, resource)|
+        !matches!(resource.kind.as_str(), "disk_backup" | "local_image" | "workspace_directory" | "workspace_seed")
+            && resource.host == local_host).collect();
+    let owned_job = |kind: &str| matches!(kind, "build_owned" | "pull_owned" | "mounts_owned" | "candidate_materialization_owned");
+    // An enclosing job gets its receipt only after its individual copies.
+    remaining.sort_by_key(|(_, resource)| owned_job(&resource.kind));
+    for (resource_id, resource) in remaining {
+        if matches!(resource.kind.as_str(), "private_materialization" | "build_cache" | "mount_directory" | "mount_materialization_owned") {
+            let outcome = if workspace_cleanup_allowed {
+                state.jobs.erase_company_copy(&crate::company_deletion::Reservation {
+                    identity: identity.clone(), id: resource_id.clone(),
+                }).await
+            } else { Err("copy cleanup requires host freeze and confirmed disk erasure".into()) };
+            results.push(serde_json::json!({"kind":resource.kind,"resource_id":resource_id,
+                "deployment":resource.deployment,"status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+            continue;
+        }
+        if resource.workspace.is_some() {
+            let outcome = if backup_cleanup_allowed {
+                state.autoscaler.workspaces().erase_company_publication(&crate::company_deletion::Reservation {
+                    identity: identity.clone(), id: resource_id.clone(),
+                }).await
+            } else { Err("workspace publication cleanup requires every host to freeze writers".into()) };
+            results.push(serde_json::json!({"kind":"workspace_publication","resource_id":resource_id,
+                "deployment":resource.deployment,"status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+            continue;
+        }
+        // These producers write only inside the owned app-lb directory. A
+        // publication is deliberately excluded: deleting its source is not a
+        // receipt for the remote archive or for a runtime seed copy.
+        let directory_erased = matches!(resource.kind.as_str(), "workspace_snapshot" | "workspace_restore" | "workspace_seed_local")
+            && results.iter().any(|row| row["kind"] == "workspace_directory"
+                && row["deployment"] == resource.deployment && row["status"] == "erased");
+        // Host-image publication streams an existing source without creating a
+        // local copy. Its outputs are precisely the recorded artifact digests.
+        let publication_erased = resource.kind == "image_publication" && !resource.artifacts.is_empty()
+            && resource.artifacts.iter().all(|artifact| results.iter().any(|row|
+                row["kind"] == "published_artifact" && row["store"] == artifact.store
+                    && row["digest"] == artifact.digest && row["status"] == "erased"));
+        let job_erased = owned_job(&resource.kind)
+            && state.registry.company_deletions.resources(&identity).is_ok_and(|current| {
+                let copies: Vec<_> = current.values().filter(|copy| copy.deployment == resource.deployment
+                    && copy.host == local_host && matches!(copy.kind.as_str(), "private_materialization" | "build_cache"
+                        | "mount_directory" | "mount_materialization_owned" | "local_image")).collect();
+                !copies.is_empty() && copies.iter().all(|copy| copy.erased)
+            })
+            && resource.artifacts.iter().all(|artifact| results.iter().any(|row|
+                row["kind"] == "published_artifact" && row["store"] == artifact.store
+                    && row["digest"] == artifact.digest && row["status"] == "erased"));
+        let covered = resource.writer_finished && resource.shared_with.is_empty()
+            && (directory_erased || publication_erased || job_erased);
+        let outcome = if covered {
+            state.registry.company_deletions.record_erased(&crate::company_deletion::Reservation {
+                identity: identity.clone(), id: resource_id.clone(),
+            })
+        } else { Err(if resource.writer_finished {
+            "company ownership recorded; shared-store references and copies require reconciliation".to_string()
+        } else { "resource writer has not confirmed completion; retained for reconciliation".to_string() }) };
+        results.push(serde_json::json!({"kind":resource.kind,"resource_id":resource_id,
+            "deployment":resource.deployment,"owner_recorded":true,"writer_finished":resource.writer_finished,
+            "producer_host":resource.host,"status":if outcome.is_ok() {"erased"} else {"blocked"},"reason":outcome.err()}));
+    }
+    // Do not hold this host's deletion gate while calling peers. Two concurrent
+    // coordinators would otherwise each wait for the other host's gate.
+    let local_complete = backup_cleanup_allowed && soft_blockers.is_empty()
+        && results.iter().all(|resource| resource["status"] == "erased");
+    if let Some(journal) = &mut journal {
+        if let Err(e) = journal.record(local_host, serde_json::json!({"resources":results,
+            "recorded_resources_erased":local_complete,"company_erasure_complete":false,
+            "scope":"recorded managed resources on this host; not an all-copies certificate"})) {
+            tracing::error!(error = %e, "company erasure local receipt could not be saved");
+            return err(StatusCode::SERVICE_UNAVAILABLE, "deletion may have occurred; local receipt could not be saved").into_response();
+        }
+    }
+    drop(_erasure);
+    let mut hosts = Vec::new();
+    if !host_only && let Some(fleet) = &state.fleet_admin {
+        for resource in &mut results { resource["host"] = serde_json::json!(fleet.host()); }
+        let mut url = url::Url::parse("http://fleet.invalid").expect("static URL");
+        url.path_segments_mut().expect("HTTP URL").extend(["deployments", &id, "erasure"]);
+        let path = format!("{}?scope=host&process=true&backups={backup_cleanup_allowed}", url.path());
+        let body = serde_json::to_vec(&CompanyErasureRequest {
+            confirm_company_deletion: id.clone(), expected_identity: Some(identity.clone()),
+        }).expect("erasure request is serializable");
+        for host in peers {
+            let mut req = Request::builder().method("POST").uri(&path)
+                .body(axum::body::Body::from(body.clone())).expect("encoded erasure URI");
+            // The peer verifies the caller too; the fleet token is not a tenant credential.
+            for name in [header::AUTHORIZATION, header::COOKIE, header::HOST] {
+                if let Some(value) = headers.get(&name) { req.headers_mut().insert(name, value.clone()); }
+            }
+            req.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+            let response = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let response = fleet.forward(&host, req).await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.ok()?;
+                let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                Some((status, value))
+            }).await;
+            match response {
+                Ok(Some((status, value))) if matches!(status, StatusCode::OK | StatusCode::CONFLICT)
+                    && value["host_local"] == true
+                    && value["serving_host"] == host && value["deployment"] == id
+                    && value["account_id"] == account && value["namespace"] == d.spec.namespace
+                    && value["company"] == company
+                    && value["resources"].as_array().is_some_and(|rows| rows.iter().all(|r| r.is_object())) => {
+                    if let Some(journal) = &mut journal {
+                        if let Err(e) = journal.record(&host, value.clone()) {
+                            tracing::error!(error = %e, host = %host, "company erasure peer receipt could not be saved");
+                            return err(StatusCode::SERVICE_UNAVAILABLE, "deletion may have occurred; peer receipt could not be saved").into_response();
+                        }
+                    }
+                    for mut resource in value["resources"].as_array().unwrap().clone() {
+                        if let Some(deployment) = resource["deployment"].as_str() {
+                            deployment_ids.insert(deployment.to_string());
+                        }
+                        resource["host"] = serde_json::json!(host);
+                        results.push(resource);
+                    }
+                    hosts.push(serde_json::json!({"host":host,"status":"reported",
+                        "recorded_resources_erased":value["recorded_resources_erased"] == true}));
+                }
+                _ => hosts.push(serde_json::json!({"host":host,"status":"unconfirmed",
+                    "reason":"host did not return a valid receipt; deletion may have occurred, retry to reconcile"})),
+            }
+        }
+    } else if !host_only {
+        for host in peers {
+            hosts.push(serde_json::json!({"host":host,"status":"unconfirmed",
+                "reason":"previously targeted host remains unresolved; fleet forwarding is not configured"}));
+        }
+    }
+    let recorded_complete = local_complete && hosts.iter().all(|host|
+        host["status"] == "reported" && host["recorded_resources_erased"] == true)
+        && results.iter().all(|resource| resource["status"] == "erased");
+    let mut blockers = soft_blockers.clone();
+    if !backup_cleanup_allowed {
+        blockers.push("current and historical hosts have not all acknowledged writer freeze".into());
+    }
+    if results.iter().any(|resource| resource["status"] != "erased") {
+        blockers.push("recorded resources remain blocked or failed; inspect resource receipts".into());
+    }
+    if hosts.iter().any(|host| host["recorded_resources_erased"] != true) {
+        blockers.push("peer cleanup remains incomplete or unconfirmed".into());
+    }
+    (if recorded_complete { StatusCode::OK } else { StatusCode::CONFLICT }, Json(serde_json::json!({
+        "deployment":id,"company_erasure_complete":false,
+        "recorded_resources_erased":recorded_complete,
+        "company":company,"account_id":account,"namespace":d.spec.namespace,
+        "host_local":host_only,"serving_host":local_host,"hosts":hosts,
+        "deployments":deployment_ids,
+        "scope":"recorded managed resources across current and historical hosts; not an all-copies certificate",
+        "resources":results,"blockers":blockers,
+        "quiescence_blockers":soft_blockers,"purge_after":operation.purge_after,
+    }))).into_response()
+}
+
+/// Freeze controller effects and stop only exclusively tracked VMs. Persist
+/// their identities before stopping; a restart must still find retained disks.
+async fn soft_delete_company_local(state: &AdminState, roles: &[Arc<DeploymentSpec>], at: u64) -> Vec<String> {
+    let _retirement = state.registry.retirement_gate.write().await;
+    let _change = state.registry.change_guard().await;
+    let mut blockers = Vec::new();
+    for spec in roles {
+        let Some(d) = state.registry.get(&spec.id) else { continue; };
+        if d.spec != **spec {
+            blockers.push(format!("{}: ownership changed before host freeze", spec.id));
+            continue;
+        }
+        d.mutate_state(|s| s.company_deleted_at = Some(at));
+        for backend in d.backends().iter() { backend.set_draining(true); }
+        if let Err(error) = state.registry.persist_one(&spec.id) {
+            blockers.push(format!("{}: could not persist host freeze: {error}", spec.id));
+            continue;
+        }
+        if !d.state().adopted.is_empty() || !d.state().rollouts.is_empty()
+            || d.state().create_attempts.iter().any(|a| a.sandbox_id.is_none() || a.allocation.is_some() && !a.runtime_observed) {
+            blockers.push(format!("{}: shared, rollout or unresolved allocation requires reconciliation", spec.id));
+            continue;
+        }
+        let targets: std::collections::BTreeSet<_> = d.backends().iter().map(|b| b.sandbox_id.clone())
+            .chain(d.pending().iter().map(|p| p.sandbox_id.clone()))
+            .chain(d.state().suspended.iter().cloned()).collect();
+        for sandbox in targets {
+            if state.registry.deployments().values().any(|other| other.spec.id != spec.id
+                && crate::disks::DiskStore::references_disk(other, &sandbox)) {
+                blockers.push(format!("{}: shared sandbox {sandbox}", spec.id));
+                continue;
+            }
+            d.mutate_state(|s| { if !s.suspended.contains(&sandbox) { s.suspended.push(sandbox.clone()); } });
+            if state.registry.persist_one(&spec.id).is_err() {
+                blockers.push(format!("{}: retained target could not be saved", spec.id));
+                continue;
+            }
+            match state.autoscaler.vms().suspend(&sandbox).await {
+                Ok(()) => {
+                    d.set_backends(d.backends().iter().filter(|b| b.sandbox_id != sandbox).cloned().collect());
+                    d.set_pending(d.pending().iter().filter(|p| p.sandbox_id != sandbox).cloned().collect());
+                }
+                Err(error) => blockers.push(format!("{}: stop {sandbox} remains unconfirmed: {error}", spec.id)),
+            }
+        }
+        if state.registry.persist_one(&spec.id).is_err() {
+            blockers.push(format!("{}: stop result could not be saved", spec.id));
+        }
+    }
+    blockers
+}
+
+async fn company_deletion_status(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Path(id): Path<String>) -> Response {
+    let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller, &d.spec)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(identity) = crate::company_deletion::Store::identity(&d.spec) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if state.registry.all_specs().iter().any(|spec| crate::company_deletion::Store::identity(spec).as_ref() == Some(&identity)
+        && !recovery_authorized(&caller, spec)) {
+        return forbidden("deletion status requires admin access to every company role");
+    }
+    let operation = match state.registry.company_deletions.get(&identity) {
+        Ok(Some(operation)) => operation,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    match state.registry.company_deletions.resources(&identity) {
+        Ok(resources) if resources.values().any(|resource|
+            !caller.may_touch(&resource.deployment, Some(&identity.namespace))) =>
+            return forbidden("deletion status requires admin access to historical company roles"),
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+        _ => {}
+    }
+    let Some(disks) = &state.disks else { return disks_off(); };
+    match disks.company_backups(&identity) {
+        Ok(backups) if backups.iter().any(|backup| !caller.may_touch(&backup.deployment, Some(&identity.namespace))) =>
+            return forbidden("deletion status requires admin access to historical company roles"),
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        _ => {}
+    }
+    match crate::erasure::Journal::inspect(disks.config(), &identity, state.fleet_store.as_ref().map(|fleet| fleet.pg())) {
+        Ok(receipts) => Json(serde_json::json!({"operation":operation,
+            "recorded_resources_erased":!receipts.is_empty() && receipts.values().all(|receipt|
+                receipt.confirmed && receipt.receipt.as_ref().is_some_and(|report|
+                    report["recorded_resources_erased"] == true && report["resources"].as_array()
+                        .is_some_and(|resources| resources.iter().all(|resource| resource["status"] == "erased")))),
+            "hosts":receipts,
+            "company_erasure_complete":false,"scope":"last observed cleanup receipts; unverified copies remain blocked"})).into_response(),
+        Err(error) => err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+    }
+}
+
+async fn record_company_archive_receipt(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Json(receipt): Json<serde_json::Value>) -> Response {
+    if !caller.covers_fleet() || matches!(caller, Caller::Ungated) {
+        return forbidden("archive receipts require a fleet service credential");
+    }
+    let Ok(identity) = serde_json::from_value::<crate::erasure::CompanyIdentity>(serde_json::json!({
+        "account_id":receipt["account_id"],"namespace":receipt["namespace"],"company":receipt["company"]
+    })) else { return err(StatusCode::BAD_REQUEST, "invalid archive receipt identity").into_response(); };
+    match state.registry.company_deletions.record_archive_receipt(&identity, &receipt) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err(StatusCode::CONFLICT, error).into_response(),
+    }
+}
+
+/// Cloud's service worker drives existing durable requests. It cannot create
+/// a new request or infer a company from a user-supplied resource name.
+async fn reconcile_company_deletions(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, headers: HeaderMap) -> Response {
+    if !caller.covers_fleet() || matches!(caller, Caller::Ungated) {
+        return forbidden("company cleanup requires a fleet service credential");
+    }
+    let operations = match state.registry.company_deletions.list() {
+        Ok(operations) => operations,
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+    };
+    let mut results = Vec::new();
+    for op in operations {
+        let freeze = erase_company(State(state.clone()), axum::Extension(caller.clone()), Path(op.deployment.clone()),
+            Query(CompanyErasureQuery::default()), headers.clone(),
+            Json(CompanyErasureRequest { confirm_company_deletion: op.deployment.clone(), expected_identity: Some(op.identity.clone()) })).await;
+        let freeze_status = freeze.status();
+        let freeze_receipt = axum::body::to_bytes(freeze.into_body(), 4 << 20).await.ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let frozen = freeze_status == StatusCode::ACCEPTED && freeze_receipt.as_ref().is_some_and(|receipt|
+            receipt["state"] == "retained_pending_purge" && receipt["blockers"].as_array().is_some_and(|rows| rows.is_empty()));
+        let archives: std::collections::BTreeSet<_> = state.registry.all_specs().iter()
+            .filter(|spec| crate::company_deletion::Store::identity(spec).as_ref() == Some(&op.identity))
+            .filter_map(|spec| spec.vm.as_ref()?.workspace_archive.as_ref()?.archive_id.clone()).collect();
+        let archive_request = serde_json::json!({"identity":op.identity,"requested_at":op.requested_at,
+            "purge_after":op.purge_after,"fleet_frozen":frozen,"storage_writers_quiesced":false,
+            "referenced_archives":archives});
+        if !frozen {
+            results.push(serde_json::json!({"deployment":op.deployment,"status":freeze_status.as_u16(),"receipt":freeze_receipt,
+                "archive_request":archive_request}));
+            continue;
+        }
+        let response = erase_company(State(state.clone()), axum::Extension(caller.clone()), Path(op.deployment.clone()),
+            Query(CompanyErasureQuery { scope: None, process: true, backups: false }), headers.clone(),
+            Json(CompanyErasureRequest { confirm_company_deletion: op.deployment.clone(), expected_identity: Some(op.identity) })).await;
+        let status = response.status();
+        let receipt = axum::body::to_bytes(response.into_body(),4 << 20).await.ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        results.push(serde_json::json!({"deployment":op.deployment,"status":status.as_u16(),"receipt":receipt,
+            "archive_request":archive_request}));
+    }
+    Json(serde_json::json!({"operations":results})).into_response()
 }
 
 /// `GET /storage` — the disk console.
@@ -4662,7 +5553,7 @@ async fn purge_disk(
         return disks_off();
     };
     match store.purge(&id, q.on()).await {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => (if outcome.failed.is_empty() { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR }, Json(outcome)).into_response(),
         Err(e) => disk_error(e),
     }
 }
@@ -5383,6 +6274,9 @@ async fn register(
     // Policy admission must validate the authoritative owner, not a missing
     // or caller-supplied account that namespace attribution replaces later.
     stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if state.registry.company_deletions.blocks(&spec) {
+        return err(StatusCode::CONFLICT, "company is deleted or its deletion state is unavailable").into_response();
+    }
     if let Err(response) = private_networks::admit(&state, &mut spec, caller.as_ref().map(|c| &c.0)).await {
         return response;
     }
@@ -6385,6 +7279,7 @@ async fn list(
     let deployments = state.registry.deployments();
     let mut out: Vec<_> = deployments
         .values()
+        .filter(|d| !state.registry.company_deletions.blocks(&d.spec))
         .filter(|d| {
             scope
                 .as_deref()
@@ -6401,6 +7296,9 @@ async fn list(
 
 async fn get_one(State(state): State<AdminState>, Path(id): Path<String>) -> impl IntoResponse {
     let _change = state.registry.change_guard().await;
+    if state.registry.get(&id).is_some_and(|d| state.registry.company_deletions.blocks(&d.spec)) {
+        return err(StatusCode::GONE,"company resources are unavailable pending permanent deletion").into_response();
+    }
     if let Some(d) = state.registry.get(&id) {
         if d.state().rollout_revision.is_empty() { d.mutate_state(|s| s.rollout_revision = crate::rollout::revision()); }
     }
@@ -6917,7 +7815,15 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
         return Some("retired record archival requires a managed Firecracker deployment");
     }
     if state.create_attempts.iter().any(|a| a.allocation.is_some()) {
-        return Some("correlated allocation receipts must be retained");
+        if !archive_history {
+            return Some("correlated allocation receipts must be retained");
+        }
+        if !state.allocation_history_complete || state.create_attempts.iter().any(|a|
+            a.allocation.as_ref().is_none_or(|intent| !a.runtime_observed
+                || a.receipt.as_ref().is_none_or(|receipt| !intent.accepts(receipt)
+                    || a.sandbox_id.as_ref() != Some(&receipt.sandbox_id)))) {
+            return Some("correlated allocations require complete history, matching receipts and observed runtimes before archival");
+        }
     }
     // Legacy creates never set runtime_observed. A known ID can be checked
     // against the complete runtime and disk inventories below; an unknown ID
@@ -6939,6 +7845,9 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
     }
     if !state.suspended.is_empty() {
         return Some("record-only removal requires zero suspended VMs");
+    }
+    if !state.adopted.is_empty() {
+        return Some("release adopted VMs before record-only removal");
     }
     if crate::rollout::reserved(d) || (!archive_history && (state.active_prefix.is_some() || !state.rollouts.is_empty())) {
         return Some("record-only removal requires no retained rollout generations");
@@ -6974,6 +7883,11 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
 // Shells own a read lease through WebSocket EOF in their handler instead.
 async fn retirement_admission(State(state):State<AdminState>,req:Request,next:Next)->Response {
     let matched=req.extensions().get::<MatchedPath>().map(|m|m.as_str());
+    if matched.and_then(|m| deployment_of(m, req.uri().path()))
+        .and_then(|id| state.registry.get(id))
+        .is_some_and(|d| state.registry.company_deletions.blocks(&d.spec)) {
+        return err(StatusCode::GONE,"company resources are unavailable pending permanent deletion").into_response();
+    }
     let mutation=matched.is_some_and(|m|m=="/deployments" || m.starts_with("/deployments/:id"))
         && matched!=Some("/deployments/:id/retirement")
         && !matches!(*req.method(),axum::http::Method::GET|axum::http::Method::HEAD);
@@ -7131,19 +8045,19 @@ async fn remove_deployment_record(
                 }
                 _ => return err(StatusCode::SERVICE_UNAVAILABLE, "historical runtime inventory unavailable").into_response(),
             }
-            if let Err(error) = state.registry.archive_record(&d) {
+            if let Err(error) = state.registry.archive_and_remove(&d) {
                 tracing::error!(deployment = %id, %error, "failed to archive retired deployment");
-                return err(StatusCode::INTERNAL_SERVER_ERROR, "deployment history was not archived; record retained").into_response();
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "deployment archival/removal did not complete; registration retained").into_response();
             }
+        } else {
+            // Unlink first. A failure leaves the live registry untouched.
+            // This path deliberately never invokes teardown.
+            if let Err(error) = state.registry.forget(&id) {
+                tracing::error!(deployment = %id, %error, "failed record-only deregistration");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("deployment record was not removed: {error}")).into_response();
+            }
+            state.registry.remove(&id).expect("deployment remained under registry mutation gate");
         }
-        // Unlink first. A failure leaves the live registry untouched; a crash
-        // between unlink and the in-memory removal merely keeps the record
-        // until restart. This path deliberately never invokes teardown.
-        if let Err(error) = state.registry.forget(&id) {
-            tracing::error!(deployment = %id, %error, "failed record-only deregistration");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("deployment record was not removed: {error}")).into_response();
-        }
-        let d = state.registry.remove(&id).expect("deployment remained under registry mutation gate");
         state.metrics.retire(&id);
         tracing::info!(deployment = %id, "removed empty deployment record only");
         state.feed.announce(
@@ -7170,6 +8084,19 @@ async fn deregister(
     Path(id): Path<String>,
     params: Option<Query<DeregisterParams>>,
 ) -> impl IntoResponse {
+    if let Some(d) = state.registry.get(&id).filter(|d|
+        d.state().create_attempts.iter().any(|a| a.allocation.is_some())) {
+        // Preserve receipts through the existing fail-closed archival path.
+        // Recheck this exact spec under its lifecycle/registry locks; a
+        // concurrent replacement must not silently change the deletion target.
+        let etag = match deployment_etag(&d.spec) {
+            Ok(etag) => etag,
+            Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to serialize deployment ETag").into_response(),
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::IF_MATCH, etag.parse().expect("deployment ETag is an ASCII digest"));
+        return remove_deployment_record(state, id, headers, true).await;
+    }
     let release = params.is_some_and(|Query(p)| p.release);
     let change = state.registry.change_guard().await;
     if !release && state.registry.get(&id).is_some_and(|d| !d.state().adopted.is_empty()) {
@@ -9205,11 +10132,17 @@ async fn list_jobs(State(state): State<AdminState>) -> impl IntoResponse {
 async fn deployment_jobs(
     State(state): State<AdminState>,
     Path(id): Path<String>,
+    caller: Option<axum::Extension<Caller>>,
 ) -> impl IntoResponse {
     if state.registry.get(&id).is_none() {
         return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     }
-    Json(state.jobs.records(Some(&id))).into_response()
+    let records: Vec<_> = state.jobs.records(Some(&id)).into_iter().filter(|r| {
+        confined(caller.as_deref()).is_none_or(|c| {
+            r.target_namespace.as_deref().is_none_or(|ns| c.reaches_namespace(ns))
+        })
+    }).collect();
+    Json(records).into_response()
 }
 
 async fn get_job(
@@ -9224,9 +10157,13 @@ async fn get_job(
             c.may_touch(deployment, ns.as_deref())
         }
     };
-    match state.jobs.record(&job_id).filter(|r| visible(&r.deployment)) {
+    match state.jobs.record(&job_id).filter(|r| {
+        visible(&r.deployment) && confined(caller.as_deref()).is_none_or(|c| {
+            r.target_namespace.as_deref().is_none_or(|ns| c.reaches_namespace(ns))
+        })
+    }) {
         Some(r) => Json(r).into_response(),
-        // History is in memory and bounded, so an id can be forgotten rather
+        // Ordinary history is bounded, so an id can be forgotten rather
         // than never having existed. Say so.
         None => err(
             StatusCode::NOT_FOUND,
@@ -10297,7 +11234,8 @@ fn router(state: AdminState) -> Router {
     } else {
         (Router::new(), crud)
     };
-    let view = view.route_layer(middleware::from_fn_with_state(
+    let view = view.route_layer(middleware::from_fn_with_state(state.clone(), retirement_admission))
+        .route_layer(middleware::from_fn_with_state(
         state.clone(),
         require_view_auth,
     ));
@@ -10323,6 +11261,12 @@ fn router(state: AdminState) -> Router {
         .route("/deployments/:id/workspace/recoveries", post(recover_workspace))
         .route("/deployments/:id/workspace/recoveries/:operation_id", get(get_workspace_recovery))
         .route_layer(middleware::from_fn_with_state(state.clone(),retirement_admission))
+        // DiskStore holds the retirement lease itself. Taking it twice can
+        // deadlock when a retirement writer queues between the two reads.
+        .route("/deployments/:id/disks/:sandbox_id", delete(purge_deployment_disk))
+        .route("/deployments/:id/erasure", post(erase_company).get(company_deletion_status))
+        .route("/company-deletions/reconcile", post(reconcile_company_deletions))
+        .route("/company-deletions/archive-receipt", post(record_company_archive_receipt))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_crud_auth));
 
     let regional = Router::new()
@@ -11543,6 +12487,9 @@ mod tests {
             root: PathBuf,
             mutations: Arc<AtomicUsize>,
             inactive: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            storage: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            purge_result: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+            keep_storage: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl Drop for Fixture {
@@ -11564,6 +12511,14 @@ mod tests {
             let mutation_count = mutations.clone();
             let inactive = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
             let inactive_rows = inactive.clone();
+            let storage = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+            let storage_rows = storage.clone();
+            let purge_result = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+            let purge_reply = purge_result.clone();
+            let purge_rows = storage.clone();
+            let purge_count = mutations.clone();
+            let keep_storage = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let keep_rows = keep_storage.clone();
             let app = Router::new()
                 .route("/deployed-sandboxes", get(move || async move {
                     if inventory_available { Json(serde_json::json!([])).into_response() }
@@ -11573,11 +12528,24 @@ mod tests {
                     let rows = inactive_rows.lock().unwrap().clone();
                     async move { Json(serde_json::json!({"sandboxes": rows, "next_cursor": null})) }
                 }))
-                .route("/storage", get(|| async {
-                    Json(serde_json::json!({
+                .route("/storage", get(move || {
+                    let rows = storage_rows.lock().unwrap().clone();
+                    async move { Json(serde_json::json!({
                         "data_dir": "/data", "tmp_dir": "/tmp",
-                        "free_bytes": 10, "total_bytes": 20, "sandboxes": []
-                    }))
+                        "free_bytes": 10, "total_bytes": 20, "sandboxes": rows
+                    })) }
+                }))
+                .route("/storage/sandboxes/:id", axum::routing::delete(move |Path(id): Path<String>| {
+                    purge_count.fetch_add(1, Ordering::SeqCst);
+                    let reply = purge_reply.lock().unwrap().clone();
+                    if !keep_rows.load(Ordering::SeqCst)
+                        && reply.as_ref().is_some_and(|r| r["failed"].as_array().is_some_and(|f| f.is_empty())) {
+                        purge_rows.lock().unwrap().retain(|r| r["sandbox_id"] != id);
+                    }
+                    async move { match reply {
+                        Some(value) => Json(value).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }}
                 }))
                 .merge(extra)
                 .fallback(move |request: Request<Body>| {
@@ -11650,7 +12618,439 @@ mod tests {
                     crate::plugins::PluginStore::new(root.join("plugins")),
                 )),
             );
-            Fixture { state: api.state, registry, root, mutations, inactive }
+            Fixture { state: api.state, registry, root, mutations, inactive, storage, purge_result, keep_storage }
+        }
+
+        #[tokio::test]
+        async fn company_soft_delete_retains_storage_blocks_access_and_survives_restart() {
+            use serde_json::{json,Value};
+            let stops = Arc::new(AtomicUsize::new(0));
+            let stop_count = stops.clone();
+            let daemon = Router::new().route("/sandbox/:id/stop", axum::routing::post(move || {
+                stop_count.fetch_add(1,Ordering::SeqCst);
+                async { Json(json!({})) }
+            }));
+            let mut f = fixture_with_backend(true,daemon,None).await;
+            f.state.auth = Some(Arc::new(DashboardAuth::new("operator","password")));
+            f.state.gate_admin = true; f.state.gate_view = true;
+            let mut spec = empty().spec.clone();
+            spec.id = "company-web".into(); spec.namespace = "team-a".into();
+            spec.account_id = Some("account-a".into());
+            spec.placement = Some(crate::config::Placement::pinned("us1"));
+            spec.vm.as_mut().unwrap().correlated_creates = true;
+            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                company:"alpha".into(),role:"web".into(),ingress:vec![],
+            });
+            spec.validate().unwrap();
+            let d = f.registry.upsert(spec.clone());
+            d.set_backends(vec![Arc::new(crate::deployment::VmBackend::new(
+                "sb-retained".into(),"127.0.0.1:1".parse().unwrap()))]);
+            f.registry.persist_one(&spec.id).unwrap();
+            f.storage.lock().unwrap().push(json!({"sandbox_id":"sb-retained","parts":[{
+                "kind":"data","path":"run/sb-retained/data.ext4","bytes":4096,
+                "apparent_bytes":4096,"modified_at":1}]}));
+            let transfers = crate::transfers::Transfers::open(crate::transfers::TransferConfig {
+                public_url:"http://localhost".into(),guest_url:"http://localhost".into(),
+                dir:f.root.join("transfers"),max_bytes:1024,budget_bytes:8192,
+            },f.registry.clone(),f.state.autoscaler.vms().clone(),f.state.metrics.clone(),f.state.feed.clone()).unwrap();
+            let (_, transfer) = transfers.create(&d,&serde_json::from_value(json!({
+                "direction":"in","path":"/workspace/file","apply_on_upload":false
+            })).unwrap()).unwrap();
+            let upload_path = url::Url::parse(transfer.upload_url.as_ref().unwrap()).unwrap().path().to_string();
+            assert!(transfers.claim(upload_path.strip_prefix("/transfers/").unwrap(),true).is_some());
+            f.state.transfers = Some(transfers);
+            async fn call(f:&Fixture, method:&str, path:&str, body:Value) -> (StatusCode,Value) {
+                let mut app=router(f.state.clone());
+                let req=Request::builder().method(method).uri(path)
+                    .header(header::AUTHORIZATION,format!("Basic {}",base64::engine::general_purpose::STANDARD.encode("operator:password")))
+                    .header(header::CONTENT_TYPE,"application/json")
+                    .body(Body::from(body.to_string())).unwrap();
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app,cx)).await.unwrap();
+                let response=app.call(req).await.unwrap(); let status=response.status();
+                let bytes=axum::body::to_bytes(response.into_body(),usize::MAX).await.unwrap();
+                (status,serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            }
+            let request=json!({"confirm_company_deletion":"company-web"});
+            let (status,receipt)=call(&f,"POST","/deployments/company-web/erasure",request.clone()).await;
+            assert_eq!(status,StatusCode::ACCEPTED,"{receipt}");
+            assert_eq!(stops.load(Ordering::SeqCst),1);
+            assert!(d.backends().is_empty());
+            assert_eq!(d.state().suspended,vec!["sb-retained"]);
+            assert!(matches!(f.state.jobs.start_build("company-web",None,false,None),
+                Err(crate::jobs::StartError::BadRef(reason)) if reason.contains("company deletion")));
+            let deadline=receipt["purge_after"].as_u64().unwrap();
+            assert_eq!(deadline-receipt["requested_at"].as_u64().unwrap(),7*24*60*60);
+            assert_eq!(call(&f,"GET","/deployments/company-web",Value::Null).await.0,StatusCode::GONE);
+            assert_eq!(call(&f,"POST","/deployments/company-web/start",json!({})).await.0,StatusCode::GONE);
+            assert_eq!(call(&f,"PUT",&upload_path,json!({})).await.0,StatusCode::NOT_FOUND,
+                "previously issued HWS transfer capabilities must stop working");
+            assert_eq!(call(&f,"DELETE","/deployments/company-web/disks/sb-retained",Value::Null).await.0,
+                StatusCode::CONFLICT,"ordinary purge cannot bypass company retention");
+            let (_,listed)=call(&f,"GET","/deployments",Value::Null).await;
+            assert!(!listed.to_string().contains("company-web"));
+            let mut new_role=spec.clone();new_role.id="new-role".into();
+            assert_eq!(call(&f,"POST","/deployments",serde_json::to_value(new_role).unwrap()).await.0,StatusCode::CONFLICT);
+            for _ in 0..2 {
+                let (status,_)=call(&f,"POST","/company-deletions/reconcile",json!({})).await;
+                assert_eq!(status,StatusCode::OK);
+                assert_eq!(f.storage.lock().unwrap().len(),1);
+                assert_eq!(f.mutations.load(Ordering::SeqCst),0,"retention must prohibit destructive cleanup");
+            }
+            let restarted=Registry::new(f.root.join("deployments.json"));
+            restarted.load().unwrap();restarted.require_complete_load().unwrap();
+            assert!(restarted.retirement_frozen("company-web"));
+            let identity=crate::company_deletion::Store::identity(&spec).unwrap();
+            assert_eq!(restarted.company_deletions.get(&identity).unwrap().unwrap().purge_after,deadline);
+            assert_eq!(call(&f,"POST","/deployments/company-web/erasure",request).await.1["purge_after"],deadline);
+        }
+
+        #[tokio::test]
+        async fn cleanup_reports_recorded_scope_without_certifying_untracked_copies() {
+            for mode in ["empty", "external", "erased", "omitted", "shared", "archive-erased", "archive-shared", "archive-omitted"] {
+                let blocked = matches!(mode, "external" | "omitted" | "shared" | "archive-shared" | "archive-omitted");
+                let f = fixture(true).await;
+                let mut spec = empty().spec.clone();
+                spec.id = "company-empty".into();
+                spec.account_id = Some("account-a".into());
+                spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                    company: "trial".into(), role: "web".into(), ingress: vec![],
+                });
+                let identity = crate::company_deletion::Store::identity(&spec).unwrap();
+                let mut server = None;
+                if mode.starts_with("archive-") {
+                    spec.vm.as_mut().unwrap().workspace_archive = Some(crate::config::WorkspaceArchive {
+                        archive_id: Some("owned-archive".into()), s3_key: Some("private/key".into()), size_bytes: None,
+                    });
+                }
+                if matches!(mode, "erased" | "omitted" | "shared") {
+                    let owner = crate::company_deletion::Store::key(&identity);
+                    let digest = "a".repeat(64);
+                    let rows = if mode == "omitted" { vec![] } else {
+                        vec![serde_json::json!({"digest":digest,"status":if mode == "shared" {"blocked"} else {"erased"}})]
+                    };
+                    let app = Router::new()
+                        .route("/companies/:owner/revocation", axum::routing::post(|Path(owner): Path<String>| async move {
+                            Json(serde_json::json!({"owner":owner,"revoked":true}))
+                        }))
+                        .route("/companies/:owner/erasure", axum::routing::post(move |Path(requested): Path<String>| {
+                            assert_eq!(requested, owner);
+                            let rows = rows.clone();
+                            async move { (if mode == "shared" {StatusCode::CONFLICT} else {StatusCode::OK},
+                                Json(serde_json::json!({"owner":requested,"resources":rows,"recorded_blobs_erased":mode != "shared"}))) }
+                        }));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}", listener.local_addr().unwrap());
+                    server = Some(tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }));
+                    f.state.artifact_store.set_plugin(Some(Arc::new(crate::store_gateway::GlobalStore::new(&url, Some("test-service".into())).unwrap())));
+                    spec.vm.as_mut().unwrap().image_artifact = Some(serde_json::from_value(serde_json::json!({
+                        "store":url,"ref":digest
+                    })).unwrap());
+                    let reservation = f.registry.company_deletions.reserve(&spec, "image_publication", "local", vec![]).unwrap().unwrap();
+                    f.registry.company_deletions.finish_artifact(&reservation, &url, &digest).unwrap();
+                    f.registry.company_deletions.finish(&reservation, &[]).unwrap();
+                }
+                f.registry.upsert(spec.clone());
+                f.registry.persist_one(&spec.id).unwrap();
+                if mode == "external" {
+                    let reservation = f.registry.company_deletions.reserve(&spec, "workspace_publication", "local",
+                        vec!["external-store".into()]).unwrap().unwrap();
+                    f.registry.company_deletions.finish(&reservation, &[]).unwrap();
+                }
+                let operation = f.registry.company_deletions.begin(identity.clone(), spec.id.clone(), 0).unwrap();
+                if mode.starts_with("archive-") {
+                    let rows = if mode == "archive-omitted" { vec![] } else {
+                        vec![serde_json::json!({"archive_id":"owned-archive","erased":mode == "archive-erased"})]
+                    };
+                    let receipt = serde_json::json!({"account_id":identity.account_id,"namespace":identity.namespace,
+                        "company":identity.company,"requested_at":operation.requested_at,"purge_after":operation.purge_after,
+                        "archive_erasure_complete":mode != "archive-shared","fleet_frozen":true,"storage_writers_quiesced":true,
+                        "resources":rows,"blockers":if mode == "archive-shared" {vec!["shared consumer"]} else {vec![]}});
+                    let rejected = record_company_archive_receipt(State(f.state.clone()), axum::Extension(Caller::Ungated), Json(receipt.clone())).await;
+                    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+                    let mut wrong = receipt.clone(); wrong["account_id"] = serde_json::json!("another-account");
+                    assert_eq!(record_company_archive_receipt(State(f.state.clone()), axum::Extension(Caller::Operator), Json(wrong)).await.status(), StatusCode::CONFLICT);
+                    assert_eq!(record_company_archive_receipt(State(f.state.clone()), axum::Extension(Caller::Operator), Json(receipt.clone())).await.status(), StatusCode::NO_CONTENT);
+                    let restarted = crate::company_deletion::Store::new(&f.root.join("deployments.json"));
+                    assert_eq!(restarted.archive_receipt(&identity).unwrap(), Some(receipt));
+                }
+                for _ in 0..2 {
+                    let response = reconcile_company_deletions(State(f.state.clone()),
+                        axum::Extension(Caller::Operator), HeaderMap::new()).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                    let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let result = &report["operations"][0];
+                    assert_eq!(result["archive_request"]["identity"], serde_json::to_value(&identity).unwrap());
+                    assert_eq!(result["archive_request"]["requested_at"], operation.requested_at);
+                    assert_eq!(result["archive_request"]["fleet_frozen"], true);
+                    assert_eq!(result["archive_request"]["storage_writers_quiesced"], false,
+                        "host freeze cannot certify externally issued storage writes");
+                    assert_eq!(result["archive_request"]["referenced_archives"],
+                        serde_json::json!(if mode.starts_with("archive-") {vec!["owned-archive"]} else {vec![]}));
+                    assert_eq!(result["status"], if blocked { 409 } else { 200 }, "{report}");
+                    assert_eq!(result["receipt"]["recorded_resources_erased"], !blocked);
+                    assert_eq!(result["receipt"]["company_erasure_complete"], false);
+                    assert_eq!(result["receipt"]["blockers"].as_array().unwrap().is_empty(), !blocked);
+                    let status = company_deletion_status(State(f.state.clone()),
+                        axum::Extension(Caller::Operator), Path(spec.id.clone())).await;
+                    let body = axum::body::to_bytes(status.into_body(), usize::MAX).await.unwrap();
+                    let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(saved["recorded_resources_erased"], !blocked);
+                    assert_eq!(saved["company_erasure_complete"], false);
+                }
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+                if let Some(server) = server { server.abort(); }
+            }
+        }
+
+        #[tokio::test]
+        async fn namespace_disk_access_checks_recorded_ownership_and_stopped_pool() {
+            use serde_json::{json, Value};
+            use crate::tokens::{AdminScope, NewToken};
+            let mut f = fixture(true).await;
+            f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+            f.state.gate_admin = true;
+            f.state.gate_view = true;
+            for (id, ns, sandbox) in [("mine", "team-a", "sb-owned"), ("other", "team-b", "sb-other")] {
+                let mut spec = empty().spec.clone();
+                spec.id = id.into(); spec.namespace = ns.into(); spec.scaling.max_replicas = 0;
+                spec.account_id = Some("account-a".into());
+                spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                    company: "trial-company".into(), role: "web".into(), ingress: vec![],
+                });
+                let d = f.registry.upsert(spec);
+                d.mutate_state(|s| s.suspended.push(sandbox.into()));
+                f.registry.persist_one(id).unwrap();
+            }
+            // An attacker-controlled name must not establish disk ownership.
+            for (id, bytes) in [("sb-owned", 4096), ("sb-other", 8192), ("sb-forged", 16384)] {
+                f.storage.lock().unwrap().push(json!({"sandbox_id":id,"parts":[{
+                    "kind":"data","path":format!("run/{id}/data.ext4"),"bytes":bytes,
+                    "apparent_bytes":bytes,"modified_at":1}]}));
+                f.inactive.lock().unwrap().push(json!({"id":id,"name":"applb-mine-000000000001",
+                    "status":"stopped","image":"private-image","uptime_secs":0,
+                    "is_deployed":true,"status_changed_at":"","urls":[]}));
+            }
+            let mint = |admin, namespace: &str| f.state.tokens.mint(NewToken {
+                tunnel:false,fleet:false,name:"test".into(),admin,namespace:Some(namespace.into()),
+                deployments:vec![],expires_in_secs:None,
+            },now_secs()).unwrap().1;
+            let admin = mint(AdminScope::Admin,"team-a");
+            let view = mint(AdminScope::View,"team-a");
+            async fn request(f: &Fixture, method: &str, uri: &str, token: &str) -> (StatusCode, Value) {
+                request_body(f,method,uri,token,Body::empty()).await
+            }
+            async fn request_body(f: &Fixture, method: &str, uri: &str, token: &str, body: Body) -> (StatusCode, Value) {
+                let req = Request::builder().method(method).uri(uri)
+                    .header(header::AUTHORIZATION,format!("Bearer {token}"))
+                    .header(header::ACCEPT,"application/json")
+                    .header(header::CONTENT_TYPE,"application/json").body(body).unwrap();
+                let mut app = router(f.state.clone());
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app,cx)).await.unwrap();
+                let response = app.call(req).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(),usize::MAX).await.unwrap();
+                (status,serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            }
+            let (status, inventory) = request(&f,"GET","/disks",&view).await;
+            assert_eq!(status,StatusCode::OK);
+            assert_eq!(inventory["disks"].as_array().unwrap().len(),1);
+            assert_eq!(inventory["disks"][0]["sandbox_id"],"sb-owned");
+            assert_eq!(inventory["totals"]["bytes"],4096);
+            for secret in ["sb-other","sb-forged","/data","private-image"] { assert!(!inventory.to_string().contains(secret)); }
+            assert!(inventory.get("free_bytes").is_none());
+            let path = "/deployments/mine/disks/sb-owned";
+            assert_eq!(request(&f,"DELETE",path,&view).await.0,StatusCode::FORBIDDEN);
+            for id in ["sb-other","sb-forged","sb-missing"] {
+                assert_eq!(request(&f,"DELETE",&format!("/deployments/mine/disks/{id}"),&admin).await.0,StatusCode::NOT_FOUND);
+            }
+            let d = f.registry.get("mine").unwrap();
+            let mut spec = d.spec.clone(); spec.scaling.max_replicas = 1;
+            let updated = f.registry.upsert(spec); updated.mutate_state(|s| s.suspended.push("sb-owned".into()));
+            assert_eq!(request(&f,"DELETE",path,&admin).await.0,StatusCode::CONFLICT);
+            let mut spec = updated.spec.clone(); spec.scaling.max_replicas = 0;
+            let stopped = f.registry.upsert(spec); stopped.mutate_state(|s| s.suspended.push("sb-owned".into()));
+            f.state.disks.as_ref().unwrap().set_policy("sb-owned",Some(true),None).unwrap();
+            assert_eq!(request(&f,"DELETE",path,&admin).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.mutations.load(Ordering::SeqCst),0);
+            f.state.disks.as_ref().unwrap().set_policy("sb-owned",Some(false),None).unwrap();
+            *f.purge_result.lock().unwrap() = Some(json!({
+                "removed":["/data/run/sb-owned/scratch"],
+                "failed":[{"path":"/data/run/sb-owned/data.ext4","error":"denied"}],"bytes":512}));
+            let (status,receipt) = request(&f,"DELETE",path,&admin).await;
+            assert_eq!(status,StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(receipt["complete"],false);
+            assert!(stopped.state().suspended.contains(&"sb-owned".to_string()));
+            *f.purge_result.lock().unwrap() = Some(json!({
+                "removed":["/data/run/sb-owned"],"failed":[],"bytes":4096}));
+            // A successful daemon reply is insufficient if files remain.
+            f.keep_storage.store(true, Ordering::SeqCst);
+            let (status,receipt) = request(&f,"DELETE",path,&admin).await;
+            assert_eq!(status,StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(receipt["complete"],false);
+            assert!(stopped.state().suspended.contains(&"sb-owned".to_string()));
+            f.keep_storage.store(false, Ordering::SeqCst);
+            let (status,receipt) = request(&f,"DELETE",path,&admin).await;
+            assert_eq!(status,StatusCode::OK,"{receipt}");
+            assert_eq!(receipt["complete"],true);
+            assert_eq!(receipt["bytes"],4096);
+            assert!(stopped.state().suspended.is_empty());
+            assert!(!receipt.to_string().contains("/data"));
+            assert!(f.storage.lock().unwrap().iter().all(|r| r["sandbox_id"] != "sb-owned"));
+            assert_eq!(f.storage.lock().unwrap().len(),2,"foreign and unattributed disks remain");
+            stopped.mutate_state(|s| s.suspended.extend(["sb-other".into(),"sb-forged".into()]));
+            // Same company/account/namespace includes every role. Changing
+            // either account or company must leave that deployment untouched.
+            for (role_id, account, company, sandbox) in [
+                ("database", "account-a", "trial-company", "sb-database"),
+                ("foreign-account", "account-b", "trial-company", "sb-foreign-account"),
+                ("foreign-company", "account-a", "different-company", "sb-foreign-company"),
+            ] {
+                let mut spec = stopped.spec.clone();
+                spec.id = role_id.into(); spec.account_id = Some(account.into());
+                let policy = spec.vm.as_mut().unwrap().company_policy.as_mut().unwrap();
+                policy.company = company.into(); policy.role = "database".into();
+                let role = f.registry.upsert(spec);
+                role.mutate_state(|s| s.suspended.push(sandbox.into()));
+                f.registry.persist_one(role_id).unwrap();
+                f.storage.lock().unwrap().push(json!({"sandbox_id":sandbox,"parts":[{
+                    "kind":"data","path":format!("run/{sandbox}/data.ext4"),"bytes":2048,
+                    "apparent_bytes":2048,"modified_at":1}]}));
+            }
+            let mut remote = stopped.spec.clone();
+            remote.id = "remote-worker".into();
+            remote.vm.as_mut().unwrap().company_policy.as_mut().unwrap().role = "worker".into();
+            f.registry.set_foreign_for_test(vec![remote]);
+            let erasure = "/deployments/mine/erasure";
+            let confirm = || Body::from(json!({"confirm_company_deletion":"mine"}).to_string());
+            assert_eq!(request_body(&f,"POST",erasure,&view,confirm()).await.0,StatusCode::FORBIDDEN);
+            let before = f.mutations.load(Ordering::SeqCst);
+            assert_eq!(request_body(&f,"POST",erasure,&admin,
+                Body::from(json!({"confirm_company_deletion":"other"}).to_string())).await.0,StatusCode::BAD_REQUEST);
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            let confined = f.state.tokens.mint(NewToken {
+                tunnel:false,fleet:false,name:"single-role".into(),admin:AdminScope::Admin,
+                namespace:Some("team-a".into()),deployments:vec!["mine".into()],expires_in_secs:None,
+            },now_secs()).unwrap().1;
+            assert_eq!(request_body(&f,"POST",erasure,&confined,confirm()).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before,"authorization must precede all deletion");
+            for missing in ["account", "company"] {
+                let mut spec = stopped.spec.clone();
+                spec.id = format!("missing-{missing}");
+                if missing == "account" { spec.account_id = None; }
+                else { spec.vm.as_mut().unwrap().company_policy = None; }
+                let id = spec.id.clone();
+                f.registry.upsert(spec);
+                assert_eq!(request_body(&f,"POST",&format!("/deployments/{id}/erasure"),&admin,
+                    Body::from(json!({"confirm_company_deletion":id}).to_string())).await.0,StatusCode::CONFLICT);
+                assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            }
+            // Backups outlive their source role. Only the recorded source tuple
+            // assigns them to this request, never a reused sandbox or role name.
+            let policy_path = f.root.join("disks.json");
+            let mut saved: Value = serde_json::from_slice(&std::fs::read(&policy_path).unwrap()).unwrap();
+            for (sandbox, account, ns, company) in [
+                ("sb-history","account-a","team-a","trial-company"),
+                ("sb-other-account-history","account-b","team-a","trial-company"),
+                ("sb-other-namespace-history","account-a","team-b","trial-company"),
+                ("sb-other-company-history","account-a","team-a","different-company"),
+            ] {
+                saved["disks"][sandbox] = json!({
+                    "archive_objects":["s3://private/first","s3://private/second","s3://private/legacy"],
+                    "archive_sources":[
+                        {"uri":"s3://private/first","deployment":"retired-web",
+                            "identity":{"account_id":account,"namespace":ns,"company":company}},
+                        {"uri":"s3://private/second","deployment":"retired-web",
+                            "identity":{"account_id":account,"namespace":ns,"company":company}}
+                    ]
+                });
+            }
+            std::fs::write(&policy_path,serde_json::to_vec(&saved).unwrap()).unwrap();
+            f.state.disks.as_ref().unwrap().load().unwrap();
+            let current_roles_only = f.state.tokens.mint(NewToken {
+                tunnel:false,fleet:false,name:"current-roles-only".into(),admin:AdminScope::Admin,
+                namespace:Some("team-a".into()),deployments:vec!["mine".into(),"database".into(),"remote-worker".into()],
+                expires_in_secs:None,
+            },now_secs()).unwrap().1;
+            assert_eq!(request_body(&f,"POST",erasure,&current_roles_only,confirm()).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            let identity = crate::company_deletion::Store::identity(&stopped.spec).unwrap();
+            f.registry.company_deletions.begin(identity,"mine".into(),0).unwrap();
+            let count = f.storage.lock().unwrap().len();
+            let (status, _) = request_body(&f,"POST",erasure,&admin,confirm()).await;
+            assert_eq!(status,StatusCode::ACCEPTED,"customer requests never perform permanent cleanup");
+            assert_eq!(f.storage.lock().unwrap().len(),count);
+            assert_eq!(request(&f,"GET","/deployments/mine",&admin).await.0,StatusCode::GONE);
+            assert_eq!(request(&f,"GET",erasure,&admin).await.0,StatusCode::OK);
+            assert_eq!(request_body(&f,"POST","/company-deletions/reconcile",&admin,Body::empty()).await.0,StatusCode::FORBIDDEN);
+            let admin = f.state.tokens.mint(NewToken { tunnel:false,fleet:false,name:"cleanup worker".into(),
+                admin:AdminScope::Admin,namespace:None,deployments:vec!["*".into()],expires_in_secs:None },now_secs()).unwrap().1;
+            let erasure = "/deployments/mine/erasure?process=true";
+            let (status, receipt) = request_body(&f,"POST",erasure,&admin,confirm()).await;
+            assert_eq!(status,StatusCode::CONFLICT);
+            assert_eq!(receipt["company_erasure_complete"],false);
+            assert_eq!(receipt["deployments"],json!(["database","mine","remote-worker","retired-web"]));
+            let rows = receipt["resources"].as_array().unwrap();
+            let backup_rows: Vec<_> = rows.iter().filter(|r| r["kind"]=="disk_backup").collect();
+            assert_eq!(backup_rows.len(),1);
+            assert_eq!(backup_rows[0]["sandbox_id"],"sb-history");
+            assert_eq!(backup_rows[0]["objects"],2,"legacy objects must not inherit a later source identity");
+            assert_eq!(backup_rows[0]["status"],"blocked");
+            assert!(!receipt.to_string().contains("s3://"));
+            assert!(!receipt.to_string().contains("sb-other-account-history"));
+            assert!(!receipt.to_string().contains("sb-other-namespace-history"));
+            assert!(!receipt.to_string().contains("sb-other-company-history"));
+            assert_eq!(rows.iter().find(|r| r["sandbox_id"]=="sb-database").unwrap()["status"],"erased");
+            assert_eq!(rows.iter().find(|r| r["deployment"]=="remote-worker").unwrap()["status"],"blocked");
+            assert_eq!(rows.iter().find(|r| r["sandbox_id"]=="sb-other").unwrap()["status"],"blocked");
+            assert_eq!(rows.iter().find(|r| r["sandbox_id"]=="sb-forged").unwrap()["status"],"erased");
+            assert_eq!(f.storage.lock().unwrap().len(),3);
+            assert_eq!(f.storage.lock().unwrap()[0]["sandbox_id"],"sb-other");
+            for sandbox in ["sb-foreign-account","sb-foreign-company"] {
+                assert!(f.storage.lock().unwrap().iter().any(|r| r["sandbox_id"]==sandbox));
+                assert!(!rows.iter().any(|r| r["sandbox_id"]==sandbox));
+            }
+            assert!(f.registry.get("other").unwrap().state().suspended.contains(&"sb-other".into()));
+            // A fresh store must retain the result after purge removed its VM
+            // claim. A retry still reports both the erased and shared targets.
+            let restarted = Arc::new(crate::disks::DiskStore::new(
+                f.state.disks.as_ref().unwrap().config().clone(),
+                f.state.autoscaler.vms().clone(), f.registry.clone()));
+            restarted.load().unwrap();
+            f.state.disks = Some(restarted);
+            let before = f.mutations.load(Ordering::SeqCst);
+            let (status, retried) = request_body(&f,"POST",erasure,&admin,confirm()).await;
+            assert_eq!(status,StatusCode::CONFLICT);
+            assert_eq!(retried["resources"],receipt["resources"]);
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            // Reappearance is not permission to erase an ID a second time.
+            f.storage.lock().unwrap().push(json!({"sandbox_id":"sb-forged","parts":[{
+                "kind":"data","path":"run/sb-forged/data.ext4","bytes":1024,
+                "apparent_bytes":1024,"modified_at":2}]}));
+            let (_, retried) = request_body(&f,"POST",erasure,&admin,confirm()).await;
+            assert_eq!(retried["resources"].as_array().unwrap().iter()
+                .find(|r| r["sandbox_id"]=="sb-forged").unwrap()["status"],"blocked");
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            // Simulate interruption after deletion but before its receipt was
+            // saved. Missing bytes cannot turn an uncertain outcome into success.
+            f.storage.lock().unwrap().retain(|r| r["sandbox_id"] != "sb-forged");
+            let path = f.root.join("disks.json");
+            let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            saved["disks"]["sb-forged"]["erasures"][0]["status"] = json!("pending");
+            std::fs::write(&path,serde_json::to_vec(&saved).unwrap()).unwrap();
+            f.state.disks.as_ref().unwrap().load().unwrap();
+            let (_, uncertain) = request_body(&f,"POST",erasure,&admin,confirm()).await;
+            assert_eq!(uncertain["resources"].as_array().unwrap().iter()
+                .find(|r| r["sandbox_id"]=="sb-forged").unwrap()["status"],"blocked");
+            assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            // Failed history writes fail closed, including a subsequent retry
+            // against in-memory state that could not be persisted.
+            std::fs::create_dir(f.root.join("disks.json.tmp")).unwrap();
+            for _ in 0..2 {
+                assert_eq!(request_body(&f,"POST",erasure,&admin,confirm()).await.0,
+                    StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(f.mutations.load(Ordering::SeqCst),before);
+            }
         }
 
         /// Operations and files, end to end: the fake daemon runs every exec
@@ -11839,6 +13239,7 @@ mod tests {
             /// ran before the autoscaler re-adopted the VMs, saw an empty pool,
             /// and reported every running operation lost.
             #[tokio::test]
+            #[cfg_attr(not(target_os = "linux"), ignore = "fake guest executes Linux /proc probes on the test host")]
             async fn a_vm_briefly_missing_from_its_pool_does_not_lose_its_operations() {
                 let (f, vm, ops, _guest) = fixture_with_vm().await;
                 let (_, started) = call(
@@ -14690,6 +16091,14 @@ mod tests {
             assert!(op.contains(r#"NS_RE.test("")"#));
             assert!(op.contains(r#"href="/storage""#) && op.contains(r#"href="/releases""#), "the fleet's bar");
 
+            for namespace in ["team-a", "team-b"] {
+                let mut spec = (*empty()).spec.clone();
+                spec.id = format!("history-{namespace}");
+                spec.namespace = namespace.into();
+                let d = f.registry.upsert(spec);
+                d.set_last_boot_error(1234, format!("{namespace} create failed"));
+                d.note_boot_success();
+            }
             let metrics = |c: Caller| {
                 metrics_snapshot(State(f.state.clone()), Query(MetricsQuery::default()), Some(axum::Extension(c)))
             };
@@ -14697,6 +16106,12 @@ mod tests {
             assert_eq!(ns_view["host"]["available"], false, "no host usage behind a namespace wall");
             assert_eq!(ns_view["host"]["cpu_count"], 0);
             assert!(ns_view.get("obs").is_none());
+            let pools = ns_view["deployments"].as_array().unwrap();
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0]["pool"]["boot_failure_history"], serde_json::json!([
+                {"at": 1234, "error": "team-a create failed"}
+            ]));
+            assert!(pools[0]["pool"].get("last_boot_error").is_none());
             let op_view: serde_json::Value = serde_json::from_str(&body(metrics(Caller::Operator).await.into_response()).await).unwrap();
             assert!(op_view["host"].is_object());
         }
@@ -14720,6 +16135,9 @@ mod tests {
             };
             f.state.jobs.remember_for_test(job("job-mine", "mine"));
             f.state.jobs.remember_for_test(job("job-theirs", "obsolete"));
+            let mut old_owner = job("job-old-owner", "mine");
+            old_owner.target_namespace = Some("team-b".into());
+            f.state.jobs.remember_for_test(old_owner);
 
             let (summary, _) = f
                 .state
@@ -14741,6 +16159,12 @@ mod tests {
                 get_job(State(f.state.clone()), Path(id.to_string()), c.map(axum::Extension))
             };
             assert_eq!(get("job-mine", Some(caller.clone())).await.into_response().status(), StatusCode::OK);
+            assert_eq!(get("job-old-owner", Some(caller.clone())).await.into_response().status(), StatusCode::NOT_FOUND);
+            let listed = deployment_jobs(State(f.state.clone()), Path("mine".into()), Some(axum::Extension(caller.clone()))).await.into_response();
+            let bytes = axum::body::to_bytes(listed.into_body(), usize::MAX).await.unwrap();
+            let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(listed[0]["id"], "job-mine");
             let theirs = get("job-theirs", Some(caller.clone())).await.into_response();
             let never = get("job-never", Some(caller)).await.into_response();
             assert_eq!(theirs.status(), StatusCode::NOT_FOUND);
@@ -15143,6 +16567,77 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn correlated_delete_archives_only_settled_empty_deployments() {
+            let sandbox = "sb-0123456789abcdef0123456789abcdef";
+            for case in ["ready", "missing receipt", "wrong receipt", "wrong sandbox", "unobserved",
+                "incomplete history", "unknown attempt", "runtime remains", "inventory unavailable", "archive failure"] {
+                let mut f = fixture(case != "inventory unavailable").await;
+                let d = f.registry.get("obsolete").unwrap();
+                d.mutate_state(|s| {
+                    s.allocation_history_complete = case != "incomplete history";
+                    s.create_attempts.push(crate::retirement::CreateAttempt {
+                        name: "applb-obsolete-1".into(), sandbox_id: Some(sandbox.into()),
+                        allocation: Some(crate::allocation::Intent { operation_id: "create-1".into(),
+                            request_digest: "request".into(), backend_request_digest: "backend".into(),
+                            transport: "http://daemon".into() }),
+                        receipt: (case != "missing receipt").then(|| crate::allocation::Receipt {
+                            operation_id: "create-1".into(), sandbox_id: if case == "wrong sandbox" {"sb-ffffffffffffffffffffffffffffffff"} else {sandbox}.into(),
+                            request_digest: if case == "wrong receipt" {"wrong"} else {"request"}.into(),
+                            backend_request_digest: "backend".into(),
+                        }),
+                        runtime_observed: case != "unobserved", ..Default::default()
+                    });
+                    if case == "unknown attempt" { s.create_attempts.push(Default::default()); }
+                });
+                if case == "runtime remains" {
+                    f.inactive.lock().unwrap().push(serde_json::json!({
+                        "id":sandbox, "name":"renamed", "status":"stopped",
+                        "image":"artifacts", "uptime_secs":0, "is_deployed":true, "status_changed_at":"", "urls":[]
+                    }));
+                }
+                if case == "archive failure" {
+                    std::fs::write(f.registry.state_dir().join("retired"), b"not a directory").unwrap();
+                }
+                f.state.gate_admin = true;
+                let (_, token) = f.state.tokens.mint(crate::tokens::NewToken {
+                    tunnel: false, fleet: false, name: "namespace admin".into(),
+                    admin: crate::tokens::AdminScope::Admin, namespace: Some(d.spec.namespace.clone()),
+                    deployments: vec![], expires_in_secs: None,
+                }, now_secs()).unwrap();
+                let saved = (*d.state()).clone();
+                let mut app = router(f.state.clone());
+                let request = Request::builder().method("DELETE").uri("/deployments/obsolete")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty()).unwrap();
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app, cx)).await.unwrap();
+                let response = app.call(request).await.unwrap();
+                let expected = match case {
+                    "ready" => StatusCode::NO_CONTENT,
+                    "inventory unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                    "archive failure" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert_eq!(status, expected, "{case}: {}", String::from_utf8_lossy(&body));
+                if case == "ready" {
+                    assert!(f.registry.get("obsolete").is_none());
+                    let files: Vec<_> = std::fs::read_dir(f.registry.state_dir().join("retired")).unwrap().map(Result::unwrap).collect();
+                    assert_eq!(files.len(), 1);
+                    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+                    assert_eq!(report["state"], serde_json::to_value(saved).unwrap());
+                    let restarted = Registry::new(f.root.join("deployments.json"));
+                    restarted.load().unwrap();
+                    restarted.require_complete_load().unwrap();
+                    assert!(restarted.get("obsolete").is_none());
+                } else {
+                    assert!(f.registry.get("obsolete").is_some());
+                    assert_eq!(*d.state(), saved);
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn retired_record_archives_exact_history_and_does_not_resurrect_on_restart() {
             let f = fixture(true).await;
             let d = f.registry.get("obsolete").unwrap();
@@ -15445,6 +16940,112 @@ mod tests {
                 f.state.plugins.set("obs", true, Some(json!({
                     "url": url, "api_token": {"secret": "app-obs", "key": "api_token"}, "auto_install": false,
                 }))).await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn company_erasure_coordinates_peers_without_crossing_identity_or_hiding_offline_hosts() {
+                for live in [true, false] {
+                    let gate = |f: &mut Fixture| {
+                        f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                        f.state.gate_admin = true;
+                        f.state.gate_view = true;
+                        *f.purge_result.lock().unwrap() = Some(json!({"removed":["disk"],"failed":[],"bytes":1024}));
+                    };
+                    let p = pair_with(live, gate, gate).await;
+                    let mut anchor = spec("company-web", "us4");
+                    anchor.namespace = "team-a".into(); anchor.account_id = Some("account-a".into());
+                    anchor.scaling.max_replicas = 0;
+                    anchor.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+                        company:"alpha".into(), role:"web".into(), ingress:vec![],
+                    });
+                    let mut worker = anchor.clone(); worker.id = "company-worker".into();
+                    worker.placement.as_mut().unwrap().home = Some("us5".into());
+                    worker.vm.as_mut().unwrap().company_policy.as_mut().unwrap().role = "worker".into();
+                    p.a.registry.upsert(anchor.clone()).mutate_state(|s| s.suspended.push("sb-local".into()));
+                    p.b.registry.upsert(worker.clone()).mutate_state(|s| s.suspended.extend(["sb-peer".into(),"sb-shared".into()]));
+                    p.a.registry.set_foreign_for_test(vec![worker.clone()]);
+                    p.b.registry.set_foreign_for_test(vec![anchor.clone()]);
+                    let mut other = worker.clone(); other.id = "other-company".into();
+                    other.vm.as_mut().unwrap().company_policy.as_mut().unwrap().company = "beta".into();
+                    p.b.registry.upsert(other).mutate_state(|s| s.suspended.push("sb-shared".into()));
+                    for (f, ids) in [(&p.a, vec!["sb-local"]), (&p.b, vec!["sb-peer","sb-shared"])] {
+                        for id in ids {
+                            f.storage.lock().unwrap().push(json!({"sandbox_id":id,"parts":[{
+                                "kind":"data","path":format!("run/{id}/data.ext4"),"bytes":1024,
+                                "apparent_bytes":1024,"modified_at":1}]}));
+                        }
+                    }
+                    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("operator:password"));
+                    let auth = [("authorization",basic.as_str())];
+                    let path = "/deployments/company-web/erasure";
+                    let shard = format!("{path}?scope=host");
+                    let request = json!({"confirm_company_deletion":"company-web"});
+                    assert_eq!(send(&p.a_url,"POST",&shard,&auth,Some(request.clone())).await.0,StatusCode::FORBIDDEN);
+                    // Peer authentication alone does not authorize the customer operation.
+                    assert_eq!(send(&p.b_url,"POST",&shard,&[(HOP,"us4"),(TOKEN,PEER_TOKEN)],Some(request.clone())).await.0,
+                        StatusCode::UNAUTHORIZED);
+                    let wrong_identity = json!({"confirm_company_deletion":"company-web",
+                        "expected_identity":{"account_id":"account-b","namespace":"team-a","company":"alpha"}});
+                    assert_eq!(send(&p.b_url,"POST",&shard,&[(HOP,"us4"),(TOKEN,PEER_TOKEN),("authorization",basic.as_str())],
+                        Some(wrong_identity)).await.0,StatusCode::CONFLICT);
+                    assert_eq!(p.a.mutations.load(Ordering::SeqCst),0);
+                    assert_eq!(p.b.mutations.load(Ordering::SeqCst),0);
+                    let (_, raw) = p.a.state.tokens.mint(crate::tokens::NewToken {
+                        tunnel:false, fleet:true, name:"company admin".into(),
+                        admin:crate::tokens::AdminScope::Admin, namespace:Some("team-a".into()),
+                        deployments:vec![], expires_in_secs:None,
+                    },now_secs()).unwrap();
+                    p.b.state.tokens.replace_mirror("us4",p.a.state.tokens.fleet_export(now_secs())).unwrap();
+                    let bearer = format!("Bearer {raw}");
+                    let auth = [("authorization",bearer.as_str())];
+                    for f in [&p.a, &p.b] {
+                        f.registry.company_deletions.begin(crate::company_deletion::Store::identity(&anchor).unwrap(),
+                            anchor.id.clone(),0).unwrap();
+                    }
+                    let (status, _, _) = send(&p.a_url,"POST",path,&auth,Some(request.clone())).await;
+                    assert_eq!(status,StatusCode::ACCEPTED);
+                    assert_eq!(p.a.storage.lock().unwrap().len(),1,"soft deletion must retain bytes");
+                    assert_eq!(p.b.storage.lock().unwrap().len(),2);
+                    let auth = [("authorization",basic.as_str())];
+                    let path = "/deployments/company-web/erasure?process=true";
+                    let (status, _, receipt) = send(&p.a_url,"POST",path,&auth,Some(request.clone())).await;
+                    assert_eq!(status,StatusCode::CONFLICT,"{receipt}");
+                    assert_eq!(receipt["company_erasure_complete"],false);
+                    assert!(p.a.storage.lock().unwrap().is_empty());
+                    let hosts = receipt["hosts"].as_array().unwrap();
+                    assert_eq!(hosts.iter().find(|r| r["host"]=="us6").unwrap()["status"],"unconfirmed");
+                    assert_eq!(hosts.iter().find(|r| r["host"]=="us5").unwrap()["status"],if live { "reported" } else { "unconfirmed" });
+                    if live {
+                        let rows = receipt["resources"].as_array().unwrap();
+                        let erased = rows.iter().find(|r| r["sandbox_id"]=="sb-peer").unwrap();
+                        assert_eq!(erased["status"],"erased"); assert_eq!(erased["host"],"us5");
+                        assert_eq!(rows.iter().find(|r| r["sandbox_id"]=="sb-shared").unwrap()["status"],"blocked");
+                        assert_eq!(p.b.storage.lock().unwrap().len(),1);
+                    } else {
+                        assert_eq!(p.b.storage.lock().unwrap().len(),2);
+                        assert_eq!(p.b.mutations.load(Ordering::SeqCst),0);
+                    }
+                    let before = (p.a.mutations.load(Ordering::SeqCst),p.b.mutations.load(Ordering::SeqCst));
+                    let (_,_,retried) = send(&p.a_url,"POST",path,&auth,Some(request)).await;
+                    assert_eq!(retried["resources"],receipt["resources"]);
+                    assert_eq!((p.a.mutations.load(Ordering::SeqCst),p.b.mutations.load(Ordering::SeqCst)),before);
+                    if live {
+                        // Both hosts may coordinate the same company at once.
+                        // Neither may hold its shard gate while waiting on a peer.
+                        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            tokio::join!(
+                                send(&p.a_url,"POST",path,&auth,Some(json!({"confirm_company_deletion":"company-web"}))),
+                                send(&p.b_url,"POST","/deployments/company-worker/erasure?process=true",&auth,
+                                    Some(json!({"confirm_company_deletion":"company-worker"})))
+                            )
+                        }).await.expect("concurrent coordinators must not deadlock");
+                        for (status, _, body) in [a, b] {
+                            assert_eq!(status,StatusCode::CONFLICT,"{body}");
+                            assert!(body["hosts"].as_array().unwrap().iter().any(|h| h["status"]=="reported"),"{body}");
+                        }
+                        assert_eq!((p.a.mutations.load(Ordering::SeqCst),p.b.mutations.load(Ordering::SeqCst)),before);
+                    }
+                }
             }
 
             #[tokio::test]
@@ -15774,6 +17375,16 @@ mod tests {
                 let placed = p.b.registry.get("placed").expect("registered on us5");
                 assert_eq!(placed.spec.placement.as_ref().and_then(|p| p.home.as_deref()), Some("us5"));
                 assert!(p.a.registry.get("placed").is_none());
+                // The client's next call (its build, say) reaches the new home
+                // at once, without waiting for us4's fleet feed to hear of it.
+                let (status, h, body) =
+                    send(&p.a_url, "GET", "/deployments/placed", &[], None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(
+                    served_by(&h),
+                    Some("us5"),
+                    "us4 answered for a deployment it just placed on us5"
+                );
 
                 let pinned = json!({"id": "pinned", "routes": [], "vm": {"driver": "kvm", "port": 8080},
                     "placement": {"mode": "pinned", "home": "us4"}});
@@ -17206,6 +18817,9 @@ mod tests {
             // history is fleet state.
             assert!(matches!(at("/jobs", "/jobs"), Verdict::Forbidden(_)));
             assert!(matches!(at("/services", "/services"), Verdict::Forbidden(_)));
+            // Operator scheduling receivers and cross-namespace status are fleet-only.
+            assert!(matches!(at("/api/plugins", "/api/plugins"), Verdict::Forbidden(_)));
+            assert!(matches!(at("/api/plugins/:id", "/api/plugins/scheduling-alerts"), Verdict::Forbidden(_)));
             // Billable usage names every metered account on the host.
             assert!(matches!(at("/usage", "/usage"), Verdict::Forbidden(_)));
             assert!(matches!(at("/fleet", "/fleet"), Verdict::Forbidden(_)));
