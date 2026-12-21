@@ -359,6 +359,7 @@ mod tests {
             let id:String=sqlx::query_scalar("SELECT operation_id FROM ci_vm_creation WHERE job_id=$1")
                 .bind(&job).fetch_one(d.store.pool()).await.unwrap();
             d.bus.js_delete_streams().await.unwrap();
+            let original_executor = (mode == 4).then(|| d.clone());
             drop(d);
             let d=crate::dispatch::tests::test_dispatcher(root.path()).await;
             state.deny_cancel.store(true,Ordering::SeqCst);
@@ -382,6 +383,16 @@ mod tests {
             let original_boot=d.store.get_job(&job).await.unwrap().unwrap().executor_boot.unwrap();
             assert!(!d.store.start_job_for_boot(&job,"hd-local",&sandbox,"fingerprint",1,original_boot).await.unwrap(),
                 "a delayed acquisition owner must not execute after recovery");
+            if let Some(original) = original_executor {
+                assert!(crate::vm_cleanup::handoff(&original,&job,"another-runner",1,&sandbox,
+                    crate::store::JobStatus::Cancelled,None).await.is_err());
+                for _ in 0..2 {
+                    crate::vm_cleanup::handoff(&original,&job,"hd-local",1,&sandbox,
+                        crate::store::JobStatus::Cancelled,None).await.unwrap();
+                }
+                assert_eq!(d.store.get_job(&job).await.unwrap().unwrap().status,"running",
+                    "the losing sender must preserve recovery's retry decision");
+            }
             if mode==2 {
                 state.delayed.notify_one();
                 tokio::time::timeout(Duration::from_secs(5),state.late_finished.notified()).await.unwrap();
