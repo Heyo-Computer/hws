@@ -25,7 +25,7 @@ These pages document every app-lb admin endpoint that the [`hws`](../../app-lb/h
 
 ```toml
 [dependencies]
-hws = { version = "0.2", default-features = false }
+hws = { version = "0.6", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

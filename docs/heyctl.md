@@ -79,7 +79,7 @@ As a library (the Heyo Web Services SDK):
 
 ```toml
 [dependencies]
-hws = { version = "0.2", default-features = false }
+hws = { version = "0.6", default-features = false }
 ```
 
 The library is async. The `blocking` feature adds `hws::blocking::Client`, which is what the CLI uses. The [crate README](../app-lb/heyctl/README.md#as-a-library) has a quick start that creates a workload, reads its telemetry and rolls it out with a namespace token; [`examples/namespace_workload.rs`](../app-lb/heyctl/examples/namespace_workload.rs) is the same program. `cargo doc -p hws --no-default-features --open` builds the API docs; the [changelog](../app-lb/heyctl/CHANGELOG.md) lists what changed between releases.
