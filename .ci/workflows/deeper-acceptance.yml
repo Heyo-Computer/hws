@@ -1,0 +1,24 @@
+name: deeper-lookahead-acceptance
+on: submit
+jobs:
+  validate:
+    vm:
+      driver: firecracker
+      build:
+        dockerfile: .ci/image/ci/Dockerfile
+        context: .ci/image/ci
+        size_mb: 6144
+      size_class: large
+      disk_size_gb: 10
+      ttl_seconds: 1800
+    timeout-minutes: 10
+    steps:
+      - name: Verify integrated tree on Linux
+        run: |
+          set -eu
+          test "$(uname -s)" = Linux
+          test "$(cat .queue-fixture/trunk)" = 2
+          git rev-parse HEAD
+          for f in .queue-fixture/*; do printf '%s=' "$f"; cat "$f"; done
+          sleep 90
+          test ! -e .queue-fixture/fail
