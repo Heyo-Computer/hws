@@ -294,9 +294,9 @@ export class UnknownRegion extends Error {
  * The config to serve a signed-in caller's request with: their region's app-lb
  * and git remote, their namespace, and the namespace token as the credential.
  *
- * app-obs and ci keep whatever this process is configured with. A namespace
- * reads its telemetry through app-lb's obs plugin, with the credential set
- * here, so nothing is lost by leaving them alone.
+ * app-obs and ci are dropped. Whatever this process is configured with for
+ * them is an operator's credential, not the caller's. A namespace reads its
+ * telemetry through app-lb's obs plugin, with the credential set here.
  */
 export function configForSignIn(config: Config, oauth: OAuthResource, signIn: SignIn): Config {
   const known = Object.keys(oauth.regions);
@@ -310,5 +310,10 @@ export function configForSignIn(config: Config, oauth: OAuthResource, signIn: Si
     applb: applbUrl ? { baseUrl: applbUrl, auth, namespace: signIn.namespace } : undefined,
     remote: remoteUrl ? { baseUrl: remoteUrl, auth } : undefined,
     remoteNamespace: signIn.namespace,
+    // Never this process's own app-obs or ci credential: it is not the
+    // caller's, and nothing checks the caller's namespace against it.
+    obs: undefined,
+    ci: undefined,
+    connector: true,
   };
 }

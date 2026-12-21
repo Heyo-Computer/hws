@@ -299,8 +299,8 @@ export function diagnosticTools(clients: Clients, config: Config): Tool[] {
       description:
         "One namespace's telemetry: each deployment's requests, errors, latency, CPU and " +
         "memory over a window, plus one deployment's series and recent errors when " +
-        "`deployment` is given. fleet_overview for a namespace-confined credential — call " +
-        "it first for 'how are my apps doing'. Read through app-lb's obs plugin with the " +
+        "`deployment` is given. The overview a namespace-confined credential can read: " +
+        "the answer to 'how are my apps doing'. Read through app-lb's obs plugin with the " +
         "caller's own credential; the plugin must be installed in the namespace, and " +
         "nothing is collected before it is.",
       schema: {

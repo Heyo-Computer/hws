@@ -54,8 +54,36 @@ export function buildTools(config: Config): Tool[] {
   // A hosted server lists only what it can reach. Over stdio the operator's own
   // config decides, and a tool that explains what to set is worth keeping.
   const usable = config.http ? all.filter((t) => reachable(t.name, config)) : all;
-  return workflowFirst(usable).map(validated);
+  const offered = config.connector ? usable.filter((t) => !CONNECTOR_HIDDEN.has(t.name)) : usable;
+  return workflowFirst(offered).map(validated);
 }
+
+/**
+ * Tools a signed-in connector caller is not offered.
+ *
+ * Two reasons, both about a listing a directory reviewer runs tool by tool as
+ * a customer holding one namespace. The `*_request` tools take an HTTP method,
+ * so one tool is both a read and a delete and no annotation describes it. The
+ * rest call routes app-lb refuses to a namespace-confined caller (`/certs`,
+ * `/feeds`, the disk purges and sweep: none is in `narrows_itself` in
+ * `app-lb/src/admin.rs`), or app-obs directly (`fleet_overview`), which such a
+ * caller has no credential for. `applb_security_events` does answer, narrowed,
+ * but what it proposes is a fleet-wide rule posted with `applb_request`.
+ *
+ * Operators keep all of them: over stdio, and over HTTP with an `applb_…` token.
+ */
+export const CONNECTOR_HIDDEN = new Set([
+  "applb_request",
+  "obs_request",
+  "ci_request",
+  "fleet_overview",
+  "applb_feeds",
+  "applb_certs",
+  "applb_security_events",
+  "applb_purge_disk",
+  "applb_purge_orphan_disks",
+  "applb_sweep_disks",
+]);
 
 /** Tools that do nothing but call ci, or app-obs. */
 const CI_ONLY = new Set([

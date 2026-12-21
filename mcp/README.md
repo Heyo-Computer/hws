@@ -415,7 +415,7 @@ Cross-service, shaped like the question rather than the endpoint.
 | `heyo_whoami` | read-only | What this server's credential is and what it may do: admin scope, namespace, deployment scope and expiry. |
 | `diagnose_deployment` | read-only | Everything about one deployment at once: app-lb's record and its VM pool, app-obs's bucketed series, and the most recent error-level logs. |
 | `deployment_logs` | read-only | Log lines for one deployment, newest first, with the filters app-obs supports: time window or explicit from/to, level, backend, a substring query, and a cursor for paging. |
-| `namespace_telemetry` | read-only | One namespace's telemetry: each deployment's requests, errors, latency, CPU and memory over a window, plus one deployment's series and recent errors when `deployment` is given. fleet_overview for a namespace-confined credential — call it first for 'how are my apps doing'. |
+| `namespace_telemetry` | read-only | One namespace's telemetry: each deployment's requests, errors, latency, CPU and memory over a window, plus one deployment's series and recent errors when `deployment` is given. |
 | `diagnose_vm_boot` |  | Why a VM deployment boots but never passes its health check (ready 0, boot timeouts). |
 | `fleet_overview` | read-only | The whole managed fleet in one call: app-obs's per-deployment rows with host CPU and memory, app-lb's current topology with health and drain state, and app-obs's ingest counters. |
 | `diagnose_empty_pool` | read-only | Why a deployment's VM pool is empty or will not fill. |

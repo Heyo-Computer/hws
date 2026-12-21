@@ -180,7 +180,7 @@ When a call returns 401 or 403, run `heyo_whoami`. It reports the current creden
 | `applb_drain_upstream` | destructive. Take a static upstream out of rotation. |
 | `applb_uncordon_upstream` | Put it back. |
 | `applb_evict_vm` | destructive. Destroy one pool VM. |
-| `applb_exec` | destructive. Run a command in a deployment's guest. Args `id`, `command`, `cwd`, `env`, `timeout_secs`, `wake`, `sandbox_id`, `max_chars` (output returned, default 12,000, max 200,000). |
+| `applb_exec` | destructive. Run a command in a deployment's guest. Args `id`, `command`, `cwd`, `env`, `timeout_secs`, `wake`, `sandbox_id`, `max_chars` (output returned, default 12,000, max 100,000). |
 | `applb_purge_disk`, `applb_purge_orphan_disks`, `applb_sweep_disks` | destructive. "Orphaned" is app-lb's inference, so review before purging. |
 
 ### Sandboxes
@@ -322,6 +322,8 @@ HEYO_MCP_REGIONS='{"us5":{"applb":"https://admin.us5.heyo.work","remote":"https:
 ```
 
 Sign-in is on when the first two are set. The region ids must be the ones the auth service offers (`MCP_OAUTH_REGIONS` there). Without `HEYO_MCP_REGIONS`, every sign-in uses `APPLB_URL` and `REMOTE_URL`.
+
+A signed-in caller is a customer holding one namespace, and is offered fewer tools than an operator. The raw request tools (`applb_request`, `obs_request`, `ci_request`) are withheld, and so are the tools app-lb refuses to a namespace-confined caller: `fleet_overview`, `applb_feeds`, `applb_certs`, `applb_security_events`, `applb_purge_disk`, `applb_purge_orphan_disks` and `applb_sweep_disks`. The ci tools are withheld too, because a signed-in caller never uses this server's own ci or app-obs credential. Over stdio, or over HTTP with an `applb_…` token, nothing changes.
 
 What the server then does:
 

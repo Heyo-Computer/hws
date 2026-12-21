@@ -29,8 +29,13 @@ import { checkSpec, rulesFor, suffixRoutesWithoutCerts } from "../applb/rules.js
 
 const DESTRUCTIVE = DESTRUCTIVE_PREFIX;
 
-/** The most output `applb_exec` and `sandbox_exec` return in one call. */
-export const GUEST_MAX_CHARS = 200_000;
+/**
+ * The most output `applb_exec` and `sandbox_exec` return in one call.
+ *
+ * Claude's apps reject a tool result over about 150,000 characters, and the
+ * output is JSON-escaped inside a larger record, so the cap sits well under it.
+ */
+export const GUEST_MAX_CHARS = 100_000;
 
 export interface GuestExec {
   sandbox_id?: string;
