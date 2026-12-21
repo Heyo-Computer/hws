@@ -297,9 +297,8 @@ impl Dispatcher {
         let partial = req.only.iter().any(|s| !s.trim().is_empty())
             || req.workflow_id.is_some()
             || req.rerun.is_some();
-        if req.queue && (partial || !release_policy.as_ref().is_some_and(|policy|
-            policy.submission_mode == crate::release_policy::SubmissionMode::SpeculativeCandidates)) {
-            return Err(DispatchError::Workflow("--queue requires a full submission and an operator-enabled speculative queue".into()));
+        if req.queue && (partial || release_policy.is_none()) {
+            return Err(DispatchError::Workflow("queued submission requires a full submission with publication authority".into()));
         }
         let operator_plan = match release_policy.as_ref().filter(|_| !partial) {
             Some(policy) => Some(crate::release_policy::prepare(self, &repo_url, policy).await
@@ -662,8 +661,7 @@ impl Dispatcher {
             return Err(DispatchError::Workflow("queued submission must contain validation and publication workflows".into()));
         }
         if candidate.is_none()
-            && release_policy.as_ref().is_some_and(|p|
-                p.submission_mode == crate::release_policy::SubmissionMode::SpeculativeCandidates)
+            && release_policy.is_some()
             && let Some(release) = &release_run_id
         {
             let (_, request, plan) = planned.iter().find(|(id, _, _)| id == release).unwrap();

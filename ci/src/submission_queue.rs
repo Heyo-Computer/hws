@@ -273,10 +273,6 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     let policy =
         crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
             .ok_or_else(|| anyhow::anyhow!("queue repository no longer has a release policy"))?;
-    ensure!(
-        policy.submission_mode == crate::release_policy::SubmissionMode::SpeculativeCandidates,
-        "speculative policy disabled; pending queue remains paused"
-    );
     let pending = sqlx::query(
         "SELECT q.*,r.status AS parent_status,r.workflow_id FROM ci_submission_queue q
         JOIN ci_run r ON r.id=q.id WHERE q.repository=$1 AND q.target_ref=$2 AND q.status='pending'
@@ -650,7 +646,7 @@ mod tests {
             std::env::set_var("CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED", "true");
             std::env::set_var("CI_RELEASE_POLICIES", json!({repository:{"namespace": if tenant {Some(namespace)} else {None}, "workflow_path":".ci/workflows/release.yml",
                 "workflow":"on: release\njobs:\n  merge:\n    steps:\n      - uses: ci/merge-release\n        with:\n          manifests: '[]'\n          token: '${{ secrets.MISSING_TOKEN || secrets.GIT_TOKEN }}'\n",
-                "submission_mode":"speculative_candidates"}}).to_string());
+                "submission_mode":"publish_candidates"}}).to_string());
             std::env::set_var("CI_RELEASE_BUILDS", json!({repository:{"workflow_id":"fixture","git_ref":"refs/heads/main",
                 "components":{"fixture":{"workflow":".ci/workflows/build.yml","job":"build","artifact":"fixture"}}}}).to_string());
         }
@@ -679,12 +675,14 @@ mod tests {
             .unwrap();
             let req: SubmitRequest = serde_json::from_value(json!({
                 "repository":{"name":"fixture","url":repository,"defaultBranch":"main","releaseBaseSha":base},
-                "ref":format!("refs/heads/{branch}"),"after":source.base_revision,"queue":true,
-                "source":{"format":"git-patch-queued","contentBase64":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&source).unwrap())}
+                "ref":format!("refs/heads/{branch}"),"after":source.base_revision,"queue":false,
+                "source":{"format":"git-patch","contentBase64":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&source).unwrap())}
             })).unwrap();
             if tenant {
                 let other = d.store.register_repo_in("other", repository, "other", None, None, None).await.unwrap();
-                assert!(d.submit(&req, None, Some(&other)).await.is_err(), "another namespace cannot inherit this queue policy");
+                let mut explicit = req.clone();
+                explicit.queue = true;
+                assert!(d.submit(&explicit, None, Some(&other)).await.is_err(), "another namespace cannot inherit this queue policy");
             }
             let first = d.submit(&req, None, repo.as_ref()).await.unwrap();
             let again = d.submit(&req, None, repo.as_ref()).await.unwrap();

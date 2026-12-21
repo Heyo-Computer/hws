@@ -461,16 +461,14 @@ git submit --dirty      # include uncommitted tracked changes
 git submit --only apps  # run one workflow file, skip the rest
 ```
 
-Before a full submission, the client checks that the selected revision contains
-the freshly fetched default-branch tip. For a clean checked-out feature branch,
-it merges that tip and publishes the branch with a normal, non-force push before
-starting CI. A conflicting merge stays in the worktree for resolution; no jobs
-start. `pr<number>` also requires that checkout to match the PR head and uses
-`gh` to verify its branch, repository and target before updating it.
-Dirty checkouts, detached heads, `--ref`, and `--dry-run` do not automatically
-merge. Explicit `--only` validation can still test an older revision without
-publishing it. This check does not lock trunk: publication still refuses if
-another submission advances it during validation.
+For full submissions, CI integrates the published source with current trunk and
+validates speculative candidates before publication. The client never merges
+trunk into the local checkout. It publishes an unpublished clean feature head
+with a normal, non-force push; explicit revisions, PR selectors and dry runs
+never push. Conflicts fail the queued submission without leaving a local merge
+in progress. Explicit `--only` validation can test an older revision or dirty
+patch without publishing it. If trunk moves during validation, CI rebuilds the
+affected candidates rather than publishing stale test results.
 
 The client follows accepted runs by default, printing workflow, job, and step
 transitions with elapsed times. It waits for the submission's release run as well
@@ -2199,17 +2197,19 @@ not live infrastructure configuration.
 
 ### Two-change speculative submissions
 
-`submission_mode: speculative_candidates` opts a fleet repository into a durable
-FIFO queue. It retains the same validated-artifact publication and environment-owned
-deployment contract as `publish_candidates`. Upgrade every CI executor before
-enabling this mode; namespace repository policies do not support it.
+Full submissions with operator-granted publication authority enter a durable FIFO
+queue by default, for fleet and namespace repositories. Scheduling does not change
+the repository's release mode or grant deployment permissions. The legacy
+`speculative_candidates` mode remains an alias for `publish_candidates`.
 
-Submit a published branch or PR with `git submit --queue`, including
-`git submit pr455 --queue` or `git submit --queue --ref <commit>`. The client leaves
-the source branch unchanged. Dirty, partial and unpublished submissions are rejected.
-Without `--queue`, the existing client-side trunk integration remains unchanged.
-Queued requests use the `git-patch-queued` wire format so older controllers reject
-them instead of silently ignoring the queue flag and publishing directly.
+Use `git submit`, `git submit pr455`, or `git submit --ref <published-commit>`.
+The client leaves the source history unchanged and pushes an unpublished clean
+feature head without merging trunk locally. Explicit revisions and dry runs never
+push. Queued publication requires an exact published commit; use `--only` for
+patch or dirty validation. Partial submissions and repositories without publication
+authority remain validation-only. `--queue` is still accepted as an explicit
+requirement for publication authority, but is not needed for speculative scheduling.
+Upgrade every CI controller before publishing the new default client.
 
 For requests A and B on trunk M, the controller prepares immutable M+A, M+B and
 M+A+B commits under `refs/heads/ci-candidates/`. Ordinary CI workers validate each
@@ -2229,7 +2229,8 @@ trunk. An uncertain publication outcome pauses the queue with an error and retai
 the exact candidate for operator recovery; CI does not guess whether a push landed.
 
 The returned submission run is the completion boundary, including artifact
-retention. Deployment remains a separate environment policy. Candidate Git refs
+retention. Candidate-publication repositories deploy through separate environment
+policies; other release modes retain their configured deployment behavior. Candidate Git refs
 are retained for source replay; this mode does not yet garbage-collect them.
 
 ### Immutable release catalog (foundation)
