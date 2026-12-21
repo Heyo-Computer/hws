@@ -312,6 +312,7 @@ jobs:
           export CI_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/ci_release_retry
           export CI_TEST_NATS_URL=nats://127.0.0.1:44222
           export CI_NATS_URL="$CI_TEST_NATS_URL"
+          cargo test --locked --bin ci submission_queue::tests::deeper_predictions_respect_budget_and_wait_for_cancelled_execution -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::active_submissions_coalesce_without_reusing_different_work_or_reruns -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::namespace_submission_checks_only_selected_workflows -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::queued_jobs_are_not_delivered_before_capacity_or_prefetched -- --ignored --exact --test-threads=1
@@ -332,6 +333,7 @@ jobs:
           cargo test --locked --bin ci store::tests::preparation_failure_releases_instance_without_erasing_runner_work -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci store::tests::preparation_boundary_cannot_release_execution_or_legacy_claims -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::failed_preparation_does_not_block_ci_app_drain -- --ignored --exact --test-threads=1
+          cargo test --locked --bin ci dispatch::tests::cancelled_image_waiter_releases_preparation_without_touching_the_builder -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::delivery_racing_instance_drain_returns_to_shared_queue -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci bus::tests::an_existing_consumer_is_updated_without_losing_pending_delivery -- --ignored --exact --test-threads=1
           cargo test --locked --bin ci dispatch::tests::durable_vm_cleanup_recovers_without_guessing_ownership -- --ignored --exact --test-threads=1

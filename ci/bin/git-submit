@@ -2,7 +2,7 @@
 # git-submit: send a pinned, fetchable revision plus the exact patch to build.
 set -euo pipefail
 
-GIT_SUBMIT_VERSION="0.6.5"
+GIT_SUBMIT_VERSION="0.7.0"
 me="$(basename "$0")"
 cmd="git ${me#git-}"
 die() { printf '%s: %s\n' "$cmd" "$*" >&2; exit 1; }
@@ -15,16 +15,15 @@ Submits an exact Git revision and patch to the CI orchestrator. The runner
 checks out the fetchable base revision from repository.url, then applies the
 patch and verifies the resulting tree.
 
-Full submissions merge current trunk into a clean checked-out feature branch
-and push it before starting CI when it is behind. Conflicts stop locally.
-Dry runs, dirty submissions and explicit revisions never merge automatically.
-With --queue, an operator-enabled server integrates and validates the published
-source without changing your branch, including stale --ref and PR revisions.
+CI integrates full published submissions with current trunk and validates
+speculative candidates without merging into your branch. A clean local feature
+head is pushed unchanged when needed. Dry runs and explicit revisions never push.
+Repositories without publication authority and partial submissions only validate.
 
 Options:
   pr<number>        fetch and submit that GitHub pull request's exact head
   --dirty          include uncommitted tracked changes
-  --queue          preserve the source head and require server-side integration
+  --queue          require publication authority (integration is already default)
   --submit-empty   submit even when the target tree equals the default branch
   --archive        removed: full-repository archive uploads are not supported
   --ref <rev>      submit another commit (default HEAD)
@@ -174,50 +173,10 @@ if [ -z "$default_branch" ]; then
   [ -n "$default_branch" ] || die "cannot determine origin's default branch. No CI jobs were started."
 fi
 
-# Publication cannot advance a trunk that is not in the submitted history.
-# Check the freshly fetched tip before allocating any CI jobs. Explicit --only
-# validation may still inspect an older revision without publishing it.
+# The controller integrates current trunk; never merge into the user's branch.
 if [ -n "$default_branch" ]; then
   release_base="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$default_branch^{commit}")" \
     || die "cannot resolve the current default branch $default_branch"
-  if [ "${#only[@]}" -eq 0 ] && [ "$queue" -eq 0 ]; then
-    if ! git --git-dir="$pack" merge-base --is-ancestor "$release_base" "$target_commit"; then
-      stale="submitted revision does not contain current origin/$default_branch ($release_base)"
-      [ "$dry_run$dirty$ref_selected" = 000 ] \
-        || die "$stale; exact-revision, dirty and dry-run submissions do not merge. No CI jobs were started."
-      local_branch="$(git symbolic-ref --quiet --short HEAD || true)"
-      [ -n "$local_branch" ] && [ "$local_branch" != "$default_branch" ] \
-        || die "$stale; check out the feature branch first. No CI jobs were started."
-      [ "$(git rev-parse HEAD)" = "$target_commit" ] && [ -z "$(git status --porcelain)" ] \
-        || die "$stale; automatic merge requires a clean checkout at the submitted head. No CI jobs were started."
-      if [ -n "$pr_number" ]; then
-        command -v gh >/dev/null 2>&1 \
-          || die "$stale; gh is required to verify the PR branch before updating it. No CI jobs were started."
-        gh pr view "$pr_number" --repo "$repo_url" --json headRefName,isCrossRepository,baseRefName > "$work/pr.json"
-        python3 - "$work/pr.json" "$local_branch" "$default_branch" <<'PY' \
-          || die "$stale; check out the same-repository PR branch targeting trunk. No CI jobs were started."
-import json, sys
-pr = json.load(open(sys.argv[1]))
-sys.exit(0 if not pr['isCrossRepository'] and pr['headRefName'] == sys.argv[2]
-         and pr['baseRefName'] == sys.argv[3] else 1)
-PY
-      fi
-      remote_branch="$(git --git-dir="$pack" rev-parse --verify "refs/remotes/submit/$local_branch^{commit}" 2>/dev/null || true)"
-      [ -z "$remote_branch" ] || git --git-dir="$pack" merge-base --is-ancestor "$remote_branch" "$target_commit" \
-        || die "$stale; the published branch has diverged. No CI jobs were started."
-      printf 'Merging current origin/%s into %s before submission...\n' "$default_branch" "$local_branch" >&2
-      git fetch --quiet "$pack" "refs/remotes/submit/$default_branch" \
-        || die "cannot fetch the validated trunk tip. No CI jobs were started."
-      git merge --no-edit "$release_base" \
-        || die "merge needs resolution in the worktree; resolve and commit, then submit again. No CI jobs were started."
-      git push origin "HEAD:refs/heads/$local_branch" \
-        || die "merge is saved locally but publishing failed. No CI jobs were started."
-      target_commit="$(git rev-parse HEAD)"
-      original_commit="$target_commit"; after="$target_commit"; rev="$target_commit"
-      target_tree="$(git rev-parse HEAD^{tree})"
-      git --git-dir="$pack" update-ref "refs/remotes/submit/$local_branch" "$target_commit"
-    fi
-  fi
 fi
 
 if [ "$submit_empty" -eq 0 ]; then
@@ -234,7 +193,15 @@ fi
 
 base_revision=""
 # Published commits use themselves as the base and carry an empty patch.
-if git --git-dir="$pack" for-each-ref --contains "$original_commit" --format='%(refname)' refs/remotes/submit 2>/dev/null | grep -q .; then
+if [ -n "$pr_number" ] || git --git-dir="$pack" for-each-ref --contains "$original_commit" --format='%(refname)' refs/remotes/submit 2>/dev/null | grep -q .; then
+  base_revision="$original_commit"
+elif [ "$dry_run$dirty$ref_selected" = 000 ] && [ "${#only[@]}" -eq 0 ] && [ -z "$workflow" ] \
+  && [ "$branch" != detached ] && [ "$branch" != "$default_branch" ]; then
+  [ "$(git rev-parse HEAD)" = "$target_commit" ] && [ -z "$(git status --porcelain)" ] \
+    || die "publishing the source head requires a clean checkout; push it first or use --dirty for validation"
+  printf 'Publishing unchanged source head on %s...\n' "$branch" >&2
+  git push origin "$target_commit:refs/heads/$branch" \
+    || die "source push failed; no CI jobs were started"
   base_revision="$original_commit"
 else
   best_count=""
