@@ -822,6 +822,23 @@ A failed offload backs off (30 minutes, doubling, up to a day). Above `APP_LB_IM
 
 Deleting images needs heyvm's `DELETE /images/:name`. Against an older heyvm the inventory works and offload reports `delete_supported: false`.
 
+### Reclaim zero-filled blocks in retained rollout images
+
+Historical rollout receipts can keep an image referenced after its VMs have retired. Do not remove those references or bypass the image deletion API to reclaim space. `app-lb/deploy/compact_rollout_images.py` provides an operator-run alternative: Linux `fallocate --dig-holes` deallocates blocks already filled with zeros while preserving the file's bytes, length and inode. It does not delete images, prune rollout history, or change rollback behavior. Savings depend on how much allocated zero-filled space an image contains.
+
+Run as root on the owning Linux app-lb host with Python 3.10+, `lsof`, `ionice`, `nice` and `fallocate` installed. Supply the matching systemd service and numeric loopback admin origin. The tool reads that service's existing credentials in memory and its per-deployment state directory; it does not print credentials. Review the default dry run before adding `--apply`:
+
+```sh
+python3 app-lb/deploy/compact_rollout_images.py \
+  --service app-lb-eu1.service --admin-url http://127.0.0.1:9091
+python3 app-lb/deploy/compact_rollout_images.py \
+  --service app-lb-eu1.service --admin-url http://127.0.0.1:9091 --apply
+```
+
+Only images held exclusively by settled historical rollouts qualify. The tool excludes current and immediate-predecessor images, pins, sandbox/job references, unresolved rollouts and retirements, and operations with unstopped retained sources. It requires complete inventories and rechecks references before every file. Open files, symlinks and shared inodes are refused; SHA-256 is checked before and after each compaction. Errors stop the pass, leaving earlier compactions in place. No service restart is required.
+
+Run this during a quiet rollout window: these checks and the advisory file lock do not lock app-lb's deployment controller. This is manual compaction, not an automatic retention policy or a new cleanup API. Continue using `DELETE /images/:name` for genuinely unreferenced, unpinned images. Never substitute `--punch-hole` or `--zero-range`, which can destroy nonzero contents.
+
 ## Discovery and regions
 
 A static deployment can take its upstream list from [Orchestrator](orchestrator.md):
