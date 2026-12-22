@@ -831,6 +831,7 @@ mod tests {
             peer: "us4".into(),
             handoff_candidate: None,
             handoff_complete: false,
+            superseded_by: None,
             handoff: None,
             last_error: None,
         }

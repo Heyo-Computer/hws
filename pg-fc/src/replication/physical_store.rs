@@ -169,13 +169,40 @@ pub struct PhysicalSourceRecord {
     pub handoff_complete: bool,
     #[serde(default)]
     pub handoff: Option<PhysicalHandoffGrant>,
+    /// The peer candidate whose forced promotion superseded this source, as
+    /// the peer reported it when the fence was recorded. Older binaries
+    /// cannot read a journal containing it; rollback must retain support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<PhysicalSupersession>,
     pub last_error: Option<String>,
+}
+
+/// Which peer candidate force-promoted a standby of a source.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalSupersession {
+    pub generation: String,
+    pub candidate_id: String,
 }
 
 impl PhysicalSourceRecord {
     /// A peer proved it force-promoted a standby of this exact source VM.
     pub fn superseded(&self) -> bool {
         self.fence.as_ref().is_some_and(|f| f.phase == SUPERSEDED)
+    }
+
+    /// The peer and candidate VM that became the writer in this source's
+    /// place: the irrevocable handoff grant, or the recorded forced promotion
+    /// of this generation. `None` while this source may still be the writer,
+    /// or when a supersession was recorded without the promoted candidate.
+    pub fn replaced_by(&self) -> Option<(&str, &str)> {
+        if let Some(grant) = &self.handoff {
+            return Some((grant.peer.as_str(), grant.candidate_id.as_str()));
+        }
+        self.superseded_by
+            .as_ref()
+            .filter(|by| self.superseded() && by.generation == self.generation)
+            .map(|by| (self.peer.as_str(), by.candidate_id.as_str()))
     }
 }
 
@@ -324,6 +351,44 @@ impl PhysicalSourceStore {
         Ok(())
     }
 
+    /// Permanently fence a source its peer force-promoted past, recording
+    /// which candidate replaced it when the peer named one. Idempotent; a
+    /// different candidate for the same supersession is refused.
+    pub fn supersede(&self, database: &str, generation: &str, by: Option<PhysicalSupersession>) -> Result<()> {
+        if let Some(by) = &by { validate_supersession(by)?; }
+        let mut journal = self.journal.lock().unwrap();
+        let current = journal.current.get(database).context("no physical source")?;
+        if current.generation != generation { bail!("stale physical source fence update"); }
+        let superseded_by = match (&current.superseded_by, by) {
+            (Some(old), Some(new)) if *old != new => bail!("physical source supersession already names a different candidate"),
+            (Some(old), _) => Some(old.clone()),
+            // A supersession first recorded without its candidate stays
+            // without one: the source is fenced, and that is enough.
+            (None, _) if current.superseded() => None,
+            (None, new) => new,
+        };
+        if current.superseded() && current.superseded_by == superseded_by { return Ok(()); }
+        let mut updated = current.clone();
+        updated.fence = Some(PhysicalFence { phase: SUPERSEDED.into(), barrier_lsn: None });
+        updated.superseded_by = superseded_by;
+        validate_source(&updated)?;
+        let mut next = journal.clone();
+        next.current.insert(database.into(), updated);
+        persist_journal(&self.path, &next)?;
+        *journal = next;
+        Ok(())
+    }
+
+    /// The current or historical source record of `vm_id` for `database`,
+    /// if another writer provably replaced it ([`PhysicalSourceRecord::replaced_by`]).
+    pub fn replaced_source(&self, database: &str, vm_id: &str) -> Option<PhysicalSourceRecord> {
+        let journal = self.journal.lock().unwrap();
+        journal.current.values().chain(journal.history.iter())
+            .filter(|r| r.database == database && r.source_vm_id == vm_id)
+            .find(|r| r.replaced_by().is_some())
+            .cloned()
+    }
+
     pub fn clear_fence(&self, database: &str, generation: &str) -> Result<()> {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical source")?;
@@ -424,10 +489,10 @@ impl PhysicalSourceStore {
                 if intent == record { return Ok(existing.clone()); }
                 bail!("conflicting retry of successor source intent");
             }
-            let grant = existing.handoff.as_ref().context("cannot supersede incomplete physical source operation")?;
+            let (peer, candidate) = existing.replaced_by().context("cannot supersede incomplete physical source operation")?;
             if incoming.predecessor.as_deref() != Some(existing.generation.as_str())
-                || grant.peer != incoming.source_node || grant.candidate_id != incoming.source_vm_id {
-                bail!("incoming activation does not prove the prior source grant");
+                || peer != incoming.source_node || candidate != incoming.source_vm_id {
+                bail!("incoming activation does not prove the prior source grant or forced promotion");
             }
         }
         ensure_source_unique(&journal, &record)?;
@@ -549,10 +614,13 @@ impl PhysicalStore {
     pub fn create_successor(&self, record: PhysicalRecord, preceding: &PhysicalSourceRecord, current_binding: &str) -> Result<PhysicalRecord> {
         validate_record(&record)?;
         validate_source(preceding)?;
-        let grant = preceding.handoff.as_ref().context("preceding source has no handoff grant")?;
+        // A grant (planned handoff) or a recorded forced promotion of this
+        // generation: either way the peer candidate is the writer now.
+        let (peer, candidate) = preceding.replaced_by()
+            .context("preceding source has no handoff grant or recorded forced promotion")?;
         if record.phase != PhysicalPhase::Intent || record.candidate_id.is_some() || record.handoff_barrier.is_some()
             || record.database != preceding.database || record.predecessor.as_deref() != Some(preceding.generation.as_str())
-            || record.source_node != grant.peer || record.source_vm_id != grant.candidate_id
+            || record.source_node != peer || record.source_vm_id != candidate
             || record.system_identifier != preceding.system_identifier || record.pg_major != preceding.pg_major
             || record.previous_vm_id.as_deref() != Some(current_binding) || preceding.source_vm_id != current_binding {
             bail!("successor candidate is not linked to the preceding local source grant and binding");
@@ -797,10 +865,12 @@ impl PhysicalStore {
     pub fn record_previous_retirement(&self, database: &str, generation: &str, retirement: PreviousRetirement) -> Result<()> {
         let mut journal = self.journal.lock().unwrap();
         let current = journal.current.get(database).context("no physical candidate")?;
-        if current.generation != generation || current.predecessor.is_some()
+        // The caller proves what the previous VM was: the replaced bootstrap
+        // replica, or (for a successor) the source another writer replaced.
+        if current.generation != generation
             || current.phase != PhysicalPhase::Standby
             || current.previous_vm_id.as_deref() != Some(retirement.vm_id.as_str()) {
-            bail!("retirement requires the exact replaced bootstrap replica");
+            bail!("retirement requires the exact replaced previous VM");
         }
         match &current.previous_retirement {
             Some(old) if old.vm_id != retirement.vm_id || old.created_at != retirement.created_at
@@ -947,8 +1017,17 @@ fn validate_source(record: &PhysicalSourceRecord) -> Result<()> {
         validate_lsn(&grant.barrier_lsn)?;
         if grant.peer != record.peer { bail!("handoff peer differs from source owner"); }
     }
+    if let Some(by) = &record.superseded_by {
+        validate_supersession(by)?;
+        if !record.superseded() { bail!("only a superseded source can name its superseding candidate"); }
+    }
     if let Some(error) = &record.last_error { validate_error(error)?; }
     Ok(())
+}
+
+fn validate_supersession(by: &PhysicalSupersession) -> Result<()> {
+    validate_generation(&by.generation)?;
+    validate_token("superseding candidate VM ID", &by.candidate_id, 128)
 }
 
 fn validate_login(login: &super::wire::Login) -> Result<()> {
@@ -1065,9 +1144,9 @@ fn source_journal(current: Vec<PhysicalSourceRecord>, history: Vec<PhysicalSourc
         }
     }
     for (index, record) in history.iter().enumerate() {
-        if record.handoff.is_none() && !history[index + 1..].iter().chain(current.iter())
+        if record.replaced_by().is_none() && !history[index + 1..].iter().chain(current.iter())
             .any(|next| source_reseed_follows(record, next)) {
-            bail!("historical physical source lacks a handoff grant or reseed successor");
+            bail!("historical physical source lacks a handoff grant, recorded forced promotion or reseed successor");
         }
     }
     for record in current {
@@ -1183,7 +1262,7 @@ mod tests {
         PhysicalSourceRecord { database: database.into(), generation: generation.into(), predecessor: None, source_vm_id: "source-vm-1".into(),
             repl: None, fence: None,
             system_identifier: "7431234567890123456".into(), pg_major: 18, slot: "physical_acme".into(),
-            source_lsn: "0/16B6C50".into(), peer: "eu1".into(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None }
+            source_lsn: "0/16B6C50".into(), peer: "eu1".into(), handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None }
     }
 
     #[test]
@@ -1890,6 +1969,98 @@ mod tests {
         );
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(p2);
+    }
+
+    #[test]
+    fn a_forced_promotion_is_rebuilt_and_handed_back_through_successors() {
+        let (src5_p, cand4_p, src4_p, cand5_p) = (path("forced-src5"), path("forced-cand4"), path("forced-src4"), path("forced-cand5"));
+        // us5 U5 is the bootstrap writer; us4 C4 its bound standby.
+        let src5 = PhysicalSourceStore::load(src5_p.clone()).unwrap();
+        let mut g1s = source("acme", "g1"); g1s.source_vm_id = "u5".into(); g1s.peer = "us4".into();
+        src5.create(g1s).unwrap();
+        let cand4 = PhysicalStore::load(cand4_p.clone()).unwrap();
+        let mut g1c = record("acme", "g1"); g1c.previous_vm_id = Some("l4".into()); g1c.source_node = "us5".into(); g1c.source_vm_id = "u5".into();
+        cand4.create(g1c).unwrap();
+        for (from, to, id) in [(PhysicalPhase::Intent, PhysicalPhase::Creating, None), (PhysicalPhase::Creating, PhysicalPhase::Candidate, Some("c4".into())),
+            (PhysicalPhase::Candidate, PhysicalPhase::Seeding, None), (PhysicalPhase::Seeding, PhysicalPhase::Verified, None)] {
+            cand4.advance("acme", "g1", from, to, id).unwrap();
+        }
+        cand4.begin_standby_binding("acme", "g1", "0/10").unwrap();
+        cand4.advance("acme", "g1", PhysicalPhase::StandbyBinding, PhysicalPhase::Standby, None).unwrap();
+
+        // us5 is lost; us4 force-promotes C4. us4's new source G2 needs no grant.
+        cand4.begin_forced_promotion("acme", "g1", "0/20", "us5 lost").unwrap();
+        for (from, to) in [(PhysicalPhase::Promoting, PhysicalPhase::Promoted), (PhysicalPhase::Promoted, PhysicalPhase::Binding), (PhysicalPhase::Binding, PhysicalPhase::Activated)] {
+            cand4.advance("acme", "g1", from, to, None).unwrap();
+        }
+        let forced = cand4.get("acme").unwrap();
+        let src4 = PhysicalSourceStore::load(src4_p.clone()).unwrap();
+        let mut g2s = source("acme", "g2"); g2s.predecessor = Some("g1".into()); g2s.source_vm_id = "c4".into(); g2s.peer = "us5".into();
+        src4.create_successor(g2s, &forced, "c4").unwrap();
+
+        // us5 returns. Until it records who superseded it, nothing can rebuild there.
+        let cand5 = PhysicalStore::load(cand5_p.clone()).unwrap();
+        let mut g2c = record("acme", "g2"); g2c.predecessor = Some("g1".into()); g2c.previous_vm_id = Some("u5".into()); g2c.source_node = "us4".into(); g2c.source_vm_id = "c4".into();
+        assert!(cand5.create_successor(g2c.clone(), &src5.get("acme").unwrap(), "u5").is_err(), "a live source proves no replacement");
+        let by = |candidate: &str| Some(PhysicalSupersession { generation: "g1".into(), candidate_id: candidate.into() });
+        src5.supersede("acme", "g1", by("c4")).unwrap();
+        src5.supersede("acme", "g1", by("c4")).unwrap();
+        src5.supersede("acme", "g1", None).unwrap();
+        assert!(src5.supersede("acme", "g1", by("c9")).is_err(), "a supersession never changes its candidate");
+        let src5 = PhysicalSourceStore::load(src5_p.clone()).unwrap();
+        let fenced = src5.get("acme").unwrap();
+        assert!(fenced.superseded() && fenced.handoff.is_none());
+        assert_eq!(fenced.replaced_by(), Some(("us4", "c4")));
+        assert_eq!(src5.replaced_source("acme", "u5").map(|r| r.generation), Some("g1".into()));
+        assert!(src5.replaced_source("acme", "c4").is_none() && src5.replaced_source("other", "u5").is_none());
+
+        // A successor naming any other writer, peer or binding is refused.
+        let mut wrong_vm = g2c.clone(); wrong_vm.source_vm_id = "c9".into();
+        let mut wrong_peer = g2c.clone(); wrong_peer.source_node = "us1".into();
+        assert!(cand5.create_successor(wrong_vm, &fenced, "u5").is_err());
+        assert!(cand5.create_successor(wrong_peer, &fenced, "u5").is_err());
+        assert!(cand5.create_successor(g2c.clone(), &fenced, "stale").is_err());
+        cand5.create_successor(g2c.clone(), &fenced, "u5").unwrap();
+        assert_eq!(cand5.create_successor(g2c, &fenced, "u5").unwrap().phase, PhysicalPhase::Intent, "retry is idempotent");
+
+        // Planned handoff back to a new us5 VM N5: us5's next source replaces the superseded one.
+        let g2_activation = activate(&cand5, "g2", "n5", "0/30");
+        src4.grant_handoff("acme", "g2", PhysicalHandoffGrant { candidate_id: "n5".into(), peer: "us5".into(), barrier_lsn: "0/30".into() }).unwrap();
+        let mut g3s = source("acme", "g3"); g3s.predecessor = Some("g2".into()); g3s.source_vm_id = "n5".into(); g3s.peer = "us4".into();
+        src5.create_successor(g3s, &g2_activation, "n5").unwrap();
+        let src5 = PhysicalSourceStore::load(src5_p.clone()).unwrap();
+        assert_eq!(src5.get("acme").unwrap().generation, "g3");
+        assert_eq!(src5.replaced_source("acme", "u5").and_then(|r| r.replaced_by().map(|(p, c)| (p.to_owned(), c.to_owned()))),
+            Some(("us4".into(), "c4".into())), "the superseded source stays provable from history");
+        assert!(src5.owns_vm("u5") && src5.owns_vm("n5"));
+        for p in [src5_p, cand4_p, src4_p, cand5_p] { let _ = std::fs::remove_file(p); }
+    }
+
+    #[test]
+    fn a_supersession_without_its_candidate_proves_no_replacement() {
+        let p = path("superseded-anonymous");
+        let store = PhysicalSourceStore::load(p.clone()).unwrap();
+        let mut g1s = source("acme", "g1"); g1s.source_vm_id = "u5".into(); g1s.peer = "us4".into();
+        store.create(g1s).unwrap();
+        // Recorded by an older binary (fence only), or the peer named no candidate.
+        store.set_fence("acme", "g1", SUPERSEDED, None).unwrap();
+        store.supersede("acme", "g1", Some(PhysicalSupersession { generation: "g1".into(), candidate_id: "c4".into() })).unwrap();
+        let fenced = store.get("acme").unwrap();
+        assert!(fenced.superseded() && fenced.superseded_by.is_none(), "an anonymous supersession stays anonymous");
+        assert!(fenced.replaced_by().is_none() && store.replaced_source("acme", "u5").is_none());
+        let cand = PhysicalStore::load(path("superseded-anonymous-cand")).unwrap();
+        let mut g2c = record("acme", "g2"); g2c.predecessor = Some("g1".into()); g2c.previous_vm_id = Some("u5".into()); g2c.source_node = "us4".into(); g2c.source_vm_id = "c4".into();
+        assert!(cand.create_successor(g2c, &fenced, "u5").is_err());
+
+        // A candidate of another generation proves nothing about this one.
+        let mut other = source("acme", "g1"); other.superseded_by = Some(PhysicalSupersession { generation: "g0".into(), candidate_id: "c4".into() });
+        other.fence = Some(PhysicalFence { phase: SUPERSEDED.into(), barrier_lsn: None });
+        assert!(other.replaced_by().is_none());
+        // Only a superseded source may name a superseding candidate; the journal shape is unchanged without one.
+        let mut unfenced = source("acme", "g1"); unfenced.superseded_by = other.superseded_by.clone();
+        assert!(validate_source(&unfenced).is_err());
+        assert!(serde_json::to_value(source("acme", "g1")).unwrap().get("superseded_by").is_none());
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

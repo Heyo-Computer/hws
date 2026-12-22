@@ -1,11 +1,13 @@
-//! Explicit retirement of a replaced bootstrap logical replica, not a writer
+//! Explicit retirement of the VM a bound physical standby replaced: the
+//! bootstrap logical replica, or, for a successor standby, the old source VM
+//! that a handoff grant or a recorded forced promotion replaced. Not a writer
 //! decommission or a generic override of physical ownership protections.
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use heyo_sdk::{HeyoClient, HeyoError, RequestOptions, Sandbox};
 
-use super::{PhysicalPhase, Role, peer::PeerClient, physical_store::PreviousRetirement, wire};
+use super::{PhysicalPhase, PhysicalSourceStore, Role, peer::PeerClient, physical_store::PreviousRetirement, wire};
 use crate::{registry::SchemaRegistry, vm};
 
 pub async fn retire_previous(
@@ -19,21 +21,27 @@ pub async fn retire_previous(
         .get(database)
         .context("no physical source")?;
     if source.generation != req.generation
-        || source.predecessor.is_some()
         || source.fence.is_some()
         || source.handoff.is_some()
         || source.handoff_candidate.is_some()
         || reg.bound_vm_id(database).as_deref() != Some(source.source_vm_id.as_str())
     {
-        bail!("retirement requires the exact unfenced bootstrap writer");
+        bail!("retirement requires the exact unfenced current writer");
     }
-    let logical = reg
-        .replication()
-        .get(database)
-        .context("missing logical slot ownership")?;
-    if logical.role != Role::Primary || logical.peer != source.peer || logical.slot == source.slot {
-        bail!("logical slot ownership does not match the physical source");
-    }
+    // Only a bootstrap writer still owns the logical slot of the replica it
+    // replaced; a successor's previous VM was a physical source.
+    let logical = if source.predecessor.is_none() {
+        let logical = reg
+            .replication()
+            .get(database)
+            .context("missing logical slot ownership")?;
+        if logical.role != Role::Primary || logical.peer != source.peer || logical.slot == source.slot {
+            bail!("logical slot ownership does not match the physical source");
+        }
+        Some(logical)
+    } else {
+        None
+    };
     let cfg = reg.replication_cfg().context("replication disabled")?;
     let peer = reg
         .peers()
@@ -75,6 +83,9 @@ pub async fn retire_previous(
     {
         bail!("peer did not confirm the exact previous replica retirement");
     }
+    let Some(logical) = logical else {
+        return Ok(result);
+    };
     // The physical stream shares the replication login. Never use logical
     // detach here: that would drop its role and break the retained standby.
     if let Some(slot) = db
@@ -108,8 +119,7 @@ pub async fn accept_retirement(
         .physical()
         .get(&s.database)
         .context("no retained physical replica")?;
-    if rec.predecessor.is_some()
-        || rec.phase != PhysicalPhase::Standby
+    if rec.phase != PhysicalPhase::Standby
         || rec.generation != s.generation
         || rec.candidate_id.as_deref() != Some(s.candidate_id.as_str())
         || rec.previous_vm_id.as_deref() != Some(req.previous_vm_id.as_str())
@@ -119,16 +129,26 @@ pub async fn accept_retirement(
         || rec.pg_major != s.pg_major
         || reg.bound_vm_id(&s.database).as_deref() != Some(s.candidate_id.as_str())
     {
-        bail!("retirement does not identify the exact replaced bootstrap replica");
+        bail!("retirement does not identify the exact replaced previous VM");
     }
-    if reg.physical_sources().owns_vm(&req.previous_vm_id)
+    // A bootstrap standby replaced a logical replica: a different cluster
+    // that nothing physical may own. A successor standby replaced this host's
+    // old source of the same cluster, which may retire only once a grant or a
+    // recorded forced promotion proves this standby's writer replaced it.
+    let successor = rec.predecessor.is_some();
+    if successor {
+        successor_previous_replaced(reg.physical_sources(), s, &req.previous_vm_id)?;
+    } else if reg.physical_sources().owns_vm(&req.previous_vm_id)
         || reg.physical().is_candidate_vm(&req.previous_vm_id)
-        || reg
-            .store_records()
-            .iter()
-            .any(|(_, r)| r.sandbox_id == req.previous_vm_id)
     {
-        bail!("retirement target still has serving or physical source/candidate ownership");
+        bail!("retirement target still has physical source/candidate ownership");
+    }
+    if reg
+        .store_records()
+        .iter()
+        .any(|(_, r)| r.sandbox_id == req.previous_vm_id)
+    {
+        bail!("retirement target still has serving ownership");
     }
     if rec.previous_retirement.as_ref().is_some_and(|r| r.deleted) {
         return Ok((&rec).into());
@@ -204,9 +224,13 @@ pub async fn accept_retirement(
         if identity.exit_code != 0
             || system.is_empty()
             || !system.bytes().all(|b| b.is_ascii_digit())
-            || system == s.system_identifier
+            || (system == s.system_identifier) != successor
         {
-            bail!("old VM is not a distinct logical-replica cluster");
+            bail!(if successor {
+                "old VM is not the replaced source of this cluster"
+            } else {
+                "old VM is not a distinct logical-replica cluster"
+            });
         }
         let intent = PreviousRetirement {
             vm_id: req.previous_vm_id.clone(),
@@ -260,6 +284,25 @@ pub async fn accept_retirement(
         .into())
 }
 
+/// A successor standby's previous VM must be this host's old source of the
+/// same cluster, replaced (by grant or recorded forced promotion) by exactly
+/// the writer the standby follows.
+fn successor_previous_replaced(
+    sources: &PhysicalSourceStore,
+    standby: &wire::PhysicalStandbyBindRequest,
+    previous: &str,
+) -> Result<()> {
+    let replaced = sources
+        .replaced_source(&standby.database, previous)
+        .context("previous VM is not a source another writer provably replaced")?;
+    if replaced.replaced_by() != Some((standby.source_node.as_str(), standby.source_vm_id.as_str()))
+        || replaced.system_identifier != standby.system_identifier
+    {
+        bail!("previous source was not replaced by this standby's writer");
+    }
+    Ok(())
+}
+
 const VERIFY_RETAINED: &str = r#"set -eu
 gosu postgres psql -XAt -v ON_ERROR_STOP=1 -d postgres -v identity="$PGFC_SYSTEM_ID" -v slot="$PGFC_SLOT" -v lsn="$PGFC_LSN" <<'SQL'
 SELECT pg_is_in_recovery() AND current_setting('transaction_read_only')='on'
@@ -279,3 +322,62 @@ AND NOT EXISTS(SELECT FROM pg_database WHERE NOT datistemplate AND datname NOT I
 AND NOT EXISTS(SELECT FROM pg_prepared_xacts);
 SQL
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replication::physical_store::{PhysicalFence, PhysicalHandoffGrant, PhysicalSupersession, SUPERSEDED};
+    use crate::replication::PhysicalSourceRecord;
+
+    fn store(label: &str, records: Vec<PhysicalSourceRecord>) -> PhysicalSourceStore {
+        let p = std::env::temp_dir().join(format!("pgfc-retire-{label}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&p, serde_json::to_vec(&records).unwrap()).unwrap();
+        let store = PhysicalSourceStore::load(p.clone()).unwrap();
+        let _ = std::fs::remove_file(p);
+        store
+    }
+
+    fn old_source() -> PhysicalSourceRecord {
+        PhysicalSourceRecord { database: "acme".into(), generation: "g1".into(), predecessor: None, source_vm_id: "u5".into(),
+            repl: None, fence: None, system_identifier: "123456".into(), pg_major: 16, slot: "physical_acme".into(),
+            source_lsn: "0/1".into(), peer: "us4".into(), handoff_candidate: None, handoff_complete: false,
+            superseded_by: None, handoff: None, last_error: None }
+    }
+
+    fn standby(writer: &str) -> wire::PhysicalStandbyBindRequest {
+        wire::PhysicalStandbyBindRequest { database: "acme".into(), generation: "g2".into(), candidate_id: "n5".into(),
+            source_node: "us4".into(), source_vm_id: writer.into(), system_identifier: "123456".into(), pg_major: 16,
+            source_lsn: "0/2".into() }
+    }
+
+    #[test]
+    fn a_successor_retires_only_the_source_its_writer_replaced() {
+        // Still the writer as far as this host knows: never retirable.
+        let live = store("live", vec![old_source()]);
+        assert!(successor_previous_replaced(&live, &standby("c4"), "u5").is_err());
+
+        let mut forced = old_source();
+        forced.fence = Some(PhysicalFence { phase: SUPERSEDED.into(), barrier_lsn: None });
+        forced.superseded_by = Some(PhysicalSupersession { generation: "g1".into(), candidate_id: "c4".into() });
+        let superseded = store("forced", vec![forced.clone()]);
+        successor_previous_replaced(&superseded, &standby("c4"), "u5").unwrap();
+        assert!(successor_previous_replaced(&superseded, &standby("c9"), "u5").is_err(), "another writer");
+        assert!(successor_previous_replaced(&superseded, &standby("c4"), "c4").is_err(), "not this host's source");
+        let mut other_cluster = standby("c4"); other_cluster.system_identifier = "999".into();
+        assert!(successor_previous_replaced(&superseded, &other_cluster, "u5").is_err(), "another cluster");
+
+        // Fenced without naming the promoted candidate: no proof.
+        forced.superseded_by = None;
+        assert!(successor_previous_replaced(&store("anonymous", vec![forced]), &standby("c4"), "u5").is_err());
+
+        // A planned handoff's grant is the same proof.
+        let mut granted = old_source();
+        granted.handoff_candidate = Some("c4".into());
+        granted.fence = Some(PhysicalFence { phase: "ready".into(), barrier_lsn: Some("0/2".into()) });
+        granted.handoff = Some(PhysicalHandoffGrant { candidate_id: "c4".into(), peer: "us4".into(), barrier_lsn: "0/2".into() });
+        let granted = store("granted", vec![granted]);
+        successor_previous_replaced(&granted, &standby("c4"), "u5").unwrap();
+        assert!(successor_previous_replaced(&granted, &standby("c9"), "u5").is_err());
+    }
+}
