@@ -141,9 +141,20 @@ pub(crate) async fn speculative_source(
         if size > max_bytes { return Err("speculative workflow definitions exceed source limit".into()); }
         workflows.insert(path.to_string(), text);
     }
+    // Compare with the submission's recorded publication baseline, not this
+    // candidate's parent: the parent may contain unvalidated queued changes.
+    // Include both sides of renames and preserve newlines in path names.
+    let changes = match git_bytes(dir.path(), &env,
+        &["diff", "--no-renames", "--name-only", "-z", original_base, sha, "--"], None).await {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(paths) => crate::paths::Changes::known(paths.split('\0')
+                .filter(|p| !p.is_empty()).map(str::to_owned).collect()),
+            Err(_) => crate::paths::Changes::unknown("speculative diff contains non-UTF-8 paths"),
+        },
+        Err(_) => crate::paths::Changes::unknown("speculative diff unavailable"),
+    };
     Ok(crate::trigger::GitPatchSource { base_revision: sha.into(), target_tree: tree.trim().into(),
-        patch_base64: String::new(), workflows,
-        changes: crate::paths::Changes::unknown("speculative integrated revision; validate every component") })
+        patch_base64: String::new(), workflows, changes })
 }
 
 /// Freeze a merged revision and its build definitions without checking out or
@@ -1037,10 +1048,14 @@ mod tests {
         let path = repo.path();
         run(path, &["init", "-b", "main"]);
         fs::write(path.join("shared"), "original\n").unwrap();
+        fs::write(path.join("removed"), "delete me\n").unwrap();
+        fs::write(path.join("rename-from"), "rename me\n").unwrap();
         commit(path, "base");
         let old = run(path, &["rev-parse", "HEAD"]);
         run(path, &["checkout", "-b", "a"]);
         fs::write(path.join("a"), "A\n").unwrap();
+        fs::remove_file(path.join("removed")).unwrap();
+        fs::rename(path.join("rename-from"), path.join("rename-to\nfile")).unwrap();
         commit(path, "A");
         let repository = path.to_str().unwrap();
         let a = build_source(repository, "refs/heads/a", None, &[], "", 10000).await.unwrap();
@@ -1057,6 +1072,19 @@ mod tests {
         let ac = speculative_source(repository, &a, main.trim(), main.trim(), "refs/heads/ci-candidates/a", "", 10000).await.unwrap();
         let bc = speculative_source(repository, &b, main.trim(), main.trim(), "refs/heads/ci-candidates/b", "", 10000).await.unwrap();
         let ab = speculative_source(repository, &b, main.trim(), &ac.base_revision, "refs/heads/ci-candidates/ab", "", 10000).await.unwrap();
+        let known = |paths: &[&str]| crate::paths::Changes::known(paths.iter().map(|p| p.to_string()).collect());
+        assert_eq!(ac.changes, known(&["a", "removed", "rename-from", "rename-to\nfile"]));
+        assert_eq!(bc.changes, known(&["b", "custom-ci/new.yml"]));
+        assert_eq!(ab.changes, known(&["a", "b", "custom-ci/new.yml", "removed", "rename-from", "rename-to\nfile"]));
+        assert!(ab.changes.matches_any(&["a".into()]));
+        assert!(!bc.changes.matches_any(&["a".into()]));
+        assert!(!ab.changes.matches_any(&["unrelated/**".into()]));
+        // A stale recorded baseline also includes intervening trunk changes.
+        let stale = speculative_source(repository, &b, old.trim(), main.trim(), "refs/heads/ci-candidates/stale", "", 10000).await.unwrap();
+        assert_eq!(stale.changes, known(&["b", "concurrent", "custom-ci/new.yml"]));
+        // No trunk movement: the candidate needs only the submitted paths.
+        let unchanged = speculative_source(repository, &b, old.trim(), old.trim(), "refs/heads/ci-candidates/unchanged", "", 10000).await.unwrap();
+        assert_eq!(unchanged.changes, known(&["b", "custom-ci/new.yml"]));
         assert_eq!(run(path, &["show", &format!("{}:a", ab.base_revision)]).trim(), "A");
         assert_eq!(run(path, &["show", &format!("{}:b", ab.base_revision)]).trim(), "B");
         assert_eq!(run(path, &["show", &format!("{}:concurrent", ab.base_revision)]).trim(), "new trunk");
