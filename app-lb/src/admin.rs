@@ -2844,6 +2844,52 @@ async fn disks(State(state): State<AdminState>, caller: Option<axum::Extension<C
     })).into_response()
 }
 
+async fn disk_tombstone_status(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, sandbox)): Path<(String, String)>) -> Response {
+    disk_tombstone_call(state, caller, id, sandbox, None).await
+}
+
+async fn admit_disk_tombstone(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path((id, sandbox)): Path<(String, String)>, Json(request): Json<crate::disk_tombstone::Request>) -> Response {
+    disk_tombstone_call(state, caller, id, sandbox, Some(request)).await
+}
+
+async fn disk_tombstone_call(state: AdminState, caller: Caller, id: String, sandbox: String,
+    request: Option<crate::disk_tombstone::Request>) -> Response {
+    use crate::disk_tombstone as journal;
+    let _retirement = state.registry.retirement_gate.write().await;
+    let _rollout = state.autoscaler.rollout_guard().await;
+    let _change = state.registry.change_guard().await;
+    let _creates = state.autoscaler.workspace_recovery_guard().await;
+    let _workspace = state.autoscaler.workspaces().lifecycle_guard().await;
+    let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller, &d.spec)) else {
+        return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
+    };
+    if !crate::disks::valid_sandbox_id(&sandbox) {
+        return err(StatusCode::BAD_REQUEST, "invalid sandbox identity").into_response();
+    }
+    let saved = journal::get(&state.registry, &sandbox);
+    if saved.as_ref().ok().and_then(|r| r.as_ref()).is_some_and(|r| !journal::matches(r, &d.spec))
+        || (matches!(saved, Ok(None)) && !crate::disks::DiskStore::owns_disk(&d, &sandbox)) {
+        return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
+    }
+    let blocked = |reason: String| (StatusCode::CONFLICT, Json(serde_json::json!({
+        "state": "blocked", "reason": reason, "scope": journal::SCOPE, "limitation": journal::LIMITATION,
+        "excluded": journal::excluded(&state.registry, &sandbox),
+        "request": journal::get(&state.registry, &sandbox).ok().flatten().map(|r| r.request),
+    }))).into_response();
+    if let Err(reason) = &saved { return blocked(reason.clone()); }
+    let Some(store) = state.disks.as_ref() else { return blocked("disk store unavailable".into()); };
+    if state.autoscaler.workspaces().disk_tombstone_uncertain() && matches!(saved, Ok(None)) {
+        return blocked("workspace ownership/recovery history is unsupported for disk tombstones".into());
+    }
+    match store.tombstone(&d, &sandbox, request).await {
+        Ok(native) => Json(serde_json::json!({"state": native["state"], "native": native,
+            "scope": journal::SCOPE, "limitation": journal::LIMITATION})).into_response(),
+        Err(reason) => blocked(reason),
+    }
+}
+
 /// Explicit disk deletion never means deleting published images or backups.
 async fn purge_deployment_disk(
     State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
@@ -3004,6 +3050,17 @@ async fn erase_company(
     // namespace still confines access; a current-role-only token cannot reach them.
     if backups.iter().any(|backup| !caller.may_touch(&backup.deployment, Some(&identity.namespace))) {
         return forbidden("company deletion requires admin access to historical company roles");
+    }
+    // Compatibility only: finish durable requests accepted before resource
+    // tagging replaced company-wide admission. A host hop may materialize an
+    // existing coordinator request on a peer that has not acknowledged it yet.
+    if !host_only {
+        match state.registry.company_deletions.get(&identity) {
+            Ok(Some(_)) => {}
+            Ok(None) => return err(StatusCode::GONE,
+                "company-wide deletion has been retired; select tagged resources and use their individual lifecycle APIs").into_response(),
+            Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+        }
     }
     let operation = match state.registry.company_deletions.begin_authorized(identity.clone(), id.clone(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
@@ -10375,6 +10432,9 @@ async fn adopt_vm(
     let vms = state.autoscaler.vms();
 
     // Running sandboxes are listed; stopped ones only by the inactive walk.
+    if crate::disk_tombstone::excluded(&state.registry, &request.sandbox_id) {
+        return err(StatusCode::CONFLICT, "disk tombstone permanently excludes adoption").into_response();
+    }
     let listed = match vms.list().await {
         Ok(list) => list.into_iter().find(|i| i.id == request.sandbox_id),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("could not list the daemon's sandboxes: {e}")).into_response(),
@@ -11264,6 +11324,7 @@ fn router(state: AdminState) -> Router {
         // DiskStore holds the retirement lease itself. Taking it twice can
         // deadlock when a retirement writer queues between the two reads.
         .route("/deployments/:id/disks/:sandbox_id", delete(purge_deployment_disk))
+        .route("/deployments/:id/disks/:sandbox_id/tombstone", get(disk_tombstone_status).post(admit_disk_tombstone))
         .route("/deployments/:id/erasure", post(erase_company).get(company_deletion_status))
         .route("/company-deletions/reconcile", post(reconcile_company_deletions))
         .route("/company-deletions/archive-receipt", post(record_company_archive_receipt))
@@ -12621,6 +12682,201 @@ mod tests {
             Fixture { state: api.state, registry, root, mutations, inactive, storage, purge_result, keep_storage }
         }
 
+        mod disk_tombstone_tests {
+            use super::*;
+            use serde_json::{json, Value};
+            use std::sync::{Mutex, atomic::AtomicBool};
+
+            fn target() -> Value {
+                json!({"host":"native-host", "sandbox_id":"sb-disk", "account_id":"account-a",
+                    "namespace":"team-a", "metadata_sha256":"a".repeat(64)})
+            }
+
+            fn request() -> Value { json!({"operation_id":"erase-one", "target":target()}) }
+
+            async fn call(f: &Fixture, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+                call_as(f, method, path, body, &format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("operator:password"))).await
+            }
+
+            async fn call_as(f: &Fixture, method: &str, path: &str, body: Value, auth: &str) -> (StatusCode, Value) {
+                let mut app = router(f.state.clone());
+                let req = Request::builder().method(method).uri(path)
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+                std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut app,cx)).await.unwrap();
+                let response = app.call(req).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            }
+
+            const PATH: &str = "/deployments/obsolete/disks/sb-disk/tombstone";
+
+            async fn setup(available: bool) -> (Fixture, Arc<Mutex<Value>>, Arc<AtomicBool>, Arc<AtomicUsize>) {
+                let receipt = Arc::new(Mutex::new(json!({"state":"live", "target":target()})));
+                let fail = Arc::new(AtomicBool::new(false));
+                let posts = Arc::new(AtomicUsize::new(0));
+                let get_receipt = receipt.clone();
+                let post_receipt = receipt.clone();
+                let failure = fail.clone();
+                let count = posts.clone();
+                let native = Router::new().route("/storage/sandboxes/:id/tombstone", get(move |headers: HeaderMap| {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer retirement-test-key");
+                    let value = get_receipt.lock().unwrap().clone();
+                    async move { Json(value) }
+                }).post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer retirement-test-key");
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let fail = failure.load(Ordering::SeqCst);
+                    let mut stored = post_receipt.lock().unwrap();
+                    if stored["state"] == "live" {
+                        *stored = json!({"request":body, "requested_at":100, "purge_after":604900,
+                            "state":"retaining", "erased_at":null,
+                            "parts":[{"root":"run","device":1,"inode":42}]});
+                    } else { assert_eq!(stored["request"], body); }
+                    let value = stored.clone();
+                    async move { if fail { StatusCode::SERVICE_UNAVAILABLE.into_response() } else { Json(value).into_response() } }
+                }));
+                let mut f = fixture_with_backend(available, native, None).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true; f.state.gate_view = true;
+                let mut spec = empty().spec.clone();
+                spec.account_id = Some("account-a".into()); spec.namespace = "team-a".into();
+                spec.scaling.max_replicas = 0;
+                let d = f.registry.upsert(spec);
+                d.mutate_state(|s| s.suspended = vec!["sb-disk".into()]);
+                f.registry.persist_one("obsolete").unwrap();
+                f.storage.lock().unwrap().push(json!({"sandbox_id":"sb-disk", "parts":[{
+                    "kind":"data", "path":"run/sb-disk/data.ext4", "bytes":4096,
+                    "apparent_bytes":4096, "modified_at":1}]}));
+                (f, receipt, fail, posts)
+            }
+
+            #[tokio::test]
+            async fn disk_tombstone_exact_replay_status_unknown_outcome_and_restart() {
+                let (f, receipt, fail, posts) = setup(true).await;
+                let (status, live) = call(&f, "GET", PATH, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{live}");
+                assert_eq!(live["native"]["target"], target());
+                fail.store(true, Ordering::SeqCst);
+                let (status, blocked) = call(&f, "POST", PATH, request()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+                assert_eq!(blocked["excluded"], true);
+                assert_eq!(blocked["request"], request());
+                assert_eq!(f.registry.get("obsolete").unwrap().state().suspended, ["sb-disk"]);
+                let restarted = Registry::new(f.root.join("deployments.json"));
+                restarted.load().unwrap();
+                assert!(crate::disk_tombstone::excluded(&restarted, "sb-disk"));
+                let old = crate::disk_tombstone::get(&restarted, "sb-disk").unwrap().unwrap();
+                assert_eq!(serde_json::to_value(old.request).unwrap(), request());
+                let mut changed = request(); changed["operation_id"] = json!("different");
+                assert_eq!(call(&f, "POST", PATH, changed).await.0, StatusCode::CONFLICT);
+                assert_eq!(posts.load(Ordering::SeqCst), 1);
+                // GET recovers the accepted request without inventing another POST.
+                let (status, admitted) = call(&f, "GET", PATH, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{admitted}");
+                assert!(f.registry.get("obsolete").unwrap().state().suspended.is_empty());
+                fail.store(false, Ordering::SeqCst);
+                assert_eq!(call(&f, "POST", PATH, request()).await.1, admitted);
+                receipt.lock().unwrap()["state"] = json!("erased");
+                receipt.lock().unwrap()["erased_at"] = json!(604900);
+                let (status, erased) = call(&f, "GET", PATH, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{erased}");
+                assert_eq!(erased["state"], "erased");
+                assert!(erased["scope"].as_str().unwrap().contains("backups and published images are not deleted"));
+                assert!(crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
+                // A new deployment cannot steal the durable status or adopt/recover the ID.
+                let mut other = f.registry.get("obsolete").unwrap().spec.clone(); other.id = "other".into();
+                let d = f.registry.upsert(other); d.mutate_state(|s| s.suspended.push("sb-disk".into()));
+                f.registry.persist_one("other").unwrap();
+                assert_eq!(call(&f, "GET", "/deployments/other/disks/sb-disk/tombstone", Value::Null).await.0, StatusCode::NOT_FOUND);
+                let (status, _) = call(&f, "POST", "/deployments/other/adoptions", json!({"sandbox_id":"sb-disk", "expect":{"name":"disk"}})).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+                let result = f.state.autoscaler.workspaces().admit_recovery(&d, crate::workspace::RecoveryRequest {
+                    operation_id:"recover".into(), source_sandbox_id:"sb-disk".into(), expected_snapshot:"a".repeat(64), confirm_replace:true,
+                }).await;
+                assert!(result.unwrap_err().contains("tombstone"));
+            }
+
+            #[tokio::test]
+            async fn disk_tombstone_blockers_scoping_and_ordinary_delete() {
+                let (f, native, _, posts) = setup(true).await;
+                for namespace in ["team-a", "team-b"] {
+                    let token = f.state.tokens.mint(crate::tokens::NewToken { tunnel:false, fleet:false,
+                        name:"disk tombstone test".into(), admin:crate::tokens::AdminScope::Admin,
+                        namespace:Some(namespace.into()), deployments:vec![], expires_in_secs:None,
+                    }, now_secs()).unwrap().1;
+                    let (status, body) = call_as(&f, "GET", PATH, Value::Null, &format!("Bearer {token}")).await;
+                    if namespace == "team-a" { assert_eq!(status, StatusCode::OK, "{body}"); }
+                    else { assert_eq!(status, StatusCode::FORBIDDEN, "{body}"); }
+                }
+                native.lock().unwrap()["target"]["account_id"] = json!("another-owner");
+                assert_eq!(call(&f, "POST", PATH, request()).await.0, StatusCode::CONFLICT);
+                assert!(!crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
+                native.lock().unwrap()["target"] = target();
+                for field in ["host", "account_id", "namespace", "sandbox_id", "metadata_sha256"] {
+                    let mut wrong = request(); wrong["target"][field] = json!(if field == "metadata_sha256" { "b".repeat(64) } else { "foreign".into() });
+                    assert_eq!(call(&f, "POST", PATH, wrong).await.0, StatusCode::CONFLICT, "{field}");
+                }
+                let d = f.registry.get("obsolete").unwrap();
+                d.set_pending(vec![PendingVm::new("sb-other".into())]);
+                assert_eq!(call(&f, "POST", PATH, request()).await.0, StatusCode::CONFLICT);
+                d.set_pending(vec![]);
+                d.set_backends(vec![Arc::new(crate::deployment::VmBackend::new("sb-live".into(), "127.0.0.1:1".parse().unwrap()))]);
+                assert_eq!(call(&f, "POST", PATH, request()).await.0, StatusCode::CONFLICT);
+                d.set_backends(vec![]);
+                let mut other = d.spec.clone(); other.id = "other".into();
+                let other = f.registry.upsert(other); other.mutate_state(|s| s.suspended.push("sb-disk".into()));
+                let (_, blocked) = call(&f, "POST", PATH, request()).await;
+                assert!(blocked["reason"].as_str().unwrap().contains("shared disk"));
+                other.mutate_state(|s| s.suspended.clear());
+                let mut placed = d.spec.clone(); placed.placement = Some(crate::config::Placement::pinned("host-a"));
+                let placed = f.registry.update(placed); f.registry.persist_one("obsolete").unwrap();
+                let (_, blocked) = call(&f, "POST", PATH, request()).await;
+                assert_eq!(blocked["state"], "blocked");
+                assert!(blocked["reason"].as_str().unwrap().contains("serialization"));
+                let _ = placed;
+                f.registry.update(d.spec.clone()); f.registry.persist_one("obsolete").unwrap();
+                assert_eq!(posts.load(Ordering::SeqCst), 0);
+                assert!(!crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
+                *f.purge_result.lock().unwrap() = Some(json!({"removed":["disk"], "failed":[], "bytes":4096}));
+                let (status, ordinary) = call(&f, "DELETE", "/deployments/obsolete/disks/sb-disk", Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{ordinary}");
+                assert_eq!(ordinary["complete"], true);
+                assert!(!crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
+                assert_eq!(posts.load(Ordering::SeqCst), 0);
+                let (incomplete, _, _, posts) = setup(false).await;
+                let (status, blocked) = call(&incomplete, "POST", PATH, request()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+                assert_eq!(posts.load(Ordering::SeqCst), 0);
+            }
+
+            #[tokio::test]
+            async fn disk_tombstone_invalid_receipt_and_unreadable_workspace_fail_closed() {
+                let (f, receipt, _, posts) = setup(true).await;
+                std::fs::create_dir_all(f.root.join("workspaces/unknown")).unwrap();
+                std::fs::write(f.root.join("workspaces/unknown/state.json"), "invalid").unwrap();
+                let (status, blocked) = call(&f, "POST", PATH, request()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+                assert_eq!(posts.load(Ordering::SeqCst), 0);
+                std::fs::remove_dir_all(f.root.join("workspaces/unknown")).unwrap();
+                assert_eq!(call(&f, "POST", PATH, request()).await.0, StatusCode::OK);
+                receipt.lock().unwrap()["request"]["target"]["account_id"] = json!("another-owner");
+                let (status, blocked) = call(&f, "GET", PATH, Value::Null).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+                assert_eq!(blocked["excluded"], true);
+                receipt.lock().unwrap()["request"] = request();
+                receipt.lock().unwrap()["purge_after"] = json!(101);
+                assert_eq!(call(&f, "GET", PATH, Value::Null).await.0, StatusCode::CONFLICT);
+                receipt.lock().unwrap()["purge_after"] = json!(604900);
+                receipt.lock().unwrap()["parts"] = json!([]);
+                assert_eq!(call(&f, "GET", PATH, Value::Null).await.0, StatusCode::CONFLICT);
+                std::fs::write(f.registry.state_dir().join("disk-tombstones/sb-disk.json"), "corrupt").unwrap();
+                assert!(crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
+                assert_eq!(call(&f, "GET", PATH, Value::Null).await.0, StatusCode::CONFLICT);
+            }
+        }
+
         #[tokio::test]
         async fn company_soft_delete_retains_storage_blocks_access_and_survives_restart() {
             use serde_json::{json,Value};
@@ -12671,6 +12927,13 @@ mod tests {
                 (status,serde_json::from_slice(&bytes).unwrap_or(Value::Null))
             }
             let request=json!({"confirm_company_deletion":"company-web"});
+            assert_eq!(call(&f,"POST","/deployments/company-web/erasure",request.clone()).await.0,StatusCode::GONE);
+            assert_eq!(stops.load(Ordering::SeqCst),0);
+            let identity = crate::company_deletion::Store::identity(&spec).unwrap();
+            assert!(f.registry.company_deletions.get(&identity).unwrap().is_none());
+            // A previously accepted request still freezes, retains and resumes
+            // after an upgrade. New requests must never create this record.
+            f.registry.company_deletions.begin(identity,"company-web".into(),now_secs()).unwrap();
             let (status,receipt)=call(&f,"POST","/deployments/company-web/erasure",request.clone()).await;
             assert_eq!(status,StatusCode::ACCEPTED,"{receipt}");
             assert_eq!(stops.load(Ordering::SeqCst),1);

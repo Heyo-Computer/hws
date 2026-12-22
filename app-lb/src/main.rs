@@ -67,6 +67,7 @@ mod plugins;
 mod proxy;
 mod request_control;
 mod registry;
+mod disk_tombstone;
 mod allocation;
 mod retirement;
 mod robots;

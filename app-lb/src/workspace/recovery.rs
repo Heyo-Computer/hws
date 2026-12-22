@@ -69,6 +69,9 @@ impl Workspaces {
 
     /// Caller holds registry writer, every create permit, and lifecycle guard.
     pub async fn admit_recovery(&self, d: &Arc<Deployment>, request: RecoveryRequest) -> Result<Recovery, String> {
+        if crate::disk_tombstone::excluded(&self.registry, &request.source_sandbox_id) {
+            return Err("disk tombstone permanently excludes workspace recovery".into());
+        }
         let id = &d.spec.id;
         if let Some(old) = self.recovery(id, &request.operation_id) {
             return if old.request == request && old.namespace == d.spec.namespace { Ok(old) }

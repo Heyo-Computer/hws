@@ -878,6 +878,16 @@ impl Workspaces {
             .any(|p| p.sandbox_id == sandbox_id)
     }
 
+    pub(crate) fn disk_tombstone_uncertain(&self) -> bool {
+        if !self.records.lock().unwrap().is_empty() || !self.runtime.lock().unwrap().is_empty() { return true; }
+        // load() deliberately skips unreadable history. It cannot establish
+        // absence of a recovery/shared reference for destructive admission.
+        match std::fs::read_dir(&self.cfg.root) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     pub fn retirement_protects(&self, sandbox: &str) -> bool {
         self.records.lock().unwrap().iter().any(|(id,r)|self.registry.retirement_frozen(id)
             && (r.seeds.contains_key(sandbox) || r.captured_from.as_deref()==Some(sandbox)

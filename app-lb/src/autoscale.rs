@@ -252,7 +252,8 @@ impl Autoscaler {
     /// The guards every destroy of a deployment's replica honours; see
     /// [`kill_vm`](Self::kill_vm). True when the sandbox must be left alone.
     fn kill_protected(&self, d: &Arc<Deployment>, sandbox_id: &str) -> bool {
-        self.registry.allocation_protects(sandbox_id)
+        crate::disk_tombstone::excluded(&self.registry, sandbox_id)
+            || self.registry.allocation_protects(sandbox_id)
             || self.registry.company_deletions.blocks(&d.spec)
             || self.registry.retirement_protects(sandbox_id, Some(&d.spec.id))
             || self.workspaces.retirement_protects(sandbox_id)
@@ -423,6 +424,9 @@ impl Autoscaler {
     /// two that do not — the orphan sweeps, where the deployment is already
     /// gone — use [`crate::runtime::Runtime::kill_unknown`] instead.
     async fn kill_vm(&self, d: &Arc<Deployment>, sandbox_id: &str) -> Result<(), vm::VmError> {
+        if crate::disk_tombstone::excluded(&self.registry, sandbox_id) {
+            return Err(vm::VmError::Runtime("disk tombstone permanently excludes destruction".into()));
+        }
         if self.registry.allocation_protects(sandbox_id) {return Ok(());}
         if self.registry.company_deletions.blocks(&d.spec) {return Ok(());}
         if self.registry.retirement_protects(sandbox_id,Some(&d.spec.id)) || self.workspaces.retirement_protects(sandbox_id) {return Ok(());}
@@ -446,6 +450,9 @@ impl Autoscaler {
     /// underneath us. `Registry::remove`, `upsert` and `update` all install a
     /// *different* `Arc<Deployment>` (or none), so pointer identity is the test.
     fn is_live(&self, d: &Arc<Deployment>) -> bool {
+        if d.state().suspended.iter().any(|id| crate::disk_tombstone::excluded(&self.registry, id)) {
+            return false;
+        }
         self.registry
             .get(&d.spec.id)
             .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.retirement_frozen(&live.spec.id))
@@ -551,6 +558,7 @@ impl Autoscaler {
         let mut adopted = Vec::new();
         for (id, info) in fleet {
             if vm::owner_of(&info.name) != Some(d.spec.id.as_str())
+                || crate::disk_tombstone::excluded(&self.registry, id)
                 || !crate::rollout::adoptable(d, &info.name, id)
                 || self.workspaces.recovery_pinned(id)
                 || self.workspaces.recovery_active(&d.spec.id)
@@ -2878,14 +2886,16 @@ impl Autoscaler {
             // controller crash must not forget an in-flight memory restore.
             let targets = d.demanded_sandboxes();
             return d.state().suspended.iter().filter(|id| {
-                !d.pending().iter().any(|p| &p.sandbox_id == *id)
+                !crate::disk_tombstone::excluded(&self.registry, id)
+                    && !d.pending().iter().any(|p| &p.sandbox_id == *id)
                     && !d.backends().iter().any(|b| &b.sandbox_id == *id)
                     && !d.state().suspending.contains(id)
             }).min_by_key(|id| !targets.contains(*id)).cloned();
         }
         let mut taken = None;
         let changed = d.mutate_state(|s| {
-            if let Some(index) = s.suspended.iter().position(|id| !self.workspaces.recovery_pinned(id)) {
+            if let Some(index) = s.suspended.iter().position(|id| !self.workspaces.recovery_pinned(id)
+                && !crate::disk_tombstone::excluded(&self.registry, id)) {
                 taken = Some(s.suspended.remove(index));
             }
         });
@@ -2975,6 +2985,7 @@ impl Autoscaler {
         let mut seen: HashSet<String> = HashSet::new();
 
         for info in stopped {
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
             if self.registry.allocation_protects(&info.id) {continue;}
             if vm::owner_of(&info.name).and_then(|id| self.registry.get(id))
                 .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
@@ -3118,6 +3129,7 @@ impl Autoscaler {
             self.recover_allocations(d, &indexed).await;
         }
         for info in &fleet {
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
             if self.registry.allocation_protects(&info.id) { continue; }
             if vm::owner_of(&info.name).and_then(|id| deployments.get(id))
                 .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
@@ -4613,6 +4625,30 @@ mod tests {
     /// still holding a disk that nothing will ever resume or reap.
     mod suspended_bookkeeping {
         use super::*;
+
+        #[tokio::test]
+        async fn disk_tombstone_never_resumes_or_destroys_an_uncertain_id() {
+            for action in [IdleAction::Retain, IdleAction::Suspend] {
+                let mut initial = spec(); initial.account_id = Some("account-a".into());
+                initial.scaling.idle_action = action;
+                let (a, reg) = autoscaler_against("http://127.0.0.1:1", initial);
+                let d = reg.get("demo").unwrap();
+                a.remember_suspended(&d, vec!["sb-1".into()]);
+                crate::disk_tombstone::begin(&reg, &d.spec, crate::disk_tombstone::Request {
+                    operation_id:"delete-one".into(), target:crate::disk_tombstone::Target {
+                        host:"host-a".into(), sandbox_id:"sb-1".into(), account_id:"account-a".into(),
+                        namespace:d.spec.namespace.clone(), metadata_sha256:"a".repeat(64),
+                    },
+                }).unwrap();
+                assert_eq!(a.take_suspended(&d), None);
+                assert_eq!(d.state().suspended, ["sb-1"]);
+                assert!(!a.is_live(&d));
+                assert!(a.kill_protected(&d, "sb-1"));
+                assert!(a.discard_suspended(&d, "sb-1").await.is_err());
+                assert_eq!(d.state().suspended, ["sb-1"]);
+                std::fs::remove_dir_all(reg.state_dir().parent().unwrap()).unwrap();
+            }
+        }
 
         #[test]
         fn remembering_is_idempotent() {

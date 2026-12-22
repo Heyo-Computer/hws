@@ -652,6 +652,26 @@ impl VmManager {
         crate::allocation::recover(&self.client, &self.transport, intent).await.map_err(VmError::Runtime)
     }
 
+    pub(crate) async fn disk_tombstone_request(&self, sandbox: &str, request: Option<&crate::disk_tombstone::Request>) -> Result<serde_json::Value, String> {
+        if !crate::disks::valid_sandbox_id(sandbox) { return Err("invalid sandbox identity".into()); }
+        let key = self.client.api_key().filter(|v| !v.is_empty()).ok_or("disk tombstones require internal service authentication")?;
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never()).timeout(Duration::from_secs(30));
+        #[cfg(unix)]
+        if let Some(socket) = self.client.socket_path() { builder = builder.unix_socket(socket.to_path_buf()); }
+        let client = builder.build().map_err(|_| "cannot build exact tombstone transport")?;
+        let url = format!("{}/storage/sandboxes/{sandbox}/tombstone", self.client.base_url().trim_end_matches('/'));
+        let call = match request { Some(body) => client.post(&url).json(body), None => client.get(&url) };
+        let mut response = call.bearer_auth(key).send().await.map_err(|_| "native tombstone outcome unknown; retry the same request")?;
+        if !response.status().is_success() { return Err("native tombstone not confirmed; exclusion retained if admitted locally".into()); }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "native tombstone response incomplete")? {
+            if bytes.len() + chunk.len() > 65536 { return Err("native tombstone response exceeds limit".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "invalid native tombstone response".into())
+    }
+
     async fn retirement_request(&self,target:&crate::retirement::Target,operation:Option<&str>) -> Result<serde_json::Value,String> {
         let key=self.client.api_key().filter(|v|!v.is_empty()).ok_or("backend retirement requires service authentication")?;
         let mut builder=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())

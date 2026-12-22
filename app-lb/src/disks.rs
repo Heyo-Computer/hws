@@ -1175,6 +1175,84 @@ impl DiskStore {
 
     // -- purge -------------------------------------------------------------
 
+    /// Caller holds exclusive retirement, rollout, registry, create and
+    /// workspace gates. Unsupported ownership is a blocker, never inferred.
+    pub(crate) async fn tombstone(&self, d: &crate::deployment::Deployment, sandbox: &str,
+        request: Option<crate::disk_tombstone::Request>) -> Result<serde_json::Value, String> {
+        use crate::disk_tombstone as journal;
+        if self.registry.fleet_host().is_some() || d.spec.placement.is_some() {
+            return Err("fleet/placement configurations lack authoritative tombstone serialization".into());
+        }
+        self.registry.require_complete_load().map_err(|_| "deployment inventory incomplete")?;
+        let old = journal::get(&self.registry, sandbox)?;
+        if !self.registry.disk_owner_persisted(&d.spec, old.is_none().then_some(sandbox)) {
+            return Err("persisted deployment owner or suspended reference unavailable or changed".into());
+        }
+        let account = d.spec.account_id.as_deref().filter(|s| !s.is_empty()).ok_or("deployment has no recorded owner account")?;
+        if let Some(old) = &old {
+            if !journal::matches(old, &d.spec)
+                || request.as_ref().is_some_and(|r| r != &old.request) {
+                return Err("disk tombstone operation, host or ownership conflicts".into());
+            }
+        } else if !Self::owns_disk(d, sandbox) {
+            return Err("disk has no recorded ownership in this deployment".into());
+        }
+        if let Some(r) = &request {
+            r.validate()?;
+            if r.target.sandbox_id != sandbox
+                || r.target.account_id != account || r.target.namespace != d.spec.namespace {
+                return Err("target does not match exact host, sandbox, owner account and namespace".into());
+            }
+        }
+        if !self.archiving.lock().unwrap().insert(sandbox.to_string()) {
+            return Err("disk archive or tombstone operation is in flight".into());
+        }
+        let _archive = ErasureLease { store: self, sandbox: sandbox.to_string() };
+        if old.is_none() {
+            let (disk, complete) = self.one(sandbox).await.map_err(|_| "local disk inventory unavailable")?;
+            if self.policy_load_failed.load(Ordering::SeqCst) || !complete || disk.state == DiskState::Running
+                || d.spec.scaling.max_replicas != 0 || !d.backends().is_empty() || !d.pending().is_empty()
+                || !d.state().suspending.is_empty() || self.is_retained(sandbox) {
+                return Err("complete inventory, max_replicas=0, no live/pending/suspending VMs and cleared retention are required".into());
+            }
+            if self.registry.deployments().values().any(|other| other.spec.id != d.spec.id && Self::references_disk(other, sandbox)) {
+                return Err("shared disk: another deployment references this sandbox".into());
+            }
+            if !d.state().rollouts.is_empty() || self.registry.allocation_protects(sandbox)
+                || self.registry.retirement_protects(sandbox, Some(&d.spec.id))
+                || self.registry.company_deletions.blocks(&d.spec) {
+                return Err("rollout, allocation or retirement protects this disk".into());
+            }
+            if self.registry.deployments().values().any(|other| other.spec.vm.as_ref().is_some_and(|v| v.workspace.is_some()))
+                || self.workspaces.as_ref().is_some_and(|ws| ws.disk_tombstone_uncertain()) {
+                return Err("workspace ownership/recovery history is unsupported for disk tombstones".into());
+            }
+            let live = self.vms.disk_tombstone_request(sandbox, None).await?;
+            let target: journal::Target = serde_json::from_value(live["target"].clone()).map_err(|_| "native live target unavailable")?;
+            // The configured native service is authoritative for its own
+            // registered host identity. Persist it with the selected target;
+            // every later native receipt must match that exact request.
+            if live["state"] != "live" || target.sandbox_id != sandbox
+                || target.account_id != account || target.namespace != d.spec.namespace {
+                return Err("native target ownership does not match persisted deployment".into());
+            }
+            journal::Request { operation_id: "validate".into(), target: target.clone() }.validate()?;
+            let Some(r) = request.as_ref() else { return Ok(live); };
+            if r.target != target { return Err("native immutable target changed".into()); }
+            journal::begin(&self.registry, &d.spec, r.clone())?;
+        }
+        let record = journal::get(&self.registry, sandbox)?.ok_or("disk tombstone journal missing")?;
+        let receipt = self.vms.disk_tombstone_request(sandbox, request.as_ref()).await?;
+        journal::validate_receipt(&receipt, &record.request)?;
+        // Native has durably excluded this ID, even after erasure. Keep the
+        // journal forever, but it is now safe to detach the resumable reference.
+        let mut next = (*d.state()).clone();
+        next.suspended.retain(|id| id != sandbox);
+        self.registry.persist_snapshot(d, &next).map_err(|_| "native admitted; suspended-reference persistence unresolved")?;
+        d.set_state(next);
+        Ok(receipt)
+    }
+
     /// Delete every trace of a sandbox from this host.
     ///
     /// The daemon is asked to delete the sandbox first, so its own cleanup runs
@@ -1235,6 +1313,10 @@ impl DiskStore {
         scope: Option<(&str, &str, Option<&crate::config::DeploymentSpec>)>,
     ) -> Result<PurgeOutcome, DiskError> {
         let _retirement=self.registry.retirement_gate.read().await;
+        if crate::disk_tombstone::excluded(&self.registry, &disk.sandbox_id) {
+            return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                reason: "explicit disk tombstone permanently excludes ordinary purge", forceable: false });
+        }
         // Keep ownership and the zero-replica policy stable through deletion.
         let _change = if scope.is_some() { Some(self.registry.change_guard().await) } else { None };
         for d in self.registry.deployments().values().filter(|d| Self::references_disk(d, &disk.sandbox_id)) {
@@ -1526,6 +1608,10 @@ impl DiskStore {
         disk: DiskInfo,
         purge_after: bool,
     ) -> Result<ArchiveView, DiskError> {
+        if crate::disk_tombstone::excluded(&self.registry, &disk.sandbox_id) {
+            return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                reason: "explicit disk tombstone forbids archive/export", forceable: false });
+        }
         if self.policy_load_failed.load(Ordering::SeqCst) {
             return Err(DiskError::Io("archive inventory is unavailable; no upload started".into()));
         }
@@ -1565,6 +1651,13 @@ impl DiskStore {
             return Err(DiskError::AlreadyArchiving(disk.sandbox_id));
         }
 
+        // Admission uses the same reservation. Re-check after acquiring it so
+        // a pre-admission inventory cannot export after the journal is saved.
+        if crate::disk_tombstone::excluded(&self.registry, &disk.sandbox_id) {
+            self.archiving.lock().unwrap().remove(&disk.sandbox_id);
+            return Err(DiskError::Held { sandbox_id: disk.sandbox_id,
+                reason: "explicit disk tombstone forbids archive/export", forceable: false });
+        }
         let started_at = now_secs();
         let seq = self.archive_seq.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("arch-{started_at:x}-{seq:x}");

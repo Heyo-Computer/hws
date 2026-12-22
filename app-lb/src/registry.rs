@@ -1210,6 +1210,14 @@ impl Registry {
         crate::fleet_store::registry_dir(&self.persist_path)
     }
 
+    /// Tombstone admission requires a durable owner, not merely a RAM spec.
+    pub(crate) fn disk_owner_persisted(&self, spec: &DeploymentSpec, suspended: Option<&str>) -> bool {
+        self.fleet.is_none() && self.records.get(&state_key(&spec.id)).ok().flatten()
+            .and_then(|(bytes, _)| serde_json::from_slice::<StoredDeployment>(&bytes).ok())
+            .is_some_and(|record| record.spec == *spec
+                && suspended.is_none_or(|id| record.state.suspended.iter().any(|s| s == id)))
+    }
+
     /// Write one deployment's file. O(1) in fleet size, which is the point: a
     /// fleet of agent sandboxes registers and deregisters constantly, and
     /// rewriting every spec on each change made a create storm quadratic.
