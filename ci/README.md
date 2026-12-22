@@ -2248,9 +2248,12 @@ retire the affected predictions, including passed predictions of the wrong tree.
 Candidates are immutable commits under `refs/heads/ci-candidates/`. Ordinary CI
 workers validate each exact revision. Only the oldest unresolved request can
 publish against the actual trunk base. A failed combined prediction cannot reject
-B before A resolves. All candidate workflows run with unknown changed paths, so
-path filters cannot reuse evidence from another combination. Every earlier change
-is treated as a potential dependency; path-disjoint changes do not bypass FIFO.
+B before A resolves. Candidate path filters use the diff from the submission's
+recorded publication baseline to the combined candidate tree, including queued
+predecessors and intervening trunk changes. An unavailable, non-UTF-8, or oversized
+diff conservatively matches every path filter. Selected workflows still validate
+the exact candidate; evidence is not reused from another combination.
+Path-disjoint changes do not bypass FIFO.
 
 Queue requests, candidate identities and validation membership survive controller
 restart. An unexpected trunk move invalidates affected predictions and schedules
