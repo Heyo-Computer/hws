@@ -311,6 +311,7 @@ mod tests {
 
     fn spec(id: &str, namespace: &str, feed: Option<FeedSpec>) -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,

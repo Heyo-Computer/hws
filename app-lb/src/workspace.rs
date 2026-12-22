@@ -72,6 +72,7 @@ use std::time::Duration;
 
 mod company;
 mod recovery;
+pub mod tombstone;
 pub use recovery::{Recovery, RecoveryRequest};
 
 /// How long the worker sleeps between looks at its queues when nothing has
@@ -461,6 +462,11 @@ impl Workspaces {
     /// Whether deleting the deployment record would detach workspace history
     /// or an operation which must remain addressable by deployment id.
     pub fn has_retained_state(&self, deployment_id: &str) -> bool {
+        match self.workspace_tombstone(deployment_id) {
+            Ok(Some(receipt)) => return !receipt.drained || !receipt.publications_revoked || !receipt.blockers.is_empty(),
+            Err(_) => return true, // uncertain authority must not detach history
+            Ok(None) => {}
+        }
         self.record(deployment_id) != WorkspaceRecord::default()
             || self.runtime.lock().unwrap().contains_key(deployment_id)
     }
@@ -494,6 +500,7 @@ impl Workspaces {
     /// Only a directory created under this protocol receives ownership. An old
     /// directory without a marker remains unattributed, even if its name matches.
     fn ensure_directory(&self, deployment_id: &str) -> Result<(), String> {
+        self.check_workspace_live(deployment_id)?;
         if !matches!(Path::new(deployment_id).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]) {
             return Err("invalid workspace directory identity".into());
         }
@@ -502,6 +509,9 @@ impl Workspaces {
             .open(self.cfg.root.join(".ownership.lock")).map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
         let deployment = self.registry.get(deployment_id);
+        if let Some(deployment) = &deployment {
+            self.registry.generated_tags.record(&deployment.spec, "workspace", deployment_id)?;
+        }
         if deployment.as_ref().is_some_and(|deployment| self.registry.company_deletions.blocks(&deployment.spec)) {
             return Err("company deletion forbids workspace writes".into());
         }
@@ -517,6 +527,9 @@ impl Workspaces {
             Err(error) => return Err(error.to_string()),
         };
         let marker = directory.join(".company-owner.json");
+        if let Some(deployment) = &deployment {
+            self.ensure_resource_owner(&deployment.spec, created)?;
+        }
         if created && let Some(deployment) = &deployment {
             if let Some(reservation) = self.registry.company_deletions.reserve(&deployment.spec, "workspace_directory",
                 self.registry.fleet_host().unwrap_or("local"), vec![directory.to_string_lossy().into_owned()])? {
@@ -539,7 +552,10 @@ impl Workspaces {
     }
 
     fn ensure_directory_for(&self, spec: &DeploymentSpec) -> Result<(), String> {
+        self.check_workspace_references(spec)?;
+        self.registry.generated_tags.record(spec, "workspace", &spec.id)?;
         self.ensure_directory(&spec.id)?;
+        self.ensure_resource_owner(spec, false)?;
         match std::fs::read(self.dir(&spec.id).join(".company-owner.json")) {
             Ok(bytes) => {
                 let owner: DirectoryOwner = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
@@ -557,6 +573,11 @@ impl Workspaces {
     /// snapshot does not make one company's runtime cache another's property.
     pub async fn prepare_company_seed(&self, spec: &DeploymentSpec, seed: &crate::vm::WorkspaceSeed)
         -> Result<crate::vm::WorkspaceSeed, String> {
+        self.check_workspace_live(&spec.id)?;
+        self.registry.generated_tags.record(spec, "workspace", &spec.id)?;
+        if self.resource_owner(&spec.id)?.is_some() {
+            return self.prepare_resource_seed(spec, seed).await;
+        }
         let Some(identity) = crate::company_deletion::Store::identity(spec) else {
             if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
                 return Err("company seed requires account ownership".into());
@@ -726,6 +747,7 @@ impl Workspaces {
     pub fn blocked(&self, d: &Deployment) -> Option<String> {
         d.spec.vm.as_ref()?.workspace.as_ref()?;
         let id = &d.spec.id;
+        if let Err(error) = self.check_workspace_live(id) { return Some(error); }
         let record = self.record(id);
         let (phase, restore_wanted, _) = self.runtime(id);
         if self.recovery_active(id) {
@@ -878,8 +900,58 @@ impl Workspaces {
             .any(|p| p.sandbox_id == sandbox_id)
     }
 
+    /// Caller holds lifecycle_guard. A healthy unrelated workspace is not a
+    /// disk reference. Unknown or unreadable history still fails closed.
+    pub fn disk_tombstone_blocked(&self, sandbox: &str) -> bool {
+        let references = |r: &WorkspaceRecord| r.seeds.contains_key(sandbox)
+            || r.captured_from.as_deref() == Some(sandbox)
+            || r.pending.iter().any(|p| p.sandbox_id == sandbox)
+            || r.recoveries.iter().any(|o| o.request.source_sandbox_id == sandbox);
+        let records = self.records.lock().unwrap().clone();
+        if records.iter().any(|(id, r)| !self.workspace_disk_history_released(id) && references(r)) { return true; }
+        if self.runtime.lock().unwrap().keys().any(|id| !records.contains_key(id) && !self.workspace_disk_history_released(id)) { return true; }
+        match std::fs::read_dir(&self.cfg.root) {
+            Ok(entries) => entries.into_iter().any(|entry| {
+                let Ok(entry) = entry else { return true; };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".ownership.lock" { return false; }
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) { return true; }
+                if self.workspace_disk_history_released(&name) { return false; }
+                match std::fs::read(entry.path().join("state.json")) {
+                    Ok(bytes) => serde_json::from_slice::<WorkspaceRecord>(&bytes).map_or(true, |r| references(&r)),
+                    Err(_) => true,
+                }
+            }),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    pub(crate) fn disk_tombstone_uncertain(&self) -> bool {
+        let ids: std::collections::BTreeSet<String> = self.records.lock().unwrap().keys().cloned()
+            .chain(self.runtime.lock().unwrap().keys().cloned()).collect();
+        if ids.iter().any(|id| !self.workspace_disk_history_released(id)) { return true; }
+        // load() deliberately skips unreadable history. It cannot establish
+        // absence of a recovery/shared reference for destructive admission.
+        match std::fs::read_dir(&self.cfg.root) {
+            Ok(entries) => entries.into_iter().any(|entry| {
+                let Ok(entry) = entry else { return true; };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".ownership.lock" { return false; }
+                !entry.file_type().is_ok_and(|t| t.is_dir()) || !self.workspace_disk_history_released(&name)
+            }),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    pub(super) fn workspace_disk_history_released(&self, id: &str) -> bool {
+        // Payload remains private and its native disks still need their own
+        // explicit tombstones. A durable local drain removes only this
+        // workspace's capture/recovery reference, not a peer's reference.
+        self.workspace_host_tombstone(id).is_ok_and(|receipt| receipt.is_some_and(|r| r.drained))
+    }
+
     pub fn retirement_protects(&self, sandbox: &str) -> bool {
-        self.records.lock().unwrap().iter().any(|(id,r)|self.registry.retirement_frozen(id)
+        self.records.lock().unwrap().iter().any(|(id,r)|!self.workspace_disk_history_released(id) && self.registry.retirement_frozen(id)
             && (r.seeds.contains_key(sandbox) || r.captured_from.as_deref()==Some(sandbox)
                 || r.pending.iter().any(|p|p.sandbox_id==sandbox)
                 || r.recoveries.iter().any(|o|o.request.source_sandbox_id==sandbox)))
@@ -930,6 +1002,7 @@ impl Workspaces {
         then: Then,
     ) -> Result<(), String> {
         let id = d.spec.id.clone();
+        self.check_workspace_live(&id)?;
         if self.is_pending(&id, sandbox_id) {
             return Ok(());
         }
@@ -965,6 +1038,7 @@ impl Workspaces {
         then: Then,
     ) -> Result<(), String> {
         let id = d.spec.id.clone();
+        self.check_workspace_live(&id)?;
         if self.is_pending(&id, sandbox_id) {
             return Ok(());
         }
@@ -1001,6 +1075,7 @@ impl Workspaces {
     }
 
     pub fn status(&self, d: &Deployment) -> Option<WorkspaceStatus> {
+        if self.workspace_excluded(&d.spec.id) { return None; }
         let ws = d.spec.vm.as_ref()?.workspace.as_ref()?;
         let record = self.record(&d.spec.id);
         let (phase, restore_wanted, _) = self.runtime(&d.spec.id);
@@ -1038,6 +1113,7 @@ impl Workspaces {
     async fn pass(&self) {
         let _retirement=self.registry.retirement_gate.read().await;
         let _lifecycle = self.lifecycle_guard().await;
+        self.sweep_workspace_tombstones().await;
         let ids: Vec<String> = {
             let records = self.records.lock().unwrap();
             let rt = self.runtime.lock().unwrap();
@@ -1056,6 +1132,7 @@ impl Workspaces {
             ids
         };
         for id in ids {
+            if self.workspace_excluded(&id) { continue; }
             if self.registry.retirement_frozen(&id) {continue;}
             let Some(d) = self.registry.get(&id) else {
                 // Deregistered. Captures still run — a deployment that is gone
@@ -1240,6 +1317,8 @@ impl Workspaces {
         p: &PendingCapture,
     ) -> Result<(), CaptureError> {
         let id = spec.id.clone();
+        self.check_workspace_live(&id).map_err(CaptureError::Stale)?;
+        self.registry.generated_tags.record(spec, "workspace", &id).map_err(CaptureError::Retry)?;
         let sandbox_id = p.sandbox_id.clone();
         if self.recovery_pinned(&sandbox_id) {
             return Err(CaptureError::Stale("explicit recovery source remains pinned".into()));
@@ -1458,6 +1537,9 @@ impl Workspaces {
 
     async fn run_push(&self, spec: &DeploymentSpec) {
         let id = spec.id.clone();
+        if let Err(error) = self.registry.generated_tags.record(spec, "workspace", &id) {
+            self.note_error(&id, error); return;
+        }
         let Some(ws) = spec.vm.as_ref().and_then(|vm| vm.workspace.clone()) else {
             return;
         };
@@ -1469,6 +1551,21 @@ impl Workspaces {
         if record.pushed.as_deref() == Some(digest.as_str()) {
             self.with_record(&id, |r| r.push_pending = false);
             return;
+        }
+        match self.resource_owner(&id) {
+            Ok(Some(_)) => {
+                let bundle = self.bundle_path(&id, &digest);
+                match self.push_resource(spec, &ws, &digest, &bundle).await {
+                    Ok(()) => self.with_record(&id, |r| {
+                        r.pushed = Some(digest); r.pushed_at = Some(now_secs());
+                        r.push_pending = false; r.last_error = None;
+                    }),
+                    Err(error) => self.note_error(&id, error),
+                }
+                return;
+            }
+            Err(error) => { self.note_error(&id, error); return; }
+            Ok(_) => {}
         }
         match self.registry.company_deletions.workspace_head(spec) {
             Ok(Some(publication)) if publication.digest == digest && publication.store == ws.store => {
@@ -1649,6 +1746,8 @@ impl Workspaces {
         store: &WorkspaceStore,
         deployment_id: &str,
     ) -> Result<Option<String>, String> {
+        self.check_workspace_live(deployment_id)?;
+        if let Some(digest) = self.resource_head(deployment_id)? { return Ok(Some(digest)); }
         if let Some(deployment) = self.registry.get(deployment_id)
             && let Some(publication) = self.registry.company_deletions.workspace_head(&deployment.spec)? {
             return Ok(Some(publication.digest));
@@ -1802,6 +1901,7 @@ impl Workspaces {
         ws: &WorkspaceSpec,
         id: &str,
     ) -> Result<Option<(String, u64, u64)>, String> {
+        self.check_workspace_live(id)?;
         let store = ws.backend().ok_or("unusable workspace store")?;
         let record = self.record(id);
         // A record that names a snapshot whose tree was swept: fetch that
@@ -1833,7 +1933,9 @@ impl Workspaces {
                     .find(|publication| publication.digest == digest)
                     .cloned().map(|publication| (identity, publication))
             } else { None };
-            if let Some((identity, publication)) = owned {
+            if self.fetch_resource_publication(id, &digest, &tmp).await? {
+                // Resource-scoped immutable destination, not the shared tag.
+            } else if let Some((identity, publication)) = owned {
                 self.fetch_company_publication(&identity, &publication, &tmp).await?;
             } else {
                 // A reference to an old/shared snapshot is not creation
@@ -2315,6 +2417,224 @@ mod tests {
         .unwrap();
         s.validate().unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn disk_tombstone_checks_selected_workspace_references_not_unrelated_histories() {
+        let (ws, registry, dir) = store("scoped-workspace-disk-blocker");
+        for (id, disk) in [("customer-a", "disk-a"), ("customer-b", "disk-b")] {
+            let mut spec = workspace_spec(); spec.id = id.into(); spec.account_id = Some(id.into());
+            registry.upsert(spec.clone());
+            ws.ensure_directory_for(&spec).unwrap();
+            ws.with_record(id, |r| { r.initialized = true; r.captured_from = Some(disk.into()); });
+        }
+        assert!(ws.disk_tombstone_blocked("disk-a"));
+        assert!(ws.disk_tombstone_blocked("disk-b"));
+        assert!(!ws.disk_tombstone_blocked("unrelated-disk"));
+        let spec = registry.get("customer-a").unwrap().spec.clone();
+        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-a".into(), owner:tombstone::Owner {
+            account_id:"customer-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone() } }).unwrap();
+        assert!(!ws.disk_tombstone_blocked("disk-a"));
+        assert!(ws.disk_tombstone_blocked("disk-b"));
+        let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry, ws.secrets.clone());
+        restarted.load();
+        assert!(!restarted.disk_tombstone_blocked("disk-a"));
+        assert!(restarted.disk_tombstone_blocked("disk-b"));
+        std::fs::write(restarted.state_path("customer-b"), b"invalid journal").unwrap();
+        assert!(restarted.disk_tombstone_blocked("unrelated-disk"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_tombstone_hides_and_fences_without_company_identity_after_restart() {
+        let (ws, registry, dir) = store("resource-tombstone-admission");
+        let mut spec = workspace_spec();
+        spec.account_id = Some("account-a".into());
+        let d = registry.upsert(spec.clone());
+        ws.ensure_directory_for(&spec).unwrap();
+        ws.with_record(&spec.id, |r| r.initialized = true);
+        std::fs::write(ws.dir(&spec.id).join("private-data"), b"retain seven days").unwrap();
+        assert!(ws.disk_tombstone_uncertain());
+        let request = tombstone::Request { operation_id: "delete-workspace-1".into(), owner: tombstone::Owner {
+            account_id: "account-a".into(), namespace: spec.namespace.clone(), resource: spec.id.clone(),
+        }};
+        let mut foreign = request.clone(); foreign.owner.account_id = "account-b".into();
+        assert!(ws.tombstone_workspace(&spec, foreign).is_err());
+        let first = ws.tombstone_workspace(&spec, request.clone()).unwrap();
+        assert_eq!(first.purge_after - first.requested_at, tombstone::RETENTION_SECS);
+        assert!(first.blockers.is_empty());
+        assert!(ws.status(&d).is_none());
+        assert!(ws.seed_for_create(&d).is_err());
+        assert!(ws.retire_stopped(&d, "sb-retained", Then::Kill).is_err());
+        assert!(!ws.has_retained_state(&spec.id));
+        assert!(!ws.disk_tombstone_uncertain(), "drained tombstone no longer pins native disks");
+        assert!(ws.check_workspace_references(&spec).is_err());
+        assert!(ws.admit_recovery(&d, RecoveryRequest { operation_id: "recover".into(), source_sandbox_id: "sb-retained".into(),
+            expected_snapshot: "a".repeat(64), confirm_replace: true }).await.is_err());
+        ws.pass().await;
+        assert!(ws.dir(&spec.id).join("private-data").exists());
+        let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
+        restarted.load();
+        assert_eq!(restarted.tombstone_workspace(&spec, request.clone()).unwrap().requested_at, first.requested_at);
+        assert!(restarted.status(&d).is_none());
+        let mut conflict = request; conflict.operation_id = "another-operation".into();
+        assert!(restarted.tombstone_workspace(&spec, conflict).is_err());
+        assert!(restarted.seed_for_create(&d).is_err());
+        assert!(!restarted.disk_tombstone_uncertain());
+        assert!(registry.company_deletions.get(&crate::erasure::CompanyIdentity {
+            account_id: "account-a".into(), namespace: spec.namespace.clone(), company: "unrelated".into(),
+        }).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_tombstone_worker_erases_private_publications_and_keeps_receipt() {
+        use crate::fleet_store::{Collection, Expect, FileCollection, FileOptions};
+        use axum::{routing::get, Json, Router};
+        let app = Router::new()
+            .route("/deployed-sandboxes", get(|| async { Json(serde_json::json!([])) }))
+            .route("/sandboxes/inactive", get(|| async { Json(serde_json::json!({"sandboxes":[],"next_cursor":null})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (mut ws, registry, dir) = store("resource-tombstone-worker");
+        Arc::get_mut(&mut ws).unwrap().vms = VmManager::new(Some(url), None,
+            crate::mounts::MountStore::new(dir.join("mounts"), 0)).unwrap();
+        let mut spec = workspace_spec(); spec.account_id = Some("account-a".into());
+        spec.vm.as_mut().unwrap().workspace.as_mut().unwrap().store = dir.join("artifacts").to_string_lossy().into_owned();
+        registry.upsert(spec.clone());
+        ws.ensure_directory_for(&spec).unwrap();
+        let bundle = dir.join("bundle"); std::fs::write(&bundle, b"snapshot").unwrap();
+        let digest = hex(&Sha256::digest(b"snapshot"));
+        let config = spec.vm.as_ref().unwrap().workspace.as_ref().unwrap();
+        ws.push_resource(&spec, config, &digest, &bundle).await.unwrap();
+        let mut sibling = spec.clone(); sibling.id = "sibling".into(); registry.upsert(sibling.clone());
+        ws.ensure_directory_for(&sibling).unwrap();
+        ws.push_resource(&sibling, config, &digest, &bundle).await.unwrap();
+        let mut receipt = ws.tombstone_workspace(&spec, tombstone::Request { operation_id: "erase-one".into(), owner: tombstone::Owner {
+            account_id: "account-a".into(), namespace: spec.namespace.clone(), resource: spec.id.clone(),
+        }}).unwrap();
+        let mut consumer = sibling.clone();
+        consumer.vm.as_mut().unwrap().workspace.as_mut().unwrap().artifact_ref = Some(digest.clone());
+        assert!(ws.check_workspace_references(&consumer).is_err());
+        // Simulate elapsed retention in the durable journal, not the worker.
+        receipt.requested_at = now_secs() - tombstone::RETENTION_SECS - 1;
+        receipt.purge_after = receipt.requested_at + tombstone::RETENTION_SECS;
+        let journal = FileCollection::new(registry.state_dir().join("workspace-tombstones"), ".json", FileOptions::SYNCED);
+        journal.put(&spec.id, &serde_json::to_vec(&receipt).unwrap(), Expect::Any).unwrap();
+        let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
+        restarted.pass().await;
+        let done = restarted.workspace_tombstone(&spec.id).unwrap().unwrap();
+        assert!(done.erased_at.is_some(), "{:?}", done.blockers);
+        assert_eq!(done.erased_copies.len(), 2);
+        assert!(!ws.dir(&spec.id).exists());
+        assert!(restarted.workspace_excluded(&spec.id));
+        let target = dir.join("sibling-restored");
+        assert!(restarted.fetch_resource_publication(&sibling.id, &digest, &target).await.unwrap());
+        assert_eq!(std::fs::read(target).unwrap(), b"snapshot");
+        restarted.pass().await;
+        assert!(restarted.workspace_tombstone(&spec.id).unwrap().unwrap().blockers.is_empty());
+        std::fs::create_dir(ws.dir(&spec.id)).unwrap();
+        std::fs::write(ws.dir(&spec.id).join("replacement"), b"must not erase").unwrap();
+        restarted.pass().await;
+        assert!(!restarted.workspace_tombstone(&spec.id).unwrap().unwrap().blockers.is_empty());
+        assert!(ws.dir(&spec.id).join("replacement").exists());
+        server.abort(); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_remote_revocation_pending_survives_failed_post_and_restart() {
+        use axum::{extract::Path as RoutePath, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{post, put}, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fail = Arc::new(AtomicBool::new(true));
+        let app = Router::new().route("/blobs/:digest", put(|RoutePath(digest): RoutePath<String>, headers: HeaderMap, body: axum::body::Bytes| async move {
+            assert_eq!(hex(&Sha256::digest(&body)), digest);
+            Json(serde_json::json!({"digest":digest,"company_owner":headers.get("x-art-company-owner").unwrap().to_str().unwrap(),"company_exclusive":true}))
+        })).route("/companies/:owner/blobs/:digest/revocation", post({
+            let fail = fail.clone();
+            move |RoutePath((owner, digest)): RoutePath<(String, String)>| { let fail = fail.clone(); async move {
+                if fail.load(Ordering::SeqCst) { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+                Json(serde_json::json!({"owner":owner,"digest":digest,"revoked":true,"exclusive":true,
+                    "requested_at":1,"purge_after":1+tombstone::RETENTION_SECS,"pending":[],"status":"retained"})).into_response()
+            }}
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (ws, registry, dir) = store("workspace-revocation-pending");
+        let mut spec = workspace_spec(); spec.account_id = Some("account-a".into());
+        let config = spec.vm.as_mut().unwrap().workspace.as_mut().unwrap(); config.store = url;
+        config.auth = Some(serde_json::from_value(serde_json::json!({"secret":"workspace-store"})).unwrap());
+        ws.secrets.put(serde_json::from_value(serde_json::json!({"id":"workspace-store","data":{"token":"workspace-credential"}})).unwrap());
+        registry.upsert(spec.clone()); ws.ensure_directory_for(&spec).unwrap();
+        let bundle = dir.join("bundle"); std::fs::write(&bundle, b"snapshot").unwrap();
+        let digest = hex(&Sha256::digest(b"snapshot"));
+        ws.push_resource(&spec, spec.vm.as_ref().unwrap().workspace.as_ref().unwrap(), &digest, &bundle).await.unwrap();
+        let request = tombstone::Request { operation_id: "delete-remote".into(), owner: tombstone::Owner {
+            account_id:"account-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone(),
+        }};
+        let receipt = ws.tombstone_workspace(&spec, request.clone()).unwrap();
+        assert!(!receipt.publications_revoked);
+        assert!(receipt.blockers.iter().any(|b| b == "publication revocation pending"));
+        assert!(ws.has_retained_state(&spec.id));
+        assert!(ws.revoke_workspace_publications(&spec.id).await.is_err());
+        let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
+        let pending = restarted.tombstone_workspace(&spec, request).unwrap();
+        assert!(!pending.publications_revoked); assert!(!pending.blockers.is_empty());
+        fail.store(false, Ordering::SeqCst);
+        restarted.revoke_workspace_publications(&spec.id).await.unwrap();
+        let done = ws.workspace_tombstone(&spec.id).unwrap().unwrap();
+        assert!(done.publications_revoked); assert!(done.blockers.is_empty());
+        assert!(!restarted.has_retained_state(&spec.id));
+        server.abort(); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_workspace_revocation_names_only_its_digest_not_sibling_company_publications() {
+        use axum::{extract::Path as RoutePath, http::HeaderMap, routing::{post, put}, Json, Router};
+        let revoked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let app = Router::new().route("/blobs/:digest", put(|RoutePath(digest): RoutePath<String>, headers: HeaderMap, body: axum::body::Bytes| async move {
+            assert_eq!(hex(&Sha256::digest(&body)), digest);
+            Json(serde_json::json!({"digest":digest,"company_owner":headers.get("x-art-company-owner").unwrap().to_str().unwrap(),"company_exclusive":true}))
+        })).route("/companies/:owner/blobs/:digest/revocation", post({
+            let revoked = revoked.clone();
+            move |RoutePath((owner, digest)): RoutePath<(String, String)>| { let revoked = revoked.clone(); async move {
+                revoked.lock().unwrap().push((owner.clone(), digest.clone()));
+                Json(serde_json::json!({"owner":owner,"digest":digest,"revoked":true,"exclusive":true,
+                    "requested_at":1,"purge_after":1+tombstone::RETENTION_SECS,"pending":[],"status":"retained"}))
+            }}
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (ws, registry, dir) = store("legacy-resource-revocation");
+        let mut spec = workspace_spec(); spec.account_id = Some("account-a".into());
+        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
+            company:"trial".into(), role:"web".into(), ingress:vec![] });
+        let config = spec.vm.as_mut().unwrap().workspace.as_mut().unwrap(); config.store = url;
+        config.auth = Some(serde_json::from_value(serde_json::json!({"secret":"workspace-store"})).unwrap());
+        ws.secrets.put(serde_json::from_value(serde_json::json!({"id":"workspace-store","data":{"token":"workspace-credential"}})).unwrap());
+        let mut sibling = spec.clone(); sibling.id = "sibling".into();
+        let mut selected_digest = String::new();
+        for item in [&spec, &sibling] {
+            registry.upsert(item.clone()); ws.ensure_directory_for(item).unwrap();
+            let bundle = dir.join(format!("{}-bundle", item.id)); std::fs::write(&bundle, item.id.as_bytes()).unwrap();
+            let digest = hex(&Sha256::digest(item.id.as_bytes()));
+            let config = item.vm.as_ref().unwrap().workspace.as_ref().unwrap();
+            let reservation = registry.company_deletions.reserve(item, "workspace_publication_owned", "local", vec![config.store.clone(), digest.clone()]).unwrap().unwrap();
+            ws.push_company(config, &reservation, &digest, &bundle, None).await.unwrap();
+            if item.id == spec.id { selected_digest = digest; }
+        }
+        let identity = crate::company_deletion::Store::identity(&spec).unwrap();
+        let owner = crate::company_deletion::Store::key(&identity);
+        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-one".into(), owner:tombstone::Owner {
+            account_id:"account-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone() } }).unwrap();
+        ws.revoke_workspace_publications(&spec.id).await.unwrap();
+        assert_eq!(*revoked.lock().unwrap(), vec![(owner, selected_digest)]);
+        assert!(ws.workspace_tombstone(&spec.id).unwrap().unwrap().publications_revoked);
+        assert!(!ws.workspace_excluded(&sibling.id));
+        assert!(registry.company_deletions.get(&identity).unwrap().is_none());
+        server.abort(); std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

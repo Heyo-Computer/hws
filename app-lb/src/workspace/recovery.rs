@@ -51,14 +51,17 @@ impl Workspaces {
     pub fn has_recovery(&self, id: &str) -> bool { !self.record(id).recoveries.is_empty() }
 
     pub fn recovery_pinned(&self, sandbox_id: &str) -> bool {
-        self.records.lock().unwrap().values().any(|r| r.recoveries.iter().any(|o| o.request.source_sandbox_id == sandbox_id))
+        self.records.lock().unwrap().iter().any(|(id, r)| !self.workspace_disk_history_released(id)
+            && r.recoveries.iter().any(|o| o.request.source_sandbox_id == sandbox_id))
     }
 
     pub fn recovery_pins(&self) -> Vec<String> {
-        self.records.lock().unwrap().values().flat_map(|r| r.recoveries.iter().map(|o| o.request.source_sandbox_id.clone())).collect()
+        self.records.lock().unwrap().iter().filter(|(id, _)| !self.workspace_disk_history_released(id))
+            .flat_map(|(_, r)| r.recoveries.iter().map(|o| o.request.source_sandbox_id.clone())).collect()
     }
 
     pub fn recovery(&self, id: &str, operation: &str) -> Option<Recovery> {
+        if self.workspace_excluded(id) { return None; }
         let mut o = self.record(id).recoveries.into_iter().find(|o| o.request.operation_id == operation)?;
         if self.persist_failed(id) {
             o.status = "running".into();
@@ -69,6 +72,10 @@ impl Workspaces {
 
     /// Caller holds registry writer, every create permit, and lifecycle guard.
     pub async fn admit_recovery(&self, d: &Arc<Deployment>, request: RecoveryRequest) -> Result<Recovery, String> {
+        self.check_workspace_live(&d.spec.id)?;
+        if crate::disk_tombstone::excluded(&self.registry, &request.source_sandbox_id) {
+            return Err("disk tombstone permanently excludes workspace recovery".into());
+        }
         let id = &d.spec.id;
         if let Some(old) = self.recovery(id, &request.operation_id) {
             return if old.request == request && old.namespace == d.spec.namespace { Ok(old) }
@@ -146,6 +153,8 @@ impl Workspaces {
 
     async fn capture_recovery(&self, d: &Arc<Deployment>, operation: &Recovery) -> Result<(), String> {
         let id = &d.spec.id;
+        self.check_workspace_live(id)?;
+        self.registry.generated_tags.record(&d.spec, "workspace", id)?;
         if spec_hash(&d.spec) != operation.spec_sha256 || self.record(id).digest.as_ref() != Some(&operation.request.expected_snapshot)
             || !self.registry.get(id).is_some_and(|live| Arc::ptr_eq(&live, d)) {
             return Err("deployment or snapshot changed after recovery admission".into());

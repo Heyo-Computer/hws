@@ -528,6 +528,23 @@ the hub at `/hub` (`ART_HUB=1`).
 
 Full reference: [docs/artifacts.md](../docs/artifacts.md#global-store).
 
+### Retaining one owned blob
+
+Resource lifecycle clients can soft-revoke one owner/digest pair without
+revoking the owner's other blobs. The authenticated lifecycle routes are
+`POST /companies/{owner}/blobs/{digest}/revocation` and
+`POST /companies/{owner}/blobs/{digest}/erasure`, both with
+`{"confirm_owner":"<owner>"}`. `owner` is the recorded ownership token; the
+legacy route prefix does not select or discover a company's resources.
+
+Revocation records a server-side seven-day retention deadline, hides that
+owner's access and prevents new writes/references. Existing shared consumers
+retain access and block exclusive erasure. Erasure requires the deadline to
+have elapsed, drained leases, exclusive ownership, remote deletion and enrolled
+cache acknowledgements. A retry resumes the recorded operation; a pending or
+blocked response is not an erasure receipt. These routes use the existing
+remote-store lifecycle enablement and authentication settings.
+
 ## Status
 
 v1, plus the `art serve` daemon, a Firecracker image, the S3 global store and

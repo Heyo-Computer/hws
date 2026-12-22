@@ -8,6 +8,19 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}};
 
 const PREFIX: &str = "company-blobs/";
 
+pub const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub owner: String,
+    pub requested_at: u64,
+    pub purge_after: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub digest: Digest,
@@ -20,14 +33,22 @@ pub struct Record {
     pub conflicted_caches: BTreeSet<String>,
     pub revoked: bool,
     pub remote_erased: bool,
+    #[serde(default)]
+    pub tombstone: Option<Tombstone>,
+    /// This owns an exclusion, never any pre-existing bytes. Purge may only
+    /// verify absence, not delete content discovered after admission.
+    #[serde(default)]
+    pub absence_fence: bool,
+    #[serde(default)]
+    pub absence_conflicted: bool,
 }
 
 impl Record {
     pub fn exclusive(&self, owner: &str) -> bool {
-        self.owner.as_deref() == Some(owner) && self.consumers.iter().all(|consumer| consumer == owner)
+        !self.absence_conflicted && self.owner.as_deref() == Some(owner) && self.consumers.iter().all(|consumer| consumer == owner)
     }
     pub fn complete(&self) -> bool {
-        self.revoked && self.remote_erased && self.pending.is_empty()
+        !self.absence_conflicted && self.revoked && self.remote_erased && self.pending.is_empty()
             && self.conflicted_caches.is_empty() && self.caches.is_subset(&self.cleared_caches)
     }
 }
@@ -119,6 +140,10 @@ impl Ledger {
                 if record.digest != *digest || record.owner.as_ref().is_some_and(|owner| Digest::parse(owner).is_err()) {
                     return Err(Error::Remote("artifact ownership identity mismatch".into()));
                 }
+                if (record.absence_fence && record.tombstone.is_none()) || record.tombstone.as_ref().is_some_and(|t| record.owner.as_deref() != Some(t.owner.as_str())
+                    || t.purge_after < t.requested_at.saturating_add(RETENTION_SECONDS)) {
+                    return Err(Error::Remote("invalid artifact retention receipt".into()));
+                }
                 Ok(Some((record, etag)))
             }
             Fetched::NotModified => Err(Error::Remote("ownership inventory returned no record".into())),
@@ -159,9 +184,10 @@ impl Ledger {
         let consumer = owner.unwrap_or("user-owned").to_string();
         let initial = Record { digest: digest.clone(), owner: owner.filter(|_| !preexisting).map(str::to_string),
             consumers: BTreeSet::new(), pending: BTreeSet::new(), caches: BTreeSet::new(),
-            cleared_caches: BTreeSet::new(), conflicted_caches: BTreeSet::new(), revoked: false, remote_erased: false };
+            cleared_caches: BTreeSet::new(), conflicted_caches: BTreeSet::new(), revoked: false, remote_erased: false, tombstone: None,
+            absence_fence: false, absence_conflicted: false };
         let record = self.update(digest, Some(initial), |record| {
-            if record.revoked { return Err(Error::ReadOnly); }
+            if record.revoked || record.tombstone.is_some() { return Err(Error::ReadOnly); }
             record.consumers.insert(consumer.clone());
             record.pending.insert(id.clone());
             record.caches.insert(cache.into());
@@ -188,14 +214,18 @@ impl Ledger {
 
     /// Record a reader/cache before serving bytes, even on a cache hit.
     pub async fn access(&self, digest: &Digest, owner: Option<&str>, cache: &str) -> Result<Option<Lease>> {
-        self.access_inner(digest, owner, cache, true).await
+        self.access_inner(digest, owner, cache, true, false).await
     }
 
     pub async fn metadata(&self, digest: &Digest, owner: Option<&str>, cache: &str) -> Result<Option<Lease>> {
-        self.access_inner(digest, owner, cache, false).await
+        self.access_inner(digest, owner, cache, false, false).await
     }
 
-    async fn access_inner(&self, digest: &Digest, owner: Option<&str>, cache: &str, consumes: bool) -> Result<Option<Lease>> {
+    pub async fn reference(&self, digest: &Digest, cache: &str) -> Result<Option<Lease>> {
+        self.access_inner(digest, None, cache, true, true).await
+    }
+
+    async fn access_inner(&self, digest: &Digest, owner: Option<&str>, cache: &str, consumes: bool, new_reference: bool) -> Result<Option<Lease>> {
         if let Some(owner) = owner {
             if self.owner_revoked(owner).await? { return Err(Error::ReadOnly); }
         }
@@ -210,6 +240,11 @@ impl Ledger {
         let id = nonce()?;
         self.update(digest, None, |record| {
             if record.revoked { return Err(Error::ReadOnly); }
+            if let Some(tombstone) = &record.tombstone {
+                if new_reference || consumer == tombstone.owner || !record.consumers.contains(&consumer) {
+                    return Err(Error::ReadOnly);
+                }
+            }
             if consumes { record.consumers.insert(consumer.clone()); }
             record.caches.insert(cache.into());
             record.pending.insert(id.clone());
@@ -245,9 +280,70 @@ impl Ledger {
         Ok(records)
     }
 
+    /// The same CAS record admits leases and revocation. Retries preserve the
+    /// original retention deadline; no owner-wide marker is changed.
+    pub async fn revoke_blob(&self, digest: &Digest, owner: &str) -> Result<Record> {
+        self.revoke_blob_inner(digest, owner, None).await
+    }
+
+    /// Caller verifies local and remote absence first and again after CAS.
+    /// An upload uses this same key: either its reservation wins (and remains
+    /// protected by its owner/lease), or this exclusion wins before any bytes.
+    pub async fn revoke_absent_blob(&self, digest: &Digest, owner: &str, cache: &str) -> Result<Record> {
+        let initial = Record { digest: digest.clone(), owner: Some(owner.into()),
+            consumers: BTreeSet::from([owner.into()]), pending: BTreeSet::new(),
+            caches: BTreeSet::from([cache.into()]), cleared_caches: BTreeSet::new(), conflicted_caches: BTreeSet::new(),
+            revoked: false, remote_erased: false, tombstone: None, absence_fence: true, absence_conflicted: false };
+        self.revoke_blob_inner(digest, owner, Some(initial)).await
+    }
+
+    pub async fn absence_conflicted(&self, digest: &Digest, cache: Option<&str>) -> Result<()> {
+        self.update(digest, None, |record| {
+            if !record.absence_fence { return Err(Error::ReadOnly); }
+            record.absence_conflicted = true;
+            if let Some(cache) = cache {
+                record.caches.insert(cache.into());
+                record.conflicted_caches.insert(cache.into());
+            }
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+
+    async fn revoke_blob_inner(&self, digest: &Digest, owner: &str, initial: Option<Record>) -> Result<Record> {
+        Digest::parse(owner)?;
+        let requested_at = now();
+        self.update(digest, initial, |record| {
+            if record.owner.as_deref() != Some(owner) {
+                return Err(Error::Remote("artifact creation owner mismatch".into()));
+            }
+            if record.tombstone.is_none() {
+                if record.revoked { return Err(Error::ReadOnly); }
+                record.tombstone = Some(Tombstone { owner: owner.into(), requested_at,
+                    purge_after: requested_at + RETENTION_SECONDS });
+            }
+            Ok(())
+        }).await
+    }
+
+    pub async fn fence_blob(&self, digest: &Digest, owner: &str) -> Result<Record> {
+        self.update(digest, None, |record| {
+            let tombstone = record.tombstone.as_ref().ok_or(Error::ReadOnly)?;
+            if tombstone.owner != owner || now() < tombstone.purge_after { return Err(Error::ReadOnly); }
+            if !record.exclusive(owner) || !record.pending.is_empty() {
+                return Err(Error::Remote("artifact is shared or has unfinished readers/writers".into()));
+            }
+            record.revoked = true;
+            Ok(())
+        }).await
+    }
+
     pub async fn fence(&self, digest: &Digest, owner: &str) -> Result<Record> {
         if !self.owner_revoked(owner).await? { return Err(Error::ReadOnly); }
         self.update(digest, None, |record| {
+            if record.tombstone.as_ref().is_some_and(|t| now() < t.purge_after) {
+                return Err(Error::ReadOnly);
+            }
             if !record.exclusive(owner) || !record.pending.is_empty() {
                 return Err(Error::Remote("artifact is shared, unattributed, or has unfinished readers/writers".into()));
             }
@@ -288,5 +384,71 @@ impl Lease {
             Ok(())
         }).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn absent_fence_and_upload_share_atomic_admission() {
+        for same_owner in [false, true] {
+            for _ in 0..16 {
+                let root = tempfile::tempdir().unwrap();
+                let ledger = Ledger::new(Remote::fs(root.path()).unwrap());
+                let owner = "a".repeat(64);
+                let writer = if same_owner { owner.clone() } else { "b".repeat(64) };
+                let digest = Digest::parse(&"c".repeat(64)).unwrap();
+                let (fence, write) = tokio::join!(
+                    ledger.revoke_absent_blob(&digest, &owner, "controller"),
+                    ledger.write(&digest, Some(&writer), "producer", false));
+                let record = ledger.get(&digest).await.unwrap().unwrap();
+                assert!(!record.complete());
+                if record.absence_fence {
+                    assert!(fence.is_ok());
+                    assert!(write.is_err());
+                    assert!(record.pending.is_empty());
+                } else {
+                    assert!(write.is_ok());
+                    assert_eq!(record.owner.as_deref(), Some(writer.as_str()));
+                    assert_eq!(record.pending.len(), 1);
+                    assert_eq!(fence.is_ok(), same_owner);
+                    write.unwrap().finish().await.unwrap();
+                }
+                assert!(!ledger.get(&digest).await.unwrap().unwrap().complete());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_blob_preserves_shared_readers_and_rejects_new_references() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(Remote::fs(root.path()).unwrap());
+        let owner = "a".repeat(64);
+        let other = "b".repeat(64);
+        let digest = Digest::parse(&"c".repeat(64)).unwrap();
+        ledger.write(&digest, Some(&owner), "first", false).await.unwrap().finish().await.unwrap();
+        ledger.access(&digest, Some(&other), "second").await.unwrap().unwrap().finish().await.unwrap();
+        assert!(ledger.revoke_blob(&digest, &other).await.is_err());
+        let receipt = ledger.revoke_blob(&digest, &owner).await.unwrap();
+        assert!(!receipt.exclusive(&owner));
+        assert!(ledger.access(&digest, Some(&owner), "first").await.is_err());
+        assert!(ledger.access(&digest, None, "third").await.is_err());
+        assert!(ledger.metadata(&digest, Some(&owner), "first").await.is_err());
+        assert!(ledger.write(&digest, Some(&other), "second", true).await.is_err());
+        assert!(ledger.reference(&digest, "second").await.is_err());
+        ledger.access(&digest, Some(&other), "second").await.unwrap().unwrap().finish().await.unwrap();
+        assert!(ledger.fence_blob(&digest, &owner).await.is_err());
+        ledger.revoke_owner(&owner).await.unwrap();
+        assert!(ledger.fence(&digest, &owner).await.is_err(), "owner-wide purge cannot bypass retention");
+        ledger.update(&digest, None, |record| {
+            let tombstone = record.tombstone.as_mut().unwrap();
+            tombstone.requested_at = 1;
+            tombstone.purge_after = 1 + RETENTION_SECONDS;
+            Ok(())
+        }).await.unwrap();
+        assert!(ledger.fence_blob(&digest, &owner).await.is_err(), "shared ownership is permanent even after retention");
+        assert!(!ledger.get(&digest).await.unwrap().unwrap().revoked);
     }
 }

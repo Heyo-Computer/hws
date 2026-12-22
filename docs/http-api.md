@@ -892,11 +892,80 @@ adopted or multiply claimed disks have no inferred company; existing archives
 are not retroactively assigned to a current owner. An unreadable archive inventory
 or a failed intent write prevents new uploads until the inventory is reconciled.
 
-#### Explicit company deletion and delayed erasure
+#### Explicit retained-disk tombstones
 
-`POST /deployments/:id/erasure` accepts
+`GET /deployments/:id/disks/:sandbox_id/tombstone` and `POST` on the same path
+require an authenticated deployment/namespace admin. Tags never authorize this
+operation. Ordinary `DELETE` is unchanged for disks without a tombstone.
+
+This initial implementation supports **single-controller, non-fleet deployments
+without placement configuration**, with an exact persisted account, namespace
+and suspended-disk reference. The configured native service supplies its
+registered host identity; admission pins it in the immutable request.
+The server uses only its configured daemon connection and internal service key;
+customers cannot supply a daemon URL. Fleet/spread/placement configurations,
+workspace ownership or recovery history, shared references, incomplete inventory,
+active/pending/suspending VMs, recorded rollout history, protected allocations or retirement, retained disks
+and in-flight archives return structured `409` blockers, not deletion success.
+Set `max_replicas=0` and wait for the pool to stop before admission.
+
+GET returns `200 {"state":"live","native":{"state":"live","target":{...}},
+"scope":"...","limitation":"..."}` before admission. Copy the exact target
+into POST, choosing a stable operation ID:
+
+```json
+{
+  "operation_id": "delete-disk-2026-12-22",
+  "target": {
+    "host": "registered-native-host",
+    "sandbox_id": "sb-example",
+    "account_id": "account-example",
+    "namespace": "team-example",
+    "metadata_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}
+```
+
+The immutable request is durably saved before native POST. A request with an
+unknown native outcome remains excluded from resume, adoption, recovery, ordinary
+purge and archive/export. Retry **the identical request**; changing its operation,
+target or owner is refused. GET can reconcile an accepted native request without
+another POST. Once a matching durable native receipt is confirmed, the suspended
+reference is detached; the host-local admission journal remains permanently.
+Keep the deployment registration to query/retry its scoped status.
+
+Success returns `200` with `state` and the original native receipt under `native`
+(immutable `request`, `requested_at`, `purge_after`, `state`, `erased_at`, `parts`).
+The native service controls seven-day retention and eventual erasure. A blocker
+returns `409 {"state":"blocked","reason":"...","excluded":false,
+"request":null,"scope":"...","limitation":"..."}`. If locally admitted,
+`excluded` is true and `request` is the saved request, even when the native outcome
+is unknown. Differently owned or unknown disks return `404`; the existing API
+credential middleware returns `401`/`403` for missing or out-of-scope credentials.
+
+Every response declares **local sandbox files only; backups and published images
+are not deleted**. Neither a `retaining` nor an `erased` local receipt certifies
+remote backup deletion. The native tombstone endpoint and its terminal sandbox-ID
+fencing must be deployed before these routes can admit requests.
+
+#### Legacy company deletion and delayed erasure
+
+New company-wide deletion requests are retired. An authorized
+`POST /deployments/:id/erasure` with no previously accepted durable operation
+returns `410 Gone` without creating an operation or stopping resources.
+Customers select resources through Cloud's tagging catalogue and call each
+resource's supported lifecycle API. Tags do not grant deletion permission, and
+ordinary DELETE is not a substitute for an unavailable tombstone API.
+
+The protocol below remains only to finish previously accepted operations.
+Its worker, receipts and peer coordination must remain until those operations
+are reconciled; removing them would strand retained resources. Authenticated
+peer requests may initialize a local receipt for an existing coordinator
+operation that had not reached that host before the upgrade.
+
+For an existing operation, `POST /deployments/:id/erasure` accepts
 `{"confirm_company_deletion":"<exact deployment id>"}` from that deployment's
-authenticated namespace admin. This is a separate, destructive request. Ordinary
+authenticated namespace admin. This resumes the original destructive request. Ordinary
 deployment deletion, disk purge, expiry, stopping and `retain` do not invoke it.
 The deployment selects the company: the request includes every known role with
 the same `vm.company_policy.company`, `account_id` and namespace. It never expands

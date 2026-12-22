@@ -63,7 +63,27 @@ pub struct Operation {
     pub unresolved:Option<String>,
 }
 
+/// Reconcile only identities already established by the lifecycle journal.
+/// Unknown outcomes stay blocking; absence from a tag catalogue proves nothing.
+pub(crate) fn reconcile_tags(registry: &Registry, d: &Deployment, spec: &DeploymentSpec) -> Result<(), String> {
+    let state = d.state();
+    for attempt in &state.create_attempts {
+        let Some(id) = &attempt.sandbox_id else { continue; };
+        if let Some(intent) = &attempt.allocation {
+            if attempt.receipt.as_ref().is_none_or(|receipt| !intent.accepts(receipt) || receipt.sandbox_id != *id) {
+                continue;
+            }
+        }
+        registry.generated_tags.settle_allocation(spec, &attempt.name, id)?;
+    }
+    for operation in &state.rollouts {
+        crate::rollout::reconcile_tags(registry, operation)?;
+    }
+    Ok(())
+}
+
 fn save(registry:&Registry,d:&Deployment,op:Operation)->Result<(),String> {
+    reconcile_tags(registry, d, &op.spec)?;
     let terminal=op.state=="retired";
     let mut state=(*d.state()).clone(); state.retirement=Some(op);
     // Retain the in-memory freeze even if rename/fsync has an uncertain result.
@@ -125,6 +145,7 @@ fn receipt(value:&serde_json::Value,operation:&str,target:&Target)->bool {
 /// No automatic retries: a later explicit POST replays the same durable intent.
 pub async fn advance(registry:&Registry,d:&Arc<Deployment>,backend:&impl Backend,blocked:Option<String>)->Result<Operation,String> {
     let mut op=d.state().retirement.clone().ok_or("retirement missing")?;
+    reconcile_tags(registry, d, &op.spec)?;
     if op.state=="retired" {return Ok(op);}
     if op.unresolved.is_some() {return Ok(op);}
     let state=d.state();
@@ -160,6 +181,28 @@ pub async fn advance(registry:&Registry,d:&Arc<Deployment>,backend:&impl Backend
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_allocations_settle_original_tags_before_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::new(root.path().join("state.json"));
+        let mut spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "id":"web", "namespace":"team", "account_id":"owner", "routes":[],
+            "resource_tags":["original"]
+        })).unwrap();
+        registry.generated_tags.begin_allocation(&spec, "old-generation").unwrap();
+        spec.resource_tags = vec!["new-generation".into()];
+        let deployment = Deployment::new(spec.clone());
+        deployment.mutate_state(|s| s.create_attempts.push(CreateAttempt {
+            name:"old-generation".into(), sandbox_id:Some("sb-old".into()), ..Default::default()
+        }));
+        reconcile_tags(&registry, &deployment, &spec).unwrap();
+        reconcile_tags(&registry, &deployment, &spec).unwrap();
+        let inventory = registry.generated_tags.inventory("owner", "team").unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].resource.resource_id, "web:sb-old");
+        assert_eq!(inventory[0].tags, ["original"]);
+    }
 
     #[tokio::test]
     async fn correlated_retirement_requires_observed_runtime_and_matching_saved_receipt() {

@@ -747,7 +747,7 @@ impl Jobs {
         let reservation = self.registry.company_deletions.reserve(&deployment.spec, "image_publication",
             self.registry.fleet_host().unwrap_or("local"), vec![image.clone(), store.base().to_string()])?;
         let (digest, _) = self.puller.for_company(&deployment.spec, self.registry.clone())
-            .publish_build(store.base(), &namespace, &path, store.key().unwrap_or_default())
+            .publish_build(store.base(), &namespace, &path, store.key().unwrap_or_default(), &image, None)
             .await?;
         if let Some(reservation) = &reservation {
             self.registry.company_deletions.finish_artifact(reservation, store.base(), &digest)?;
@@ -1753,10 +1753,16 @@ impl Jobs {
         // to run the build. A store that is down or refuses the push leaves
         // the image on this host only, exactly as before publishing existed,
         // rather than failing a build that succeeded.
+        let digest = crate::artifact::sha256_file(&built).await?.0;
+        let image = format!("{image}-{digest}");
+        let operation = format!("build-{digest}");
+        self.registry.generated_tags.record(&deployment.spec, "image", &format!("{}:{image}", deployment.spec.id))?;
+        let preexisting = self.autoscaler.vms().image(&image).await.map_err(|error| error.to_string())?.is_some();
+        self.registry.image_tombstones.reserve_operation(&deployment.spec, &image, &operation, preexisting)?;
         let published = match &store {
             Some(store) => {
                 self.log(job_id, format!("publishing {image} ({size} bytes) to the private artifact store"));
-                match company_puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default()).await {
+                match company_puller.publish_build(store.base(), &namespace, &built, store.key().unwrap_or_default(), &image, None).await {
                     Ok((digest, _)) => Some((store.base().to_string(), digest)),
                     Err(e) => {
                         tracing::warn!(deployment = %deployment_id, job = %job_id, error = %e,
@@ -1774,12 +1780,6 @@ impl Jobs {
                 None
             }
         };
-        let digest = match &published {
-            Some((_, digest)) => digest.clone(),
-            None => crate::artifact::sha256_file(&built).await?.0,
-        };
-        // Never replace bytes under a name another deployment already uses.
-        let image = format!("{image}-{digest}");
         let artifact = published.map(|(store, digest)| ArtifactSpec {
             store, artifact_ref: digest,
             image_name: Some(image.clone()), auth: None, grow_gb: None, strip_components: None,
@@ -1793,15 +1793,16 @@ impl Jobs {
             }
         });
         self.log(job_id, format!("uploading {image} to the daemon"));
-        let preexisting = self.autoscaler.vms().image(&image).await.map_err(|error| error.to_string())?.is_some();
+        self.registry.generated_tags.record(&deployment.spec, "image", &format!("{}:{image}", deployment.spec.id))?;
         let image_reservation = self.registry.company_deletions.reserve_image(&deployment.spec,
             self.registry.fleet_host().unwrap_or("local"), &image, preexisting)?;
         let installed = self
             .autoscaler
             .vms()
-            .upload_image(&image, &built, &heyo_sdk::ImageUploadOptions::default())
+            .upload_image(&image, &built, &heyo_sdk::ImageUploadOptions { sha256:Some(digest.clone()), grow_gb:None })
             .await
             .map_err(|e| format!("could not upload {image} to the daemon: {e}"))?;
+        self.registry.image_tombstones.finish_operation(&deployment.spec, &image, &operation)?;
         if let Some(reservation) = &image_reservation {
             self.registry.company_deletions.finish(reservation, &[])?;
         }
@@ -3964,6 +3965,9 @@ mod tests {
         assert_eq!(digest, crate::artifact::sha256_hex(b"rootfs built before #385"));
         assert_eq!(data.tags.lock().unwrap().get(&format!("ci/app-lb-builds:{digest}")), Some(&digest));
         let d = jobs.registry.get("web").unwrap();
+        assert!(d.spec.account_id.is_none(), "legacy operator publication needs no account");
+        assert!(jobs.registry.image_tombstones.owned(&d.spec, "web-old").is_err(),
+            "successful legacy publication must not invent destructive ownership");
         let vm = d.spec.vm.as_ref().unwrap();
         assert_eq!(vm.image.as_deref(), Some("web-old"), "the image keeps its name");
         let artifact = vm.image_artifact.clone().unwrap();
@@ -4115,6 +4119,9 @@ mod tests {
         let image = builder.run_build("build", "web", &build, false, Duration::from_secs(600)).await.unwrap();
         let published = builder.registry.get("web").unwrap().spec.clone();
         published.validate().unwrap();
+        assert!(published.account_id.is_none(), "legacy operator builds remain supported");
+        assert!(builder.registry.image_tombstones.owned(&published, &image).is_err(),
+            "publishing a build does not infer an account owner");
         let artifact = published.vm.as_ref().unwrap().image_artifact.clone().unwrap();
         // Independently checked with sha256sum, not derived from the publisher.
         let digest = "d3f675651c2752d96b7d3c490dc73ac4704c29e099502c5e189de4ca30875dfc".to_string();

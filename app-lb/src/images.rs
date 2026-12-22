@@ -1078,6 +1078,7 @@ impl ImageCatalog {
             .store
             .all()
             .into_iter()
+            .filter(|record|!self.registry.image_tombstones.excluded(&record.name))
             .map(|record| {
                 let (present, refs) = match &snapshot {
                     Some(s) => (
@@ -1209,8 +1210,15 @@ impl ImageCatalog {
     /// image, which skips the idle age and nothing else.
     pub async fn offload(&self, name: &str, explicit: bool) -> Result<(), ImageError> {
         let _held = self.busy.lock().await;
+        if self.registry.image_tombstones.excluded(name) {
+            return Err(ImageError::NotEligible(name.into(),"image is tombstoned".into()));
+        }
+        if self.registry.image_tombstones.get(name).map_err(ImageError::Unclassifiable)?.is_some_and(|r|
+            r.copies.values().any(|c|c.writers!=0 || c.operations.values().any(|done|!*done))) {
+            return Err(ImageError::NotEligible(name.into(),"image writers have not drained".into()));
+        }
         if self.registry.company_deletions.image_owned(self.registry.fleet_host().unwrap_or("local"), name)
-            .map_err(ImageError::Unclassifiable)? {
+            .map_err(ImageError::Unclassifiable)? && self.registry.image_tombstones.get(name).map_err(ImageError::Unclassifiable)?.is_none() {
             return Err(ImageError::NotEligible(name.into(), "company-owned images require coordinated cleanup; ordinary offload cannot create an untracked copy".into()));
         }
         let snapshot = self.snapshot().await.map_err(ImageError::Unclassifiable)?;
@@ -1312,6 +1320,9 @@ impl ImageCatalog {
     /// reference still refuses it, and so does not knowing the references.
     pub async fn delete(&self, name: &str) -> Result<(), ImageError> {
         let _held = self.busy.lock().await;
+        if self.registry.image_tombstones.excluded(name) {
+            return Err(ImageError::NotEligible(name.into(),"image retention forbids ordinary deletion".into()));
+        }
         let snapshot = self.snapshot().await.map_err(ImageError::Unclassifiable)?;
         let refs = snapshot.refs.get(name).cloned().unwrap_or_default();
         if !refs.is_empty() {
@@ -1327,6 +1338,112 @@ impl ImageCatalog {
             .remove(name)
             .map_err(|e| ImageError::Failed(format!("could not remove the record: {e}")))?;
         tracing::info!(image = name, "image deleted");
+        Ok(())
+    }
+
+    /// Admit one explicitly selected image. Other resources are never selected
+    /// implicitly, and each host must obtain its own native receipt.
+    pub async fn tombstone(&self,spec:&crate::config::DeploymentSpec,name:&str,operation:Option<&str>)->Result<serde_json::Value,String> {
+        let _held=self.busy.lock().await;
+        if operation.is_some(){self.registry.image_tombstones.enroll_legacy_publications(spec,name,&self.registry)?;}
+        let record=self.registry.image_tombstones.owned(spec,name)?;
+        if let Some(operation)=operation {
+            if let Some(catalog)=self.store.get(name) {
+                if matches!(catalog.source,ImageSource::Build) && catalog.offloaded_to.is_some()
+                    && !record.publications.values().any(|p|Some(&p.digest)==catalog.digest.as_ref() && Some(&p.store)==catalog.store.as_ref()) {
+                    return Err("historical offloaded image has no exclusive publication creation receipt".into());
+                }
+            }
+            self.check_tombstone_references(&record).await?;
+            let record=self.registry.image_tombstones.begin(spec,name,operation)?;
+            self.reconcile_tombstone(&record).await?;
+        }
+        Ok(self.registry.image_tombstones.get(name)?.ok_or("image journal missing")?.status())
+    }
+
+    async fn check_tombstone_references(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
+        self.registry.require_complete_load().map_err(|e|e.to_string())?;
+        let owner=record.owners.iter().next().ok_or("image owner missing")?;
+        // Includes foreign specs, so a peer cannot be mistaken for an unused
+        // image merely because it has no local backends.
+        for spec in self.registry.all_specs() {
+            if spec_image(&spec)==Some(record.name.as_str())
+                && (spec.id!=owner.deployment || spec.account_id.as_deref()!=Some(owner.account_id.as_str())
+                    || spec.namespace!=owner.namespace || spec.scaling.max_replicas!=0) {
+                return Err("image has another consumer or an enabled deployment".into());
+            }
+        }
+        let snapshot=self.snapshot().await?;
+        for reference in snapshot.refs.get(&record.name).into_iter().flatten() {
+            if !matches!(reference,Reference::Deployment{id} if id==&owner.deployment) {
+                return Err(format!("image is held by {}",describe(reference)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_tombstone(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
+        let Some(operation)=record.operation_id.as_ref() else {return Ok(());};
+        self.check_tombstone_references(record).await?;
+        let mut publication_error=None;
+        for publication in record.publications.values().filter(|p|p.host==self.registry.image_tombstones.host()) {
+            if let Err(error)=self.reconcile_image_publication(&record.name,publication).await {
+                self.registry.image_tombstones.publication_error(&record.name,publication,&error)?;
+                publication_error=Some(error);
+            }
+        }
+        let Some(copy)=record.copies.get(self.registry.image_tombstones.host()) else {
+            return publication_error.map_or(Ok(()),Err);
+        };
+        let request=match &copy.request {
+            Some(request)=>request.clone(),
+            None=>{
+                let live=self.vms.image_tombstone_request(&record.name,None).await?;
+                // An absent target is usable only when the native service
+                // supplies its own immutable target binding and accepts the
+                // same POST to durably fence subsequent imports. A 404 is
+                // never synthesized into an absence or drain receipt here.
+                if !matches!(live["state"].as_str(),Some("active"|"absent")) || live["target"]["name"]!=record.name {
+                    return Err("native image target unavailable".into());
+                }
+                let request=serde_json::json!({"operation_id":operation,"target":live["target"]});
+                self.registry.image_tombstones.native_request(&record.name,request.clone())?;
+                request
+            }
+        };
+        let receipt=self.vms.image_tombstone_request(&record.name,Some(&request)).await?;
+        self.registry.image_tombstones.receipt(&record.name,receipt)?;
+        self.present_cache.lock().unwrap().remove(&record.name);
+        publication_error.map_or(Ok(()),Err)
+    }
+
+    async fn reconcile_image_publication(&self,name:&str,p:&crate::image_tombstone::Publication)->Result<(),String> {
+        let erase=p.receipt.as_ref().is_some_and(|r|r["purge_after"].as_u64().is_some_and(|t|now_secs()>=t));
+        let action=if erase{"erasure"}else{"revocation"};
+        let key=self.store_key(p.auth.as_ref(),&p.store,&p.digest).await?.ok_or("image publication service credential missing")?;
+        let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60)).build().map_err(|e|e.to_string())?;
+        let mut response=client.post(format!("{}/companies/{}/blobs/{}/{action}",p.store,p.owner,p.digest))
+            .header("x-api-key",key).json(&serde_json::json!({"confirm_owner":p.owner}))
+            .send().await.map_err(|e|e.to_string())?;
+        if !response.status().is_success(){return Err(format!("image publication {action} unconfirmed: {}",response.status()));}
+        let mut bytes=Vec::new();
+        while let Some(chunk)=response.chunk().await.map_err(|e|e.to_string())? {
+            if bytes.len()+chunk.len()>1024*1024{return Err("image publication receipt exceeds limit".into());}
+            bytes.extend_from_slice(&chunk);
+        }
+        let receipt:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+        if erase && receipt["status"]!="erased"{return Err("image publication purge unconfirmed".into());}
+        self.registry.image_tombstones.publication_receipt(name,p,receipt)
+    }
+
+    pub async fn reconcile_tombstones(&self)->Result<(),String> {
+        let _held=self.busy.lock().await;
+        for record in self.registry.image_tombstones.all()?.into_iter().filter(|r|r.operation_id.is_some()) {
+            if let Err(error)=self.reconcile_tombstone(&record).await {
+                tracing::warn!(image=%record.name,%error,"image tombstone remains pending");
+            }
+        }
         Ok(())
     }
 
@@ -1425,6 +1542,16 @@ impl ImageCatalog {
                     .map_err(|e| format!("heyvm: {e}"))?
                     .ok_or("heyvm no longer has it")?;
                 let key = self.store_key(self.cfg.offload_store_key.as_ref(), store, "").await?;
+                if let Some(owned)=self.registry.image_tombstones.get(&record.name)? {
+                    if owned.owners.len()!=1{return Err("image offload has shared or unknown creator ownership".into());}
+                    let owner=owned.owners.iter().next().unwrap();
+                    let deployment=self.registry.get(&owner.deployment).ok_or("image creator deployment is unavailable")?;
+                    self.registry.image_tombstones.owned(&deployment.spec,&record.name)?;
+                    let (digest,_)=self.puller.for_company(&deployment.spec,self.registry.clone())
+                        .publish_build(store,&deployment.spec.namespace,Path::new(&info.path),key.as_deref().ok_or("image publication requires a service credential")?,
+                            &record.name,self.cfg.offload_store_key.clone()).await?;
+                    return Ok(RemoteCopy{location:format!("{store}#{digest}"),store:store.clone(),digest,auth:self.cfg.offload_store_key.clone()});
+                }
                 let tag = offload_tag(&record.name);
                 let (digest, _) = self
                     .puller
@@ -1448,6 +1575,7 @@ impl ImageCatalog {
     /// Pull an offloaded image back under its own name.
     pub async fn thaw(&self, name: &str, deployment: &crate::config::DeploymentSpec) -> Result<(), String> {
         let _held = self.busy.lock().await;
+        if self.registry.image_tombstones.excluded(name){return Err("image is tombstoned".into());}
         let record = self
             .store
             .get(name)
@@ -1638,6 +1766,10 @@ impl ImageCatalog {
         let image = vm.image.clone();
         let has_artifact = d.spec.artifact.is_some();
         if let Some(name) = &image {
+            if self.registry.image_tombstones.excluded(name) {
+                d.set_image_wait(Some("image is tombstoned".into()));
+                return false;
+            }
             if let Err(error) = self.registry.company_deletions.reference_image(&d.spec,
                 self.registry.fleet_host().unwrap_or("local"), name) {
                 d.set_image_wait(Some(error));

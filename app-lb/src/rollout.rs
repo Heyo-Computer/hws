@@ -166,6 +166,21 @@ pub trait Runtime: Send + Sync {
 }
 
 struct Live { scaler: Arc<crate::autoscale::Autoscaler>, jobs: Arc<crate::jobs::Jobs> }
+
+/// Saved operation identities outlive the active autoscaler generation. Settle
+/// selection metadata before reclamation or history pruning can lose that link.
+pub(crate) fn reconcile_tags(registry: &Registry, operation: &Operation) -> Result<(), String> {
+    let spec = operation.prepared.as_ref().unwrap_or(&operation.spec);
+    for allocation in &operation.allocations {
+        if let Some(id) = &allocation.sandbox_id {
+            registry.generated_tags.settle_allocation(spec, &allocation.name, id)?;
+        } else if !allocation.attempted {
+            registry.generated_tags.cancel_allocation(spec, &allocation.name)?;
+        }
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Runtime for Live {
     async fn prepare(&self, spec: &DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<DeploymentSpec, String> { self.jobs.prepare_candidate(spec, generation, progress).await }
@@ -384,6 +399,9 @@ impl Rollouts {
     }
 
     fn save(&self, d: &Arc<Deployment>, mut state: DeploymentState) -> Result<(), String> {
+        for operation in &state.rollouts {
+            reconcile_tags(&self.registry, operation)?;
+        }
         if let Err(e) = self.registry.persist_snapshot(d, &state) {
             // Rename may already have happened. Freeze in memory, preserve all
             // allocation evidence, and let restart read the durable authority.
@@ -410,6 +428,11 @@ impl Rollouts {
         let _retirement=self.registry.retirement_gate.read().await;
         let mut retiring = self.worker.lock().await;
         for d in self.registry.deployments().values() {
+            for operation in &d.state().rollouts {
+                if let Err(error) = reconcile_tags(&self.registry, operation) {
+                    tracing::warn!(%error, deployment=%d.spec.id, "historical rollout tagging will retry");
+                }
+            }
             if d.state().retirement.is_some() {continue;}
             if let Some(index) = d.state().rollouts.iter().position(|o| o.status == "running"
                 || o.status == "failed" && !o.failure_settled) {
@@ -606,6 +629,7 @@ impl Rollouts {
             }
             let allocation = &o.allocations[allocation_index];
             let id = allocation.sandbox_id.as_ref().unwrap().clone();
+            self.registry.generated_tags.settle_allocation(o.prepared.as_ref().unwrap_or(&o.spec), &allocation.name, &id)?;
             if o.reclaimed_candidate_ids.contains(&id) { continue; }
             if let Some(info) = fleet.iter().find(|info| info.id == id) {
                 if info.name != allocation.name { return Err("candidate runtime identity mismatch".into()); }
