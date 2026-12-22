@@ -6157,9 +6157,7 @@ async fn ui_asset(axum::extract::Path(path): axum::extract::Path<String>) -> Res
 /// author can still act on it.
 fn warn_about(spec: &DeploymentSpec) {
     let Some(vm) = &spec.vm else { return };
-    if spec.scaling.idle_action == crate::config::IdleAction::Retain
-        && vm.disk_size_gb.unwrap_or(0) == 0
-    {
+    if retain_keeps_nothing(spec.scaling.idle_action, vm) {
         tracing::warn!(
             deployment = %spec.id,
             "idle_action is `retain` but the VM has no data disk: the daemon recopies the \
@@ -6168,6 +6166,14 @@ fn warn_about(spec: &DeploymentSpec) {
              boot time",
         );
     }
+}
+
+/// Whether `retain` would save a VM's boot time and none of its state: it has no
+/// data disk, and its driver copies the rootfs again on every boot.
+fn retain_keeps_nothing(idle: crate::config::IdleAction, vm: &crate::config::VmSpec) -> bool {
+    idle == crate::config::IdleAction::Retain
+        && vm.disk_size_gb.unwrap_or(0) == 0
+        && !vm.driver.disk_is_the_state()
 }
 
 /// Fill in the namespace a confined caller could have named but didn't.
@@ -10816,7 +10822,7 @@ fn adoption_checks(
     let driver = d.spec.driver();
     check(
         "managed",
-        driver.is_some_and(|dr| dr.heyvm().is_some()),
+        driver.is_some_and(|dr| dr.is_heyvm()),
         "the deployment must be a managed pool on a heyvm driver".into(),
     );
     let state = d.state();
@@ -12668,6 +12674,17 @@ async fn revoke_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// apple_virt, apple_container and libvirt VMs keep their one disk, so `retain` keeps state.
+    #[test]
+    fn retain_warns_only_where_a_boot_recopies_the_rootfs() {
+        use crate::config::IdleAction;
+        for (driver, warns) in [("firecracker", true), ("kvm", true), ("libvirt", false), ("apple_virt", false), ("apple_container", false)] {
+            let vm = serde_json::from_value(serde_json::json!({"driver": driver, "port": 8080})).unwrap();
+            assert_eq!(super::retain_keeps_nothing(IdleAction::Retain, &vm), warns, "{driver}");
+            assert!(!super::retain_keeps_nothing(IdleAction::Destroy, &vm), "{driver}");
+        }
+    }
 
     #[test]
     fn a_build_request_with_a_field_it_does_not_know_is_refused_not_ignored() {

@@ -229,7 +229,7 @@ built above and `ORCHESTRATOR_TEST_DATABASE_URL` to a disposable test database.
 Public transition-admission APIs remain gated; do not edit shared DB rows to enable
 this feature. These local checks do not establish live multi-region acceptance.
 
-Of the heyvm drivers, Firecracker, KVM and libvirt are supported. app-lb routes directly
+Of the heyvm drivers, Firecracker, KVM, libvirt, `apple_virt` and `apple_container` are supported. app-lb routes directly
 to `SandboxInfo.guest_ip`, which the daemon populates for tap-networked Firecracker/KVM
 backends on a local daemon. A libvirt guest has no guest IP: it runs on QEMU user-mode
 networking, and app-lb reaches it at `127.0.0.1:<host port>` through the port the daemon
@@ -245,25 +245,72 @@ resumed within app-lb's daemon timeout. A libvirt VM's disk overlay is its whole
 app-lb never discards it. A template edit to a libvirt pool rolls like any other pool's
 (new replicas boot, old ones drain and are terminated), so each rolled replica is a new VM
 with its own new disk overlay; a pool with `idle_action: suspend` is rebuilt instead, as on
-Firecracker. `firecracker_containerd` is rejected at registration. The one other
+Firecracker.
+
+`apple_virt` boots Linux VMs through Apple's Virtualization framework, on a macOS host (see
+[macOS](#macos)). The guest has an address on macOS's NAT network, which app-lb routes to
+directly. `vm.image` must name an image the daemon already has
+(`heyvm images build --backend-type apple_virt`). `build`, `artifact`, `vm.image_artifact`,
+`rootfs: shared`, `disk_size_gb`, `correlated_creates`, `vm.workspace`, writable mounts and
+`idle_action: suspend` are refused. The VM's own disk is its whole state, so app-lb never
+discards it, and `idle_action: retain` stops and restarts the same VM.
+
+`apple_container` runs an OCI image under Apple's
+[`container`](https://github.com/apple/container) tool, on a macOS host. Each replica is a
+lightweight VM of its own with an address on the same kind of NAT network, which app-lb
+routes to directly. `vm.image` is a registry reference or the name of an image the host
+already has; heyvm pulls a missing one during the first create, and does not pull a tag
+again once it has it, so deploy by digest or by a new tag. heyvm does not run the image's
+own entrypoint or command, so `vm.start_command` is required. It refuses what `apple_virt`
+refuses, for the same reasons, and a Dockerfile as `vm.image`. A stopped container keeps
+its disk, so `idle_action: retain` works the same way. The containers belong to the
+`container` service rather than to heyvm, so restarting heyvm does not interrupt them.
+
+`firecracker_containerd` is rejected at registration. The one other
 accepted driver is `lxc`: an Incus system container from an OCI image, which app-lb
 creates through Incus itself (`APP_LB_LXC_*`), not through heyvm.
 
 ## Requirements
 
-- Linux with KVM (`/dev/kvm`)
+- Linux with KVM (`/dev/kvm`), or macOS on Apple silicon (see [macOS](#macos))
 - A running `heyvmd` daemon. With no `APP_LB_DAEMON_URL` set, app-lb prefers a
   unix socket when the daemon publishes a live one (`heyvmd --socket`), and
   otherwise uses `http://127.0.0.1:34099`
 - `cmake` — a hard build dependency of `pingora-core`, via `flate2`'s `zlib-ng` backend
 
+### macOS
+
+app-lb runs on macOS and boots VMs with `"driver": "apple_virt"` (heyvm's own VM images) or
+`"driver": "apple_container"` (OCI images). Name the driver in every VM spec: the default is
+still `firecracker`.
+
+- **heyvm must report the guest's address** as `guest_ip` for both drivers. A daemon
+  that does not leaves every replica unroutable.
+- **`apple_container` needs the `container` tool** on heyvm's `PATH`, with its service running:
+  `container system start`. Start it again after a reboot. Tested with version 0.8.0.
+- **For `apple_virt`, heyvm must be signed** with the virtualization entitlement. A build from source is signed
+  from the heyo repository's `mvm-ctrl` directory with
+  `codesign -s - -f --entitlements entitlements.xml target/release/heyvm`.
+- **Both app-lb and heyvm need Local Network permission.** macOS otherwise refuses them the
+  guest's address with `No route to host`. Tools started by the same app, `nc` and `ping`
+  included, are refused too, as is every other local address, such as your router's. Allow
+  the app that starts them in System Settings > Privacy & Security > Local Network, then
+  restart both.
+- **Paths.** The defaults under `/var/lib/app-lb` need root to create. As an ordinary user set
+  `APP_LB_STATE_PATH`, `APP_LB_BUILD_DIR`, `APP_LB_SITES_DIR`, `APP_LB_MOUNTS_DIR`,
+  `APP_LB_WORKSPACES_DIR` and `APP_LB_ACME_DIR` to directories you own.
+- **A restart closes the listeners.** pingora hands listening sockets to a new process only on
+  Linux, so on macOS the forwarding worker stops with its manager, requests in flight are cut,
+  and new ones are refused until app-lb is back. `APP_LB_WORKER_ORPHAN_SECS` has no effect.
+- Host updates (`APP_LB_HOST_UPDATE_CONFIG`) and the `lxc` driver are Linux-only.
+
 ## Tests
 
 Run `cargo test --locked --manifest-path app-lb/Cargo.toml` from the repository
-root. Linux is required for the complete suite, including the worker process
-identity/exit tests and the fake guest's operation-liveness test: they execute
-real `/proc` probes. On other operating systems those three tests report an
-explicit ignored reason; they still run normally on Linux.
+root. Linux is required for the complete suite, including the fake guest's
+operation-liveness test, which executes real `/proc` probes. On other operating
+systems it reports an explicit ignored reason; it still runs normally on Linux.
+The worker process identity/exit tests run on Linux and macOS.
 
 The sparse-download test checks reconstructed bytes, digest verification and
 wire savings on every platform. Its physical-allocation assertion runs on Linux,
@@ -764,7 +811,7 @@ Configuration is environment-only:
 | `APP_LB_PROXY_ADDR` | `0.0.0.0:6188` | Proxy listener |
 | `APP_LB_ADMIN_ADDR` | `127.0.0.1:9090` | Admin API listener |
 | `APP_LB_STATE_PATH` | `app-lb-state.json` | Names the state *directory* — see below |
-| `APP_LB_INSTANCE_LOCK` | `/run/app-lb/instance.lock` | Host-wide single-instance lock, so two app-lbs never manage the same daemon's sandboxes. A different path only for instances on separate daemons; `off` disables it |
+| `APP_LB_INSTANCE_LOCK` | `/run/app-lb/instance.lock` (macOS: `/var/run/app-lb/instance.lock`) | Host-wide single-instance lock, so two app-lbs never manage the same daemon's sandboxes. A different path only for instances on separate daemons; `off` disables it |
 | `APP_LB_SECRETS_PATH` | `app-lb-secrets.json` | Where stored secrets persist (written `0600`) |
 | `APP_LB_SECRET_KEY` | *(unset)* | 32-byte hex key (or any passphrase) that seals the secrets file with AES-256-GCM |
 | `APP_LB_TOKENS_PATH` | `app-lb-tokens.json` | Where minted [app-tokens](#app-tokens) persist (written `0600`; only hashes) |
@@ -5006,7 +5053,8 @@ So a `retain` deployment is only meaningfully stateful when both hold:
 with the sandbox's real state living under `/workspace`. Setting `retain` without
 a data disk is allowed — it still saves a boot — but app-lb logs a warning at
 registration saying it keeps nothing, because that combination is almost always
-a mistake rather than a choice.
+a mistake rather than a choice. `libvirt`, `apple_virt` and `apple_container` are the exceptions:
+their VMs keep one disk for life, so `retain` alone keeps everything written to it.
 
 **Suspended VMs are tracked by app-lb, because nothing else can.** mvm-ctrl drops
 a stopped sandbox from `GET /sandboxes`, so it is invisible to the fleet list the
@@ -5445,7 +5493,7 @@ What follows is how to run one.
 | `APP_LB_FLEET_STORE_ALERT_REPEAT_SECS` | `1800` | How often to post again while it stays unreachable. A recovery is posted once, after a firing post |
 | `APP_LB_FLEET_ADMIN_HOST` | *(unset)* | The name every host routes to its own admin deployment (e.g. `us.heyo.work`), used for an admin hop when the fleet's registry shows no admin route for the peer |
 | `APP_LB_FLEET_BUILDS_IMAGES` | *(a `docker` CLI on `PATH` or in `/usr/bin`, `/usr/local/bin`, `/bin`)* | `1` or `0`: whether this host's daemon builds images, published for placement. A spec with a `build` block is only homed on hosts that say `1`; set it when the Docker CLI heyvmd uses is somewhere the check cannot see |
-| `APP_LB_FLEET_DRIVERS` | *(daemon's `/capabilities`)* | Comma-separated VM drivers this host boots (`firecracker`, `kvm`, `libvirt`, `lxc`), published for placement. heyvmd lists every driver it was built with, whether or not the host has KVM or libvirt — set this on a host that cannot boot one of them |
+| `APP_LB_FLEET_DRIVERS` | *(daemon's `/capabilities`)* | Comma-separated VM drivers this host boots (`firecracker`, `kvm`, `libvirt`, `apple_virt`, `apple_container`, `lxc`), published for placement. heyvmd lists every driver it was built with, whether or not the host has KVM or libvirt — set this on a host that cannot boot one of them |
 | `APP_LB_FLEET_FANOUT_TIMEOUT_MS` | `3000` | How long a merged admin read waits for each other member |
 | `APP_LB_FLEET_DRAIN_QUIET_SECS` | DNS TTL + margin | How long a draining host must see no direct `spread` traffic before it enters maintenance |
 | `APP_LB_FLEET_TIMEOUT_MS` | `5000` | Ceiling on one fleet-store call |
