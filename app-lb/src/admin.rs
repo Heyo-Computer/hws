@@ -4904,7 +4904,11 @@ async fn generated_resource_tags(State(state):State<AdminState>,
         return forbidden("authenticated namespace reader required");
     }
     let Some(account)=state.namespaces.get(&namespace).and_then(|ns|ns.owner_account.clone()) else {
-        return err(StatusCode::CONFLICT,"namespace owner is not recorded").into_response();
+        return match state.registry.generated_tags.namespace_is_empty(&namespace) {
+            Ok(true) => Json(serde_json::json!([])).into_response(),
+            Ok(false) => err(StatusCode::CONFLICT,"namespace owner is not recorded").into_response(),
+            Err(error) => err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        };
     };
     match state.registry.generated_tags.inventory(&account,&namespace) {
         Ok(records) => Json(records).into_response(),
@@ -15478,15 +15482,19 @@ mod tests {
             async fn generated_inventory_uses_namespace_owner_and_preserves_scope() {
                 use serde_json::{json,Value};
                 let f=gated().await;
-                assert_eq!(send(&f,"PUT","/namespaces/team-a/owner",&operator(),
-                    json!({"owner_account":"account-a"}).to_string()).await.0,StatusCode::OK);
+                let auth=format!("Bearer {}",token(&f,"team-a"));
+                let (status,body)=send(&f,"GET","/namespaces/team-a/generated-resource-tags",&auth,String::new()).await;
+                assert_eq!(status,StatusCode::OK,"{body}");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!([]));
                 let spec:DeploymentSpec=serde_json::from_value(json!({"id":"web","namespace":"team-a",
                     "account_id":"account-a","resource_tags":["customer:one"],"routes":[],
                     "vm":{"driver":"kvm","port":8080}})).unwrap();
                 f.state.registry.generated_tags.record(&spec,"disk","web:sb-one").unwrap();
+                assert_eq!(send(&f,"GET","/namespaces/team-a/generated-resource-tags",&auth,String::new()).await.0,StatusCode::CONFLICT);
+                assert_eq!(send(&f,"PUT","/namespaces/team-a/owner",&operator(),
+                    json!({"owner_account":"account-a"}).to_string()).await.0,StatusCode::OK);
                 let mut foreign=spec.clone();foreign.account_id=Some("account-b".into());
                 f.state.registry.generated_tags.record(&foreign,"disk","other:sb-two").unwrap();
-                let auth=format!("Bearer {}",token(&f,"team-a"));
                 let (status,body)=send(&f,"GET","/namespaces/team-a/generated-resource-tags",&auth,String::new()).await;
                 assert_eq!(status,StatusCode::OK,"{body}");
                 let rows:Value=serde_json::from_str(&body).unwrap();

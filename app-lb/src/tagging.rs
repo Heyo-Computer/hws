@@ -168,6 +168,16 @@ impl Store {
     /// Authorization belongs to the admin handler. Both authoritative account
     /// and namespace must match; tags themselves never authorize this read.
     pub fn list(&self, account: &str, namespace: &str) -> Result<Vec<Record>, String> {
+        Ok(self.records()?.into_iter().filter(|r| r.account_id == account && r.namespace == namespace).collect())
+    }
+
+    /// A gateway without a namespace owner may acknowledge an empty inventory
+    /// only after checking all durable records, including unresolved intents.
+    pub fn namespace_is_empty(&self, namespace: &str) -> Result<bool, String> {
+        Ok(!self.records()?.iter().any(|r| r.namespace == namespace))
+    }
+
+    fn records(&self) -> Result<Vec<Record>, String> {
         let bytes = match &self.shared {
             Some(pg) => {
                 if !self.local.list().map_err(|e| e.to_string())?.is_empty() {
@@ -182,7 +192,7 @@ impl Store {
         for bytes in bytes {
             let record: Record = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             validate(&record.tags)?;
-            if record.account_id == account && record.namespace == namespace { records.push(record); }
+            records.push(record);
         }
         records.sort_by(|a, b| (&a.resource.resource_type, &a.resource.resource_id).cmp(&(&b.resource.resource_type, &b.resource.resource_id)));
         Ok(records)
