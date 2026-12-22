@@ -66,8 +66,8 @@ const ARTIFACT_PACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// Guest timeout for the guest's own push of a packed artifact to the store
 /// (`curl -T`, see [`guest_push_command`]). This is a network upload from the
 /// guest, including bounded retries and checking for an upload whose final
-/// response was lost. Each PUT still has a five-minute ceiling; an idle
-/// connection is abandoned sooner, leaving time to retry before serial fallback.
+/// response was lost. Progressing transfers may use the remaining budget;
+/// idle connections are abandoned sooner, leaving time to retry before fallback.
 const ARTIFACT_GUEST_PUSH_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Where the submitted tree lands, and where steps run, when the `vm:` block
@@ -5449,7 +5449,7 @@ fn guest_push_command(tarball: &str, with_token: bool, timeout: Duration) -> Str
          if [ \"$head_rc\" -eq 0 ] && [ \"$head_code\" = 200 ] && [ \"$length\" = \"$s\" ]; then uploaded; fi; \
          [ \"$attempt\" -le 3 ] || break; \
          now=$(date +%s); left=$((deadline - now)); [ \"$left\" -gt 0 ] || break; \
-         put_time=$left; [ \"$put_time\" -le 290 ] || put_time=290; \
+         put_time=$((left - 15)); [ \"$put_time\" -gt 0 ] || break; \
          stats=$(curl -sS -o \"$out\" -w '%{{http_code}} %{{size_upload}} %{{time_total}}' \
          --connect-timeout 15 --max-time \"$put_time\" --speed-limit 1024 --speed-time 30 \
          -X PUT -H 'Content-Type: application/octet-stream'{auth} -T \"$f\" \
@@ -6070,6 +6070,47 @@ jobs:
                 assert_eq!(receipt.unwrap(), (format!("{:x}", sha2::Sha256::digest(payload.as_slice())), payload.len() as u64));
             } else { assert!(receipt.is_err(), "{mode}: {text}"); }
         }
+    }
+
+    /// A continuously progressing HTTP exchange must not be cut off by a
+    /// per-attempt timer before the enclosing upload budget expires.
+    #[tokio::test]
+    #[ignore = "real curl deadline regression takes five minutes; run explicitly on Linux"]
+    async fn guest_upload_allows_progress_beyond_five_minutes() {
+        use axum::{body::{Body, Bytes}, http::{Method, Response}, routing::any, Router};
+        async fn serve(method: Method, body: Bytes) -> Response<Body> {
+            if method == Method::HEAD {
+                return Response::builder().status(404).body(Body::empty()).unwrap();
+            }
+            assert_eq!(method, Method::PUT);
+            assert_eq!(body.as_ref(), b"progressing upload");
+            // Keep the real curl transfer above its low-speed threshold for
+            // longer than the former 290-second absolute attempt limit.
+            let stream = futures::stream::unfold(0, |n| async move {
+                if n == 300 { return None; }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, std::io::Error>(Bytes::from(vec![b'.'; 4096])), n + 1))
+            });
+            Response::builder().status(201).body(Body::from_stream(stream)).unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route("/blobs/{digest}", any(serve));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let file = std::env::temp_dir().join(format!("ci-upload-progress-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"progressing upload").unwrap();
+        let command = guest_push_command(file.to_str().unwrap(), false, Duration::from_secs(350));
+        let result = tokio::time::timeout(Duration::from_secs(350),
+            tokio::process::Command::new("sh").arg("-c").arg(command)
+                .env("CI_ARTIFACT_URL", format!("http://{address}"))
+                .kill_on_drop(true).output()).await.unwrap().unwrap();
+        server.abort();
+        std::fs::remove_file(file).unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success(), "{text}");
+        assert!(!text.contains("attempt 2:"), "a progressing transfer was restarted: {text}");
+        assert_eq!(parse_guest_push(&output(0, &text)).unwrap(),
+            (format!("{:x}", sha2::Sha256::digest(b"progressing upload")), 18));
     }
 
     #[test]
