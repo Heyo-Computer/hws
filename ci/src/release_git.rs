@@ -36,6 +36,40 @@ pub(crate) async fn tip(repository: &str, reference: &str, token: &str) -> Resul
     parse_remote_refs(&output).remove(reference).ok_or_else(|| "queue target branch does not exist".into())
 }
 
+/// Delete only the recorded immutable candidate, never a replacement ref.
+/// Missing refs count as success so a lost deletion response is recoverable.
+pub(crate) async fn delete_candidate_ref(repository: &str, id: &str, sha: &str, token: &str) -> Result<(), String> {
+    validate_repository(repository)?;
+    validate_sha(sha)?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid candidate identifier".into());
+    }
+    let reference = format!("refs/heads/ci-candidates/{id}");
+    let home = TempDir::new().map_err(|e| e.to_string())?;
+    let home_s = home.path().to_string_lossy();
+    let key = format!("http.{repository}.extraHeader");
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let auth = if token.is_empty() { String::new() } else { format!("Authorization: Basic {basic}") };
+    let env = [("HOME", home_s.as_ref()), ("XDG_CONFIG_HOME", home_s.as_ref()),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "4"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"), ("GIT_CONFIG_VALUE_0", ""),
+        ("GIT_CONFIG_KEY_1", "protocol.ext.allow"), ("GIT_CONFIG_VALUE_1", "never"),
+        ("GIT_CONFIG_KEY_2", key.as_str()), ("GIT_CONFIG_VALUE_2", auth.as_str()),
+        ("GIT_CONFIG_KEY_3", "core.hooksPath"), ("GIT_CONFIG_VALUE_3", "/dev/null")];
+    let safe = |e| redact_git_error(e, token);
+    let refs = git(home.path(), &env, &["ls-remote", "--refs", repository, &reference], None).await.map_err(safe)?;
+    match parse_remote_refs(&refs).get(&reference) {
+        None => return Ok(()),
+        Some(current) if current == sha => {},
+        Some(_) => return Err("candidate ref changed; refusing cleanup".into()),
+    }
+    git(home.path(), &env, &["init", "--bare", "--quiet"], None).await.map_err(safe)?;
+    git(home.path(), &env, &["push", "--no-verify", &format!("--force-with-lease={reference}:{sha}"),
+        repository, &format!(":{reference}")], None).await.map_err(safe)?;
+    Ok(())
+}
+
 /// Construct an immutable, single-parent integration commit. No repository
 /// program or hook runs here; workers validate its exact tree afterward.
 pub(crate) async fn speculative_source(
@@ -1047,6 +1081,15 @@ mod tests {
         assert!(error.starts_with("candidate integration failed"), "{error}");
         assert!(run(path, &["ls-remote", repository, "refs/heads/ci-candidates/conflict"]).is_empty());
         assert_eq!(run(path, &["rev-parse", "main"]).trim(), changed.trim());
+        assert!(delete_candidate_ref(repository, "b", &ac.base_revision, "").await.is_err());
+        assert_eq!(tip(repository, "refs/heads/ci-candidates/b", "").await.unwrap(), bc.base_revision);
+        assert!(delete_candidate_ref(repository, "../main", &changed.trim(), "").await.is_err());
+        delete_candidate_ref(repository, "b", &bc.base_revision, "").await.unwrap();
+        delete_candidate_ref(repository, "b", &bc.base_revision, "").await.unwrap();
+        assert!(run(path, &["ls-remote", repository, "refs/heads/ci-candidates/b"]).is_empty());
+        assert_eq!(tip(repository, "refs/heads/ci-candidates/ab", "").await.unwrap(), ab.base_revision);
+        assert_eq!(run(path, &["rev-parse", "main"]).trim(), changed.trim());
+        assert_eq!(run(path, &["rev-parse", "b"]).trim(), b.base_revision);
     }
 
     #[tokio::test]

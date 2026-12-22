@@ -889,6 +889,8 @@ impl Dispatcher {
             return Ok(submitted);
         }
 
+        let _candidate_ref = crate::submission_queue::retry_ref_guard(&self.store, &run).await
+            .map_err(|e| DispatchError::Workflow(e.to_string()))?;
         let bytes = self.store.source_bytes(run_id).await?;
 
         let req = crate::trigger::SubmitRequest {
