@@ -1028,16 +1028,30 @@ impl SchemaRegistry {
             || self.database_maintenance.check(schema).is_err()
     }
 
+    /// Whether any current or historical physical record (candidate,
+    /// replaced previous VM, or source) names VM `id` on this host. Cleanup
+    /// passes skip such a VM individually; only an unrecorded create
+    /// ([`crate::replication::physical_store::PhysicalStore::creation_pending`])
+    /// blocks cleanup host-wide.
+    pub fn physical_owns_vm(&self, id: &str) -> bool {
+        self.physical.owns_vm(id) || self.physical_sources.owns_vm(id)
+    }
+
     /// [`Self::pin_reason`] for whichever schema currently binds VM `id`, so a
     /// dashboard action keyed on a sandbox id can refuse without the caller
     /// having to resolve the schema itself. `None` when the VM backs nothing
     /// pinned.
     pub fn pin_reason_for_vm(&self, id: &str) -> Option<String> {
-        if self.physical.owns_vm(id) || self.physical_sources.owns_vm(id)
-            || !self.physical.list().is_empty() {
-            // Also covers a create accepted by the daemon before its ID can be
-            // durably recorded. No manual unbound-VM cleanup during preparation.
-            return Some(format!("VM cleanup is reserved by physical replica preparation ({id})"));
+        if self.physical_owns_vm(id) {
+            return Some(format!("VM {id} is owned by physical replication"));
+        }
+        if self.physical.creation_pending() {
+            // A candidate create may have been accepted by the daemon before
+            // its ID was durably recorded: no manual unbound-VM cleanup until
+            // the operation records its VM or fails.
+            return Some(format!(
+                "VM cleanup is reserved while a physical candidate is being created ({id})"
+            ));
         }
         self.store_records()
             .into_iter()
@@ -4663,8 +4677,8 @@ impl SchemaRegistry {
     }
 
     async fn purge_pass(&self) {
-        if !self.physical.list().is_empty() {
-            crate::events::journal_error("purge", "physical replica preparation is pending; refusing all purge cleanup");
+        if self.physical.creation_pending() {
+            crate::events::journal_error("purge", "a physical candidate is being created; refusing all purge cleanup");
             return;
         }
         let infos = match heyo_sdk::Sandbox::list(vm::local_opts()).await {
@@ -4719,6 +4733,18 @@ impl SchemaRegistry {
                 );
                 continue;
             }
+            if self.physical_owns_vm(&rec.sandbox_id) {
+                crate::events::journal_error(
+                    "purge",
+                    format!(
+                        "schema {schema} is tiered {} but its VM {} is owned by physical \
+                         replication — refusing to delete it",
+                        rec.tier.as_str(),
+                        rec.sandbox_id
+                    ),
+                );
+                continue;
+            }
             if !live_ids.contains(&rec.sandbox_id) {
                 probed += 1;
                 if probed % 500 == 0 {
@@ -4765,6 +4791,7 @@ impl SchemaRegistry {
             if !s.name.starts_with(crate::spares::SPARE_PREFIX)
                 || bound.contains(&s.id)
                 || claimed.contains(&s.id)
+                || self.physical_owns_vm(&s.id)
             {
                 continue;
             }
@@ -5159,8 +5186,8 @@ impl SchemaRegistry {
     /// and deletion needs the daemon to positively confirm the record — the
     /// same ambiguity-never-deletes rule as the orphan-disk sweep.
     async fn pending_pass(&self) -> usize {
-        if !self.physical.list().is_empty() {
-            warn!("pending-bringup janitor: physical preparation pending; refusing cleanup");
+        if self.physical.creation_pending() {
+            warn!("pending-bringup janitor: a physical candidate is being created; refusing cleanup");
             return 0;
         }
         // Twice the ready budget plus slack: a slow-but-alive bring-up (ready
@@ -5172,6 +5199,10 @@ impl SchemaRegistry {
         }
         let mut resolved = 0usize;
         for (schema, id) in stale {
+            // Physical replication owns this VM: never the janitor's to delete.
+            if self.physical_owns_vm(&id) {
+                continue;
+            }
             // Bound after all — the bring-up won and only the ledger clear was
             // lost (e.g. a crash between store.put and clear). Settled.
             if self
@@ -5257,8 +5288,8 @@ impl SchemaRegistry {
     /// same in-use and age guards as a directory, plus the daemon reporting the
     /// VM not running; the cost of being wrong is one extra image clone.
     async fn sweep_orphans(&self) -> (usize, usize) {
-        if !self.physical.list().is_empty() {
-            warn!("orphan-disk sweep: physical preparation pending; refusing cleanup");
+        if self.physical.creation_pending() {
+            warn!("orphan-disk sweep: a physical candidate is being created; refusing cleanup");
             return (0, 0);
         }
         let Some(run_dir) = self.cfg.run_dir.clone() else {
@@ -5361,6 +5392,15 @@ impl SchemaRegistry {
                         break;
                     }
                     continue;
+                }
+                // A physical record names this VM, yet the daemon forgot it
+                // while its disk remains. Owned evidence is never swept.
+                DaemonState::Gone if self.physical_owns_vm(&id) => {
+                    error!(
+                        "orphan-disk sweep: VM {id} is gone from heyvmd but owned by physical \
+                         replication; NOT deleting its disk {}/{id}",
+                        run_dir.display(),
+                    );
                 }
                 DaemonState::Gone => match by_id.get(&id) {
                         Some((schema, Tier::Live)) => dataloss.push((schema.clone(), id.clone())),

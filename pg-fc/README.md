@@ -1219,8 +1219,13 @@ databases are not seed targets.
 
 Errors retain ownership and lifecycle protection. If creation was attempted
 but the daemon has no visible record yet, retries refuse a second create.
-While candidates exist, destructive cleanup is conservatively blocked,
-including pending-creation and orphan-disk cleanup. Logical promote/detach
+While any operation is at `intent` or `creating`, the daemon may hold a
+candidate VM whose ID is not yet recorded, so purge, the pending-bringup
+janitor, the orphan-disk sweep and manual VM cleanup are refused host-wide.
+Once the ID is recorded, those passes skip every VM a current or historical
+physical record names, individually and permanently, and run normally for
+everything else. A bound standby or activated writer therefore does not
+disable cleanup for the host's other databases. Logical promote/detach
 cannot remove credentials or slots owned by an ongoing physical migration.
 Preparation itself does not activate the candidate. A planned handoff is a
 separate controller operation described below.

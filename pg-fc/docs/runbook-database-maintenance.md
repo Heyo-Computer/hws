@@ -16,6 +16,14 @@ checkout can otherwise bootstrap an empty replacement database.
   deeper ownership histories.
 - Confirm the database is dedicated and has no active physical handoff. Neither
   the destination name nor a system database may be used as the target.
+- Retirement also accepts a bootstrap database after a forced promotion: the
+  activated forced writer is the replica peer's bound VM, and the old source,
+  superseded by that promotion, is the source peer's. The replica peer also
+  deletes the replaced logical VM when retire-previous has not. Both pg-fc
+  controllers must be reachable. Rename still requires a bound standby, and a
+  planned handoff in any phase is refused. A source host that is permanently
+  lost cannot take part, so this does not retire a database whose old source
+  is gone.
 - For retirement, set `PG_VM_POOL_RUN_DIR` to the actual heyvmd run directory on
   each host. Confirm no application still uses the database. Deletion refuses
   extra user databases, application clients, or prepared transactions.
@@ -74,7 +82,9 @@ After rename, update/start both consumers and execute SQL through both regional
 poolers. Verify the canonical database name, preserved application data, writer
 routing, physical streaming and replay through a fresh source LSN. Check both
 applications' health. After retirement verify every recorded VM and its disk
-is absent, while unrelated database SQL remains available. Preserve the
+is absent, while unrelated database SQL remains available. The physical
+journals keep their records as permanent history: the name stays reserved, and
+the deleted VM IDs stay owned, but they no longer block the host's cleanup. Preserve the
 maintenance receipt; retire stale consumer secrets separately only after
 confirming they have no remaining readers.
 

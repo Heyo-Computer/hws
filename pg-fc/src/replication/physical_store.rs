@@ -1,8 +1,9 @@
 //! Durable ownership records for physical-streaming replacement candidates.
 //!
 //! This is deliberately separate from the logical replication store. A row is
-//! never deleted or made non-owning by an error: until cleanup is implemented,
-//! every recorded operation reserves its database and any VM IDs it names.
+//! never deleted or made non-owning by an error: every recorded operation
+//! reserves its database and, permanently, every VM ID it names. Database
+//! maintenance retires the VMs themselves; these records stay as history.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -827,6 +828,18 @@ impl PhysicalStore {
     pub fn reserves_database(&self, database: &str) -> bool {
         self.journal.lock().unwrap().current.contains_key(database)
     }
+
+    /// True while a candidate VM create may have been accepted by the daemon
+    /// before its ID was durably recorded: an operation at `Intent` (the seed
+    /// worker may be about to create) or `Creating` (it may have). Only then
+    /// can an unrecognised VM be ours, so only then must host-wide cleanup
+    /// wait. Once recorded, every candidate, previous and source VM ID stays
+    /// protected individually through `owns_vm`, so a finished or long-lived
+    /// standby does not disable cleanup for every other database on the host.
+    pub fn creation_pending(&self) -> bool {
+        self.journal.lock().unwrap().current.values()
+            .any(|r| matches!(r.phase, PhysicalPhase::Intent | PhysicalPhase::Creating))
+    }
 }
 
 fn phase_number(phase: PhysicalPhase) -> u8 {
@@ -1171,6 +1184,37 @@ mod tests {
             repl: None, fence: None,
             system_identifier: "7431234567890123456".into(), pg_major: 18, slot: "physical_acme".into(),
             source_lsn: "0/16B6C50".into(), peer: "eu1".into(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None }
+    }
+
+    #[test]
+    fn only_an_unrecorded_candidate_create_blocks_host_wide_cleanup() {
+        let p = path("creation-pending");
+        let store = PhysicalStore::load(p.clone()).unwrap();
+        assert!(!store.creation_pending());
+        store.create(record("acme", "g1")).unwrap();
+        assert!(store.creation_pending(), "intent: the seed worker may be about to create");
+        store.advance("acme", "g1", PhysicalPhase::Intent, PhysicalPhase::Creating, None).unwrap();
+        assert!(store.creation_pending(), "creating: the daemon may hold an unrecorded VM");
+        store.set_error("acme", "g1", Some("create timed out".into())).unwrap();
+        assert!(PhysicalStore::load(p.clone()).unwrap().creation_pending(), "a failed ambiguous create stays blocking");
+        store.advance("acme", "g1", PhysicalPhase::Creating, PhysicalPhase::Candidate, Some("candidate-2".into())).unwrap();
+        assert!(!store.creation_pending());
+        for (from, to) in [(PhysicalPhase::Candidate, PhysicalPhase::Seeding), (PhysicalPhase::Seeding, PhysicalPhase::Verified)] {
+            store.advance("acme", "g1", from, to, None).unwrap();
+        }
+        store.begin_standby_binding("acme", "g1", "0/121").unwrap();
+        store.advance("acme", "g1", PhysicalPhase::StandbyBinding, PhysicalPhase::Standby, None).unwrap();
+        store.begin_forced_promotion("acme", "g1", "0/122", "rehearsal").unwrap();
+        for (from, to) in [(PhysicalPhase::Promoting, PhysicalPhase::Promoted), (PhysicalPhase::Promoted, PhysicalPhase::Binding), (PhysicalPhase::Binding, PhysicalPhase::Activated)] {
+            store.advance("acme", "g1", from, to, None).unwrap();
+        }
+        let store = PhysicalStore::load(p.clone()).unwrap();
+        assert!(!store.creation_pending(), "a long-lived standby or writer must not disable cleanup host-wide");
+        assert!(store.reserves_database("acme"));
+        assert!(store.owns_vm("candidate-2") && store.owns_vm("logical-vm-1"), "recorded VMs stay individually owned");
+        store.create(record("other", "g2")).unwrap();
+        assert!(store.creation_pending(), "any database's unrecorded create blocks");
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

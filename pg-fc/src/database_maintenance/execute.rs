@@ -30,38 +30,17 @@ pub async fn begin(
     }
     let rename = destination.is_some();
     let (role, peer, generation) = if let Some(s) = reg.physical_sources().get(&database) {
-        ensure!(
-            s.source_vm_id == bound_vm
-                && s.fence.is_none()
-                && s.handoff.is_none()
-                && s.handoff_candidate.is_none(),
-            "unsupported source topology"
-        );
+        source_supported(&s, &bound_vm, rename)?;
         ensure!(
             reg.bound_vm_id(&database).as_deref() == Some(&bound_vm),
             "maintenance binding changed"
-        );
-        // Retirement supports the bootstrap source and its same-source reseed.
-        // A deeper history cannot be proven complete from the current records.
-        ensure!(
-            rename || s.predecessor.is_none(),
-            "retirement supports only bootstrap ownership"
         );
         (Role::Source, s.peer, s.generation)
     } else if let Some(r) = reg.physical().get(&database) {
-        ensure!(!r.handoff_started(), "unsupported replica topology");
+        replica_supported(&r, &bound_vm, rename)?;
         ensure!(
             reg.bound_vm_id(&database).as_deref() == Some(&bound_vm),
             "maintenance binding changed"
-        );
-        ensure!(
-            rename || r.predecessor.is_none(),
-            "retirement supports only bootstrap ownership"
-        );
-        ensure!(r.candidate_id.is_some(), "physical candidate is not bound");
-        ensure!(
-            !rename || r.candidate_id.as_deref() == Some(&bound_vm),
-            "rename requires the physical standby to be bound"
         );
         (Role::Replica, r.source_node, r.generation)
     } else {
@@ -132,6 +111,68 @@ pub async fn step(reg: &Arc<SchemaRegistry>, id: &str, requested: Stage) -> Resu
     Ok(reg.database_maintenance().get(id).unwrap())
 }
 
+/// Source topologies maintenance accepts. Both operations accept an unfenced
+/// source with no handoff. Retirement also accepts a source its peer
+/// superseded by forced promotion: that fence is permanent, so no handoff or
+/// writer can follow and the source VM is only evidence awaiting deletion.
+/// Retirement supports the bootstrap source and its same-source reseed only;
+/// a deeper history cannot be proven complete from the current records.
+fn source_supported(
+    s: &crate::replication::PhysicalSourceRecord,
+    bound_vm: &str,
+    rename: bool,
+) -> Result<()> {
+    let no_handoff = s.handoff.is_none() && s.handoff_candidate.is_none();
+    let fence_ok = s.fence.is_none() || (!rename && s.superseded());
+    ensure!(
+        s.source_vm_id == bound_vm && no_handoff && fence_ok,
+        "unsupported source topology"
+    );
+    ensure!(
+        rename || s.predecessor.is_none(),
+        "retirement supports only bootstrap ownership"
+    );
+    Ok(())
+}
+
+/// Replica topologies maintenance accepts. Both operations accept a candidate
+/// before any handoff. Retirement also accepts a bootstrap candidate that was
+/// force-promoted and activated, which is then the bound writer; a planned
+/// handoff in any phase, or an unfinished forced promotion, is refused.
+fn replica_supported(
+    r: &crate::replication::PhysicalRecord,
+    bound_vm: &str,
+    rename: bool,
+) -> Result<()> {
+    let forced_writer = !rename
+        && r.is_forced()
+        && r.phase == crate::replication::PhysicalPhase::Activated
+        && r.candidate_id.as_deref() == Some(bound_vm);
+    ensure!(
+        !r.handoff_started() || forced_writer,
+        "unsupported replica topology"
+    );
+    ensure!(
+        rename || r.predecessor.is_none(),
+        "retirement supports only bootstrap ownership"
+    );
+    ensure!(r.candidate_id.is_some(), "physical candidate is not bound");
+    ensure!(
+        !rename || r.candidate_id.as_deref() == Some(bound_vm),
+        "rename requires the physical standby to be bound"
+    );
+    Ok(())
+}
+
+/// The replaced bootstrap logical VM a replica-side retirement must also
+/// delete, when it is no longer bound (the standby or a forced writer is) and
+/// retire-previous has not already deleted it.
+fn unbound_previous(r: &crate::replication::PhysicalRecord, bound_vm: &str) -> Option<String> {
+    let previous = r.previous_vm_id.as_deref()?;
+    let retired = r.previous_retirement.as_ref().is_some_and(|x| x.deleted);
+    (previous != bound_vm && !retired).then(|| previous.to_owned())
+}
+
 fn next(stage: Stage) -> Stage {
     match stage {
         Stage::Begun => Stage::Captured,
@@ -166,6 +207,11 @@ fn owned_ids(reg: &SchemaRegistry, op: &Operation) -> Result<Vec<(String, Option
                 r.generation == op.generation && r.source_node == op.peer,
                 "replica topology changed"
             );
+            if op.destination.is_none()
+                && let Some(previous) = unbound_previous(&r, &op.bound_vm)
+            {
+                ids.push((previous, None));
+            }
             ids.push((
                 r.candidate_id.context("physical candidate disappeared")?,
                 Some(r.system_identifier),
@@ -290,13 +336,17 @@ async fn prepare(reg: &Arc<SchemaRegistry>, op: &Operation) -> Result<()> {
             db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid() AND backend_type='client backend'", &[&op.database]).await?;
         }
     } else {
-        let physical = owned_ids(reg, op)?
+        // The physical candidate carries the journal's system identifier.
+        // Every other owned VM is the replaced logical replica: the bound VM
+        // before standby binding, or the unbound previous VM beside a bound
+        // standby or forced writer. Stop its subscriptions and close its
+        // tenant database.
+        let logical = owned_ids(reg, op)?
             .into_iter()
-            .find(|(id, journal)| journal.is_some() && id != &op.bound_vm);
-        if physical.is_some() {
-            // This is the replaced logical VM, not the read-only physical
-            // standby. Stop its subscriptions and close its tenant database.
-            let sb = Sandbox::connect(op.bound_vm.clone(), vm::local_opts())?;
+            .filter(|(_, journal)| journal.is_none())
+            .map(|(id, _)| id);
+        for id in logical {
+            let sb = Sandbox::connect(id, vm::local_opts())?;
             let mut env = std::collections::HashMap::new();
             env.insert("PGFC_DB".into(), op.database.clone());
             let result = vm::physical_exec(
@@ -741,6 +791,167 @@ SQL
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replication::physical_store::{
+        ForcedPromotion, PhysicalFence, PreviousRetirement, SUPERSEDED,
+    };
+    use crate::replication::{
+        PhysicalHandoffGrant, PhysicalPhase, PhysicalRecord, PhysicalSourceRecord,
+    };
+
+    fn source() -> PhysicalSourceRecord {
+        PhysicalSourceRecord {
+            database: "acme".into(),
+            generation: "g1".into(),
+            predecessor: None,
+            source_vm_id: "source-vm".into(),
+            repl: None,
+            fence: None,
+            system_identifier: "7431234567890123456".into(),
+            pg_major: 16,
+            slot: "physical_acme".into(),
+            source_lsn: "0/16B6C50".into(),
+            peer: "us4".into(),
+            handoff_candidate: None,
+            handoff_complete: false,
+            handoff: None,
+            last_error: None,
+        }
+    }
+
+    fn standby() -> PhysicalRecord {
+        PhysicalRecord {
+            database: "acme".into(),
+            generation: "g1".into(),
+            predecessor: None,
+            candidate_name: PhysicalRecord::candidate_name("g1"),
+            repl: None,
+            candidate_id: Some("candidate-vm".into()),
+            previous_vm_id: Some("logical-vm".into()),
+            source_node: "us5".into(),
+            source_vm_id: "source-vm".into(),
+            system_identifier: "7431234567890123456".into(),
+            pg_major: 16,
+            slot: "physical_acme".into(),
+            phase: PhysicalPhase::Standby,
+            handoff_barrier: None,
+            standby_lsn: Some("0/121".into()),
+            previous_retirement: None,
+            forced: None,
+            last_error: None,
+        }
+    }
+
+    fn forced_writer() -> PhysicalRecord {
+        PhysicalRecord {
+            phase: PhysicalPhase::Activated,
+            standby_lsn: None,
+            handoff_barrier: Some("0/122".into()),
+            forced: Some(ForcedPromotion {
+                at_unix: 1,
+                replay_lsn: "0/122".into(),
+                reason: "source lost".into(),
+            }),
+            ..standby()
+        }
+    }
+
+    #[test]
+    fn retirement_accepts_a_superseded_source_but_rename_never_does() {
+        assert!(source_supported(&source(), "source-vm", false).is_ok());
+        assert!(source_supported(&source(), "source-vm", true).is_ok());
+        assert!(source_supported(&source(), "other-vm", false).is_err());
+        let superseded = PhysicalSourceRecord {
+            fence: Some(PhysicalFence {
+                phase: SUPERSEDED.into(),
+                barrier_lsn: None,
+            }),
+            ..source()
+        };
+        assert!(source_supported(&superseded, "source-vm", false).is_ok());
+        assert!(source_supported(&superseded, "source-vm", true).is_err());
+        // An ordinary fence or any handoff authorization still refuses.
+        let fenced = PhysicalSourceRecord {
+            fence: Some(PhysicalFence {
+                phase: "ready".into(),
+                barrier_lsn: Some("0/1".into()),
+            }),
+            ..source()
+        };
+        assert!(source_supported(&fenced, "source-vm", false).is_err());
+        let authorized = PhysicalSourceRecord {
+            handoff_candidate: Some("candidate-vm".into()),
+            ..source()
+        };
+        assert!(source_supported(&authorized, "source-vm", false).is_err());
+        let granted = PhysicalSourceRecord {
+            handoff: Some(PhysicalHandoffGrant {
+                candidate_id: "candidate-vm".into(),
+                peer: "us4".into(),
+                barrier_lsn: "0/1".into(),
+            }),
+            ..superseded.clone()
+        };
+        assert!(source_supported(&granted, "source-vm", false).is_err());
+        let successor = PhysicalSourceRecord {
+            predecessor: Some("g0".into()),
+            ..superseded
+        };
+        assert!(source_supported(&successor, "source-vm", false).is_err());
+    }
+
+    #[test]
+    fn retirement_accepts_only_an_activated_forced_writer_among_promotions() {
+        assert!(replica_supported(&standby(), "candidate-vm", false).is_ok());
+        assert!(replica_supported(&standby(), "candidate-vm", true).is_ok());
+        assert!(replica_supported(&forced_writer(), "candidate-vm", false).is_ok());
+        assert!(
+            replica_supported(&forced_writer(), "candidate-vm", true).is_err(),
+            "rename needs a standby"
+        );
+        assert!(
+            replica_supported(&forced_writer(), "logical-vm", false).is_err(),
+            "writer must be bound"
+        );
+        let unfinished = PhysicalRecord {
+            phase: PhysicalPhase::Binding,
+            ..forced_writer()
+        };
+        assert!(replica_supported(&unfinished, "candidate-vm", false).is_err());
+        let planned = PhysicalRecord {
+            forced: None,
+            ..forced_writer()
+        };
+        assert!(replica_supported(&planned, "candidate-vm", false).is_err());
+        let successor = PhysicalRecord {
+            predecessor: Some("g0".into()),
+            ..forced_writer()
+        };
+        assert!(replica_supported(&successor, "candidate-vm", false).is_err());
+    }
+
+    #[test]
+    fn retirement_also_deletes_the_unbound_replaced_logical_replica() {
+        assert_eq!(
+            unbound_previous(&forced_writer(), "candidate-vm").as_deref(),
+            Some("logical-vm")
+        );
+        assert_eq!(
+            unbound_previous(&standby(), "candidate-vm").as_deref(),
+            Some("logical-vm")
+        );
+        // Before standby binding the logical VM is the bound VM itself.
+        assert_eq!(unbound_previous(&standby(), "logical-vm"), None);
+        let retired = PhysicalRecord {
+            previous_retirement: Some(PreviousRetirement {
+                vm_id: "logical-vm".into(),
+                created_at: "2026-12-21T00:00:00Z".into(),
+                system_identifier: "1".into(),
+                deleted: true,
+            }),
+            ..standby()
+        };
+        assert_eq!(unbound_previous(&retired, "candidate-vm"), None);
+    }
 
     #[test]
     fn standby_proof_requires_recovery_streaming_identity_and_fresh_replay() {
