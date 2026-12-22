@@ -2713,13 +2713,13 @@ impl Autoscaler {
     /// what happened before this existed, and the resume path does not care
     /// either way.
     ///
-    /// Never for libvirt. Its disk is a copy-on-write overlay of the image,
-    /// which is the VM's whole state: there is no separate data disk for it to
-    /// fall back on, and nothing rebuilds the overlay on resume.
+    /// Never for libvirt or the macOS drivers. Their one disk, cloned from the image at
+    /// create, is the VM's whole state: there is no separate data disk to fall
+    /// back on. See [`Driver::disk_is_the_state`].
     async fn discard_rootfs_of(&self, d: &Arc<Deployment>, sandbox_id: &str) {
         if d.spec.scaling.idle_action == IdleAction::Suspend { return; }
         if self.workspaces.source_retained(sandbox_id) { return; }
-        if d.spec.vm_spec().driver == crate::config::Driver::Libvirt { return; }
+        if d.spec.vm_spec().driver.disk_is_the_state() { return; }
         let (removed, failed) = crate::disks::discard_rootfs(self.vms(), sandbox_id).await;
         if !removed.is_empty() {
             tracing::info!(

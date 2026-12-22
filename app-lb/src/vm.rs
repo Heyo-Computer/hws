@@ -321,7 +321,7 @@ fn create_request(
     let archive_key = spec.workspace_archive.as_ref().and_then(|a| a.key().map(str::to_string));
     DaemonCreateRequest {
         name,
-        driver: spec.driver.heyvm(),
+        driver: spec.driver.sdk(),
         image: spec.image.clone(),
         start_command: spec.start_command.clone(),
         size_class: spec.size_class.map(|s| serde_json::to_value(s).ok()).flatten().and_then(|v| v.as_str().map(str::to_string)),
@@ -345,6 +345,10 @@ fn create_request(
         s3_archive_key: archive_key,
         extra: {
             let mut extra = rootfs_extra(spec);
+            // A driver the SDK's enum does not name yet travels by its wire name.
+            if spec.driver.is_heyvm() && spec.driver.sdk().is_none() {
+                extra.insert("driver".into(), serde_json::Value::from(spec.driver.as_str()));
+            }
             if let Some(namespace) = &owner.namespace {
                 extra.insert("namespace".into(), serde_json::Value::from(namespace.clone()));
             }
@@ -846,7 +850,7 @@ impl VmManager {
         // practice — but it was a `debug_assert` before, which compiled out in
         // release. Now that the type can say it, say it for real: creating a
         // container's worth of VM on the wrong daemon is not a debug concern.
-        if spec.driver.heyvm().is_none() {
+        if !spec.driver.is_heyvm() {
             return Err(VmError::WrongRuntime {
                 driver: spec.driver.to_string(),
             });
@@ -1600,7 +1604,7 @@ impl Listing {
 /// if it is *actually* `Running` and *actually* has an address.
 ///
 /// The address is the `guest_ip` when the daemon reports one (tap-networked
-/// Firecracker/KVM). A libvirt guest has none: it sits on QEMU user-mode
+/// Firecracker/KVM, and the macOS drivers on macOS's NAT network). A libvirt guest has none: it sits on QEMU user-mode
 /// networking and is reached through the host port the daemon forwards to
 /// `port`, which the listing reports as `port_mappings`. That port is on the
 /// daemon's host, which is this host — the same assumption a `guest_ip` makes.
@@ -2254,6 +2258,21 @@ mod tests {
 
     fn template() -> VmSpec {
         spec_with(vec![])
+    }
+
+    /// heyo-sdk's enum has no name for the macOS drivers, so the body must carry
+    /// it: without one the daemon would boot its own default backend.
+    #[test]
+    fn a_macos_create_names_its_driver() {
+        let mut spec = template();
+        let body = |spec: &VmSpec| {
+            serde_json::to_value(create_request(spec, "n".into(), vec![80], None, vec![], &VmOwner::default())).unwrap()
+        };
+        assert_eq!(body(&spec)["driver"], "firecracker");
+        spec.driver = Driver::AppleVirt;
+        assert_eq!(body(&spec)["driver"], "apple_virt");
+        spec.driver = Driver::AppleContainer;
+        assert_eq!(body(&spec)["driver"], "apple_container");
     }
 
     /// `vm.rootfs: shared` reaches heyvm as `rootfs_mode`; the default adds

@@ -34,6 +34,9 @@ one host, move one of them (`APP_OBS_INGEST_ADDR` or `CI_LISTEN_ADDR`).
 
 ## Host requirements
 
+These are for a Linux host. app-lb also runs on macOS with `apple_virt` VMs or
+`apple_container` containers, built from source: see [macOS](../app-lb/README.md#macos).
+
 - Linux x86_64 with `/dev/kvm` (bare metal, or a VM with nested virtualisation).
   On AWS, [`app-lb/deploy/ec2`](../app-lb/deploy/ec2/README.md) builds an AMI
   for a single-server app-lb host on a nested-virtualisation instance.

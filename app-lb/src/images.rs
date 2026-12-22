@@ -1759,7 +1759,9 @@ impl ImageCatalog {
         let Some(vm) = d.spec.vm.as_ref() else {
             return true;
         };
-        if vm.driver.heyvm().is_none() {
+        // The macOS drivers' images are not in the daemon's catalog, which lists
+        // ext4 rootfs images only. The daemon resolves the name during the create.
+        if !vm.driver.is_heyvm() || vm.driver.is_apple() {
             return true;
         }
         let id = d.spec.id.clone();
