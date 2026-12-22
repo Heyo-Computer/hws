@@ -120,6 +120,15 @@ pub(crate) async fn speculative_source(
     let sha = git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
         .await.map_err(safe)?;
     let sha = sha.trim();
+    // The parent can contain unpublished predecessors, so diff the whole
+    // combination against the recorded publication baseline. Preparation must
+    // produce a complete path set before making the candidate fetchable.
+    let paths = git(dir.path(), &env,
+        &["diff", "--no-renames", "--name-only", "-z", original_base, sha, "--"], None)
+        .await.map_err(|e| format!("speculative changed-path diff failed: {}", safe(e)))?;
+    let changes = crate::paths::Changes::Known {
+        paths: paths.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+    };
     let remote = git(dir.path(), &env, &["ls-remote", "--refs", repository, candidate_ref], None).await.map_err(safe)?;
     match parse_remote_refs(&remote).get(candidate_ref) {
         Some(existing) if existing == sha => {},
@@ -142,8 +151,7 @@ pub(crate) async fn speculative_source(
         workflows.insert(path.to_string(), text);
     }
     Ok(crate::trigger::GitPatchSource { base_revision: sha.into(), target_tree: tree.trim().into(),
-        patch_base64: String::new(), workflows,
-        changes: crate::paths::Changes::unknown("speculative integrated revision; validate every component") })
+        patch_base64: String::new(), workflows, changes })
 }
 
 /// Freeze a merged revision and its build definitions without checking out or
@@ -1037,10 +1045,14 @@ mod tests {
         let path = repo.path();
         run(path, &["init", "-b", "main"]);
         fs::write(path.join("shared"), "original\n").unwrap();
+        fs::write(path.join("removed"), "delete me\n").unwrap();
+        fs::write(path.join("rename-from"), "rename me\n").unwrap();
         commit(path, "base");
         let old = run(path, &["rev-parse", "HEAD"]);
         run(path, &["checkout", "-b", "a"]);
         fs::write(path.join("a"), "A\n").unwrap();
+        fs::remove_file(path.join("removed")).unwrap();
+        fs::rename(path.join("rename-from"), path.join("rename-to\nfile")).unwrap();
         commit(path, "A");
         let repository = path.to_str().unwrap();
         let a = build_source(repository, "refs/heads/a", None, &[], "", 10000).await.unwrap();
@@ -1057,6 +1069,19 @@ mod tests {
         let ac = speculative_source(repository, &a, main.trim(), main.trim(), "refs/heads/ci-candidates/a", "", 10000).await.unwrap();
         let bc = speculative_source(repository, &b, main.trim(), main.trim(), "refs/heads/ci-candidates/b", "", 10000).await.unwrap();
         let ab = speculative_source(repository, &b, main.trim(), &ac.base_revision, "refs/heads/ci-candidates/ab", "", 10000).await.unwrap();
+        let known = |paths: &[&str]| crate::paths::Changes::known(paths.iter().map(|p| p.to_string()).collect());
+        assert_eq!(ac.changes, known(&["a", "removed", "rename-from", "rename-to\nfile"]));
+        assert_eq!(bc.changes, known(&["b", "custom-ci/new.yml"]));
+        assert_eq!(ab.changes, known(&["a", "b", "custom-ci/new.yml", "removed", "rename-from", "rename-to\nfile"]));
+        assert!(ab.changes.matches_any(&["a".into()]));
+        assert!(!bc.changes.matches_any(&["a".into()]));
+        assert!(!ab.changes.matches_any(&["unrelated/**".into()]));
+        // A stale recorded baseline also includes intervening trunk changes.
+        let stale = speculative_source(repository, &b, old.trim(), main.trim(), "refs/heads/ci-candidates/stale", "", 10000).await.unwrap();
+        assert_eq!(stale.changes, known(&["b", "concurrent", "custom-ci/new.yml"]));
+        // No trunk movement: the candidate needs only the submitted paths.
+        let unchanged = speculative_source(repository, &b, old.trim(), old.trim(), "refs/heads/ci-candidates/unchanged", "", 10000).await.unwrap();
+        assert_eq!(unchanged.changes, known(&["b", "custom-ci/new.yml"]));
         assert_eq!(run(path, &["show", &format!("{}:a", ab.base_revision)]).trim(), "A");
         assert_eq!(run(path, &["show", &format!("{}:b", ab.base_revision)]).trim(), "B");
         assert_eq!(run(path, &["show", &format!("{}:concurrent", ab.base_revision)]).trim(), "new trunk");
@@ -1090,6 +1115,44 @@ mod tests {
         assert_eq!(tip(repository, "refs/heads/ci-candidates/ab", "").await.unwrap(), ab.base_revision);
         assert_eq!(run(path, &["rev-parse", "main"]).trim(), changed.trim());
         assert_eq!(run(path, &["rev-parse", "b"]).trim(), b.base_revision);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speculation_requires_complete_changed_paths_before_publishing() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        let repository = path.to_str().unwrap();
+        run(path, &["init", "-b", "main"]);
+        fs::write(path.join("unchanged"), "base\n").unwrap();
+        let base = commit(path, "base");
+        run(path, &["checkout", "-b", "large"]);
+        fs::create_dir(path.join("changed")).unwrap();
+        let paths: Vec<String> = (0..5001).map(|i| format!("changed/{i:04}")).collect();
+        for name in &paths {
+            fs::write(path.join(name), "new\n").unwrap();
+        }
+        commit(path, "large change");
+        let source = build_source(repository, "refs/heads/large", None, &[], "", 10000).await.unwrap();
+        let candidate = speculative_source(repository, &source, &base, &base,
+            "refs/heads/ci-candidates/large", "", 10000).await.unwrap();
+        assert_eq!(candidate.changes, crate::paths::Changes::Known { paths });
+        assert!(!candidate.changes.matches_any(&["unrelated/**".into()]));
+
+        run(path, &["checkout", "main"]);
+        let invalid = path.join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        fs::write(&invalid, "remove me\n").unwrap();
+        let base = commit(path, "non-UTF-8 filename");
+        run(path, &["checkout", "-b", "remove-invalid"]);
+        fs::remove_file(invalid).unwrap();
+        commit(path, "remove non-UTF-8 filename");
+        let source = build_source(repository, "refs/heads/remove-invalid", None, &[], "", 10000).await.unwrap();
+        // The candidate tree is UTF-8, but the deleted path in its diff is not.
+        assert!(speculative_source(repository, &source, &base, &base,
+            "refs/heads/ci-candidates/invalid", "", 10000).await.is_err());
+        assert!(run(path, &["ls-remote", repository, "refs/heads/ci-candidates/invalid"]).is_empty());
     }
 
     #[tokio::test]
