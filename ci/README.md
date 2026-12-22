@@ -2249,9 +2249,13 @@ retire the affected predictions, including passed predictions of the wrong tree.
 Candidates are immutable commits under `refs/heads/ci-candidates/`. Ordinary CI
 workers validate each exact revision. Only the oldest unresolved request can
 publish against the actual trunk base. A failed combined prediction cannot reject
-B before A resolves. Candidate path filters use the diff from the submission's
-recorded publication baseline to the combined candidate tree, including queued
-predecessors and intervening trunk changes. A failed diff or non-UTF-8 path fails
+B before A resolves. Candidate path filters compare the candidate's parent to
+its combined tree: B on top of A selects B's changes, while A is validated
+separately and must land before B can publish. Already-landed trunk changes do
+not select extra workflows. Each submission's entire patch becomes one commit,
+so multi-commit submissions retain all their changed paths. Workflow filters
+declare shared source, test and build inputs; they do not infer a dependency
+graph like Uber's target-hash calculation. A failed diff or non-UTF-8 path fails
 candidate preparation before its ref is pushed; neither becomes unknown paths
 or silently selects every workflow. Large diffs retain their complete path set.
 Selected workflows still validate the exact candidate; evidence is not reused
