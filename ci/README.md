@@ -1787,8 +1787,9 @@ and admission policy allow direct uploads, the guest sends it to the artifact
 store. Transient network failures and HTTP 408, 429, 500, 502, 503 and 504 receive
 up to three PUT attempts within a shared nine-hundred-second budget, capped by
 the remaining step budget. Each attempt checks the blob's digest-addressed URL
-and length first, so a lost final response need not cause another upload. Each
-PUT has a 290-second ceiling and a 30-second low-speed timeout. Permanent
+and length first, so a lost final response need not cause another upload. A
+progressing PUT can use the remaining budget, reserving fifteen seconds for a
+final presence check; an idle transfer has a 30-second low-speed timeout. Permanent
 rejections are not retried. Attempt logs include the status, bytes sent and
 elapsed time; CI independently verifies the blob before publishing its manifest.
 
