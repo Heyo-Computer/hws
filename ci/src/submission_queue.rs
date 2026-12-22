@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use base64::Engine as _;
+use futures::{StreamExt, stream};
 use serde_json::Value;
 use sqlx::Row;
 use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, sync::Arc, time::Duration};
@@ -245,7 +246,47 @@ pub(crate) async fn recover_publication(d: &Dispatcher, run: &str) -> Result<boo
     Ok(true)
 }
 
+/// Candidate executions belong to the submitted request, but are separate runs.
+/// Include release retry descendants so status readers never follow a stale attempt.
+pub(crate) async fn progress(store: &Store, owner: &str) -> Result<Option<Value>> {
+    let row = sqlx::query("SELECT q.status,q.error,
+        (SELECT count(*) FROM ci_submission_queue p WHERE p.repository=q.repository
+            AND p.target_ref=q.target_ref AND p.status='pending' AND p.position<q.position) AS ahead
+        FROM ci_submission_queue q WHERE q.id=$1")
+        .bind(owner).fetch_optional(store.pool()).await?;
+    let Some(row) = row else { return Ok(None) };
+    let candidates = sqlx::query("WITH RECURSIVE attempts(candidate_id,id) AS (
+        SELECT id,release_run_id FROM ci_submission_candidate WHERE request_id=$1 AND NOT obsolete
+        UNION ALL SELECT a.candidate_id,s.release_run_id FROM attempts a JOIN ci_submission s ON s.retry_of=a.id)
+        SELECT c.id,c.sha,c.base_sha,c.error,a.id AS run_id FROM ci_submission_candidate c
+        LEFT JOIN attempts a ON a.candidate_id=c.id
+        WHERE c.request_id=$1 AND NOT c.obsolete
+        AND NOT EXISTS(SELECT 1 FROM ci_submission s WHERE s.retry_of=a.id)
+        ORDER BY c.id")
+        .bind(owner).fetch_all(store.pool()).await?;
+    Ok(Some(serde_json::json!({
+        "status": row.get::<String,_>("status"),
+        "ahead": row.get::<i64,_>("ahead"),
+        "error": row.get::<Option<String>,_>("error"),
+        "candidates": candidates.into_iter().map(|c| serde_json::json!({
+            "id": c.get::<String,_>("id"), "sha": c.get::<Option<String>,_>("sha"),
+            "base_sha": c.get::<String,_>("base_sha"), "error": c.get::<Option<String>,_>("error"),
+            "run_id": c.get::<Option<String>,_>("run_id")
+        })).collect::<Vec<_>>()
+    })))
+}
+
 pub(crate) fn spawn(d: Arc<Dispatcher>) {
+    let cleanup = d.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            let Ok(_permit) = cleanup.executor.effect_permit().await else { continue };
+            if let Err(error) = cleanup_refs(&cleanup).await {
+                tracing::warn!(%error, "candidate ref cleanup deferred");
+            }
+        }
+    });
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -295,13 +336,25 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
         "SELECT DISTINCT repository,target_ref FROM ci_submission_queue q
         WHERE status='pending' OR EXISTS(SELECT 1 FROM ci_submission_candidate c
         JOIN ci_run r ON r.id=c.release_run_id WHERE c.request_id=q.id
-        AND r.status IN ('queued','running'))",
+        AND r.status IN ('queued','running')) ORDER BY repository,target_ref",
     )
     .fetch_all(d.store.pool())
     .await?;
-    for lane in lanes {
+    // Slow preparation in one repository must not stop unrelated queues. Keep
+    // each lane serialized across controllers, with bounded local fan-out.
+    // A lane holds one connection for its lock and uses others for admission.
+    let concurrency = (d.config.db_max_connections.saturating_sub(2) / 2).clamp(1, 4) as usize;
+    stream::iter(lanes).for_each_concurrent(concurrency, |lane| async move {
         let repository: String = lane.get("repository");
         let target: String = lane.get("target_ref");
+        if let Err(error) = reconcile_locked_lane(d, &repository, &target).await {
+            tracing::warn!(%repository, %target, %error, "submission lane reconciliation deferred");
+        }
+    }).await;
+    Ok(())
+}
+
+async fn reconcile_locked_lane(d: &Dispatcher, repository: &str, target: &str) -> Result<()> {
         // Serialize preparation and reconciliation, not the builds. A dropped
         // connection releases the lock; persisted candidates survive restart.
         let mut tx = d.store.pool().begin().await?;
@@ -311,7 +364,7 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
                 .fetch_one(&mut *tx)
                 .await?;
         if !locked {
-            continue;
+            return Ok(());
         }
         if let Err(error) = reconcile_lane(d, &repository, &target).await {
             tracing::warn!(%repository, %target, %error, "speculative lane deferred");
@@ -324,9 +377,13 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
             .bind(format!("submission queue paused: {error}"))
             .execute(d.store.pool())
             .await?;
+        } else {
+            sqlx::query("UPDATE ci_run SET error=NULL WHERE id IN
+                (SELECT id FROM ci_submission_queue WHERE repository=$1 AND target_ref=$2 AND status='pending')
+                AND error LIKE 'submission queue paused:%'")
+                .bind(repository).bind(target).execute(d.store.pool()).await?;
         }
         tx.commit().await?;
-    }
     Ok(())
 }
 
@@ -369,30 +426,7 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
             "queued operator policy changed; cancel and resubmit rather than widening its authority");
         registration(d, row.get("id"), policy.namespace.as_deref().unwrap_or("")).await?;
     }
-    let secrets = d
-        .secrets
-        .resolve_for(
-            policy.namespace.as_deref().unwrap_or(""),
-            first.get("workflow_id"),
-            "default",
-        )
-        .await?;
-    let wf = crate::workflow::Workflow::parse(&policy.workflow_path, &policy.workflow)?;
-    let plan = Plan::build(&wf)?;
-    let expression = plan
-        .jobs
-        .iter()
-        .flat_map(|j| &j.steps)
-        .find(|s| s.uses.as_deref() == Some("ci/merge-release"))
-        .and_then(|s| s.with.get("token"))
-        .ok_or_else(|| anyhow::anyhow!("queue needs merge credential"))?;
-    let mut context = crate::expr::Context::new();
-    context.set("secrets", serde_json::to_value(&secrets.secrets)?);
-    let token = context.substitute(expression);
-    ensure!(
-        !token.is_empty() && !token.contains("${{"),
-        "queue merge credential is unavailable"
-    );
+    let token = merge_token(d, &policy, first.get("workflow_id")).await?;
     let head = crate::release_git::tip(repository, target, &token)
         .await
         .map_err(anyhow::Error::msg)?;
@@ -510,9 +544,9 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
     // without this predecessor. No eager 2^N combinations, and no incorrect A+C
     // shortcut where the likely candidate should be A+B+C. Positive f64 bit
     // ordering is numeric ordering; ties favor earlier requests deterministically.
-    let mut frontier = BinaryHeap::from([(1.0_f64.to_bits(), Reverse(0_usize), head.clone())]);
+    let mut frontier = Lookahead::new(probabilities, head.clone());
     let mut prepared = 0_i64;
-    while let Some((score, Reverse(index), base)) = frontier.pop() {
+    while let Some((index, base, score)) = frontier.next() {
         let row = &window[index];
         let id: &str = row.get("id");
         let key = (id.to_string(), base.clone());
@@ -526,9 +560,7 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
                     // A lower-ranked reservation may own the entire budget.
                     // Walk past unfunded nodes so it can resume, rather than
                     // waiting for a validation that has not been admitted yet.
-                    if index + 1 < window.len() {
-                        frontier.push(((f64::from_bits(score) * (1.0 - probabilities[index])).to_bits(), Reverse(index + 1), base));
-                    }
+                    frontier.expand(index, base, score, None);
                     continue;
                 }
                 let req: SubmitRequest = serde_json::from_value(row.get("request"))?;
@@ -568,16 +600,40 @@ async fn reconcile_lane(d: &Dispatcher, repository: &str, target: &str) -> Resul
                 d.advance_run(&run).await?;
             }
         }
-        if index + 1 == window.len() { continue; }
-        let score = f64::from_bits(score);
-        let probability = probabilities[index];
-        frontier.push(((score * (1.0 - probability)).to_bits(), Reverse(index + 1), base));
-        if root.error.is_none() && !outcomes.get(&root.id).is_some_and(|(_, failed)| *failed)
-            && let Some(sha) = root.sha {
-            frontier.push(((score * probability).to_bits(), Reverse(index + 1), sha));
-        }
+        let success = if root.error.is_none() && !outcomes.get(&root.id).is_some_and(|(_, failed)| *failed) {
+            root.sha
+        } else { None };
+        frontier.expand(index, base, score, success);
     }
     Ok(())
+}
+
+/// Rank assumption paths lazily. Execution decides whether a successful child
+/// actually exists; failed or unfunded candidates offer only the failure path.
+struct Lookahead {
+    probabilities: Vec<f64>,
+    heap: BinaryHeap<(u64, Reverse<usize>, String)>,
+}
+
+impl Lookahead {
+    fn new(probabilities: Vec<f64>, base: String) -> Self {
+        let heap = if probabilities.is_empty() { BinaryHeap::new() }
+            else { BinaryHeap::from([(1.0_f64.to_bits(), Reverse(0), base)]) };
+        Self { probabilities, heap }
+    }
+
+    fn next(&mut self) -> Option<(usize, String, f64)> {
+        self.heap.pop().map(|(score, Reverse(index), base)| (index, base, f64::from_bits(score)))
+    }
+
+    fn expand(&mut self, index: usize, base: String, score: f64, success: Option<String>) {
+        if index + 1 == self.probabilities.len() { return; }
+        let probability = self.probabilities[index];
+        self.heap.push(((score * (1.0 - probability)).to_bits(), Reverse(index + 1), base));
+        if let Some(sha) = success {
+            self.heap.push(((score * probability).to_bits(), Reverse(index + 1), sha));
+        }
+    }
 }
 
 async fn retire(
@@ -586,7 +642,7 @@ async fn retire(
     target: &str,
     wanted: &BTreeSet<String>,
 ) -> Result<()> {
-    let obsolete = sqlx::query("UPDATE ci_submission_candidate c SET obsolete=true
+    let obsolete = sqlx::query("UPDATE ci_submission_candidate c SET obsolete=true,retired_at=COALESCE(retired_at,now())
         FROM ci_submission_queue q WHERE q.id=c.request_id AND q.repository=$1 AND q.target_ref=$2
         AND NOT(c.id=ANY($3))
         AND NOT EXISTS(SELECT 1 FROM ci_release r WHERE r.run_id=c.release_run_id AND r.status IN ('prepared','published','unknown'))
@@ -604,6 +660,99 @@ async fn retire(
             d.store.cancel_run(&run).await?;
         }
     }
+    Ok(())
+}
+
+async fn merge_token(d: &Dispatcher, policy: &Policy, workflow: &str) -> Result<String> {
+    let secrets = d.secrets.resolve_for(policy.namespace.as_deref().unwrap_or(""), workflow, "default").await?;
+    let wf = crate::workflow::Workflow::parse(&policy.workflow_path, &policy.workflow)?;
+    let plan = Plan::build(&wf)?;
+    let expression = plan.jobs.iter().flat_map(|j| &j.steps)
+        .find(|s| s.uses.as_deref() == Some("ci/merge-release"))
+        .and_then(|s| s.with.get("token"))
+        .ok_or_else(|| anyhow::anyhow!("queue needs merge credential"))?;
+    let mut context = crate::expr::Context::new();
+    context.set("secrets", serde_json::to_value(&secrets.secrets)?);
+    let token = context.substitute(expression);
+    ensure!(!token.is_empty() && !token.contains("${{"), "queue merge credential is unavailable");
+    Ok(token)
+}
+
+/// Serialize generic retries with ref retirement. Publication retries have their
+/// own lane guard and receipts; cleanup never removes refs with those receipts.
+pub(crate) async fn retry_ref_guard(store: &Store, run: &crate::store::Run)
+    -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = store.pool().begin().await?;
+    let rows = sqlx::query("SELECT c.ref_cleanup_started_at IS NOT NULL AS deleted FROM ci_submission_candidate c
+        JOIN ci_submission_queue q ON q.id=c.request_id
+        WHERE q.repository=$1 AND c.sha=$2 ORDER BY c.id FOR SHARE OF c")
+        .bind(&run.repo_url).bind(&run.sha).fetch_all(&mut *tx).await?;
+    ensure!(rows.is_empty() || rows.iter().any(|r| !r.get::<bool,_>("deleted")),
+        "this obsolete candidate's seven-day retention expired; submit the source branch again");
+    Ok(tx)
+}
+
+async fn cleanup_refs(d: &Dispatcher) -> Result<()> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT c.id FROM ci_submission_candidate c
+        JOIN ci_submission_queue q ON q.id=c.request_id JOIN ci_run r ON r.id=q.id
+        WHERE c.obsolete AND c.sha IS NOT NULL AND c.ref_deleted_at IS NULL
+        AND c.retired_at < now()-interval '7 days' AND q.status<>'pending'
+        AND r.finished_at < now()-interval '7 days' ORDER BY c.ref_checked_at NULLS FIRST,c.id LIMIT 32")
+        .fetch_all(d.store.pool()).await?;
+    for id in ids {
+        if let Err(error) = cleanup_ref(d, &id).await {
+            tracing::warn!(%id, %error, "obsolete candidate ref retained");
+        }
+        sqlx::query("UPDATE ci_submission_candidate SET ref_checked_at=now() WHERE id=$1")
+            .bind(&id).execute(d.store.pool()).await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_ref(d: &Dispatcher, id: &str) -> Result<()> {
+    let mut tx = d.store.pool().begin().await?;
+    let row = sqlx::query("SELECT c.sha,c.release_run_id,q.id AS owner,q.repository,q.target_ref,q.policy,r.workflow_id
+        FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
+        JOIN ci_run r ON r.id=q.id WHERE c.id=$1 AND c.obsolete AND c.sha IS NOT NULL
+        AND c.ref_deleted_at IS NULL AND c.retired_at < now()-interval '7 days'
+        AND q.status<>'pending' AND r.finished_at < now()-interval '7 days'
+        FOR UPDATE OF c SKIP LOCKED")
+        .bind(id).fetch_optional(&mut *tx).await?;
+    let Some(row) = row else { return Ok(()) };
+    let repository: &str = row.get("repository");
+    let sha: &str = row.get("sha");
+    // Don't wait for a scheduler holding its lane lock and waiting for this row.
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,18))")
+        .bind(format!("{repository}:{}", row.get::<&str,_>("target_ref")))
+        .fetch_one(&mut *tx).await?;
+    if !locked { return Ok(()) }
+    let needed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_submission_queue
+        WHERE repository=$1 AND status='pending') OR EXISTS(SELECT 1 FROM ci_run r
+        WHERE r.repo_url=$1 AND r.sha=$2 AND (r.status NOT IN ('success','failure','cancelled','skipped')
+            OR r.finished_at IS NULL OR r.finished_at > now()-interval '7 days'
+            OR EXISTS(SELECT 1 FROM ci_release p WHERE p.run_id=r.id)
+            OR EXISTS(SELECT 1 FROM ci_job j WHERE j.run_id=r.id
+                AND j.status NOT IN ('success','failure','cancelled','skipped'))))")
+        .bind(repository).bind(sha).fetch_one(&mut *tx).await?;
+    if needed { return Ok(()) }
+    let runs: Vec<String> = sqlx::query_scalar("SELECT id FROM ci_run WHERE repo_url=$1 AND sha=$2")
+        .bind(repository).bind(sha).fetch_all(&mut *tx).await?;
+    for run in runs {
+        if d.store.has_unresolved_execution(&run).await? { return Ok(()) }
+    }
+    let policy = crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
+        .ok_or_else(|| anyhow::anyhow!("cleanup requires the original repository policy"))?;
+    ensure!(row.get::<Value,_>("policy") == serde_json::to_value(&policy)?, "cleanup policy changed");
+    registration(d, row.get("owner"), policy.namespace.as_deref().unwrap_or("")).await?;
+    let token = merge_token(d, &policy, row.get("workflow_id")).await?;
+    // Persist the retry fence before the external side effect. If the process
+    // dies after deletion, the next sweep can reconcile the missing ref safely.
+    sqlx::query("UPDATE ci_submission_candidate SET ref_cleanup_started_at=COALESCE(ref_cleanup_started_at,now()) WHERE id=$1")
+        .bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    crate::release_git::delete_candidate_ref(repository, id, sha, &token).await.map_err(anyhow::Error::msg)?;
+    sqlx::query("UPDATE ci_submission_candidate SET ref_deleted_at=now() WHERE id=$1")
+        .bind(id).execute(d.store.pool()).await?;
     Ok(())
 }
 
@@ -730,6 +879,41 @@ async fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lookahead_matches_exhaustive_paths_with_ties_and_failed_assumptions() {
+        // Compare lazy ranking with all predecessor outcome combinations, as
+        // upstream SubmitQueue's best-first tests do. The candidate's own
+        // probability must not influence its score.
+        for probabilities in [vec![], vec![0.9], vec![0.5; 6], vec![0.2, 0.99, 0.9, 0.5, 0.2, 0.99, 0.9, 0.5]] {
+            for failed in [None, Some(0), Some(2)] {
+                let mut expected = Vec::new();
+                for index in 0..probabilities.len() {
+                    for mask in 0..(1_usize << index) {
+                        if failed.is_some_and(|f| f < index && mask & (1 << f) != 0) { continue; }
+                        let mut base = String::new();
+                        let mut score = 1.0_f64;
+                        for (predecessor, p) in probabilities[..index].iter().enumerate() {
+                            if mask & (1 << predecessor) != 0 {
+                                base.push(char::from(b'a' + predecessor as u8));
+                                score *= p;
+                            } else { score *= 1.0 - p; }
+                        }
+                        expected.push((index, base, score));
+                    }
+                }
+                expected.sort_by(|a,b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(b.1.cmp(&a.1)));
+                let mut frontier = Lookahead::new(probabilities.clone(), String::new());
+                let mut actual = Vec::new();
+                while let Some((index, base, score)) = frontier.next() {
+                    let success = (failed != Some(index)).then(|| format!("{base}{}", char::from(b'a' + index as u8)));
+                    actual.push((index, base.clone(), score));
+                    frontier.expand(index, base, score, success);
+                }
+                assert_eq!(actual, expected, "probabilities={probabilities:?}, failed={failed:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; run alone"]
@@ -964,6 +1148,32 @@ mod tests {
         );
         assert_eq!(d.store.get_run(&owners[1]).await.unwrap().unwrap().status, "cancelled");
         d.config = original_config;
+        let retired: String = sqlx::query_scalar("SELECT id FROM ci_submission_candidate WHERE release_run_id=$1")
+            .bind(&old_run).fetch_one(d.store.pool()).await.unwrap();
+        let reference = format!("refs/heads/ci-candidates/{retired}");
+        cleanup_refs(&d).await.unwrap();
+        assert!(!git(&["ls-remote", repository, &reference]).is_empty(), "recent refs must survive cleanup");
+        sqlx::query("UPDATE ci_submission_candidate SET retired_at=now()-interval '8 days' WHERE obsolete")
+            .execute(d.store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET finished_at=now()-interval '8 days'")
+            .execute(d.store.pool()).await.unwrap();
+        let validation = crate::submission::validations(&d.store, &old_run).await.unwrap()[0].clone();
+        sqlx::query("UPDATE ci_run SET status='running' WHERE id=$1")
+            .bind(&validation).execute(d.store.pool()).await.unwrap();
+        cleanup_ref(&d, &retired).await.unwrap();
+        assert!(!git(&["ls-remote", repository, &reference]).is_empty(), "active execution keeps its source");
+        sqlx::query("UPDATE ci_run SET status='cancelled' WHERE id=$1")
+            .bind(&validation).execute(d.store.pool()).await.unwrap();
+        let validation_run = d.store.get_run(&validation).await.unwrap().unwrap();
+        let retry = retry_ref_guard(&d.store, &validation_run).await.unwrap();
+        cleanup_ref(&d, &retired).await.unwrap();
+        assert!(!git(&["ls-remote", repository, &reference]).is_empty(), "retry admission fences cleanup");
+        retry.rollback().await.unwrap();
+        cleanup_ref(&d, &retired).await.unwrap();
+        cleanup_ref(&d, &retired).await.unwrap();
+        assert!(git(&["ls-remote", repository, &reference]).is_empty());
+        assert!(retry_ref_guard(&d.store, &validation_run).await.is_err());
+        assert_eq!(git(&["rev-parse", "main"]), moved);
         // Both passing changes must publish the prevalidated A+B prediction,
         // without rebuilding B or publishing its B-alone prediction.
         owners.clear();
@@ -1146,6 +1356,61 @@ mod tests {
         assert!(d.store.jobs_of(&ab_run).await.unwrap().iter().all(|job|
             job.status == "failure" && job.error.as_deref().unwrap_or("").contains("cancelled")));
         assert_eq!(git(&["rev-parse", "main"]), published_tip);
+        }
+        let d = Arc::new(d);
+        if deep {
+            use tower::ServiceExt;
+            let owner = &owners[2];
+            let progress = progress(&d.store, owner).await.unwrap().unwrap();
+            assert!(progress["candidates"].as_array().unwrap().len() > 0);
+            let release = progress["candidates"][0]["run_id"].as_str().unwrap();
+            let validation = crate::submission::validations(&d.store, release).await.unwrap()[0].clone();
+            sqlx::query("UPDATE ci_run SET status='running' WHERE id=$1")
+                .bind(&validation).execute(d.store.pool()).await.unwrap();
+            let (_, token) = d.store.create_repo_token(&repo.as_ref().unwrap().id, "progress", None).await.unwrap();
+            let app = crate::web::router(d.config.clone(), d.runners.clone(), d.store.clone(), d.clone());
+            let response = app.clone().oneshot(axum::http::Request::builder().uri(format!("/api/runs/{owner}"))
+                .header("Authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let view: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1<<20).await.unwrap()).unwrap();
+            assert_eq!(view["run"]["id"], *owner);
+            assert_eq!(view["run"]["status"], "running");
+            assert_eq!(view["run"]["finished"], false);
+            assert!(view["validations"].as_array().unwrap().iter().any(|v| v["id"] == validation));
+            assert!(view["jobs"].as_array().unwrap().iter().any(|j| j["run_id"] == validation));
+            assert!(view["queue"]["waiting_reason"].is_string());
+            assert_eq!(d.store.get_run(owner).await.unwrap().unwrap().status, "queued");
+            let response = app.oneshot(axum::http::Request::builder().uri(format!("/api/runs/{}", owners[0]))
+                .header("Authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            let finished: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1<<20).await.unwrap()).unwrap();
+            assert_eq!(finished["run"]["status"], "failure");
+            assert_eq!(finished["run"]["finished"], true);
+            assert!(finished["queue"]["waiting_reason"].is_null());
+            // Block one lane inside preparation, not at the nonblocking lane
+            // lock. Another target must observe its trunk before this is freed.
+            git(&["branch", "parallel", "main"]);
+            sqlx::query("UPDATE ci_submission_queue SET target_ref='refs/heads/parallel' WHERE id=$1")
+                .bind(&owners[3]).execute(d.store.pool()).await.unwrap();
+            let mut blocked = d.store.pool().begin().await.unwrap();
+            sqlx::query("SELECT id FROM ci_submission_candidate WHERE request_id=$1 FOR UPDATE")
+                .bind(owner).fetch_all(&mut *blocked).await.unwrap();
+            let observed = async {
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let tip: Option<String> = sqlx::query_scalar("SELECT sha FROM ci_submission_lane WHERE repository=$1 AND target_ref='refs/heads/parallel'")
+                            .bind(repository).fetch_optional(d.store.pool()).await.unwrap();
+                        if tip.as_deref() == Some(base.as_str()) { break; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await;
+                blocked.rollback().await.unwrap();
+                result
+            };
+            let (reconciled, observed) = tokio::join!(reconcile(&d), observed);
+            reconciled.unwrap();
+            assert!(observed.is_ok(), "a stalled lane blocked an independent target");
         }
         mock.abort();
         d.store.pool().close().await;

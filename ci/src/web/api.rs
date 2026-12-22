@@ -542,8 +542,73 @@ async fn run_status(
             Err(response) => return response,
         }
     }
+    let mut queue = match crate::submission_queue::progress(&state.store, &run_id).await {
+        Ok(queue) => queue,
+        Err(e) => {
+            tracing::error!("could not load queue progress for {run_id}: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "could not load queue progress");
+        }
+    };
+    let mut active = false;
+    if let Some(queue) = queue.as_mut() {
+        for candidate in queue["candidates"].as_array_mut().expect("queue candidates") {
+            let Some(id) = candidate["run_id"].as_str().map(str::to_owned) else { continue };
+            let release = match readable_run(&state, &reader, &id).await {
+                Ok(run) => run,
+                Err(response) => return response,
+            };
+            candidate["run"] = run_json(&state, &release);
+            let ids = match crate::submission::validations(&state.store, &id).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::error!("could not load candidate validations for {id}: {e}");
+                    return error(StatusCode::INTERNAL_SERVER_ERROR, "could not load candidate validations");
+                }
+            };
+            candidate["validation_ids"] = serde_json::json!(ids);
+            for child in std::iter::once(id).chain(ids) {
+                let execution = match readable_run(&state, &reader, &child).await {
+                    Ok(run) => run,
+                    Err(response) => return response,
+                };
+                active |= execution.status == "running";
+                if child != release.id { validations.push(run_json(&state, &execution)); }
+                let jobs = match state.store.jobs_of(&child).await {
+                    Ok(jobs) => jobs,
+                    Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not load candidate jobs"),
+                };
+                for job in jobs {
+                    let steps = match state.store.steps_of(&job.id).await {
+                        Ok(steps) => steps,
+                        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not load candidate steps"),
+                    };
+                    let mut view = job_json(&job, &steps);
+                    view["run_id"] = serde_json::json!(child);
+                    view["key"] = serde_json::json!(format!("{child}/{}", job.job_key));
+                    view["display"] = serde_json::json!(format!("candidate {} / {}",
+                        candidate["id"].as_str().unwrap_or_default(), job.job_key));
+                    job_views.push(view);
+                }
+            }
+        }
+        queue["waiting_reason"] = serde_json::json!(if RunStatus::parse(&run.status).is_some_and(|s| s.is_terminal()) {
+            None
+        } else if run.error.is_some() {
+            Some("queue reconciliation requires attention")
+        } else if queue["ahead"].as_i64().unwrap_or(0) > 0 {
+            Some("earlier submissions must settle before publication")
+        } else if queue["candidates"].as_array().is_some_and(|c| c.is_empty()) {
+            Some("waiting for candidate preparation and capacity")
+        } else {
+            Some("waiting for candidate validation or publication")
+        });
+    }
+    let mut run_view = run_json(&state, &run);
+    // Project activity without changing the owner's authoritative completion.
+    if run.status == "queued" && active { run_view["status"] = serde_json::json!("running"); }
     axum::Json(serde_json::json!({
-        "run": run_json(&state, &run),
+        "run": run_view,
+        "queue": queue,
         "validations": validations,
         "reruns": reruns.iter().map(|run| run_json(&state, run)).collect::<Vec<_>>(),
         "jobs": job_views,

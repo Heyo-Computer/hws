@@ -2216,7 +2216,10 @@ The service considers the next eight pending changes per repository/target lane
 sets at once (`CI_SPECULATION_BUDGET`, positive integer). These are service-wide
 settings, not repository opt-ins. One set may contain several workflow jobs;
 executor and host limits still bound VM concurrency. Different lanes have separate
-speculation budgets and share the existing executor capacity.
+speculation budgets and share the existing executor capacity. Each controller
+reconciles up to four lanes concurrently while retaining the per-lane database
+lock across controllers. A slow preparation does not serialize every other lane
+behind it; a reconciliation pass still waits for its outstanding lanes to finish.
 
 A lazy best-first search ranks combinations by estimated predecessor outcomes.
 For A, B, C and D with no evidence yet, four slots fund M+A, M+A+B, M+A+B+C and
@@ -2249,8 +2252,22 @@ the exact candidate for operator recovery; CI does not guess whether a push land
 
 The returned submission run is the completion boundary, including artifact
 retention. Candidate-publication repositories deploy through separate environment
-policies; other release modes retain their configured deployment behavior. Candidate Git refs
-are retained for source replay; this mode does not yet garbage-collect them.
+policies; other release modes retain their configured deployment behavior.
+`GET /api/runs/{submission}` includes queue position, current candidates and their
+latest publication attempts, validation runs, and a waiting reason. Candidate jobs
+and steps appear in the existing `jobs` response, with execution-qualified keys,
+so existing CLI watchers show progress. Activity may project the submission as
+`running`; only the original submission determines completion and success.
+
+An hourly sweep considers up to 32 obsolete candidate refs. It retains refs for
+at least seven days after retirement and completion, and keeps them while the
+repository has pending submissions, associated runs or jobs are active, executor
+ownership remains, or any publication receipt requires preservation. Published
+candidate refs remain retained. Cleanup requires the original policy and valid
+repository registration and deletes only the recorded SHA under `ci-candidates/`.
+It never deletes source or target branches. Retry admission and cleanup are fenced;
+once cleanup starts, retries without another retained ref must resubmit the source
+branch. A durable cleanup intent lets the next sweep recover a lost Git response.
 
 ### Immutable release catalog (foundation)
 
