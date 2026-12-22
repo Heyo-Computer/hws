@@ -123,7 +123,7 @@ fn source_supported(
     rename: bool,
 ) -> Result<()> {
     let no_handoff = s.handoff.is_none() && s.handoff_candidate.is_none();
-    let fence_ok = s.fence.is_none() || (!rename && s.superseded());
+    let fence_ok = s.fence.is_none() || retirable_superseded_source(s, rename);
     ensure!(
         s.source_vm_id == bound_vm && no_handoff && fence_ok,
         "unsupported source topology"
@@ -144,12 +144,8 @@ fn replica_supported(
     bound_vm: &str,
     rename: bool,
 ) -> Result<()> {
-    let forced_writer = !rename
-        && r.is_forced()
-        && r.phase == crate::replication::PhysicalPhase::Activated
-        && r.candidate_id.as_deref() == Some(bound_vm);
     ensure!(
-        !r.handoff_started() || forced_writer,
+        !r.handoff_started() || retirable_forced_writer(r, bound_vm, rename),
         "unsupported replica topology"
     );
     ensure!(
@@ -162,6 +158,28 @@ fn replica_supported(
         "rename requires the physical standby to be bound"
     );
     Ok(())
+}
+
+/// A source fenced only because its peer force-promoted its standby. The
+/// fence is permanent, so retirement (never rename) may delete it.
+pub(crate) fn retirable_superseded_source(
+    s: &crate::replication::PhysicalSourceRecord,
+    rename: bool,
+) -> bool {
+    !rename && s.superseded() && s.handoff.is_none() && s.handoff_candidate.is_none()
+}
+
+/// A bootstrap candidate force-promoted, activated and bound as the writer.
+/// Retirement (never rename) may delete it; no later transition can follow.
+pub(crate) fn retirable_forced_writer(
+    r: &crate::replication::PhysicalRecord,
+    bound_vm: &str,
+    rename: bool,
+) -> bool {
+    !rename
+        && r.is_forced()
+        && r.phase == crate::replication::PhysicalPhase::Activated
+        && r.candidate_id.as_deref() == Some(bound_vm)
 }
 
 /// The replaced bootstrap logical VM a replica-side retirement must also

@@ -1120,6 +1120,81 @@ async fn physical_handoff_restart_admission_and_source_grant_are_fail_closed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn retirement_begins_for_a_forced_writer_and_its_superseded_source() {
+    use crate::database_maintenance::execute::begin;
+    use crate::replication::{PhysicalRecord, PhysicalPhase as P, PhysicalSourceRecord};
+    let _exclusive = exclusive().await;
+    let mut cfg = config_for(0, 0);
+    let dir = cfg.state_file.parent().unwrap().join("retire-forced");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.state_file = dir.join("registry.tsv");
+    cfg.replication_file = dir.join("replication.tsv");
+    cfg.peers_file = dir.join("peers.tsv");
+    cfg.dedicated_file = dir.join("dedicated.tsv");
+    std::fs::write(&cfg.state_file, "writer\tsb-writer\t0\tlive\nplanned\tsb-planned\t0\tlive\n\
+        old_source\tsb-old-source\t0\tlive\nfenced\tsb-fenced\t0\tlive\n").unwrap();
+    let reg = Arc::new(crate::registry::SchemaRegistry::new(cfg.clone()).unwrap());
+    for db in ["writer", "planned", "old_source", "fenced"] {
+        reg.dedicated().create(db, db, "test-password").unwrap();
+    }
+    for peer in ["us4", "us5"] {
+        reg.peers().create(peer, &format!("https://pgfc.{peer}.example"), "admin", "test-password", "pg.example", 6432).unwrap();
+    }
+    // Replica peer: a bootstrap standby force-promoted to the bound writer,
+    // and one that took a planned handoff instead.
+    for (db, generation, candidate) in [("writer", "g1", "sb-writer"), ("planned", "g2", "sb-planned")] {
+        reg.physical().create(PhysicalRecord { database: db.into(), generation: generation.into(), predecessor: None,
+            candidate_name: PhysicalRecord::candidate_name(generation), repl: None, candidate_id: None,
+            previous_vm_id: Some(format!("sb-logical-{db}")), source_node: "us5".into(), source_vm_id: "sb-source".into(),
+            system_identifier: "123456".into(), pg_major: 16, slot: format!("physical_{db}"),
+            phase: P::Intent, handoff_barrier: None, standby_lsn: None, previous_retirement: None, forced: None, last_error: None }).unwrap();
+        for (from, to, id) in [(P::Intent, P::Creating, None), (P::Creating, P::Candidate, Some(candidate.into())),
+            (P::Candidate, P::Seeding, None), (P::Seeding, P::Verified, None)] {
+            reg.physical().advance(db, generation, from, to, id).unwrap();
+        }
+        reg.physical().begin_standby_binding(db, generation, "0/121").unwrap();
+        reg.physical().advance(db, generation, P::StandbyBinding, P::Standby, None).unwrap();
+    }
+    reg.physical().begin_forced_promotion("writer", "g1", "0/122", "source lost").unwrap();
+    reg.physical().begin_handoff("planned", "g2", "0/122").unwrap();
+    reg.physical().advance("planned", "g2", P::Prepared, P::Promoting, None).unwrap();
+    for db_gen in [("writer", "g1"), ("planned", "g2")] {
+        for (from, to) in [(P::Promoting, P::Promoted), (P::Promoted, P::Binding), (P::Binding, P::Activated)] {
+            reg.physical().advance(db_gen.0, db_gen.1, from, to, None).unwrap();
+        }
+    }
+    // Source peer: one superseded by the forced promotion, one ordinarily fenced.
+    for (db, vm, generation) in [("old_source", "sb-old-source", "g3"), ("fenced", "sb-fenced", "g4")] {
+        reg.physical_sources().create(PhysicalSourceRecord { database: db.into(), generation: generation.into(),
+            predecessor: None, repl: None, fence: None, source_vm_id: vm.into(), system_identifier: "123456".into(),
+            pg_major: 16, slot: format!("physical_{db}"), source_lsn: "0/1".into(), peer: "us4".into(),
+            handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None }).unwrap();
+    }
+    reg.physical_sources().set_fence("old_source", "g3", crate::replication::physical_store::SUPERSEDED, None).unwrap();
+    reg.physical_sources().set_fence("fenced", "g4", "ready", Some("0/9")).unwrap();
+
+    // Rename never accepts either forced topology; nothing is begun by refusals.
+    assert!(begin(&reg, "rename-writer".into(), "writer".into(), Some("renamed".into()), "sb-writer".into()).await.is_err());
+    assert!(begin(&reg, "rename-old".into(), "old_source".into(), Some("renamed".into()), "sb-old-source".into()).await.is_err());
+    assert!(begin(&reg, "retire-planned".into(), "planned".into(), None, "sb-planned".into()).await.is_err());
+    assert!(begin(&reg, "retire-fenced".into(), "fenced".into(), None, "sb-fenced".into()).await.is_err());
+    assert!(begin(&reg, "retire-wrong-vm".into(), "writer".into(), None, "sb-logical-writer".into()).await.is_err());
+    for db in ["writer", "planned", "old_source", "fenced"] {
+        assert!(reg.database_maintenance().check(db).is_ok(), "{db} must stay open after a refused begin");
+    }
+    let writer = begin(&reg, "retire-writer".into(), "writer".into(), None, "sb-writer".into()).await.unwrap();
+    assert_eq!((writer.role, writer.peer.as_str(), writer.generation.as_str()),
+        (crate::database_maintenance::Role::Replica, "us5", "g1"));
+    let source = begin(&reg, "retire-old".into(), "old_source".into(), None, "sb-old-source".into()).await.unwrap();
+    assert_eq!((source.role, source.peer.as_str()), (crate::database_maintenance::Role::Source, "us4"));
+    assert!(reg.database_maintenance().check("writer").is_err());
+    assert!(reg.database_maintenance().check("old_source").is_err());
+    drop(reg);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Exercise the production upgrade receiver and raw PG splice with libpq and
 /// a disposable server. This isolates protocol framing from public TLS routing.
 #[tokio::test]

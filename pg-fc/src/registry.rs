@@ -887,6 +887,22 @@ impl SchemaRegistry {
             {
                 bail!("maintenance source is not bound to the exact requested VM");
             }
+            let rename = operation.destination.is_some();
+            let quiet_source = |r: &crate::replication::PhysicalSourceRecord| {
+                (r.fence.is_none() && r.handoff.is_none() && r.handoff_candidate.is_none())
+                    || crate::database_maintenance::execute::retirable_superseded_source(r, rename)
+            };
+            let quiet_replica = |r: &crate::replication::PhysicalRecord| {
+                matches!(
+                    r.phase,
+                    crate::replication::PhysicalPhase::Verified
+                        | crate::replication::PhysicalPhase::Standby
+                ) || crate::database_maintenance::execute::retirable_forced_writer(
+                    r,
+                    &operation.bound_vm,
+                    rename,
+                )
+            };
             if self.dedicated.by_database(&operation.database).is_none()
                 || self
                     .schema_record(&operation.database)
@@ -894,16 +910,11 @@ impl SchemaRegistry {
                 || self
                     .physical_sources
                     .get(&operation.database)
-                    .is_some_and(|r| {
-                        r.fence.is_some() || r.handoff.is_some() || r.handoff_candidate.is_some()
-                    })
-                || self.physical.get(&operation.database).is_some_and(|r| {
-                    !matches!(
-                        r.phase,
-                        crate::replication::PhysicalPhase::Verified
-                            | crate::replication::PhysicalPhase::Standby
-                    )
-                })
+                    .is_some_and(|r| !quiet_source(&r))
+                || self
+                    .physical
+                    .get(&operation.database)
+                    .is_some_and(|r| !quiet_replica(&r))
             {
                 bail!(
                     "maintenance requires a dedicated live database with no active handoff or preparation"
