@@ -1797,6 +1797,44 @@ mod repo_workflow {
     }
 
     #[test]
+    fn shared_inputs_select_consumers_and_their_jobs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.ci/workflows");
+        for (input, consumers) in [
+            ("ui/heyo.css", vec!["app-lb", "app-obs", "art", "ci", "heyosecret", "pg-fc", "queue"]),
+            ("artifacts/src/lib.rs", vec!["art", "ci"]),
+            ("app-lb/src/host_bundle.rs", vec!["app-lb", "ci"]),
+            ("app-lb/src/artifact.rs", vec!["app-lb", "orchestrator"]),
+            ("heyosecret-client/src/lib.rs", vec!["app-lb", "orchestrator"]),
+            ("orchestrator/Cargo.lock", vec!["app-lb", "orchestrator"]),
+            (".heyo/services/orchestrator.json", vec!["app-lb", "orchestrator"]),
+            ("pg-fc/api/src/lib.rs", vec!["app-lb", "pg-fc"]),
+            ("pg-fc/deploy/replace_pooler.py", vec!["ci", "pg-fc"]),
+            (".ci/image/apps/init.sh", vec!["app-lb", "app-obs", "heyosecret", "queue"]),
+            (".ci/workflows/app-obs.yml", vec!["app-obs", "ci"]),
+            (".ci/diagnostics/regional-rollout-preflight.yml", vec!["ci"]),
+            (".heyo/fleet/fleet.json", vec!["app-lb"]),
+            ("app-obs/examples/app-obs-managed-host.json", vec!["app-lb", "app-obs"]),
+            ("remote/deploy/remote.json", vec!["app-lb"]),
+            ("README.md", vec![]),
+        ] {
+            let changes = crate::paths::Changes::known(vec![input.into()]);
+            let mut ctx = crate::expr::Context::new();
+            ctx.set("ci", serde_json::json!({"changes_known": true, "changed_files": [input]}));
+            for name in ["app-lb", "app-obs", "art", "ci", "heyosecret", "orchestrator", "pg-fc", "queue", "sdk"] {
+                let path = root.join(format!("{name}.yml"));
+                let wf = Workflow::parse(path.to_str().unwrap(), &std::fs::read_to_string(&path).unwrap()).unwrap();
+                let expected = consumers.contains(&name);
+                assert_eq!(wf.on_submit.admits("feature", &changes).is_ok(), expected, "{input}: {name}");
+                if expected {
+                    let plan = crate::plan::Plan::build(&wf).unwrap();
+                    assert!(plan.jobs.iter().any(|j| j.condition.as_deref().is_none_or(|c|
+                        ctx.eval_condition(c).unwrap())), "{input}: {name} must execute validation");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sdk_changes_validate_packages_without_server_builds_or_rollouts() {
         let sdk = Workflow::parse("sdk.yml", include_str!("../../.ci/workflows/sdk.yml")).unwrap();
         let server = Workflow::parse("app-lb.yml", include_str!("../../.ci/workflows/app-lb.yml")).unwrap();
@@ -1918,6 +1956,13 @@ mod repo_workflow {
             (".ci/image/ci/Dockerfile", vec!["ci", "orchestrator-linux", "pg-fc"]),
             (".ci/image/apps/Dockerfile", vec!["app-lb"]),
             (".ci/workflows/regional-release.yml", vec!["app-lb", "ci", "orchestrator-linux", "pg-fc"]),
+            ("ui/heyo.css", vec!["app-lb", "ci", "pg-fc"]),
+            // Validation-only dependencies must not start unrelated rollouts.
+            ("artifacts/src/lib.rs", vec![]),
+            (".heyo/services/orchestrator.json", vec![]),
+            (".heyo/fleet/fleet.json", vec![]),
+            (".ci/diagnostics/regional-rollout-preflight.yml", vec![]),
+            ("app-obs/examples/app-obs-managed-host.json", vec![]),
             ("README.md", vec![]),
         ] {
             let changes = crate::paths::Changes::known(vec![path.into()]);
@@ -1939,8 +1984,8 @@ mod repo_workflow {
                 crate::submission::validate_validation_plan(&build).unwrap();
                 let selected = ctx.eval_condition(step.condition.as_deref().unwrap()).unwrap();
                 assert_eq!(selected, expected.contains(&artifact.as_str()), "{path}: {validation_path}");
-                assert_eq!(selected, validation.on_submit.admits("feature", &changes).is_ok(), "{path}: {validation_path}");
                 if selected {
+                    assert!(validation.on_submit.admits("feature", &changes).is_ok(), "{path}: {validation_path}");
                     assert!(build.jobs.iter().all(|j| j.condition.as_deref().is_none_or(|c| ctx.eval_condition(c).unwrap())));
                     assert!(build.jobs.iter().flat_map(|j| &j.steps).any(|s|
                         s.uses.as_deref() == Some("ci/upload-artifact") && s.with.get("name") == Some(artifact)));

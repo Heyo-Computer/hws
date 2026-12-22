@@ -37,6 +37,7 @@ on:
       - 'app-lb/schema/**'
       - 'app-lb/testdata/**'
       - 'app-lb/examples/**'
+      - 'ui/**'
       # The one path dependency outside it: the pg-fc plugin's wire types.
       - 'pg-fc/api/**'
       # This workflow and the image it builds in — named precisely rather than
@@ -47,7 +48,14 @@ on:
       - '.ci/rust-cache.sh'
       - '.ci/image/apps/**'
       - '.ci/workflows/regional-release.yml'
-      - 'orchestrator/src/handlers/regional*.rs'
+      # The protocol job compiles the orchestrator and its path dependency.
+      - 'orchestrator/**'
+      - 'heyosecret-client/**'
+      - '.heyo/services/**'
+      # Gateway tests embed these operator and managed-service examples.
+      - '.heyo/fleet/fleet.json'
+      - 'app-obs/examples/app-obs-managed-host.json'
+      - 'remote/deploy/remote.json'
 
 jobs:
   release:

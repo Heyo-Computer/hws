@@ -28,9 +28,9 @@ name: app-obs
 on:
   submit:
     paths:
-      # The crate. A lone package with no members and no path dependencies, so
-      # nothing outside its directory is a change to this build.
+      # The crate and its compiled-in shared UI.
       - 'app-obs/**'
+      - 'ui/**'
       # This workflow and the image it builds in — named precisely rather than
       # as `.ci/**`, so adding a workflow for another crate here does not
       # rebuild this one. The image is shared with `app-lb.yml`, so editing it

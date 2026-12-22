@@ -26,10 +26,7 @@ on:
       # way a path dependency is (see "Adding a workflow", item 1, in
       # `.ci/README.md`).
       #
-      # `art.yml` lists it for the same reason and says so in the same words.
-      # `app-lb.yml`, `app-obs.yml` and `ci.yml` include the module too and do
-      # not, so a stylesheet change does not rebuild those three — a gap in
-      # them rather than an argument against this line.
+      # The other services that compile this module also watch this subtree.
       - 'ui/**'
       # This workflow and the image it builds in — named precisely rather than
       # as `.ci/**`, so adding a workflow for another crate here does not

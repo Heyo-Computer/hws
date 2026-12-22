@@ -5,6 +5,8 @@ on:
     paths:
       - 'orchestrator/**'
       - 'heyosecret-client/**'
+      # Service-spec tests embed the checked-in definitions.
+      - '.heyo/services/**'
       - 'app-lb/src/artifact.rs'
       - 'app-lb/src/mounts.rs'
       - 'app-lb/src/unpack.rs'

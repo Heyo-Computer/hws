@@ -120,11 +120,11 @@ pub(crate) async fn speculative_source(
     let sha = git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
         .await.map_err(safe)?;
     let sha = sha.trim();
-    // The parent can contain unpublished predecessors, so diff the whole
-    // combination against the recorded publication baseline. Preparation must
-    // produce a complete path set before making the candidate fetchable.
+    // Select this submission's effects on top of its speculative predecessors.
+    // Workers still validate the combined tree; predecessors must pass and land
+    // before this candidate can publish. Require the complete diff before push.
     let paths = git(dir.path(), &env,
-        &["diff", "--no-renames", "--name-only", "-z", original_base, sha, "--"], None)
+        &["diff", "--no-renames", "--name-only", "-z", base, sha, "--"], None)
         .await.map_err(|e| format!("speculative changed-path diff failed: {}", safe(e)))?;
     let changes = crate::paths::Changes::Known {
         paths: paths.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
@@ -1058,9 +1058,10 @@ mod tests {
         let a = build_source(repository, "refs/heads/a", None, &[], "", 10000).await.unwrap();
         run(path, &["checkout", "-b", "b", old.trim()]);
         fs::write(path.join("b"), "B\n").unwrap();
+        commit(path, "B first commit");
         fs::create_dir(path.join("custom-ci")).unwrap();
         fs::write(path.join("custom-ci/new.yml"), "on: submit\njobs: {}\n").unwrap();
-        commit(path, "B");
+        commit(path, "B second commit");
         let b = build_source(repository, "refs/heads/b", None, &[], "", 10000).await.unwrap();
         run(path, &["checkout", "main"]);
         fs::write(path.join("concurrent"), "new trunk\n").unwrap();
@@ -1072,13 +1073,13 @@ mod tests {
         let known = |paths: &[&str]| crate::paths::Changes::known(paths.iter().map(|p| p.to_string()).collect());
         assert_eq!(ac.changes, known(&["a", "removed", "rename-from", "rename-to\nfile"]));
         assert_eq!(bc.changes, known(&["b", "custom-ci/new.yml"]));
-        assert_eq!(ab.changes, known(&["a", "b", "custom-ci/new.yml", "removed", "rename-from", "rename-to\nfile"]));
-        assert!(ab.changes.matches_any(&["a".into()]));
+        assert_eq!(ab.changes, known(&["b", "custom-ci/new.yml"]));
+        assert!(!ab.changes.matches_any(&["a".into()]));
         assert!(!bc.changes.matches_any(&["a".into()]));
         assert!(!ab.changes.matches_any(&["unrelated/**".into()]));
-        // A stale recorded baseline also includes intervening trunk changes.
+        // Already-landed trunk changes are not part of this submission's delta.
         let stale = speculative_source(repository, &b, old.trim(), main.trim(), "refs/heads/ci-candidates/stale", "", 10000).await.unwrap();
-        assert_eq!(stale.changes, known(&["b", "concurrent", "custom-ci/new.yml"]));
+        assert_eq!(stale.changes, known(&["b", "custom-ci/new.yml"]));
         // No trunk movement: the candidate needs only the submitted paths.
         let unchanged = speculative_source(repository, &b, old.trim(), old.trim(), "refs/heads/ci-candidates/unchanged", "", 10000).await.unwrap();
         assert_eq!(unchanged.changes, known(&["b", "custom-ci/new.yml"]));
