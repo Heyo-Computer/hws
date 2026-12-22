@@ -252,7 +252,8 @@ impl Autoscaler {
     /// The guards every destroy of a deployment's replica honours; see
     /// [`kill_vm`](Self::kill_vm). True when the sandbox must be left alone.
     fn kill_protected(&self, d: &Arc<Deployment>, sandbox_id: &str) -> bool {
-        self.registry.allocation_protects(sandbox_id)
+        crate::disk_tombstone::excluded(&self.registry, sandbox_id)
+            || self.registry.allocation_protects(sandbox_id)
             || self.registry.company_deletions.blocks(&d.spec)
             || self.registry.retirement_protects(sandbox_id, Some(&d.spec.id))
             || self.workspaces.retirement_protects(sandbox_id)
@@ -309,10 +310,26 @@ impl Autoscaler {
 
     pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
         let _permit = self.creates.acquire().await;
+        crate::disks::backups::pin_restore(&self.registry, spec)?;
         self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
-        self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
-            spec.scaling.idle_action == IdleAction::Suspend).await.map_err(|e| e.to_string())
+        self.registry.generated_tags.begin_allocation(spec, name)?;
+        let id = match self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
+            spec.scaling.idle_action == IdleAction::Suspend).await {
+            Ok(id) => id,
+            Err(error) => {
+                if error.never_reached_the_daemon() {
+                    self.registry.generated_tags.cancel_allocation(spec, name)?;
+                }
+                return Err(error.to_string());
+            }
+        };
+        if let Err(error) = self.registry.generated_tags.settle_allocation(spec, name, &id) {
+            // The durable name snapshot is reconciled from fleet inventory.
+            // Do not lose the successful runtime ID or trigger another create.
+            tracing::warn!(%error, deployment=%spec.id, "candidate tagging will retry from inventory");
+        }
+        Ok(id)
     }
 
     fn secret_env(&self, spec: &crate::config::VmSpec) -> Result<HashMap<String, String>, vm::VmError> {
@@ -423,6 +440,9 @@ impl Autoscaler {
     /// two that do not — the orphan sweeps, where the deployment is already
     /// gone — use [`crate::runtime::Runtime::kill_unknown`] instead.
     async fn kill_vm(&self, d: &Arc<Deployment>, sandbox_id: &str) -> Result<(), vm::VmError> {
+        if crate::disk_tombstone::excluded(&self.registry, sandbox_id) {
+            return Err(vm::VmError::Runtime("disk tombstone permanently excludes destruction".into()));
+        }
         if self.registry.allocation_protects(sandbox_id) {return Ok(());}
         if self.registry.company_deletions.blocks(&d.spec) {return Ok(());}
         if self.registry.retirement_protects(sandbox_id,Some(&d.spec.id)) || self.workspaces.retirement_protects(sandbox_id) {return Ok(());}
@@ -446,6 +466,9 @@ impl Autoscaler {
     /// underneath us. `Registry::remove`, `upsert` and `update` all install a
     /// *different* `Arc<Deployment>` (or none), so pointer identity is the test.
     fn is_live(&self, d: &Arc<Deployment>) -> bool {
+        if d.state().suspended.iter().any(|id| crate::disk_tombstone::excluded(&self.registry, id)) {
+            return false;
+        }
         self.registry
             .get(&d.spec.id)
             .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.retirement_frozen(&live.spec.id))
@@ -551,6 +574,7 @@ impl Autoscaler {
         let mut adopted = Vec::new();
         for (id, info) in fleet {
             if vm::owner_of(&info.name) != Some(d.spec.id.as_str())
+                || crate::disk_tombstone::excluded(&self.registry, id)
                 || !crate::rollout::adoptable(d, &info.name, id)
                 || self.workspaces.recovery_pinned(id)
                 || self.workspaces.recovery_active(&d.spec.id)
@@ -2015,6 +2039,10 @@ impl Autoscaler {
                 tracing::error!(deployment=%d.spec.id, operation=%intent.operation_id, "allocation receipt changed sandbox identity");
                 continue;
             }
+            if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &attempt.name, &id) {
+                tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered allocation");
+                continue;
+            }
             let observed = fleet.get(&id).is_some_and(|info| info.status == heyo_sdk::SandboxStatus::Running);
             d.mutate_state(|s| {
                 let saved = &mut s.create_attempts[index];
@@ -2043,6 +2071,7 @@ impl Autoscaler {
     async fn allocate_replica(&self, d: &Arc<Deployment>, name: String,
         seed: Option<&vm::WorkspaceSeed>, seed_digest: Option<String>, owner: &vm::VmOwner,
     ) -> Result<String, vm::VmError> {
+        crate::disks::backups::pin_restore(&self.registry, &d.spec).map_err(vm::VmError::Runtime)?;
         self.registry.company_deletions.reference_backups(&d.spec).map_err(vm::VmError::Runtime)?;
         let owned_seed = match seed {
             Some(seed) => Some(self.workspaces.prepare_company_seed(&d.spec, seed).await.map_err(vm::VmError::Runtime)?),
@@ -2063,6 +2092,7 @@ impl Autoscaler {
             let request = self.vms().prepare_create(d.spec.vm_spec(), name.clone(), seed, owner, secret_env.clone(), stateful).await?;
             Some(self.vms().prepare_allocation(&request, &format!("{}:{}:{}", d.spec.namespace, d.spec.id, d.state().rollout_revision))?)
         } else { None };
+        self.registry.generated_tags.begin_allocation(&d.spec, &name).map_err(vm::VmError::Runtime)?;
         let _creating = self.track_create(&d.spec.id);
         let attempt = d.state().create_attempts.len();
         let history_was_complete = d.state().allocation_history_complete;
@@ -2082,6 +2112,7 @@ impl Autoscaler {
         };
         match result {
             Ok((id, receipt)) => {
+                self.registry.generated_tags.settle_allocation(&d.spec, &attempt_name, &id).map_err(vm::VmError::Runtime)?;
                 d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=Some(id.clone()); s.create_attempts[attempt].receipt=receipt.clone(); });
                 if self.registry.persist_one(&d.spec.id).is_err() {
                     d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=None; s.create_attempts[attempt].receipt=None; });
@@ -2104,6 +2135,7 @@ impl Autoscaler {
                 if matches!(error, vm::VmError::SecretUnresolved {..} | vm::VmError::MountNotPulled {..}
                     | vm::VmError::WrongRuntime {..} | vm::VmError::RuntimeUnavailable {..})
                     || (!correlated && error.never_reached_the_daemon()) {
+                    self.registry.generated_tags.cancel_allocation(&d.spec, &attempt_name).map_err(vm::VmError::Runtime)?;
                     d.mutate_state(|s| { s.create_attempts.remove(attempt); s.allocation_history_complete=history_was_complete; });
                     let _ = self.registry.persist_one(&d.spec.id);
                     self.settle_in_successor(d, |attempts| {
@@ -2143,6 +2175,21 @@ impl Autoscaler {
     /// attempt is dropped. Only runs while no create is in flight for the
     /// deployment, and the caller passes only complete listings.
     fn settle_unresolved_creates(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>) {
+        // Candidate creation also has a durable pre-create snapshot, but does
+        // not use create_attempts. Reconcile its metadata independently of the
+        // lifecycle state; never adopt or delete anything because of a tag.
+        if let Some(account) = &d.spec.account_id {
+            match self.registry.generated_tags.list(account, &d.spec.namespace) {
+                Ok(records) => for record in records.iter().filter(|r| r.deployment == d.spec.id && r.resource.resource_type == "allocation") {
+                    if let Some((id, _)) = fleet.iter().find(|(_, info)| info.name == record.resource.resource_id) {
+                        if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &record.resource.resource_id, id) {
+                            tracing::warn!(%error, deployment=%d.spec.id, "generated resource tagging will retry");
+                        }
+                    }
+                },
+                Err(error) => tracing::warn!(%error, deployment=%d.spec.id, "generated resource inventory unavailable"),
+            }
+        }
         let unresolved: Vec<String> = d
             .state()
             .create_attempts
@@ -2169,12 +2216,20 @@ impl Autoscaler {
             let mut since = self.unresolved_since.lock().unwrap_or_else(|e| e.into_inner());
             for name in &unresolved {
                 if let Some((id, _)) = fleet.iter().find(|(_, info)| &info.name == name) {
+                    if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, name, id) {
+                        tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered legacy allocation");
+                        continue;
+                    }
                     since.remove(name);
                     found.push((name.clone(), id.clone()));
                     continue;
                 }
                 let first = *since.entry(name.clone()).or_insert(now);
                 if now.saturating_sub(first) >= UNRESOLVED_CREATE_GRACE_SECS {
+                    if let Err(error) = self.registry.generated_tags.cancel_allocation(&d.spec, name) {
+                        tracing::warn!(%error, deployment=%d.spec.id, "cannot settle empty allocation tags");
+                        continue;
+                    }
                     since.remove(name);
                     expired.push(name.clone());
                 }
@@ -2878,14 +2933,16 @@ impl Autoscaler {
             // controller crash must not forget an in-flight memory restore.
             let targets = d.demanded_sandboxes();
             return d.state().suspended.iter().filter(|id| {
-                !d.pending().iter().any(|p| &p.sandbox_id == *id)
+                !crate::disk_tombstone::excluded(&self.registry, id)
+                    && !d.pending().iter().any(|p| &p.sandbox_id == *id)
                     && !d.backends().iter().any(|b| &b.sandbox_id == *id)
                     && !d.state().suspending.contains(id)
             }).min_by_key(|id| !targets.contains(*id)).cloned();
         }
         let mut taken = None;
         let changed = d.mutate_state(|s| {
-            if let Some(index) = s.suspended.iter().position(|id| !self.workspaces.recovery_pinned(id)) {
+            if let Some(index) = s.suspended.iter().position(|id| !self.workspaces.recovery_pinned(id)
+                && !crate::disk_tombstone::excluded(&self.registry, id)) {
                 taken = Some(s.suspended.remove(index));
             }
         });
@@ -2975,6 +3032,7 @@ impl Autoscaler {
         let mut seen: HashSet<String> = HashSet::new();
 
         for info in stopped {
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
             if self.registry.allocation_protects(&info.id) {continue;}
             if vm::owner_of(&info.name).and_then(|id| self.registry.get(id))
                 .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
@@ -3118,6 +3176,7 @@ impl Autoscaler {
             self.recover_allocations(d, &indexed).await;
         }
         for info in &fleet {
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
             if self.registry.allocation_protects(&info.id) { continue; }
             if vm::owner_of(&info.name).and_then(|id| deployments.get(id))
                 .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
@@ -3818,6 +3877,7 @@ mod tests {
 
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,
@@ -3876,6 +3936,7 @@ mod tests {
     /// A static (proxy_pass) deployment with fixed upstreams.
     fn static_spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,
@@ -4224,6 +4285,14 @@ mod tests {
             drop(edit);
             std::fs::create_dir_all(r.state_dir().parent().unwrap()).unwrap();
             std::fs::write(r.state_dir(),b"not a directory").unwrap();
+            scaler.scale_up(&d,1).await;
+            assert_eq!(b.posts.load(Ordering::SeqCst),0);
+            assert!(d.state().create_attempts.is_empty(), "unreadable lifecycle authority prevents admission");
+
+            // Keep lifecycle reads available and fail only the deployment
+            // intent write, after the allocation has been prepared.
+            std::fs::remove_file(r.state_dir()).unwrap();
+            std::fs::create_dir_all(r.state_dir().join("demo.json")).unwrap();
             scaler.scale_up(&d,1).await;
             assert_eq!(b.posts.load(Ordering::SeqCst),0);
             assert!(d.state().create_attempts[0].sandbox_id.is_none());
@@ -4613,6 +4682,30 @@ mod tests {
     /// still holding a disk that nothing will ever resume or reap.
     mod suspended_bookkeeping {
         use super::*;
+
+        #[tokio::test]
+        async fn disk_tombstone_never_resumes_or_destroys_an_uncertain_id() {
+            for action in [IdleAction::Retain, IdleAction::Suspend] {
+                let mut initial = spec(); initial.account_id = Some("account-a".into());
+                initial.scaling.idle_action = action;
+                let (a, reg) = autoscaler_against("http://127.0.0.1:1", initial);
+                let d = reg.get("demo").unwrap();
+                a.remember_suspended(&d, vec!["sb-1".into()]);
+                crate::disk_tombstone::begin(&reg, &d.spec, crate::disk_tombstone::Request {
+                    operation_id:"delete-one".into(), target:crate::disk_tombstone::Target {
+                        host:"host-a".into(), sandbox_id:"sb-1".into(), account_id:"account-a".into(),
+                        namespace:d.spec.namespace.clone(), metadata_sha256:"a".repeat(64),
+                    },
+                }).unwrap();
+                assert_eq!(a.take_suspended(&d), None);
+                assert_eq!(d.state().suspended, ["sb-1"]);
+                assert!(!a.is_live(&d));
+                assert!(a.kill_protected(&d, "sb-1"));
+                assert!(a.discard_suspended(&d, "sb-1").await.is_err());
+                assert_eq!(d.state().suspended, ["sb-1"]);
+                std::fs::remove_dir_all(reg.state_dir().parent().unwrap()).unwrap();
+            }
+        }
 
         #[test]
         fn remembering_is_idempotent() {

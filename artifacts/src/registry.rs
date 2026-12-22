@@ -198,6 +198,10 @@ impl Registry {
                 // A pre-upgrade cache is an independent, unattributed copy.
                 // Never infer company ownership from a matching content hash.
                 for blob in self.store().list_blobs().await? {
+                    if self.ownership()?.get(&blob.digest).await?.is_some_and(|r|r.absence_fence) {
+                        self.ownership()?.absence_conflicted(&blob.digest,Some(&id)).await?;
+                        return Err(Error::Remote("unattributed cache bytes conflict with an absent-digest fence".into()));
+                    }
                     self.ownership()?.write(&blob.digest, None, &id, true).await?.finish().await?;
                 }
                 local.put("inventoried", b"complete\n".to_vec(), Cond::Always).await?;
@@ -227,10 +231,45 @@ impl Registry {
     }
 
     async fn share_blob(&self, digest: &Digest) -> Result<()> {
-        if let Some(lease) = self.ownership()?.access(digest, None, self.ownership_cache().await?).await? {
+        if let Some(lease) = self.ownership()?.reference(digest, self.ownership_cache().await?).await? {
             lease.finish().await?;
         }
         Ok(())
+    }
+
+    /// Admit a soft tombstone even if the producer crashed before its first
+    /// upload. Absence is checked around the same CAS that admits uploads;
+    /// the resulting record can never authorize deletion of unknown bytes.
+    pub async fn revoke_retained_blob(&self, digest: &Digest, owner: &str) -> Result<crate::ownership::Record> {
+        let cache=self.ownership_cache().await?;
+        let ledger=self.ownership()?;
+        let record=if ledger.get(digest).await?.is_some() {
+            ledger.revoke_blob(digest,owner).await?
+        } else {
+            if self.store().has(digest).await? {
+                return Err(Error::Remote("existing cache bytes have no creation ownership".into()));
+            }
+            self.remote().ok_or(Error::ReadOnly)?.verify_absent(&keys::blob(digest)).await?;
+            ledger.revoke_absent_blob(digest,owner,cache).await?
+        };
+        if record.absence_fence { self.verify_absence_fence(digest).await?; }
+        ledger.get(digest).await?.ok_or_else(||Error::Remote("artifact admission disappeared".into()))
+    }
+
+    async fn verify_absence_fence(&self,digest:&Digest)->Result<()> {
+        let ledger=self.ownership()?;
+        if self.store().has(digest).await? {
+            ledger.absence_conflicted(digest,Some(self.ownership_cache().await?)).await?;
+            return Err(Error::Remote("unknown cache bytes at an absent-digest fence are preserved".into()));
+        }
+        let remote=self.remote().ok_or(Error::ReadOnly)?;
+        if remote.head(&keys::blob(digest)).await?.is_some() {
+            ledger.absence_conflicted(digest,None).await?;
+            return Err(Error::Remote("unknown remote bytes at an absent-digest fence are preserved".into()));
+        }
+        // Includes historical versions and unfinished multipart uploads. A
+        // transport error is retryable, never permission to erase anything.
+        remote.verify_absent(&keys::blob(digest)).await
     }
 
     /// Clear revoked bytes on every regional cache, including on restart.
@@ -238,6 +277,10 @@ impl Registry {
         let cache = self.ownership_cache().await?;
         let ledger = self.ownership()?;
         for (digest, record) in ledger.records().await? {
+            if record.absence_fence && self.store().has(&digest).await? {
+                ledger.absence_conflicted(&digest,Some(cache)).await?;
+                return Err(Error::Remote("unknown cache bytes at an absent-digest fence are preserved".into()));
+            }
             if !record.revoked || !record.caches.contains(cache) { continue; }
             if record.conflicted_caches.contains(cache) {
                 return Err(Error::Remote("cache content requires operator reconciliation".into()));
@@ -249,7 +292,7 @@ impl Registry {
                 }
                 continue;
             }
-            self.store().evict_blob(&digest).await?;
+            if !record.absence_fence { self.store().evict_blob(&digest).await?; }
             if self.store().has(&digest).await? { continue; } // A hardlink/materialization still holds it.
             self.inner.confirmed.lock().expect("confirmed lock").remove(&digest);
             ledger.cache_erased(&digest, cache).await?;
@@ -269,7 +312,11 @@ impl Registry {
                 let record = ledger.fence(&digest, owner).await?;
                 self.reconcile_company_cache().await?;
                 let remote = self.remote().ok_or(Error::ReadOnly)?;
-                if record.remote_erased { remote.verify_absent(&keys::blob(&digest)).await?; }
+                if record.absence_fence {
+                    self.verify_absence_fence(&digest).await?;
+                    ledger.remote_erased(&digest).await?;
+                }
+                else if record.remote_erased { remote.verify_absent(&keys::blob(&digest)).await?; }
                 else { remote.erase(&keys::blob(&digest)).await?; ledger.remote_erased(&digest).await?; }
                 ledger.get(&digest).await?.ok_or_else(|| Error::Remote("erasure receipt disappeared".into()))
             }.await;
@@ -280,6 +327,36 @@ impl Registry {
             }
         }
         Ok(results)
+    }
+
+    /// Purge exactly one admitted blob. The ledger is also the restart-safe
+    /// receipt; cache acknowledgement remains mandatory across regions.
+    pub async fn erase_retained_blob(&self, digest: &Digest, owner: &str) -> Result<crate::ownership::Record> {
+        let ledger = self.ownership()?;
+        let record = ledger.fence_blob(digest, owner).await?;
+        self.reconcile_company_cache().await?;
+        let remote = self.remote().ok_or(Error::ReadOnly)?;
+        if record.absence_fence {
+            self.verify_absence_fence(digest).await?;
+            ledger.remote_erased(digest).await?;
+        } else if record.remote_erased {
+            remote.verify_absent(&keys::blob(digest)).await?;
+        } else {
+            remote.erase(&keys::blob(digest)).await?;
+            ledger.remote_erased(digest).await?;
+        }
+        ledger.get(digest).await?.ok_or_else(|| Error::Remote("blob erasure receipt disappeared".into()))
+    }
+
+    async fn reconcile_retained_blobs(&self) -> Result<()> {
+        for (digest, record) in self.ownership()?.records().await? {
+            let Some(tombstone) = record.tombstone else { continue; };
+            if crate::ownership::now() < tombstone.purge_after { continue; }
+            if let Err(error) = self.erase_retained_blob(&digest, &tombstone.owner).await {
+                tracing::warn!(%digest, %error, "retained blob purge remains unconfirmed");
+            }
+        }
+        Ok(())
     }
 
     pub fn public_index(&self) -> Arc<PublicIndex> {
@@ -303,6 +380,9 @@ impl Registry {
     }
 
     async fn tick(&self) {
+        if let Err(error) = self.reconcile_retained_blobs().await {
+            tracing::warn!(%error, "retained blob inventory unavailable");
+        }
         if let Err(error) = self.reconcile_company_cache().await {
             tracing::warn!(%error, "company cache erasure remains unconfirmed");
         }
@@ -594,7 +674,15 @@ impl Registry {
     /// neither the remote nor this region holds it.
     async fn promote(&self, d: &Digest) -> Result<bool> {
         self.share_blob(d).await?;
-        if self.manifest_in_remote(d).await? || self.blob_in_remote(d).await? {
+        if self.manifest_in_remote(d).await? {
+            // A new tag is a new reference to every member, even when its
+            // manifest was already published before a member was tombstoned.
+            for entry in self.manifest(d).await?.entries {
+                self.share_blob(&entry.digest).await?;
+            }
+            return Ok(true);
+        }
+        if self.blob_in_remote(d).await? {
             return Ok(true);
         }
         Ok(self.promote_manifest(d).await? || self.promote_blob(d).await?)
@@ -1029,6 +1117,11 @@ impl Registry {
             if !over(allocated, available, true) {
                 break;
             }
+            // A retained copy is owned by the lifecycle worker, not ordinary
+            // cache pressure. Remote GC already roots every owned digest.
+            if self.ownership()?.get(&b.digest).await?.is_some_and(|r| r.tombstone.is_some()) {
+                continue;
+            }
             // Never drop the only copy.
             if !self.blob_in_remote(&b.digest).await? {
                 continue;
@@ -1261,6 +1354,71 @@ mod tests {
 
     fn tag(s: &str) -> TagName {
         TagName::parse(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn absent_fence_preserves_unknown_remote_and_peer_bytes() {
+        for local in [false, true] {
+            for before in [false, true] {
+                let (_bucket, remote) = shared();
+                let first = region(&remote, opts());
+                let peer = region(&remote, opts());
+                let owner = "a".repeat(64);
+                let bytes = b"unattributed publication";
+                let digest = sha256(bytes);
+                if !before {
+                    first.reg.revoke_retained_blob(&digest, &owner).await.unwrap();
+                }
+                if local {
+                    peer.reg.store().insert_bytes(bytes.to_vec()).await.unwrap();
+                } else {
+                    remote.put(&keys::blob(&digest), bytes.to_vec(), Cond::Always).await.unwrap();
+                }
+                if before {
+                    let registry = if local { &peer.reg } else { &first.reg };
+                    assert!(registry.revoke_retained_blob(&digest, &owner).await.is_err());
+                    assert!(!registry.ownership().unwrap().get(&digest).await.unwrap()
+                        .is_some_and(|record| record.absence_fence));
+                } else {
+                    if local { assert!(peer.reg.reconcile_company_cache().await.is_err()); }
+                    let ledger = first.reg.ownership().unwrap();
+                    let mut record = ledger.get(&digest).await.unwrap().unwrap();
+                    record.tombstone.as_mut().unwrap().requested_at = 1;
+                    record.tombstone.as_mut().unwrap().purge_after = 1 + crate::ownership::RETENTION_SECONDS;
+                    remote.put(&format!("company-blobs/{digest}.json"), serde_json::to_vec(&record).unwrap(), Cond::Always).await.unwrap();
+                    assert!(first.reg.erase_retained_blob(&digest, &owner).await.is_err());
+                    let result = first.reg.erase_company_blobs(&owner).await.unwrap();
+                    assert_eq!(result[0]["status"], "blocked");
+                    let record = ledger.get(&digest).await.unwrap().unwrap();
+                    assert!(record.absence_conflicted);
+                    assert!(!record.complete());
+                }
+                if local { assert!(peer.reg.store().has(&digest).await.unwrap()); }
+                else { assert!(remote.head(&keys::blob(&digest)).await.unwrap().is_some()); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_member_rejects_new_tags_even_through_an_existing_manifest() {
+        let (_bucket, remote) = shared();
+        let region = region(&remote, opts());
+        let registry = &region.reg;
+        let cache = registry.ownership_cache().await.unwrap();
+        let owner = "a".repeat(64);
+        let digest = sha256(b"workspace snapshot");
+        let lease = registry.ownership().unwrap().write(&digest, Some(&owner), cache, false).await.unwrap();
+        assert_eq!(push(registry, b"workspace snapshot").await, digest);
+        lease.finish().await.unwrap();
+        let manifest = Manifest::new(crate::KIND_ROOTFS).with_entry("workspace", digest.clone(), 18);
+        let md = registry.put_manifest(&manifest).await.unwrap();
+        registry.set_tag(&tag("before"), &md, None).await.unwrap();
+        registry.ownership().unwrap().revoke_blob(&digest, &owner).await.unwrap();
+        assert!(registry.set_tag(&tag("after"), &md, None).await.is_err());
+        assert!(registry.set_tag(&tag("direct"), &digest, None).await.is_err());
+        assert!(registry.set_public(&digest).await.is_err());
+        assert!(registry.put_manifest(&manifest).await.is_err());
+        assert!(registry.store().has(&digest).await.unwrap(), "shared bytes are preserved");
     }
 
     #[tokio::test]

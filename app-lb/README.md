@@ -3461,6 +3461,61 @@ sweep and the S3 upload that hang off it.
 Sizes are **allocated blocks**, not nominal size. A data disk is created sparse at its full
 size, so 8 GiB of `data.ext4` is usually a few hundred MiB on the host; the page shows both.
 
+### Explicit resource tombstones
+
+Resource tombstones are separate from ordinary DELETE and expiry. They hide an
+explicitly selected resource, retain its owned data for seven days, and keep an
+identity fence after physical erasure. They never select a company's resources
+or cascade through tags. Customers choose their inventory and cleanup order.
+
+| GET/POST route | POST body |
+| --- | --- |
+| `/deployments/:id/disks/:sandbox/tombstone` | `{operation_id,target}` using the exact native target returned by GET |
+| `/deployments/:id/images/:image/tombstone` | `{operation_id}` |
+| `/deployments/:id/workspace/tombstone` | `{operation_id,owner}` using GET's account, namespace and resource identity |
+| `/deployments/:id/tombstone` | `{operation_id,expected_spec_sha256}` using GET's current spec fingerprint |
+
+These endpoints require authenticated administration of the owning namespace
+and deployment even when ordinary CRUD is ungated. Retry the same operation and
+target after a timeout; an unknown outcome is not permission to choose another
+target. Status remains available through the durable ownership journal after
+the deployment registration is removed. Receipts exclude retained contents.
+
+Stop resource producers and settle their allocations before admission. Shared
+ownership, active consumers, incomplete inventories and unknown writer outcomes
+are blockers. Tags are selection metadata, never evidence of exclusive ownership.
+Workspace, backup and deployment fleet receipts wait for every recorded controller,
+including offline hosts. `retaining` is pending acknowledgement, `tombstoned`
+confirms admission, and `erased` confirms completion of the receipt's stated
+scope. Retention expiry alone does not prove erasure.
+
+A deployment registration is tombstoned only after its children are resolved.
+It does not delete child disks, images or workspaces. Each resource has its own
+retryable lifecycle; unavailable storage leaves cleanup pending. Reboots and
+ordinary orphan cleanup must preserve unacknowledged and retained records.
+
+Disk receipts combine native files with recorded, exclusively owned remote
+backups. The backup worker runs even when ordinary disk expiry is disabled,
+waits for writer and host acknowledgements, and removes versions and multipart
+uploads after retention. A native `erased` receipt alone cannot complete a disk
+whose backup remains. Historical copies without creation evidence, restore
+references and changed storage endpoints remain explicit blockers.
+
+Image receipts cover recorded native copies, derived image caches and
+publications created by the image build or offload operation. Externally supplied
+source artifacts are not adopted as owned publications. Workspace publications
+use per-owner, per-digest retention, so selecting one workspace does not revoke
+other workspaces that share a legacy company identity. Compatible artifact-store
+and native lifecycle APIs must be deployed before these receipts can complete.
+
+`resource_tags` on a deployment supplies creation-time defaults for generated
+resources. HWS snapshots defaults before allocation or publication and exposes
+the durable inventory at `GET /namespaces/:name/generated-resource-tags`.
+Cloud imports it for tag selection. Later tag edits do not rewrite old children,
+and unresolved allocations cause selection to fail rather than omit resources.
+The customer-owned cleanup example lives in the Heyo repository at
+`examples/tagged_cleanup.py`.
+
 ### Alongside `heyvm prune`
 
 `heyvm prune` is the daemon's own cleanup, and the two do not overlap — run both.
