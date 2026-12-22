@@ -1041,7 +1041,7 @@ async fn physical_replication_startup_uses_authenticated_vm_and_its_fence() {
         database: database.clone(), generation: "physical-auth-g1".into(), predecessor: None,
         source_vm_id: vm_id.into(), repl: Some(crate::replication::wire::Login { role: rec.repl_role.clone(), password: rec.repl_password.clone() }),
         fence: None, system_identifier: system.clone(), pg_major: 18, slot: "physical_auth_slot".into(),
-        source_lsn: "0/1".into(), peer: "test-peer".into(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None,
+        source_lsn: "0/1".into(), peer: "test-peer".into(), handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None,
     }).unwrap();
     registry.physical_sources().set_fence(&database, "physical-auth-g1", "ready", Some("0/1")).unwrap();
     registry.replication().clear_fence(&database).unwrap();
@@ -1105,7 +1105,7 @@ async fn physical_handoff_restart_admission_and_source_grant_are_fail_closed() {
     reg.physical_sources().create(PhysicalSourceRecord { database: "source".into(), generation: "g2".into(), predecessor: None,
         repl: None, fence: None,
         source_vm_id: "sb-source".into(), system_identifier: "123456".into(), pg_major: 18,
-        slot: "physical_source".into(), source_lsn: "0/1".into(), peer: "eu1".into(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None }).unwrap();
+        slot: "physical_source".into(), source_lsn: "0/1".into(), peer: "eu1".into(), handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None }).unwrap();
     assert!(!reg.physical_reconnect_allowed("source", &logical.repl_role));
     reg.physical_sources().grant_handoff("source", "g2", PhysicalHandoffGrant {
         candidate_id: "sb-destination".into(), peer: "eu1".into(), barrier_lsn: "0/ABC".into() }).unwrap();
@@ -1170,7 +1170,7 @@ async fn retirement_begins_for_a_forced_writer_and_its_superseded_source() {
         reg.physical_sources().create(PhysicalSourceRecord { database: db.into(), generation: generation.into(),
             predecessor: None, repl: None, fence: None, source_vm_id: vm.into(), system_identifier: "123456".into(),
             pg_major: 16, slot: format!("physical_{db}"), source_lsn: "0/1".into(), peer: "us4".into(),
-            handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None }).unwrap();
+            handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None }).unwrap();
     }
     reg.physical_sources().set_fence("old_source", "g3", crate::replication::physical_store::SUPERSEDED, None).unwrap();
     reg.physical_sources().set_fence("fenced", "g4", "ready", Some("0/9")).unwrap();
@@ -1321,7 +1321,7 @@ async fn physical_three_transfers_preserve_revocation_and_replication_credential
         let predecessor = active.as_ref().map(|r| r.generation.clone());
         let source = PhysicalSourceRecord { database: "acme".into(), generation: generation.clone(), predecessor: predecessor.clone(),
             source_vm_id: source_vm.clone(), repl: Some(login.clone()), fence: None, system_identifier: "123456".into(), pg_major: 18,
-            slot: format!("slot_{generation}"), source_lsn: "0/1".into(), peer: ["us3", "eu1"][target_idx].into(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None };
+            slot: format!("slot_{generation}"), source_lsn: "0/1".into(), peer: ["us3", "eu1"][target_idx].into(), handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None };
         if let Some(active) = active { source_reg.physical_sources().create_successor(source.clone(), &active, &source_vm).unwrap(); }
         else { source_reg.physical_sources().create(source.clone()).unwrap(); }
         assert!(source_reg.physical_admission_ready("acme"));
@@ -1665,6 +1665,7 @@ async fn forced_promotion_refuses_live_source_and_returning_source_fails_closed(
         peer: "us4".into(),
         handoff_candidate: None,
         handoff_complete: false,
+        superseded_by: None,
         handoff: None,
         last_error: None,
     };
@@ -1713,7 +1714,13 @@ async fn forced_promotion_refuses_live_source_and_returning_source_fails_closed(
     // for a source an operator had already confirmed.
     *peer_status.lock().unwrap() = Some(serde_json::to_value(&peer_view).unwrap());
     physical::watch_sources_once(&reg).await;
-    assert!(reg.physical_sources().get("acme").unwrap().superseded());
+    let fenced = reg.physical_sources().get("acme").unwrap();
+    assert!(fenced.superseded());
+    assert_eq!(
+        fenced.replaced_by(),
+        Some(("us4", peer_view.candidate_id.as_deref().unwrap())),
+        "the fence records which candidate replaced the source, for a later successor standby"
+    );
     assert!(!reg.physical_admission_ready("acme"));
     *peer_status.lock().unwrap() = Some(serde_json::to_value(&planned).unwrap());
     let reg = Arc::new(crate::registry::SchemaRegistry::new(us5.clone()).unwrap());
