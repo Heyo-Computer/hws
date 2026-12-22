@@ -2250,9 +2250,11 @@ workers validate each exact revision. Only the oldest unresolved request can
 publish against the actual trunk base. A failed combined prediction cannot reject
 B before A resolves. Candidate path filters use the diff from the submission's
 recorded publication baseline to the combined candidate tree, including queued
-predecessors and intervening trunk changes. An unavailable, non-UTF-8, or oversized
-diff conservatively matches every path filter. Selected workflows still validate
-the exact candidate; evidence is not reused from another combination.
+predecessors and intervening trunk changes. A failed diff or non-UTF-8 path fails
+candidate preparation before its ref is pushed; neither becomes unknown paths
+or silently selects every workflow. Large diffs retain their complete path set.
+Selected workflows still validate the exact candidate; evidence is not reused
+from another combination.
 Path-disjoint changes do not bypass FIFO.
 
 Queue requests, candidate identities and validation membership survive controller

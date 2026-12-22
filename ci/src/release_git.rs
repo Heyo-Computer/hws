@@ -120,6 +120,15 @@ pub(crate) async fn speculative_source(
     let sha = git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
         .await.map_err(safe)?;
     let sha = sha.trim();
+    // The parent can contain unpublished predecessors, so diff the whole
+    // combination against the recorded publication baseline. Preparation must
+    // produce a complete path set before making the candidate fetchable.
+    let paths = git(dir.path(), &env,
+        &["diff", "--no-renames", "--name-only", "-z", original_base, sha, "--"], None)
+        .await.map_err(|e| format!("speculative changed-path diff failed: {}", safe(e)))?;
+    let changes = crate::paths::Changes::Known {
+        paths: paths.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+    };
     let remote = git(dir.path(), &env, &["ls-remote", "--refs", repository, candidate_ref], None).await.map_err(safe)?;
     match parse_remote_refs(&remote).get(candidate_ref) {
         Some(existing) if existing == sha => {},
@@ -141,18 +150,6 @@ pub(crate) async fn speculative_source(
         if size > max_bytes { return Err("speculative workflow definitions exceed source limit".into()); }
         workflows.insert(path.to_string(), text);
     }
-    // Compare with the submission's recorded publication baseline, not this
-    // candidate's parent: the parent may contain unvalidated queued changes.
-    // Include both sides of renames and preserve newlines in path names.
-    let changes = match git_bytes(dir.path(), &env,
-        &["diff", "--no-renames", "--name-only", "-z", original_base, sha, "--"], None).await {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(paths) => crate::paths::Changes::known(paths.split('\0')
-                .filter(|p| !p.is_empty()).map(str::to_owned).collect()),
-            Err(_) => crate::paths::Changes::unknown("speculative diff contains non-UTF-8 paths"),
-        },
-        Err(_) => crate::paths::Changes::unknown("speculative diff unavailable"),
-    };
     Ok(crate::trigger::GitPatchSource { base_revision: sha.into(), target_tree: tree.trim().into(),
         patch_base64: String::new(), workflows, changes })
 }
@@ -1118,6 +1115,44 @@ mod tests {
         assert_eq!(tip(repository, "refs/heads/ci-candidates/ab", "").await.unwrap(), ab.base_revision);
         assert_eq!(run(path, &["rev-parse", "main"]).trim(), changed.trim());
         assert_eq!(run(path, &["rev-parse", "b"]).trim(), b.base_revision);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speculation_requires_complete_changed_paths_before_publishing() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        let repository = path.to_str().unwrap();
+        run(path, &["init", "-b", "main"]);
+        fs::write(path.join("unchanged"), "base\n").unwrap();
+        let base = commit(path, "base");
+        run(path, &["checkout", "-b", "large"]);
+        fs::create_dir(path.join("changed")).unwrap();
+        let paths: Vec<String> = (0..5001).map(|i| format!("changed/{i:04}")).collect();
+        for name in &paths {
+            fs::write(path.join(name), "new\n").unwrap();
+        }
+        commit(path, "large change");
+        let source = build_source(repository, "refs/heads/large", None, &[], "", 10000).await.unwrap();
+        let candidate = speculative_source(repository, &source, &base, &base,
+            "refs/heads/ci-candidates/large", "", 10000).await.unwrap();
+        assert_eq!(candidate.changes, crate::paths::Changes::Known { paths });
+        assert!(!candidate.changes.matches_any(&["unrelated/**".into()]));
+
+        run(path, &["checkout", "main"]);
+        let invalid = path.join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        fs::write(&invalid, "remove me\n").unwrap();
+        let base = commit(path, "non-UTF-8 filename");
+        run(path, &["checkout", "-b", "remove-invalid"]);
+        fs::remove_file(invalid).unwrap();
+        commit(path, "remove non-UTF-8 filename");
+        let source = build_source(repository, "refs/heads/remove-invalid", None, &[], "", 10000).await.unwrap();
+        // The candidate tree is UTF-8, but the deleted path in its diff is not.
+        assert!(speculative_source(repository, &source, &base, &base,
+            "refs/heads/ci-candidates/invalid", "", 10000).await.is_err());
+        assert!(run(path, &["ls-remote", repository, "refs/heads/ci-candidates/invalid"]).is_empty());
     }
 
     #[tokio::test]
