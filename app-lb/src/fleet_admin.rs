@@ -151,7 +151,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Route {
         ["deployments", id] => Route::Deployment { id: id.to_string(), vm: None, owner: None, body_vm: false },
         ["deployments", id, rest @ ..] => {
             let vm = match rest {
-                ["vms" | "adoptions", sandbox, ..] => Some(sandbox.to_string()),
+                ["vms" | "adoptions" | "disks", sandbox, ..] => Some(sandbox.to_string()),
                 _ => query_vm(),
             };
             let owner = match rest {
@@ -327,12 +327,18 @@ impl FleetAdmin {
             .into_iter()
             .find(|m| m.facts.as_ref().is_some_and(|f| f.vms.contains_key(sandbox)))
             .map(|m| m.host)
+            .or_else(|| crate::disk_tombstone::get(&self.registry,sandbox).ok().flatten()
+                .and_then(|record| record.controller_host))
     }
 
     /// Where a deployment-scoped call runs: `None` here.
     #[allow(clippy::result_large_err)]
     fn deployment_target(&self, id: &str, vm: Option<&str>, owner: Option<&str>) -> Result<Option<String>, Response> {
         let elsewhere = |h: &str| (h != self.host).then(|| h.to_string());
+        if let Some(record)=vm.and_then(|sandbox|crate::disk_tombstone::get(&self.registry,sandbox).ok().flatten())
+            .filter(|record|record.deployment==id) {
+            if let Some(host)=record.controller_host {return Ok(elsewhere(&host));}
+        }
         if let Some(d) = self.registry.get(id) {
             if let Some(owner) = owner {
                 return Ok(elsewhere(owner));

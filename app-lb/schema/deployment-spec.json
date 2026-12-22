@@ -118,6 +118,13 @@
         }
       ]
     },
+    "resource_tags": {
+      "description": "Selection metadata copied to generated resources at creation time.\nNever an ownership claim or permission to delete a resource.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "rollout": {
       "description": "How a change to the VM template replaces the running replicas. See\n[`RolloutPolicy`]: rolling by default, so an edit never empties the\npool or cuts off in-flight requests. Omitted from the wire when it is\nthe default, so existing specs (and their ETags) are unchanged.",
       "$ref": "#/$defs/RolloutPolicy"

@@ -243,6 +243,10 @@ pub struct Registry {
     deployments: ArcSwap<HashMap<Arc<str>, Arc<Deployment>>>,
     routes: ArcSwap<RouteTable>,
     pub(crate) company_deletions: crate::company_deletion::Store,
+    pub(crate) deployment_tombstones: crate::deployment_tombstone::Store,
+    pub(crate) generated_tags: crate::tagging::Store,
+    pub(crate) image_tombstones: crate::image_tombstone::Store,
+    pub(crate) lifecycle_pg: Option<Arc<crate::fleet_pg::PgStore>>,
     persist_path: PathBuf,
     /// One record per deployment (`app-lb-state.d/<key>.json` on disk).
     records: Arc<dyn Collection>,
@@ -324,6 +328,10 @@ impl Registry {
             deployments: ArcSwap::from_pointee(HashMap::new()),
             routes: ArcSwap::from_pointee(RouteTable::default()),
             company_deletions: crate::company_deletion::Store::new(&persist_path),
+            deployment_tombstones: crate::deployment_tombstone::Store::new(&persist_path),
+            generated_tags: crate::tagging::Store::new(&persist_path),
+            image_tombstones: crate::image_tombstone::Store::new(&persist_path),
+            lifecycle_pg: None,
             persist_path,
             records,
             retired,
@@ -354,6 +362,10 @@ impl Registry {
     }
 
     pub fn with_company_deletion_store(mut self, pg: Arc<crate::fleet_pg::PgStore>) -> Self {
+        self.lifecycle_pg = Some(pg.clone());
+        self.deployment_tombstones = self.deployment_tombstones.with_shared(pg.clone());
+        self.generated_tags = self.generated_tags.with_shared(pg.clone());
+        self.image_tombstones = self.image_tombstones.with_shared(pg.clone());
         self.company_deletions = self.company_deletions.with_shared(pg);
         self
     }
@@ -393,7 +405,8 @@ impl Registry {
     pub fn route_foreign(&self, host: Option<&str>, path: &str) -> Option<Arc<Deployment>> {
         let table = self.foreign_routes.load();
         let id = table.0.resolve(host, path)?;
-        table.1.get(id).filter(|d| !self.company_deletions.blocks(&d.spec)).cloned()
+        table.1.get(id).filter(|d| !self.deployment_tombstones.excludes(id)
+            && !self.company_deletions.blocks(&d.spec)).cloned()
     }
 
     /// Stand in for the fleet feed: these deployments run on other hosts.
@@ -640,7 +653,8 @@ impl Registry {
     }
 
     pub fn retirement_frozen(&self, id: &str) -> bool {
-        self.get(id).is_some_and(|d| d.state().retirement.is_some()
+        self.deployment_tombstones.excludes(id) || crate::workspace::tombstone::excluded(self,id)
+            || self.get(id).is_some_and(|d| d.state().retirement.is_some()
             || d.state().company_deleted_at.is_some() || self.company_deletions.blocks(&d.spec))
     }
 
@@ -807,7 +821,8 @@ impl Registry {
             let routes = self.routes.load();
             routes.resolve(host, path)?.to_string()
         };
-        self.get(&id).filter(|d| !self.company_deletions.blocks(&d.spec))
+        self.get(&id).filter(|d| !self.deployment_tombstones.excludes(&id)
+            && !self.company_deletions.blocks(&d.spec))
     }
 
     /// Register or replace a deployment.
@@ -819,6 +834,9 @@ impl Registry {
     /// replacement: replaying a deployment must not silently put a maintenance
     /// target back into service.
     pub fn upsert(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
+        if self.deployment_tombstones.excludes(&spec.id) {
+            return self.get(&spec.id).unwrap_or_else(|| Arc::new(Deployment::new(spec)));
+        }
         self.inherit_image_artifact(&mut spec);
         let previous = self.get(&spec.id);
         if let Some(old)=previous.as_ref().filter(|d| self.retirement_frozen(&d.spec.id)) {return old.clone();}
@@ -1210,9 +1228,30 @@ impl Registry {
         crate::fleet_store::registry_dir(&self.persist_path)
     }
 
+    /// Cleanup must inspect a fenced record even when startup did not restore
+    /// it to the serving registry. This never reopens routing or allocation.
+    pub(crate) fn lifecycle_deployment(&self, id: &str) -> std::io::Result<Option<Arc<Deployment>>> {
+        if let Some(deployment) = self.get(id) { return Ok(Some(deployment)); }
+        self.records.get(&state_key(id))?.map(|(bytes, _)| {
+            let record: StoredDeployment = serde_json::from_slice(&bytes)?;
+            if record.spec.id != id {
+                return Err(std::io::Error::other("deployment lifecycle identity mismatch"));
+            }
+            let deployment = Arc::new(Deployment::new(record.spec));
+            deployment.set_state(record.state);
+            Ok(deployment)
+        }).transpose()
+    }
+
     /// Tombstone admission requires a durable owner, not merely a RAM spec.
     pub(crate) fn disk_owner_persisted(&self, spec: &DeploymentSpec, suspended: Option<&str>) -> bool {
-        self.fleet.is_none() && self.records.get(&state_key(&spec.id)).ok().flatten()
+        if self.fleet.is_some() && self.lifecycle_pg.as_ref().and_then(|pg|
+            pg.get("deployments", &state_key(&spec.id)).ok().flatten())
+            .and_then(|(bytes, _)| serde_json::from_slice::<StoredDeployment>(&bytes).ok())
+            .is_none_or(|record| record.spec != *spec) {
+            return false;
+        }
+        self.records.get(&state_key(&spec.id)).ok().flatten()
             .and_then(|(bytes, _)| serde_json::from_slice::<StoredDeployment>(&bytes).ok())
             .is_some_and(|record| record.spec == *spec
                 && suspended.is_none_or(|id| record.state.suspended.iter().any(|s| s == id)))
@@ -1249,6 +1288,22 @@ impl Registry {
         deployment: &Deployment,
         state: &DeploymentState,
     ) -> std::io::Result<()> {
+        if self.deployment_tombstones.excludes(&deployment.spec.id) {
+            return Err(std::io::Error::other("deployment is tombstoned"));
+        }
+        crate::disks::backups::pin_restore(self, &deployment.spec).map_err(std::io::Error::other)?;
+        for rollout in &state.rollouts {
+            crate::disks::backups::pin_restore(self, &rollout.spec).map_err(std::io::Error::other)?;
+            if let Some(prepared) = &rollout.prepared {
+                crate::disks::backups::pin_restore(self, prepared).map_err(std::io::Error::other)?;
+            }
+        }
+        if let Some(handoff) = &state.route_handoff {
+            crate::disks::backups::pin_restore(self, &handoff.staged_spec).map_err(std::io::Error::other)?;
+        }
+        if let Some(image)=deployment.spec.vm.as_ref().and_then(|vm|vm.image.as_deref()).filter(|name|crate::images::is_catalog_name(name)) {
+            self.image_tombstones.reference(&deployment.spec,image).map_err(std::io::Error::other)?;
+        }
         if state.company_deleted_at.is_none() {
             self.company_deletions.reference_backups(&deployment.spec).map_err(std::io::Error::other)?;
         }
@@ -1274,6 +1329,43 @@ impl Registry {
         // so a successful drain cannot disappear after a host crash and
         // silently reopen traffic on restart.
         self.records.put(&key, &json, Expect::Any)?;
+        Ok(())
+    }
+
+    /// Remove the live copy only after a durable explicit tombstone retained it.
+    /// Caller holds the registry writer; no child cleanup occurs here.
+    pub fn detach_tombstoned(&self, id: &str) -> std::io::Result<()> {
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.deployment_tombstones.get(id).map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::other("deployment tombstone missing"))?;
+        // Each host retains its own runtime history before removing its live
+        // copy. The shared admission holds only the admitting host's state.
+        if let Some((bytes,_)) = self.records.get(&state_key(id))? {
+            let key = format!("{:x}",Sha256::digest(&bytes));
+            if self.retired.get(&key)?.is_none() { self.retired.put(&key,&bytes,Expect::Absent)?; }
+        }
+        if let Some(fleet) = &self.fleet { fleet.delete(&state_key(id), Expect::Any)?; }
+        self.records.delete(&state_key(id), Expect::Any)?;
+        self.install(None, id);
+        Ok(())
+    }
+
+    pub fn erase_tombstoned_history(&self, id: &str, now: u64) -> std::io::Result<()> {
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e|e.into_inner());
+        let record=self.deployment_tombstones.get(id).map_err(std::io::Error::other)?
+            .ok_or_else(||std::io::Error::other("deployment tombstone missing"))?;
+        if now < record.purge_after || self.records.get(&state_key(id))?.is_some() {
+            return Err(std::io::Error::other("deployment history is still retained"));
+        }
+        for entry in self.retired.list()? {
+            let saved:StoredDeployment=serde_json::from_slice(&entry.body?)?;
+            if saved.spec.id == id {
+                if saved.spec.account_id.as_deref()!=Some(record.account_id.as_str()) || saved.spec.namespace!=record.namespace {
+                    return Err(std::io::Error::other("retired deployment ownership conflicts"));
+                }
+                self.retired.delete(&entry.key,Expect::Any)?;
+            }
+        }
         Ok(())
     }
 
@@ -1357,6 +1449,8 @@ impl Registry {
         let mut removed = 0;
         for entry in self.records.list()? {
             if !wanted.contains(&entry.key) {
+                let record: StoredDeployment = serde_json::from_slice(&entry.body?)?;
+                if self.retirement_frozen(&record.spec.id) { continue; }
                 tracing::info!(file = %entry.location, "removing orphaned deployment state file");
                 self.records.delete(&entry.key, Expect::Any)?;
                 removed += 1;
@@ -1655,6 +1749,7 @@ mod tests {
             account_id: None,
             user_id: None,
             namespace: "default".into(),
+            resource_tags: Vec::new(),
             feed: None,
             id: id.into(),
             routes,
@@ -1705,6 +1800,7 @@ mod tests {
             account_id: None,
             user_id: None,
             namespace: "default".into(),
+            resource_tags: Vec::new(),
             feed: None,
             id: id.into(),
             routes,

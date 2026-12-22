@@ -310,10 +310,26 @@ impl Autoscaler {
 
     pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
         let _permit = self.creates.acquire().await;
+        crate::disks::backups::pin_restore(&self.registry, spec)?;
         self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
-        self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
-            spec.scaling.idle_action == IdleAction::Suspend).await.map_err(|e| e.to_string())
+        self.registry.generated_tags.begin_allocation(spec, name)?;
+        let id = match self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
+            spec.scaling.idle_action == IdleAction::Suspend).await {
+            Ok(id) => id,
+            Err(error) => {
+                if error.never_reached_the_daemon() {
+                    self.registry.generated_tags.cancel_allocation(spec, name)?;
+                }
+                return Err(error.to_string());
+            }
+        };
+        if let Err(error) = self.registry.generated_tags.settle_allocation(spec, name, &id) {
+            // The durable name snapshot is reconciled from fleet inventory.
+            // Do not lose the successful runtime ID or trigger another create.
+            tracing::warn!(%error, deployment=%spec.id, "candidate tagging will retry from inventory");
+        }
+        Ok(id)
     }
 
     fn secret_env(&self, spec: &crate::config::VmSpec) -> Result<HashMap<String, String>, vm::VmError> {
@@ -2023,6 +2039,10 @@ impl Autoscaler {
                 tracing::error!(deployment=%d.spec.id, operation=%intent.operation_id, "allocation receipt changed sandbox identity");
                 continue;
             }
+            if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &attempt.name, &id) {
+                tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered allocation");
+                continue;
+            }
             let observed = fleet.get(&id).is_some_and(|info| info.status == heyo_sdk::SandboxStatus::Running);
             d.mutate_state(|s| {
                 let saved = &mut s.create_attempts[index];
@@ -2051,6 +2071,7 @@ impl Autoscaler {
     async fn allocate_replica(&self, d: &Arc<Deployment>, name: String,
         seed: Option<&vm::WorkspaceSeed>, seed_digest: Option<String>, owner: &vm::VmOwner,
     ) -> Result<String, vm::VmError> {
+        crate::disks::backups::pin_restore(&self.registry, &d.spec).map_err(vm::VmError::Runtime)?;
         self.registry.company_deletions.reference_backups(&d.spec).map_err(vm::VmError::Runtime)?;
         let owned_seed = match seed {
             Some(seed) => Some(self.workspaces.prepare_company_seed(&d.spec, seed).await.map_err(vm::VmError::Runtime)?),
@@ -2071,6 +2092,7 @@ impl Autoscaler {
             let request = self.vms().prepare_create(d.spec.vm_spec(), name.clone(), seed, owner, secret_env.clone(), stateful).await?;
             Some(self.vms().prepare_allocation(&request, &format!("{}:{}:{}", d.spec.namespace, d.spec.id, d.state().rollout_revision))?)
         } else { None };
+        self.registry.generated_tags.begin_allocation(&d.spec, &name).map_err(vm::VmError::Runtime)?;
         let _creating = self.track_create(&d.spec.id);
         let attempt = d.state().create_attempts.len();
         let history_was_complete = d.state().allocation_history_complete;
@@ -2090,6 +2112,7 @@ impl Autoscaler {
         };
         match result {
             Ok((id, receipt)) => {
+                self.registry.generated_tags.settle_allocation(&d.spec, &attempt_name, &id).map_err(vm::VmError::Runtime)?;
                 d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=Some(id.clone()); s.create_attempts[attempt].receipt=receipt.clone(); });
                 if self.registry.persist_one(&d.spec.id).is_err() {
                     d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=None; s.create_attempts[attempt].receipt=None; });
@@ -2112,6 +2135,7 @@ impl Autoscaler {
                 if matches!(error, vm::VmError::SecretUnresolved {..} | vm::VmError::MountNotPulled {..}
                     | vm::VmError::WrongRuntime {..} | vm::VmError::RuntimeUnavailable {..})
                     || (!correlated && error.never_reached_the_daemon()) {
+                    self.registry.generated_tags.cancel_allocation(&d.spec, &attempt_name).map_err(vm::VmError::Runtime)?;
                     d.mutate_state(|s| { s.create_attempts.remove(attempt); s.allocation_history_complete=history_was_complete; });
                     let _ = self.registry.persist_one(&d.spec.id);
                     self.settle_in_successor(d, |attempts| {
@@ -2151,6 +2175,21 @@ impl Autoscaler {
     /// attempt is dropped. Only runs while no create is in flight for the
     /// deployment, and the caller passes only complete listings.
     fn settle_unresolved_creates(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>) {
+        // Candidate creation also has a durable pre-create snapshot, but does
+        // not use create_attempts. Reconcile its metadata independently of the
+        // lifecycle state; never adopt or delete anything because of a tag.
+        if let Some(account) = &d.spec.account_id {
+            match self.registry.generated_tags.list(account, &d.spec.namespace) {
+                Ok(records) => for record in records.iter().filter(|r| r.deployment == d.spec.id && r.resource.resource_type == "allocation") {
+                    if let Some((id, _)) = fleet.iter().find(|(_, info)| info.name == record.resource.resource_id) {
+                        if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &record.resource.resource_id, id) {
+                            tracing::warn!(%error, deployment=%d.spec.id, "generated resource tagging will retry");
+                        }
+                    }
+                },
+                Err(error) => tracing::warn!(%error, deployment=%d.spec.id, "generated resource inventory unavailable"),
+            }
+        }
         let unresolved: Vec<String> = d
             .state()
             .create_attempts
@@ -2177,12 +2216,20 @@ impl Autoscaler {
             let mut since = self.unresolved_since.lock().unwrap_or_else(|e| e.into_inner());
             for name in &unresolved {
                 if let Some((id, _)) = fleet.iter().find(|(_, info)| &info.name == name) {
+                    if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, name, id) {
+                        tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered legacy allocation");
+                        continue;
+                    }
                     since.remove(name);
                     found.push((name.clone(), id.clone()));
                     continue;
                 }
                 let first = *since.entry(name.clone()).or_insert(now);
                 if now.saturating_sub(first) >= UNRESOLVED_CREATE_GRACE_SECS {
+                    if let Err(error) = self.registry.generated_tags.cancel_allocation(&d.spec, name) {
+                        tracing::warn!(%error, deployment=%d.spec.id, "cannot settle empty allocation tags");
+                        continue;
+                    }
                     since.remove(name);
                     expired.push(name.clone());
                 }
@@ -3830,6 +3877,7 @@ mod tests {
 
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,
@@ -3888,6 +3936,7 @@ mod tests {
     /// A static (proxy_pass) deployment with fixed upstreams.
     fn static_spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,
@@ -4236,6 +4285,14 @@ mod tests {
             drop(edit);
             std::fs::create_dir_all(r.state_dir().parent().unwrap()).unwrap();
             std::fs::write(r.state_dir(),b"not a directory").unwrap();
+            scaler.scale_up(&d,1).await;
+            assert_eq!(b.posts.load(Ordering::SeqCst),0);
+            assert!(d.state().create_attempts.is_empty(), "unreadable lifecycle authority prevents admission");
+
+            // Keep lifecycle reads available and fail only the deployment
+            // intent write, after the allocation has been prepared.
+            std::fs::remove_file(r.state_dir()).unwrap();
+            std::fs::create_dir_all(r.state_dir().join("demo.json")).unwrap();
             scaler.scale_up(&d,1).await;
             assert_eq!(b.posts.load(Ordering::SeqCst),0);
             assert!(d.state().create_attempts[0].sandbox_id.is_none());

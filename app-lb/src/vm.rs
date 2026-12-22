@@ -654,13 +654,23 @@ impl VmManager {
 
     pub(crate) async fn disk_tombstone_request(&self, sandbox: &str, request: Option<&crate::disk_tombstone::Request>) -> Result<serde_json::Value, String> {
         if !crate::disks::valid_sandbox_id(sandbox) { return Err("invalid sandbox identity".into()); }
+        let body=request.map(serde_json::to_value).transpose().map_err(|e|e.to_string())?;
+        self.native_tombstone_request(&format!("storage/sandboxes/{sandbox}/tombstone"),body.as_ref()).await
+    }
+
+    pub(crate) async fn image_tombstone_request(&self,name:&str,request:Option<&serde_json::Value>)->Result<serde_json::Value,String> {
+        if !crate::images::is_catalog_name(name){return Err("invalid image identity".into());}
+        self.native_tombstone_request(&format!("storage/images/{name}/tombstone"),request).await
+    }
+
+    async fn native_tombstone_request(&self,path:&str,request:Option<&serde_json::Value>)->Result<serde_json::Value,String> {
         let key = self.client.api_key().filter(|v| !v.is_empty()).ok_or("disk tombstones require internal service authentication")?;
         let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).timeout(Duration::from_secs(30));
         #[cfg(unix)]
         if let Some(socket) = self.client.socket_path() { builder = builder.unix_socket(socket.to_path_buf()); }
         let client = builder.build().map_err(|_| "cannot build exact tombstone transport")?;
-        let url = format!("{}/storage/sandboxes/{sandbox}/tombstone", self.client.base_url().trim_end_matches('/'));
+        let url = format!("{}/{path}", self.client.base_url().trim_end_matches('/'));
         let call = match request { Some(body) => client.post(&url).json(body), None => client.get(&url) };
         let mut response = call.bearer_auth(key).send().await.map_err(|_| "native tombstone outcome unknown; retry the same request")?;
         if !response.status().is_success() { return Err("native tombstone not confirmed; exclusion retained if admitted locally".into()); }

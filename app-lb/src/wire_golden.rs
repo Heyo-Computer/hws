@@ -72,6 +72,7 @@ pub(crate) fn golden(name: &str, value: &impl Serialize) {
 /// deployment that cannot exist.
 fn vm_spec() -> DeploymentSpec {
     DeploymentSpec { tunnel: None, rollout: Default::default(),
+        resource_tags: Vec::new(),
         source_allowlist: None,
         placement: None,
         ingress: None,
@@ -271,6 +272,7 @@ fn rolling_vm_spec() -> DeploymentSpec {
 
 fn site_spec() -> DeploymentSpec {
     DeploymentSpec { tunnel: None, rollout: Default::default(),
+        resource_tags: Vec::new(),
         source_allowlist: None,
         placement: None,
         ingress: None,
@@ -335,6 +337,7 @@ fn site_spec() -> DeploymentSpec {
 
 fn static_spec() -> DeploymentSpec {
     DeploymentSpec { tunnel: None, rollout: Default::default(),
+        resource_tags: Vec::new(),
         source_allowlist: None,
         placement: None,
         ingress: None,

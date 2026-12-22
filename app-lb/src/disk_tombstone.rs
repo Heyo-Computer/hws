@@ -1,10 +1,10 @@
-//! Host-local immutable admission journal. A record is a permanent exclusion,
+//! Immutable admission journal, shared by fleet controllers. A record is a permanent exclusion,
 //! including when the native POST outcome is unknown. Never backup authority.
 use crate::{config::DeploymentSpec, fleet_store::{Collection, Expect, FileCollection, FileOptions}, registry::Registry};
 use serde::{Deserialize, Serialize};
 
-pub const SCOPE: &str = "local sandbox files only; backups and published images are not deleted";
-pub const LIMITATION: &str = "single-controller, non-fleet deployments only; uncertain or shared ownership is blocked";
+pub const SCOPE: &str = "native sandbox files and recorded owned backups; published images are separate resources";
+pub const LIMITATION: &str = "exact native host identity required; uncertain or shared ownership is blocked";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,8 @@ impl Request {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub deployment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_host: Option<String>,
     pub request: Request,
 }
 
@@ -50,7 +52,15 @@ fn store(registry: &Registry) -> FileCollection {
 
 pub fn get(registry: &Registry, sandbox: &str) -> Result<Option<Record>, String> {
     if !crate::disks::valid_sandbox_id(sandbox) { return Err("invalid sandbox identity".into()); }
-    store(registry).get(sandbox).map_err(|_| "disk tombstone journal unavailable")?
+    let local = store(registry).get(sandbox).map_err(|_| "disk tombstone journal unavailable")?;
+    let row = if let Some(pg) = &registry.lifecycle_pg {
+        let shared = pg.get("disk-tombstones", sandbox).map_err(|_| "shared disk tombstone journal unavailable")?;
+        if local.as_ref().is_some_and(|(bytes, _)| shared.as_ref().is_none_or(|(remote, _)| remote != bytes)) {
+            return Err("local disk tombstone requires reconciliation with the shared journal".into());
+        }
+        shared
+    } else { local };
+    row
         .map(|(bytes, _)| {
             let record: Record = serde_json::from_slice(&bytes).map_err(|_| "invalid disk tombstone journal")?;
             record.request.validate()?;
@@ -78,9 +88,19 @@ pub fn begin(registry: &Registry, spec: &DeploymentSpec, request: Request) -> Re
         return if matches(&old, spec) && old.request == request { Ok(old) }
             else { Err("disk tombstone operation or ownership conflicts".into()) };
     }
-    let record = Record { deployment: spec.id.clone(), request };
+    let record = Record { deployment: spec.id.clone(), controller_host:registry.fleet_host().map(str::to_owned), request };
     if !matches(&record, spec) { return Err("native target ownership does not match persisted deployment".into()); }
     let bytes = serde_json::to_vec(&record).map_err(|_| "cannot encode disk tombstone")?;
+    if let Some(pg) = &registry.lifecycle_pg {
+        if pg.put("disk-tombstones", &record.request.target.sandbox_id, &bytes, Expect::Absent, None).is_err() {
+            // A concurrent controller can admit the identical request. An
+            // unavailable authority or a different target remains a blocker.
+            return match get(registry, &record.request.target.sandbox_id)? {
+                Some(old) if old.deployment == record.deployment && old.request == record.request => Ok(old),
+                _ => Err("shared disk tombstone admission unresolved or conflicts".into()),
+            };
+        }
+    }
     store(registry).put(&record.request.target.sandbox_id, &bytes, Expect::Absent)
         .map_err(|_| "disk tombstone persistence unresolved; retry the same request")?;
     Ok(record)
@@ -107,4 +127,49 @@ pub fn validate_receipt(value: &serde_json::Value, request: &Request) -> Result<
         return Err("native receipt identity, retention or state is invalid".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
+    fn shared_admission_survives_controller_change_and_conflicting_requests() {
+        let pg = crate::fleet_pg::tests::test_store("disk_tombstone", "host-a")
+            .expect("disposable PostgreSQL required");
+        let peer = crate::fleet_pg::tests::peer(&pg,"host-b");
+        let root = tempfile::tempdir().unwrap();
+        let first = Registry::new(root.path().join("a.json")).with_company_deletion_store(pg.clone());
+        let second = Registry::new(root.path().join("b.json")).with_company_deletion_store(peer);
+        let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "id":"web","account_id":"account","namespace":"team","routes":[],
+            "vm":{"driver":"kvm","port":8080}})).unwrap();
+        let request = Request { operation_id:"delete-1".into(), target:Target {
+            host:"native-a".into(),sandbox_id:"sb-one".into(),account_id:"account".into(),
+            namespace:"team".into(),metadata_sha256:"a".repeat(64),
+        }};
+        begin(&first,&spec,request.clone()).unwrap();
+        assert_eq!(get(&second,"sb-one").unwrap().unwrap().request,request);
+        assert!(excluded(&second,"sb-one"));
+        assert_eq!(begin(&second,&spec,request.clone()).unwrap().request,request);
+        let mut changed = request.clone(); changed.target.host = "native-b".into();
+        assert!(begin(&second,&spec,changed).is_err());
+        let mut one = request.clone(); one.target.sandbox_id = "sb-race".into();
+        let mut two = one.clone(); two.operation_id = "delete-2".into();
+        let barrier = std::sync::Barrier::new(2);
+        let successes = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {barrier.wait(); begin(&first,&spec,one).is_ok()});
+            let b = scope.spawn(|| {barrier.wait(); begin(&second,&spec,two).is_ok()});
+            usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
+        });
+        assert_eq!(successes,1);
+        assert_eq!(get(&first,"sb-race").unwrap().unwrap().request,
+            get(&second,"sb-race").unwrap().unwrap().request);
+        // A fleet authority that lost the record must not make the local
+        // permanent exclusion disappear or become a new admissible request.
+        pg.delete("disk-tombstones","sb-one",Expect::Any,None).unwrap();
+        assert!(get(&first,"sb-one").is_err());
+        assert!(excluded(&first,"sb-one"));
+    }
 }

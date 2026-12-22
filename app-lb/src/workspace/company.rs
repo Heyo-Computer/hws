@@ -4,7 +4,7 @@ use super::*;
 use crate::company_deletion::{Reservation, WorkspacePublication};
 
 impl Workspaces {
-    fn publication_disk_config(&self) -> crate::disks::DiskConfig {
+    pub(super) fn publication_disk_config(&self) -> crate::disks::DiskConfig {
         crate::disks::DiskConfig {
             state_path: self.cfg.root.clone(), ttl_secs: 0, sweep_secs: 0,
             aws_bin: self.cfg.aws_bin.clone(), bucket: None, prefix: String::new(),
@@ -38,6 +38,9 @@ impl Workspaces {
             location: location.clone(), auth: ws.auth.clone(), endpoint: self.cfg.s3_endpoint.clone() };
         let ledger = &self.registry.company_deletions;
         ledger.prepare_workspace(reservation, publication, previous)?;
+        // Prepare first so a concurrent resource admission sees this writer;
+        // then recheck shared exclusions before creating a legacy-token copy.
+        self.check_publication_live(ws, digest)?;
         match ws.backend().ok_or("invalid workspace store")? {
             WorkspaceStore::S3 { .. } => {
                 crate::erasure::verify_object_absent(&self.publication_disk_config(), &location).await?;

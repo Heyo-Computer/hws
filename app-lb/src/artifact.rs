@@ -291,6 +291,11 @@ impl Puller {
         let mut puller = self.clone();
         puller.company_owner = crate::company_deletion::Store::identity(spec)
             .as_ref().map(crate::company_deletion::Store::key);
+        if let Some(image)=spec.vm.as_ref().and_then(|vm|vm.image_artifact.as_ref().and_then(|a|a.image_name.as_deref()).or(vm.image.as_deref())) {
+            if let Ok(Some(owner))=registry.image_tombstones.publication_owner(spec,image) {
+                puller.company_owner=Some(owner);
+            }
+        }
         puller.company_context = Some((registry, spec.clone()));
         puller
     }
@@ -472,9 +477,26 @@ impl Puller {
         namespace: &str,
         path: &Path,
         api_key: &str,
+        image: &str,
+        auth: Option<crate::secrets::SecretRef>,
     ) -> Result<(String, u64), String> {
-        if let Some(owner) = &self.company_owner {
+        let publication = if let Some((registry, spec)) = &self.company_context {
+            registry.generated_tags.record(spec, "image", &format!("{}:{image}", spec.id))?;
+            if spec.account_id.as_ref().is_some_and(|account| !account.is_empty()) {
+                let (digest, _) = sha256_file(path).await?;
+                Some(registry.image_tombstones.reserve_publication(spec, image, store, &digest, auth)?)
+            } else {
+                // Legacy operator deployments still publish with private
+                // retention tags. Record their unattributed reference, not
+                // invented creation ownership that could authorize erasure.
+                registry.image_tombstones.reference(spec, image)?;
+                None
+            }
+        } else { None };
+        let publication_owner = publication.as_ref().map(|p| &p.owner).or(self.company_owner.as_ref());
+        if let Some(owner) = publication_owner {
             let (digest, size) = sha256_file(path).await?;
+            if publication.as_ref().is_some_and(|p|p.digest!=digest) {return Err("image changed after publication reservation".into());}
             let file = tokio::fs::File::open(path).await.map_err(|error| error.to_string())?;
             let upload = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
                 .timeout(Duration::from_secs(3600)).redirect(reqwest::redirect::Policy::none())
@@ -490,7 +512,12 @@ impl Puller {
             }
             // Ownership roots retain the immutable blob. A namespace-wide tag
             // would deliberately turn it into a shared, undeletable resource.
-            self.verify_blob(store, &digest, Some(api_key), Some(size)).await?;
+            let mut verifier=self.clone();
+            verifier.company_owner=Some(owner.clone());
+            verifier.verify_blob(store,&digest,Some(api_key),Some(size)).await?;
+            if let (Some((registry, _)), Some(publication)) = (&self.company_context, &publication) {
+                registry.image_tombstones.finish_publication(image, publication)?;
+            }
             return Ok((digest, size));
         }
         let repo = format!("{namespace}/app-lb-builds");
@@ -1765,12 +1792,16 @@ impl Puller {
             .map_err(|e| format!("stat {}: {e}", tmp.path().display()))?
             .len();
         log(format!("uploading {} to the daemon as {image}", human(local)));
+        let source_digest = sha256_file(tmp.path()).await?.0;
+        let operation = format!("import-{source_digest}-grow-{}", grow_gb.unwrap_or(0));
         let opts = heyo_sdk::ImageUploadOptions {
-            sha256: None,
+            sha256: Some(source_digest),
             grow_gb,
         };
         let reservation = if let Some((registry, spec)) = &self.company_context {
+            registry.generated_tags.record(spec, "image", &format!("{}:{image}", spec.id))?;
             let preexisting = self.vms.image(image).await.map_err(|error| error.to_string())?.is_some();
+            registry.image_tombstones.reserve_operation(spec, image, &operation, preexisting)?;
             registry.company_deletions.reserve_image(spec, registry.fleet_host().unwrap_or("local"), image, preexisting)?
         } else { None };
         let info = self
@@ -1778,6 +1809,9 @@ impl Puller {
             .upload_image(image, tmp.path(), &opts)
             .await
             .map_err(|e| format!("could not upload {image} to the daemon: {e}"))?;
+        if let Some((registry, spec)) = &self.company_context {
+            registry.image_tombstones.finish_operation(spec, image, &operation)?;
+        }
         if let (Some((registry, _)), Some(reservation)) = (&self.company_context, &reservation) {
             registry.company_deletions.finish(reservation, &[])?;
         }

@@ -1077,6 +1077,11 @@ fn decide_access(
             Some(id) if !caller.may_touch(id, req.target_namespace) => {
                 return Verdict::Forbidden(out_of_scope(id));
             }
+            None if matched == "/namespaces/:name/generated-resource-tags" => {
+                if !caller.reaches_namespace(req.path.split('/').nth(2).unwrap_or_default()) {
+                    return Verdict::Forbidden("resource inventory namespace is outside this credential's scope".into());
+                }
+            }
             None if private_networks::target(matched, req.path).is_some() => {
                 if !caller.reaches_namespace(private_networks::target(matched, req.path).unwrap_or_default()) {
                     return Verdict::Forbidden("private network namespace is outside this credential's scope".into());
@@ -1222,6 +1227,20 @@ async fn authorize(
         .as_deref()
         .and_then(|m| deployment_of(m, &path))
         .and_then(|id| state.registry.get(id).map(|d| d.spec.namespace.clone()).or_else(|| {
+            if matched.as_deref() == Some("/deployments/:id/tombstone") {
+                return state.registry.deployment_tombstones.get(id).ok().flatten().map(|r| r.namespace);
+            }
+            if matched.as_deref() == Some("/deployments/:id/workspace/tombstone") {
+                return state.autoscaler.workspaces().workspace_tombstone(id).ok().flatten().map(|r| r.request.owner.namespace);
+            }
+            if matched.as_deref()==Some("/deployments/:id/disks/:sandbox_id/tombstone") {
+                return path.split('/').nth(4).and_then(|sandbox|crate::disk_tombstone::get(&state.registry,sandbox).ok().flatten())
+                    .filter(|r|r.deployment==id).map(|r|r.request.target.namespace);
+            }
+            if matched.as_deref()==Some("/deployments/:id/images/:image/tombstone") {
+                return path.split('/').nth(4).and_then(|image|state.registry.image_tombstones.get(image).ok().flatten())
+                    .and_then(|r|r.owners.into_iter().find(|o|o.deployment==id).map(|o|o.namespace));
+            }
             // An erasure shard can use an anchor placed on another host. Its
             // namespace still comes from the registry, never the request body.
             (matched.as_deref() == Some("/deployments/:id/erasure"))
@@ -1235,6 +1254,7 @@ async fn authorize(
                 .as_deref()
                 .and_then(|m| {
                     namespace_plugin_target(m, &path).or_else(|| namespace_artifact_target(m, &path)).or_else(|| namespace_tunnel_target(m, &path)).or_else(|| private_networks::target(m, &path))
+                        .or_else(|| (m == "/namespaces/:name/generated-resource-tags").then(||path.split('/').nth(2)).flatten())
                 })
                 .map(str::to_owned)
         });
@@ -2863,6 +2883,27 @@ async fn disk_tombstone_call(state: AdminState, caller: Caller, id: String, sand
     let _creates = state.autoscaler.workspace_recovery_guard().await;
     let _workspace = state.autoscaler.workspaces().lifecycle_guard().await;
     let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller, &d.spec)) else {
+        if let Ok(Some(record))=journal::get(&state.registry,&sandbox) {
+            if record.deployment==id && tombstone_caller(&caller,&id,&record.request.target.namespace)
+                && request.as_ref().is_none_or(|r|r==&record.request) {
+                let owner=crate::disks::backups::Owner {
+                    account_id:record.request.target.account_id.clone(), namespace:record.request.target.namespace.clone(),
+                    deployment:record.deployment.clone(), sandbox:sandbox.clone(),
+                };
+                if let Err(error)=crate::disks::backups::begin(&state.registry,owner,&record.request,now_secs()).await {
+                    return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response();
+                }
+                return match state.autoscaler.vms().disk_tombstone_request(&sandbox,request.as_ref()).await {
+                    Ok(native) if journal::validate_receipt(&native,&record.request).is_ok()=> {
+                        match crate::disks::backups::aggregate(&state.registry,&sandbox,native) {
+                            Ok(receipt)=>Json(serde_json::json!({"state":receipt["state"],"native":receipt,"scope":journal::SCOPE})).into_response(),
+                            Err(error)=>err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+                        }
+                    }
+                    _=>err(StatusCode::SERVICE_UNAVAILABLE,"native disk acknowledgement pending").into_response(),
+                };
+            }
+        }
         return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
     };
     if !crate::disks::valid_sandbox_id(&sandbox) {
@@ -2880,8 +2921,8 @@ async fn disk_tombstone_call(state: AdminState, caller: Caller, id: String, sand
     }))).into_response();
     if let Err(reason) = &saved { return blocked(reason.clone()); }
     let Some(store) = state.disks.as_ref() else { return blocked("disk store unavailable".into()); };
-    if state.autoscaler.workspaces().disk_tombstone_uncertain() && matches!(saved, Ok(None)) {
-        return blocked("workspace ownership/recovery history is unsupported for disk tombstones".into());
+    if state.autoscaler.workspaces().disk_tombstone_blocked(&sandbox) && matches!(saved, Ok(None)) {
+        return blocked("workspace ownership or recovery still references this disk".into());
     }
     match store.tombstone(&d, &sandbox, request).await {
         Ok(native) => Json(serde_json::json!({"state": native["state"], "native": native,
@@ -4856,6 +4897,21 @@ async fn onboarding(
     .into_response()
 }
 
+async fn generated_resource_tags(State(state):State<AdminState>,
+    axum::Extension(caller):axum::Extension<Caller>, Path(namespace):Path<String>) -> Response {
+    if matches!(caller,Caller::Ungated) || !caller.reaches_namespace(&namespace)
+        || !caller.satisfies_in(crate::tokens::AdminScope::View,Some(&namespace)) {
+        return forbidden("authenticated namespace reader required");
+    }
+    let Some(account)=state.namespaces.get(&namespace).and_then(|ns|ns.owner_account.clone()) else {
+        return err(StatusCode::CONFLICT,"namespace owner is not recorded").into_response();
+    };
+    match state.registry.generated_tags.inventory(&account,&namespace) {
+        Ok(records) => Json(records).into_response(),
+        Err(error) => err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+    }
+}
+
 async fn namespaces(
     State(state): State<AdminState>,
     caller: Option<axum::Extension<Caller>>,
@@ -6331,6 +6387,9 @@ async fn register(
     // Policy admission must validate the authoritative owner, not a missing
     // or caller-supplied account that namespace attribution replaces later.
     stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if state.registry.deployment_tombstones.excludes(&spec.id) {
+        return err(StatusCode::CONFLICT, "deployment identity is tombstoned").into_response();
+    }
     if state.registry.company_deletions.blocks(&spec) {
         return err(StatusCode::CONFLICT, "company is deleted or its deletion state is unavailable").into_response();
     }
@@ -6405,6 +6464,15 @@ async fn register(
     // from booting until teardown's final old-state capture has published.
     let change = state.registry.change_guard().await;
     let old = state.registry.get(&id);
+    if let Err(error) = state.autoscaler.workspaces().check_workspace_references(&spec) {
+        return err(StatusCode::CONFLICT,error).into_response();
+    }
+    if let Err(error) = crate::disks::backups::pin_restore(&state.registry, &spec) {
+        return err(StatusCode::CONFLICT,error).into_response();
+    }
+    if spec.vm.as_ref().and_then(|vm|vm.image.as_deref()).is_some_and(|name|state.registry.image_tombstones.excluded(name)) {
+        return err(StatusCode::CONFLICT,"image is tombstoned or its lifecycle authority is unavailable").into_response();
+    }
     if state.registry.retirement_frozen(&id) {
         return err(StatusCode::CONFLICT,"deployment permanently frozen for retirement").into_response();
     }
@@ -6557,6 +6625,15 @@ async fn update(
     // Resolve the effective VM template before deciding whether to roll it or
     // returning its validator. Omitting a known image reference is not a VM edit.
     state.registry.inherit_image_artifact(&mut spec);
+    if let Err(error) = state.autoscaler.workspaces().check_workspace_references(&spec) {
+        return err(StatusCode::CONFLICT,error).into_response();
+    }
+    if let Err(error) = crate::disks::backups::pin_restore(&state.registry, &spec) {
+        return err(StatusCode::CONFLICT,error).into_response();
+    }
+    if spec.vm.as_ref().and_then(|vm|vm.image.as_deref()).is_some_and(|name|state.registry.image_tombstones.excluded(name)) {
+        return err(StatusCode::CONFLICT,"image is tombstoned or its lifecycle authority is unavailable").into_response();
+    }
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -7336,6 +7413,7 @@ async fn list(
     let deployments = state.registry.deployments();
     let mut out: Vec<_> = deployments
         .values()
+        .filter(|d| !state.registry.deployment_tombstones.excludes(&d.spec.id))
         .filter(|d| !state.registry.company_deletions.blocks(&d.spec))
         .filter(|d| {
             scope
@@ -7940,6 +8018,11 @@ fn record_removal_refusal(d: &Deployment, workspace_state: bool, archive_history
 // Shells own a read lease through WebSocket EOF in their handler instead.
 async fn retirement_admission(State(state):State<AdminState>,req:Request,next:Next)->Response {
     let matched=req.extensions().get::<MatchedPath>().map(|m|m.as_str());
+    if matched != Some("/deployments/:id/tombstone") && matched
+        .and_then(|m| deployment_of(m, req.uri().path()))
+        .is_some_and(|id| state.registry.deployment_tombstones.excludes(id)) {
+        return err(StatusCode::GONE,"deployment is tombstoned").into_response();
+    }
     if matched.and_then(|m| deployment_of(m, req.uri().path()))
         .and_then(|id| state.registry.get(id))
         .is_some_and(|d| state.registry.company_deletions.blocks(&d.spec)) {
@@ -7947,6 +8030,7 @@ async fn retirement_admission(State(state):State<AdminState>,req:Request,next:Ne
     }
     let mutation=matched.is_some_and(|m|m=="/deployments" || m.starts_with("/deployments/:id"))
         && matched!=Some("/deployments/:id/retirement")
+        && matched!=Some("/deployments/:id/tombstone")
         && !matches!(*req.method(),axum::http::Method::GET|axum::http::Method::HEAD);
     let _lease=if mutation {Some(state.registry.retirement_gate.read().await)} else {None};
     if mutation && matched.and_then(|m|deployment_of(m,req.uri().path()))
@@ -7954,6 +8038,230 @@ async fn retirement_admission(State(state):State<AdminState>,req:Request,next:Ne
         return err(StatusCode::CONFLICT,"deployment permanently frozen for retirement").into_response();
     }
     next.run(req).await
+}
+
+async fn deployment_tombstone_status(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Path(id): Path<String>) -> Response {
+    match state.registry.deployment_tombstones.get(&id) {
+        Ok(Some(record)) if tombstone_caller(&caller, &id, &record.namespace) => Json(record.status()).into_response(),
+        Ok(Some(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        Ok(None) => match state.registry.get(&id).filter(|d| recovery_authorized(&caller,&d.spec)) {
+            Some(d) => Json(serde_json::json!({"state":"live","deployment":id,
+                "spec_sha256":crate::rollout::fingerprint(&d.spec)})).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+}
+
+fn tombstone_caller(caller: &Caller, id: &str, namespace: &str) -> bool {
+    !matches!(caller,Caller::Ungated) && caller.satisfies_in(crate::tokens::AdminScope::Admin,Some(namespace))
+        && caller.may_touch(id,Some(namespace))
+}
+
+fn workspace_tombstone_response(receipt: crate::workspace::tombstone::Receipt) -> Response {
+    let blocked = !receipt.blockers.is_empty();
+    (if blocked {StatusCode::CONFLICT} else {StatusCode::OK},Json(serde_json::json!({
+        "state":if blocked {"blocked"} else if receipt.erased_at.is_some() {"erased"} else {"tombstoned"},
+        "receipt":receipt,"scope":"workspace directory, owned seed trees and published snapshots; sandbox disks are separate"
+    }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageTombstoneRequest { operation_id:String }
+
+async fn image_tombstone_status(State(state):State<AdminState>,axum::Extension(caller):axum::Extension<Caller>,
+    Path((id,image)):Path<(String,String)>)->Response {
+    match state.registry.image_tombstones.get(&image) {
+        Ok(Some(record)) if record.owners.iter().any(|o|o.deployment==id && tombstone_caller(&caller,&id,&o.namespace)) =>
+            Json(record.status()).into_response(),
+        Err(error)=>err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        _=>StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn admit_image_tombstone(State(state):State<AdminState>,axum::Extension(caller):axum::Extension<Caller>,
+    Path((id,image)):Path<(String,String)>,Json(request):Json<ImageTombstoneRequest>)->Response {
+    let _retirement=state.registry.retirement_gate.write().await;
+    let _rollout=state.autoscaler.rollout_guard().await;
+    let _change=state.registry.change_guard().await;
+    let _creates=state.autoscaler.workspace_recovery_guard().await;
+    let Some(images)=&state.images else {return err(StatusCode::SERVICE_UNAVAILABLE,"image catalog unavailable").into_response();};
+    let Some(d)=state.registry.get(&id).filter(|d|recovery_authorized(&caller,&d.spec)) else {
+        return match state.registry.image_tombstones.get(&image) {
+            Ok(Some(record)) if record.operation_id.as_deref()==Some(request.operation_id.as_str())
+                && record.owners.iter().any(|o|o.deployment==id && tombstone_caller(&caller,&id,&o.namespace)) =>
+                    Json(record.status()).into_response(),
+            _=>StatusCode::NOT_FOUND.into_response(),
+        };
+    };
+    match images.tombstone(&d.spec,&image,Some(&request.operation_id)).await {
+        Ok(receipt)=>Json(receipt).into_response(),
+        Err(error)=>err(StatusCode::CONFLICT,error).into_response(),
+    }
+}
+
+async fn workspace_tombstone_status(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Path(id): Path<String>) -> Response {
+    match state.autoscaler.workspaces().workspace_tombstone(&id) {
+        Ok(Some(receipt)) if tombstone_caller(&caller,&id,&receipt.request.owner.namespace) => workspace_tombstone_response(receipt),
+        Ok(Some(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        Ok(None) => match state.registry.get(&id).filter(|d| recovery_authorized(&caller,&d.spec)
+            && d.spec.vm.as_ref().is_some_and(|v| v.workspace.is_some())) {
+            Some(d) => Json(serde_json::json!({"state":"live","owner":{
+                "account_id":d.spec.account_id,"namespace":d.spec.namespace,"resource":id}})).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+}
+
+async fn admit_workspace_tombstone(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Path(id): Path<String>,
+    Json(request): Json<crate::workspace::tombstone::Request>) -> Response {
+    let _retirement = state.registry.retirement_gate.write().await;
+    let _rollout = state.autoscaler.rollout_guard().await;
+    let _change = state.registry.change_guard().await;
+    let _creates = state.autoscaler.workspace_recovery_guard().await;
+    let workspaces = state.autoscaler.workspaces();
+    let _workspace = workspaces.lifecycle_guard().await;
+    let receipt = match workspaces.workspace_tombstone(&id) {
+        Ok(Some(receipt)) => {
+            if !tombstone_caller(&caller,&id,&receipt.request.owner.namespace) {return StatusCode::NOT_FOUND.into_response();}
+            if receipt.request != request {return err(StatusCode::CONFLICT,"workspace tombstone request changed").into_response();}
+            receipt
+        }
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        Ok(None) => {
+            let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller,&d.spec)) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if d.spec.scaling.max_replicas != 0 || !d.backends().is_empty() || !d.pending().is_empty()
+                || !d.state().suspending.is_empty() {
+                return err(StatusCode::CONFLICT,"stop workspace writers before tombstoning").into_response();
+            }
+            let hosts=match &state.registry.lifecycle_pg {
+                Some(pg)=>match pg.hosts().await {
+                    Ok(hosts)=>hosts.into_iter().map(|h|h.host).collect::<Vec<_>>(),
+                    Err(error)=>return err(StatusCode::SERVICE_UNAVAILABLE,error.to_string()).into_response(),
+                },
+                None=>Vec::new(),
+            };
+            match workspaces.tombstone_workspace_on_hosts(&d.spec,request,&hosts) {
+                Ok(receipt) => receipt,
+                Err(error) => return err(StatusCode::CONFLICT,error).into_response(),
+            }
+        }
+    };
+    if let Err(error)=workspaces.acknowledge_workspace_tombstone_request(&id,&receipt.request) {
+        return err(StatusCode::CONFLICT,error).into_response();
+    }
+    if let Err(error) = workspaces.revoke_workspace_publications(&id).await {
+        return (StatusCode::CONFLICT,Json(serde_json::json!({"state":"blocked","receipt":receipt,
+            "reason":error,"excluded":true}))).into_response();
+    }
+    match workspaces.workspace_tombstone(&id) {
+        Ok(Some(receipt)) => workspace_tombstone_response(receipt),
+        _ => err(StatusCode::SERVICE_UNAVAILABLE,"workspace acknowledgement unavailable").into_response(),
+    }
+}
+
+async fn admit_deployment_tombstone(State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>, Path(id): Path<String>,
+    Json(request): Json<crate::deployment_tombstone::Request>) -> Response {
+    let _retirement = state.registry.retirement_gate.write().await;
+    let _rollout = state.autoscaler.rollout_guard().await;
+    let _change = state.registry.change_guard().await;
+    let _creates = state.autoscaler.workspace_recovery_guard().await;
+    let _workspace = state.autoscaler.workspaces().lifecycle_guard().await;
+    match state.registry.deployment_tombstones.get(&id) {
+        Ok(Some(record)) => {
+            if !tombstone_caller(&caller,&id,&record.namespace) {return StatusCode::NOT_FOUND.into_response();}
+            if record.request != request {return err(StatusCode::CONFLICT,"tombstone request changed").into_response();}
+            return match reconcile_deployment_tombstone(&state,&record).await {
+                Ok(()) => deployment_tombstone_status(State(state.clone()),axum::Extension(caller),Path(id)).await,
+                Err(error) => err(StatusCode::CONFLICT,error).into_response(),
+            };
+        }
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+        Ok(None) => {}
+    }
+    let Some(d) = state.registry.get(&id).filter(|d| recovery_authorized(&caller,&d.spec)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // The operation removes a registration, not a tree of customer resources.
+    // Those resources must first receive their own explicit lifecycle requests.
+    if (state.registry.fleet_host().is_some() || d.spec.placement.is_some()) && state.registry.lifecycle_pg.is_none() {
+        return err(StatusCode::SERVICE_UNAVAILABLE,"shared lifecycle authority unavailable").into_response();
+    }
+    let saved = d.state();
+    if d.desired_replicas()!=0 || !d.backends().is_empty() || !d.pending().is_empty()
+        || !saved.suspended.is_empty() || !saved.suspending.is_empty() || !saved.adopted.is_empty()
+        || saved.create_attempts.iter().any(|a| a.sandbox_id.is_none())
+        || crate::rollout::reserved(&d) || state.autoscaler.workspaces().has_retained_state(&id)
+        || state.jobs.records(Some(&id)).iter().any(|job| job.status==crate::jobs::JobStatus::Running || job.reconciliation_required) {
+        return err(StatusCode::CONFLICT,"stop resource producers and resolve child resources before tombstoning the registration").into_response();
+    }
+    match state.autoscaler.has_owned_resources(&id).await {
+        Ok(false) => {}
+        Ok(true) => return err(StatusCode::CONFLICT,"runtime resources still reference the deployment").into_response(),
+        Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE,error).into_response(),
+    }
+    let Some(disks) = &state.disks else {return err(StatusCode::SERVICE_UNAVAILABLE,"disk inventory unavailable").into_response();};
+    let inventory = disks.inventory().await;
+    if !inventory.complete {return err(StatusCode::SERVICE_UNAVAILABLE,"disk inventory incomplete").into_response();}
+    if inventory.disks.iter().any(|disk| disk.deployment.as_deref()==Some(id.as_str())) {
+        return err(StatusCode::CONFLICT,"tombstone the selected disks before their deployment registration").into_response();
+    }
+    let hosts=match &state.registry.lifecycle_pg {
+        Some(pg) => match pg.hosts().await {
+            Ok(hosts) => hosts.into_iter().map(|h|h.host).collect(),
+            Err(error) => return err(StatusCode::SERVICE_UNAVAILABLE,error.to_string()).into_response(),
+        },
+        None => std::collections::BTreeSet::new(),
+    };
+    let record = match state.registry.deployment_tombstones.begin(&d.spec,&saved,request,now_secs(),hosts) {
+        Ok(record) => record,
+        Err(error) => return err(StatusCode::CONFLICT,error).into_response(),
+    };
+    match reconcile_deployment_tombstone(&state,&record).await {
+        Ok(()) => deployment_tombstone_status(State(state.clone()),axum::Extension(caller),Path(id)).await,
+        Err(error) => err(StatusCode::CONFLICT,error).into_response(),
+    }
+}
+
+/// Each controller acknowledges only its own inventory. Admission is a fleet
+/// fence, not evidence that an offline peer has relinquished its resources.
+async fn reconcile_deployment_tombstone(state:&AdminState, record:&crate::deployment_tombstone::Record) -> Result<(),String> {
+    let id=&record.deployment;
+    if !record.required_hosts.contains(state.registry.deployment_tombstones.host()) {return Ok(());}
+    if let Some(d)=state.registry.lifecycle_deployment(id).map_err(|e|e.to_string())? {
+        if d.spec.account_id.as_deref()!=Some(record.account_id.as_str()) || d.spec.namespace!=record.namespace {
+            return Err("controller deployment ownership differs from tombstone".into());
+        }
+        crate::retirement::reconcile_tags(&state.registry,&d,&d.spec)?;
+        let saved=d.state();
+        if !d.backends().is_empty() || !d.pending().is_empty() || !saved.suspended.is_empty()
+            || !saved.suspending.is_empty() || !saved.adopted.is_empty() || crate::rollout::reserved(&d)
+            || saved.create_attempts.iter().any(|a|a.sandbox_id.is_none()) {
+            return Err("controller runtime or allocation reconciliation pending".into());
+        }
+    }
+    if state.jobs.records(Some(id)).iter().any(|job|job.status==crate::jobs::JobStatus::Running || job.reconciliation_required)
+        || state.autoscaler.workspaces().has_retained_state(id) {
+        return Err("child resource reconciliation pending".into());
+    }
+    if state.autoscaler.has_owned_resources(id).await? {return Err("runtime resources remain".into());}
+    let disks=state.disks.as_ref().ok_or("disk inventory unavailable")?;
+    let inventory=disks.inventory().await;
+    if !inventory.complete || inventory.disks.iter().any(|disk|disk.deployment.as_deref()==Some(id.as_str())) {
+        return Err("disk inventory incomplete or child disks remain".into());
+    }
+    state.registry.detach_tombstoned(id).map_err(|e|e.to_string())?;
+    let expired=now_secs()>=record.purge_after;
+    if expired { state.registry.erase_tombstoned_history(id,now_secs()).map_err(|e|e.to_string())?; }
+    state.registry.deployment_tombstones.acknowledge(id,expired,now_secs())
 }
 
 async fn retirement_status(State(state):State<AdminState>, axum::Extension(caller):axum::Extension<Caller>,Path(id):Path<String>) -> Response {
@@ -11060,6 +11368,7 @@ fn router(state: AdminState) -> Router {
         // it names only namespaces whose deployments the caller can already
         // list, so it is the directory's own information regrouped.
         .route("/namespaces", get(namespaces))
+        .route("/namespaces/:name/generated-resource-tags", get(generated_resource_tags))
         .route("/namespaces/:name/private-networks", get(private_networks::list))
         .route("/namespaces/:name/private-networks/:id", get(private_networks::get))
         // View tier, and it narrows itself to the caller's namespaces exactly as
@@ -11123,6 +11432,7 @@ fn router(state: AdminState) -> Router {
         .route("/deployments/:id/rollouts", post(start_rollout))
         .route("/deployments/:id/rollouts/:operation", get(get_rollout))
         .route("/deployments/:id", get(get_one).put(update).delete(deregister))
+        .route("/deployments/:id/tombstone", get(deployment_tombstone_status).post(admit_deployment_tombstone))
         .route("/deployments/:id/record", axum::routing::delete(deregister_record))
         .route("/deployments/:id/retired-record", axum::routing::delete(deregister_retired_record))
         .route("/deployments/:id/discovery-status", get(discovery_status))
@@ -11325,6 +11635,8 @@ fn router(state: AdminState) -> Router {
         // deadlock when a retirement writer queues between the two reads.
         .route("/deployments/:id/disks/:sandbox_id", delete(purge_deployment_disk))
         .route("/deployments/:id/disks/:sandbox_id/tombstone", get(disk_tombstone_status).post(admit_disk_tombstone))
+        .route("/deployments/:id/workspace/tombstone", get(workspace_tombstone_status).post(admit_workspace_tombstone))
+        .route("/deployments/:id/images/:image/tombstone", get(image_tombstone_status).post(admit_image_tombstone))
         .route("/deployments/:id/erasure", post(erase_company).get(company_deletion_status))
         .route("/company-deletions/reconcile", post(reconcile_company_deletions))
         .route("/company-deletions/archive-receipt", post(record_company_archive_receipt))
@@ -11813,6 +12125,58 @@ impl BackgroundService for AdminApi {
             loop { tokio::select! {
                 _ = tick.tick() => sync_fleet_tokens(&sync_state).await,
                 _ = sync_shutdown.changed() => break,
+            } }
+        });
+        let retention_state = self.state.clone();
+        let mut retention_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop { tokio::select! {
+                _ = tick.tick() => {
+                    let _retirement = retention_state.registry.retirement_gate.write().await;
+                    let _rollout = retention_state.autoscaler.rollout_guard().await;
+                    let _change = retention_state.registry.change_guard().await;
+                    let _creates = retention_state.autoscaler.workspace_recovery_guard().await;
+                    let _workspace = retention_state.autoscaler.workspaces().lifecycle_guard().await;
+                    let workspaces=retention_state.autoscaler.workspaces();
+                    match workspaces.admitted_workspace_tombstone_requests() {
+                        Ok(requests)=>for request in requests {
+                            let id=&request.owner.resource;
+                            let local=match retention_state.registry.lifecycle_deployment(id) {
+                                Ok(local)=>local,
+                                Err(error)=>{
+                                    tracing::warn!(deployment=%id,%error,"workspace local lifecycle unreadable");
+                                    continue;
+                                }
+                            };
+                            if local.is_some_and(|d|
+                                !d.backends().is_empty() || !d.pending().is_empty() || !d.state().suspending.is_empty())
+                                || retention_state.jobs.records(Some(id)).iter().any(|j|j.status==crate::jobs::JobStatus::Running || j.reconciliation_required) {
+                                continue;
+                            }
+                            let outcome=match workspaces.acknowledge_workspace_tombstone_request(id,&request) {
+                                Ok(_)=>workspaces.revoke_workspace_publications(id).await,
+                                Err(error)=>Err(error),
+                            };
+                            if let Err(error)=outcome {tracing::warn!(deployment=%id,%error,"workspace acknowledgement pending");}
+                        },
+                        Err(error)=>tracing::warn!(%error,"workspace tombstone inventory unavailable"),
+                    }
+                    if let Some(images)=&retention_state.images {
+                        if let Err(error)=images.reconcile_tombstones().await {
+                            tracing::warn!(%error,"image tombstone reconciliation unavailable");
+                        }
+                    }
+                    match retention_state.registry.deployment_tombstones.all() {
+                        Ok(records) => for record in records.into_iter().filter(|r|r.erased_at.is_none()) {
+                            if let Err(error)=reconcile_deployment_tombstone(&retention_state,&record).await {
+                                tracing::warn!(deployment=%record.deployment,%error,"deployment tombstone cleanup remains pending");
+                            }
+                        },
+                        Err(error) => tracing::warn!(%error,"deployment tombstone inventory unavailable"),
+                    }
+                },
+                _ = retention_shutdown.changed() => break,
             } }
         });
         let rollouts = self.state.rollouts.clone();
@@ -12682,7 +13046,7 @@ mod tests {
             Fixture { state: api.state, registry, root, mutations, inactive, storage, purge_result, keep_storage }
         }
 
-        mod disk_tombstone_tests {
+        mod resource_tombstone_tests {
             use super::*;
             use serde_json::{json, Value};
             use std::sync::{Mutex, atomic::AtomicBool};
@@ -12711,6 +13075,104 @@ mod tests {
             }
 
             const PATH: &str = "/deployments/obsolete/disks/sb-disk/tombstone";
+
+            #[tokio::test]
+            async fn disk_status_keeps_backup_retention_after_registration_removal_and_refuses_restore() {
+                let (f, native, _, _) = setup(true).await;
+                let d=f.registry.get("obsolete").unwrap();
+                crate::disks::backups::reserve(&f.registry,"sb-disk",
+                    crate::disks::backups::Owner::of(&d.spec,"sb-disk"),"s3://backups/owned-copy",None).unwrap();
+                crate::disks::backups::finish(&f.registry,"sb-disk","s3://backups/owned-copy").unwrap();
+                let (status, admitted)=call(&f,"POST",PATH,request()).await;
+                assert_eq!(status,StatusCode::OK,"{admitted}");
+                assert_eq!(admitted["state"],"retaining");
+                native.lock().unwrap()["state"]=json!("tombstoned");
+                let (status, retained)=call(&f,"GET",PATH,Value::Null).await;
+                assert_eq!(status,StatusCode::OK,"{retained}");
+                assert_eq!(retained["state"],"tombstoned");
+                let mut restore=d.spec.clone();
+                restore.id="restore-copy".into();
+                restore.vm.as_mut().unwrap().workspace_archive=Some(crate::config::WorkspaceArchive {
+                    archive_id:None,s3_key:Some("owned-copy".into()),size_bytes:None,
+                });
+                assert_eq!(call(&f,"POST","/deployments",serde_json::to_value(&restore).unwrap()).await.0,StatusCode::CONFLICT);
+                assert!(f.registry.get("restore-copy").is_none());
+                native.lock().unwrap()["state"]=json!("erased");
+                native.lock().unwrap()["erased_at"]=json!(604900);
+                // Removing registration must not turn native-only erasure
+                // into a claim that its still-retained backup was erased.
+                let deletion=crate::deployment_tombstone::Request {
+                    operation_id:"delete-registration".into(),expected_spec_sha256:crate::rollout::fingerprint(&d.spec),
+                };
+                f.registry.deployment_tombstones.begin(&d.spec,&d.state(),deletion,now_secs(),
+                    std::collections::BTreeSet::new()).unwrap();
+                f.registry.detach_tombstoned("obsolete").unwrap();
+                let (status, result)=call(&f,"GET",PATH,Value::Null).await;
+                assert_eq!(status,StatusCode::OK,"{result}");
+                assert_eq!(result["state"],"tombstoned");
+                assert_eq!(result["native"]["backups"]["state"],"tombstoned");
+                assert!(result["native"]["erased_at"].is_null());
+            }
+
+            #[tokio::test]
+            async fn restart_preserves_unacknowledged_deployment_children() {
+                let (f, _, _, _) = setup(true).await;
+                let d = f.registry.get("obsolete").unwrap();
+                let request = crate::deployment_tombstone::Request {
+                    operation_id:"peer-admission".into(), expected_spec_sha256:crate::rollout::fingerprint(&d.spec),
+                };
+                // A peer admits the fleet fence before this controller has
+                // acknowledged its suspended child, then this host restarts.
+                f.registry.deployment_tombstones.begin(&d.spec,&d.state(),request.clone(),now_secs(),
+                    std::collections::BTreeSet::new()).unwrap();
+                let mut restarted = fixture_with_backend(true,Router::new(),Some(f.root.clone())).await;
+                restarted.state.auth = Some(Arc::new(DashboardAuth::new("operator","password")));
+                restarted.state.gate_admin = true;
+                assert!(restarted.registry.get("obsolete").is_none());
+                assert_eq!(restarted.registry.sweep_orphan_state().unwrap(),0);
+                let (status, _) = call(&restarted,"POST","/deployments/obsolete/tombstone",
+                    serde_json::to_value(request).unwrap()).await;
+                assert_eq!(status,StatusCode::CONFLICT);
+                let (status, receipt) = call(&restarted,"GET","/deployments/obsolete/tombstone",Value::Null).await;
+                assert_eq!(status,StatusCode::OK);
+                assert_eq!(receipt["state"],"retaining");
+                assert_eq!(receipt["pending_hosts"],json!(["local"]));
+                assert!(restarted.registry.state_dir().join("obsolete.json").is_file());
+            }
+
+            #[tokio::test]
+            async fn deployment_tombstone_hides_only_selected_registration_and_replays_after_restart() {
+                let (f, _, _, _) = setup(true).await;
+                f.storage.lock().unwrap().clear();
+                let d = f.registry.get("obsolete").unwrap();
+                d.mutate_state(|s| s.suspended.clear());
+                f.registry.persist_one("obsolete").unwrap();
+                let mut other = d.spec.clone(); other.id = "unselected".into();
+                f.registry.upsert(other); f.registry.persist_one("unselected").unwrap();
+                let path = "/deployments/obsolete/tombstone";
+                let (status, live) = call(&f,"GET",path,Value::Null).await;
+                assert_eq!(status,StatusCode::OK,"{live}");
+                let request = json!({"operation_id":"delete-deployment","expected_spec_sha256":live["spec_sha256"]});
+                d.set_pending(vec![PendingVm::new("sb-pending".into())]);
+                assert_eq!(call(&f,"POST",path,request.clone()).await.0,StatusCode::CONFLICT);
+                d.set_pending(vec![]);
+                let mut stale = request.clone(); stale["expected_spec_sha256"] = json!("f".repeat(64));
+                assert_eq!(call(&f,"POST",path,stale).await.0,StatusCode::CONFLICT);
+                let (status, receipt) = call(&f,"POST",path,request.clone()).await;
+                assert_eq!(status,StatusCode::OK,"{receipt}");
+                assert_eq!(receipt["state"],"tombstoned");
+                assert!(receipt.get("retained").is_none());
+                assert_eq!(call(&f,"GET","/deployments/obsolete",Value::Null).await.0,StatusCode::GONE);
+                assert_eq!(call(&f,"GET","/deployments/unselected",Value::Null).await.0,StatusCode::OK);
+                assert_eq!(call(&f,"POST",path,request.clone()).await.1,receipt);
+                assert_eq!(call(&f,"POST","/deployments",serde_json::to_value(&d.spec).unwrap()).await.0,StatusCode::CONFLICT);
+                let restarted = Registry::new(f.root.join("deployments.json"));
+                restarted.load().unwrap();
+                assert!(restarted.get("obsolete").is_none());
+                assert!(restarted.get("unselected").is_some());
+                assert_eq!(restarted.deployment_tombstones.get("obsolete").unwrap().unwrap().status(),receipt);
+                assert_eq!(f.mutations.load(Ordering::SeqCst),0);
+            }
 
             async fn setup(available: bool) -> (Fixture, Arc<Mutex<Value>>, Arc<AtomicBool>, Arc<AtomicUsize>) {
                 let receipt = Arc::new(Mutex::new(json!({"state":"live", "target":target()})));
@@ -12783,7 +13245,7 @@ mod tests {
                 let (status, erased) = call(&f, "GET", PATH, Value::Null).await;
                 assert_eq!(status, StatusCode::OK, "{erased}");
                 assert_eq!(erased["state"], "erased");
-                assert!(erased["scope"].as_str().unwrap().contains("backups and published images are not deleted"));
+                assert!(erased["scope"].as_str().unwrap().contains("recorded owned backups"));
                 assert!(crate::disk_tombstone::excluded(&f.registry, "sb-disk"));
                 // A new deployment cannot steal the durable status or adopt/recover the ID.
                 let mut other = f.registry.get("obsolete").unwrap().spec.clone(); other.id = "other".into();
@@ -15010,6 +15472,29 @@ mod tests {
                 assert!(!body.contains("sensitive"));
                 assert_eq!(f.state.namespaces.get("team-a").unwrap().owner_account.as_deref(), Some("account-a"));
                 server.abort();
+            }
+
+            #[tokio::test]
+            async fn generated_inventory_uses_namespace_owner_and_preserves_scope() {
+                use serde_json::{json,Value};
+                let f=gated().await;
+                assert_eq!(send(&f,"PUT","/namespaces/team-a/owner",&operator(),
+                    json!({"owner_account":"account-a"}).to_string()).await.0,StatusCode::OK);
+                let spec:DeploymentSpec=serde_json::from_value(json!({"id":"web","namespace":"team-a",
+                    "account_id":"account-a","resource_tags":["customer:one"],"routes":[],
+                    "vm":{"driver":"kvm","port":8080}})).unwrap();
+                f.state.registry.generated_tags.record(&spec,"disk","web:sb-one").unwrap();
+                let mut foreign=spec.clone();foreign.account_id=Some("account-b".into());
+                f.state.registry.generated_tags.record(&foreign,"disk","other:sb-two").unwrap();
+                let auth=format!("Bearer {}",token(&f,"team-a"));
+                let (status,body)=send(&f,"GET","/namespaces/team-a/generated-resource-tags",&auth,String::new()).await;
+                assert_eq!(status,StatusCode::OK,"{body}");
+                let rows:Value=serde_json::from_str(&body).unwrap();
+                assert_eq!(rows.as_array().unwrap().len(),1);
+                assert_eq!(rows[0]["resource"]["resource_id"],"web:sb-one");
+                assert_eq!(send(&f,"GET","/namespaces/team-b/generated-resource-tags",&auth,String::new()).await.0,StatusCode::FORBIDDEN);
+                f.state.registry.generated_tags.begin_allocation(&spec,"pending-create").unwrap();
+                assert_eq!(send(&f,"GET","/namespaces/team-a/generated-resource-tags",&auth,String::new()).await.0,StatusCode::SERVICE_UNAVAILABLE);
             }
 
             #[tokio::test]

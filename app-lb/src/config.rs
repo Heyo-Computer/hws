@@ -4003,6 +4003,10 @@ pub struct DeploymentSpec {
     /// Unique name for this deployment, and its handle in every other call.
     /// Registering an id that already exists REPLACES that deployment.
     pub id: String,
+    /// Selection metadata copied to generated resources at creation time.
+    /// Never an ownership claim or permission to delete a resource.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::tagging::deserialize_tags")]
+    pub resource_tags: Vec<String>,
     /// The namespace this deployment belongs to. Namespaces segregate use: a
     /// token minted for a namespace reaches only the deployments in it, and the
     /// event feed is kept per namespace. Absent means `"default"`, so a fleet
@@ -7260,6 +7264,7 @@ mod tests {
 
     fn spec() -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,
@@ -7384,6 +7389,7 @@ mod tests {
     /// A static (proxy_pass) deployment: `upstreams` set, no `vm`.
     fn static_spec(upstreams: &[&str]) -> DeploymentSpec {
         DeploymentSpec { tunnel: None, rollout: Default::default(),
+            resource_tags: Vec::new(),
             source_allowlist: None,
             placement: None,
             ingress: None,

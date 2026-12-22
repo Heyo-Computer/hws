@@ -53,6 +53,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "disk_backups.rs"]
+pub(crate) mod backups;
+
 /// How long an unclaimed disk lives before the sweep reclaims it.
 ///
 /// Seven days: long enough that a VM retired on Friday is still recoverable on
@@ -1126,6 +1129,9 @@ impl DiskStore {
         }
         {
             let mut policies = self.policies.lock().unwrap();
+            if let Some(retain) = retain {
+                backups::set_hold(&self.registry, sandbox_id, retain).map_err(DiskError::Io)?;
+            }
             let entry = policies.entry(sandbox_id.to_string()).or_default();
             if let Some(r) = retain {
                 entry.retain = r;
@@ -1180,8 +1186,8 @@ impl DiskStore {
     pub(crate) async fn tombstone(&self, d: &crate::deployment::Deployment, sandbox: &str,
         request: Option<crate::disk_tombstone::Request>) -> Result<serde_json::Value, String> {
         use crate::disk_tombstone as journal;
-        if self.registry.fleet_host().is_some() || d.spec.placement.is_some() {
-            return Err("fleet/placement configurations lack authoritative tombstone serialization".into());
+        if (self.registry.fleet_host().is_some() || d.spec.placement.is_some()) && self.registry.lifecycle_pg.is_none() {
+            return Err("fleet/placement tombstone serialization requires the shared lifecycle journal".into());
         }
         self.registry.require_complete_load().map_err(|_| "deployment inventory incomplete")?;
         let old = journal::get(&self.registry, sandbox)?;
@@ -1218,13 +1224,12 @@ impl DiskStore {
             if self.registry.deployments().values().any(|other| other.spec.id != d.spec.id && Self::references_disk(other, sandbox)) {
                 return Err("shared disk: another deployment references this sandbox".into());
             }
-            if !d.state().rollouts.is_empty() || self.registry.allocation_protects(sandbox)
+            if crate::rollout::protected_ids(&d.state()).any(|id| id == sandbox) || self.registry.allocation_protects(sandbox)
                 || self.registry.retirement_protects(sandbox, Some(&d.spec.id))
                 || self.registry.company_deletions.blocks(&d.spec) {
                 return Err("rollout, allocation or retirement protects this disk".into());
             }
-            if self.registry.deployments().values().any(|other| other.spec.vm.as_ref().is_some_and(|v| v.workspace.is_some()))
-                || self.workspaces.as_ref().is_some_and(|ws| ws.disk_tombstone_uncertain()) {
+            if self.workspaces.as_ref().is_some_and(|ws| ws.disk_tombstone_blocked(sandbox)) {
                 return Err("workspace ownership/recovery history is unsupported for disk tombstones".into());
             }
             let live = self.vms.disk_tombstone_request(sandbox, None).await?;
@@ -1242,6 +1247,9 @@ impl DiskStore {
             journal::begin(&self.registry, &d.spec, r.clone())?;
         }
         let record = journal::get(&self.registry, sandbox)?.ok_or("disk tombstone journal missing")?;
+        backups::begin(&self.registry, backups::Owner::of(&d.spec, sandbox).ok_or("backup owner missing")?,
+            &record.request, now_secs()).await?;
+        self.observe_backup_inventory()?;
         let receipt = self.vms.disk_tombstone_request(sandbox, request.as_ref()).await?;
         journal::validate_receipt(&receipt, &record.request)?;
         // Native has durably excluded this ID, even after erasure. Keep the
@@ -1250,7 +1258,19 @@ impl DiskStore {
         next.suspended.retain(|id| id != sandbox);
         self.registry.persist_snapshot(d, &next).map_err(|_| "native admitted; suspended-reference persistence unresolved")?;
         d.set_state(next);
-        Ok(receipt)
+        backups::aggregate(&self.registry, sandbox, receipt)
+    }
+
+    fn observe_backup_inventory(&self) -> Result<(), String> {
+        if self.policy_load_failed.load(Ordering::SeqCst) { return Err("disk backup inventory unavailable".into()); }
+        let policies = self.policies.lock().unwrap();
+        let retained = policies.iter().filter(|(_, p)| p.retain).map(|(id, _)| id.clone()).collect();
+        let objects: Vec<_> = policies.iter().flat_map(|(sandbox, policy)| {
+            policy.archive_objects.iter().chain(policy.archived.iter().map(|a| &a.uri))
+                .chain(policy.archive_sources.iter().map(|a| &a.uri))
+                .map(|uri| (sandbox.clone(), uri.clone())).collect::<Vec<_>>()
+        }).collect();
+        backups::observe_inventory(&self.registry, &objects, &retained)
     }
 
     /// Delete every trace of a sandbox from this host.
@@ -1701,6 +1721,15 @@ impl DiskStore {
             }
             _ => None,
         };
+        let owner = match claimants.as_slice() {
+            [d] if self.registry.require_complete_load().is_ok() && Self::owns_disk(d, &disk.sandbox_id) =>
+                backups::Owner::of(&d.spec, &disk.sandbox_id),
+            _ => None,
+        };
+        if let Err(error) = backups::reserve(&self.registry, &disk.sandbox_id, owner, &uri, self.cfg.endpoint.clone()) {
+            self.archiving.lock().unwrap().remove(&disk.sandbox_id);
+            return Err(DiskError::Io(error));
+        }
         {
             let mut policies = self.policies.lock().unwrap();
             let policy = policies.entry(disk.sandbox_id.clone()).or_default();
@@ -1756,6 +1785,9 @@ impl DiskStore {
             // zero bytes sent while it waits, which is what is happening.
             let _slot = store.archive_slots.acquire().await;
             let mut result = store.run_archive(&sandbox, &uri, disk.apparent_bytes, &sent).await;
+            if result.is_ok() {
+                result = backups::finish(&store.registry, &sandbox, &uri);
+            }
             if result.is_ok() {
                 if let Some(reservation) = &reservation {
                     result = store.registry.company_deletions.finish(reservation, &[]);
@@ -1934,6 +1966,16 @@ impl DiskStore {
     /// residue, and one sweep would delete the entire fleet's state.
     pub async fn sweep(self: &Arc<Self>) -> SweepOutcome {
         let mut outcome = SweepOutcome::default();
+        // Explicit selected-resource retention is independent of ordinary TTL.
+        // Every controller acknowledges its durable inventory before erasure.
+        {
+            let _gate = self.erasure_gate.lock().await;
+            let result = match self.observe_backup_inventory() {
+                Ok(()) => backups::sweep(&self.registry, &self.cfg, now_secs()).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result { tracing::warn!(%error, "explicit disk backup cleanup remains blocked"); }
+        }
         if self.cfg.ttl_secs == 0 {
             return outcome;
         }
