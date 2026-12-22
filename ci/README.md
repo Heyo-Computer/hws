@@ -1780,11 +1780,21 @@ Anything reading *out* of a guest must end its output with a newline. The serial
 path frames output with newline-delimited markers, so `base64 -w0` — one
 unterminated line — hangs the operation in `running` forever.
 
-### Artifacts leave the guest the same way, in chunks
+### Artifacts upload directly, with exec chunks as a fallback
 
-`ci/upload-artifact` packs its `path` to a tarball in the guest, then reads the
-tarball out through exec and `base64` — the daemon's file routes do not reach a
-guest path in that direction either. The read is chunked (`dd … | base64`, 1 MiB
+`ci/upload-artifact` packs its `path` to a tarball in the guest. When the sink
+and admission policy allow direct uploads, the guest sends it to the artifact
+store. Transient network failures and HTTP 408, 429, 500, 502, 503 and 504 receive
+up to three PUT attempts within a shared nine-hundred-second budget, capped by
+the remaining step budget. Each attempt checks the blob's digest-addressed URL
+and length first, so a lost final response need not cause another upload. Each
+PUT has a 290-second ceiling and a 30-second low-speed timeout. Permanent
+rejections are not retried. Attempt logs include the status, bytes sent and
+elapsed time; CI independently verifies the blob before publishing its manifest.
+
+When direct upload is unavailable or fails, CI reads the tarball through exec
+and `base64` — the daemon's file routes do not reach a guest path in that
+direction either. The read is chunked (`dd … | base64`, 1 MiB
 of raw bytes per exec) because the output side has no argv limit but does have a
 clock: on firecracker every byte crosses the emulated serial console, and one
 exec for the whole tarball meets one fixed guest timeout. At a flat 600 seconds
