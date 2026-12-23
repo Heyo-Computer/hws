@@ -108,17 +108,24 @@ pub(crate) async fn speculative_source(
             .map_err(|e| format!("candidate integration failed; resolve conflicts and resubmit: {}", safe(e)))?;
     }
     let tree = git(dir.path(), &env, &["write-tree"], None).await.map_err(safe)?;
-    let date = git(dir.path(), &env, &["show", "-s", "--format=%cI", source], None).await.map_err(safe)?;
-    let author = git(dir.path(), &env, &["show", "-s", "--format=%an", source], None).await.map_err(safe)?;
-    let email = git(dir.path(), &env, &["show", "-s", "--format=%ae", source], None).await.map_err(safe)?;
-    let subject = git(dir.path(), &env, &["show", "-s", "--format=%s", source], None).await.map_err(safe)?;
-    let mut commit_env = env.to_vec();
-    commit_env.extend([("GIT_AUTHOR_NAME", author.trim()), ("GIT_AUTHOR_EMAIL", email.trim()),
-        ("GIT_AUTHOR_DATE", date.trim()), ("GIT_COMMITTER_NAME", "Heyo CI"),
-        ("GIT_COMMITTER_EMAIL", "ci@heyo.computer"), ("GIT_COMMITTER_DATE", date.trim())]);
-    let message = format!("{}\n\nHeyo-Submission-Source: {source}\n", subject.trim());
-    let sha = git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
-        .await.map_err(safe)?;
+    let parents = git(dir.path(), &env, &["show", "-s", "--format=%P", source], None).await.map_err(safe)?;
+    // Preserve the submitted identity when it already is this exact
+    // single-parent candidate. Matching trees alone cannot prove its base.
+    let sha = if parents.trim() == base && tree.trim() == original.target_tree {
+        source.clone()
+    } else {
+        let date = git(dir.path(), &env, &["show", "-s", "--format=%cI", source], None).await.map_err(safe)?;
+        let author = git(dir.path(), &env, &["show", "-s", "--format=%an", source], None).await.map_err(safe)?;
+        let email = git(dir.path(), &env, &["show", "-s", "--format=%ae", source], None).await.map_err(safe)?;
+        let subject = git(dir.path(), &env, &["show", "-s", "--format=%s", source], None).await.map_err(safe)?;
+        let mut commit_env = env.to_vec();
+        commit_env.extend([("GIT_AUTHOR_NAME", author.trim()), ("GIT_AUTHOR_EMAIL", email.trim()),
+            ("GIT_AUTHOR_DATE", date.trim()), ("GIT_COMMITTER_NAME", "Heyo CI"),
+            ("GIT_COMMITTER_EMAIL", "ci@heyo.computer"), ("GIT_COMMITTER_DATE", date.trim())]);
+        let message = format!("{}\n\nHeyo-Submission-Source: {source}\n", subject.trim());
+        git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
+            .await.map_err(safe)?
+    };
     let sha = sha.trim();
     // Select this submission's effects on top of its speculative predecessors.
     // Workers still validate the combined tree; predecessors must pass and land
@@ -1038,6 +1045,39 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command as SyncCommand;
+
+    #[tokio::test]
+    async fn speculation_preserves_the_exact_submitted_commit() {
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        run(path, &["init", "-b", "main"]);
+        fs::write(path.join("base"), "base\n").unwrap();
+        commit(path, "base");
+        let base = run(path, &["rev-parse", "HEAD"]);
+        run(path, &["checkout", "-b", "feature"]);
+        fs::write(path.join("feature"), "feature\n").unwrap();
+        commit(path, "Keep this subject\n\nAnd this body.");
+        let repository = path.to_str().unwrap();
+        let source = build_source(repository, "refs/heads/feature", None, &[], "", 10000).await.unwrap();
+        run(path, &["checkout", "main"]);
+        let reference = "refs/heads/ci-candidates/exact";
+        let candidate = speculative_source(repository, &source, base.trim(), base.trim(), reference, "", 10000).await.unwrap();
+        assert_eq!(candidate.base_revision, source.base_revision);
+        assert_eq!(candidate.target_tree, source.target_tree);
+        assert_eq!(candidate.changes, crate::paths::Changes::known(vec!["feature".into()]));
+        assert_eq!(tip(repository, reference, "").await.unwrap(), source.base_revision);
+        let replay = speculative_source(repository, &source, base.trim(), base.trim(), reference, "", 10000).await.unwrap();
+        assert_eq!(replay.base_revision, source.base_revision);
+        assert_eq!(run(path, &["rev-parse", "main"]).trim(), base.trim());
+
+        // A different parent with an identical tree still requires integration.
+        run(path, &["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--allow-empty", "-m", "trunk advanced"]);
+        let advanced = run(path, &["rev-parse", "HEAD"]);
+        let integrated = speculative_source(repository, &source, base.trim(), advanced.trim(), "refs/heads/ci-candidates/advanced", "", 10000).await.unwrap();
+        assert_eq!(integrated.target_tree, source.target_tree);
+        assert_ne!(integrated.base_revision, source.base_revision);
+        assert_eq!(run(path, &["show", "-s", "--format=%P", &integrated.base_revision]).trim(), advanced.trim());
+    }
 
     #[tokio::test]
     async fn speculation_integrates_stale_heads_without_changing_source_or_trunk() {
