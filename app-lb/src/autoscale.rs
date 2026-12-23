@@ -2019,6 +2019,11 @@ impl Autoscaler {
     /// Recover only the saved operation, never re-POST or infer an ID by name.
     /// A receipt reserves capacity even when the daemon has not started it yet.
     async fn recover_allocations(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>) {
+        // An idle deployment has no recovery work. Do not take the registry
+        // writer and query shared lifecycle state just to iterate nothing.
+        if !d.state().create_attempts.iter().any(|a| a.allocation.is_some() && !a.runtime_observed) {
+            return;
+        }
         let Some(_change) = self.registry.try_change_guard() else { return; };
         if !self.is_live(d) { return; }
         for (index, attempt) in d.state().create_attempts.clone().iter().enumerate() {
@@ -3032,11 +3037,6 @@ impl Autoscaler {
         let mut seen: HashSet<String> = HashSet::new();
 
         for info in stopped {
-            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
-            if self.registry.allocation_protects(&info.id) {continue;}
-            if vm::owner_of(&info.name).and_then(|id| self.registry.get(id))
-                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
-            if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
             let Some(owner) = vm::owner_of(&info.name) else {
                 continue; // not ours
             };
@@ -3051,6 +3051,13 @@ impl Autoscaler {
             if !d.is_some_and(|d| d.spec.is_managed()) {
                 continue;
             }
+            // Only this controller's managed sandboxes can be reclaimed.
+            // Keep every retention check, but do not query shared journals
+            // for unrelated sandboxes (or twice for an overlapping listing).
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
+            if self.registry.allocation_protects(&info.id) {continue;}
+            if d.is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
+            if self.registry.retirement_protects(&info.id,Some(owner)) || self.workspaces.retirement_protects(&info.id) {continue;}
             if d.is_some_and(|d| crate::rollout::protected_ids(&d.state()).any(|id| id == &info.id)
                 || d.state().rollouts.iter().any(|o| info.name.starts_with(&o.prefix))) { continue; }
             if d.is_some_and(|d| d.state().suspended.contains(&info.id) || d.state().suspending.contains(&info.id)) {
