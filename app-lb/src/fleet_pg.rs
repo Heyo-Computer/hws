@@ -733,7 +733,14 @@ impl PgStore {
         let (sql, kind, key) = (self.sql(GET), kind.to_string(), key.to_string());
         self.call_blocking(move |pool| async move {
             let c = pool.get().await.map_err(pool_failure)?;
-            let row = c.query_opt(&sql, &[&kind, &key]).await.map_err(classify)?;
+            // These reads run in lifecycle checks, often while a mutation
+            // gate is held. Explicit parameter types avoid preparing and
+            // closing a statement across regions for every lookup. Results
+            // still come from the authority on every call; none are cached.
+            let row = c.query_typed_opt(&sql, &[
+                (&kind, tokio_postgres::types::Type::TEXT),
+                (&key, tokio_postgres::types::Type::TEXT),
+            ]).await.map_err(classify)?;
             Ok(row.map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, i64>(1) as Revision)))
         })
     }
