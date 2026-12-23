@@ -1334,9 +1334,12 @@ also reads this shared descriptor before making its authorized temporary checkou
 
 `CI_WORKSPACE_DIR` holds local submission staging files, not accepted source
 authority. On startup, retained `<run>.source.json` files for existing runs are
-validated and imported into shared storage without deleting the originals.
-Exact re-import is safe; conflicting or invalid descriptors stop startup instead
-of replacing accepted history. Source reads, native-runner checkout and reruns
+checked against shared storage in batches. Matching copies need no database
+write; missing descriptors are validated and committed before their local copies
+are removed. Cleanup failures warn and leave the copy for a later startup.
+Files without an admitted run remain untouched. Conflicting or invalid descriptors
+also remain on disk and stop startup instead of replacing accepted history.
+Source reads, native-runner checkout and reruns
 then use Postgres exclusively. A run without an imported descriptor reports the
 missing source explicitly; it never falls back to a different revision.
 An ordinary validation re-run goes through

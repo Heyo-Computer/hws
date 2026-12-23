@@ -23,6 +23,7 @@
 
 use crate::plan::{JobPlan, Plan};
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
@@ -1128,29 +1129,56 @@ impl Store {
     }
 
     /// Import retained descriptors before starting any executor or HTTP handler.
-    /// Local files remain untouched. Once imported, every reader uses Postgres.
+    /// Remove local copies only after verifying committed shared source. Unknown
+    /// runs and conflicting files remain untouched; every reader uses Postgres.
     pub async fn import_sources(&self, directory: &Path, max_bytes: usize) -> Result<u64, StoreError> {
         let mut entries = match tokio::fs::read_dir(directory).await {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(StoreError::source("local import", e)),
         };
-        let mut imported = 0;
+        let mut files = Vec::new();
         while let Some(entry) = entries.next_entry().await.map_err(|e| StoreError::source("local import", e))? {
             let name = entry.file_name();
             let Some(run_id) = name.to_str().and_then(|name| name.strip_suffix(".source.json")) else { continue };
-            // Submission staging files without an admitted run are not history.
-            if self.get_run(run_id).await?.is_none() { continue; }
-            let metadata = entry.metadata().await.map_err(|e| StoreError::source(run_id, e))?;
-            if !metadata.is_file() || metadata.len() > max_bytes as u64 {
-                return Err(StoreError::source(run_id, "retained descriptor is not a bounded file"));
+            files.push((run_id.to_owned(), entry));
+        }
+        let mut imported = 0;
+        for batch in files.chunks(128) {
+            let ids: Vec<&str> = batch.iter().map(|(id, _)| id.as_str()).collect();
+            // One round trip per batch, not a run lookup and transaction per
+            // file. Hash in Postgres so large retained patches stay there.
+            let shared: std::collections::HashMap<String, Option<Vec<u8>>> = sqlx::query(
+                "SELECT r.id, sha256(s.descriptor) AS digest FROM ci_run r
+                 LEFT JOIN ci_run_source s ON s.run_id=r.id WHERE r.id=ANY($1)",
+            ).bind(&ids).fetch_all(&self.pool).await.map_err(StoreError::sql)?
+                .into_iter().map(|row| (row.get("id"), row.get("digest"))).collect();
+            for (run_id, entry) in batch {
+                // Submission staging files without an admitted run are not history.
+                let Some(digest) = shared.get(run_id) else { continue };
+                let metadata = entry.metadata().await.map_err(|e| StoreError::source(run_id, e))?;
+                if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+                    return Err(StoreError::source(run_id, "retained descriptor is not a bounded file"));
+                }
+                let bytes = tokio::fs::read(entry.path()).await.map_err(|e| StoreError::source(run_id, e))?;
+                if bytes.len() > max_bytes { return Err(StoreError::source(run_id, "retained descriptor exceeds source limit")); }
+                crate::trigger::decode_descriptor(&bytes).map_err(|e| StoreError::source(run_id, e))?;
+                if let Some(digest) = digest {
+                    if digest.as_slice() != Sha256::digest(&bytes).as_slice() {
+                        return Err(StoreError::source(run_id, "accepted source cannot be replaced"));
+                    }
+                } else {
+                    let mut tx = self.pool.begin().await.map_err(StoreError::sql)?;
+                    Self::record_source_in(&mut tx, run_id, &bytes).await?;
+                    tx.commit().await.map_err(StoreError::sql)?;
+                }
+                // SQL is now authoritative. A cleanup failure must not make
+                // otherwise valid retained history prevent startup.
+                if let Err(error) = tokio::fs::remove_file(entry.path()).await {
+                    tracing::warn!(%run_id, %error, "could not remove imported local source");
+                }
+                imported += 1;
             }
-            let bytes = tokio::fs::read(entry.path()).await.map_err(|e| StoreError::source(run_id, e))?;
-            if bytes.len() > max_bytes { return Err(StoreError::source(run_id, "retained descriptor exceeds source limit")); }
-            let mut tx = self.pool.begin().await.map_err(StoreError::sql)?;
-            Self::record_source_in(&mut tx, run_id, &bytes).await?;
-            tx.commit().await.map_err(StoreError::sql)?;
-            imported += 1;
         }
         Ok(imported)
     }
@@ -2946,22 +2974,51 @@ mod tests {
         assert!(peer.jobs_of(&rejected).await.unwrap().is_empty());
         assert!(peer.run_events(&rejected, None, 100).await.unwrap().is_empty());
 
-        // Existing admitted history is imported without deleting its files.
+        // Existing admitted history is removed locally only after SQL commits.
         let old = crate::vm::new_id();
         store.create_run(&old, &RunRequest::default(), &test_plan()).await.unwrap();
         let local = tempfile::tempdir().unwrap();
         let file = local.path().join(format!("{old}.source.json"));
+        let orphan = local.path().join(format!("{}.source.json", crate::vm::new_id()));
+        std::fs::write(&orphan, b"not an admitted source").unwrap();
         std::fs::write(&file, &source).unwrap();
         assert!(store.import_sources(local.path(), source.len() - 1).await.is_err());
         assert!(peer.source_bytes(&old).await.is_err());
-        assert_eq!(store.import_sources(local.path(), source.len()).await.unwrap(), 1);
-        assert_eq!(store.import_sources(local.path(), source.len()).await.unwrap(), 1);
         assert_eq!(std::fs::read(&file).unwrap(), source);
+        assert_eq!(store.import_sources(local.path(), source.len()).await.unwrap(), 1);
+        assert!(!file.exists());
+        assert_eq!(peer.source_bytes(&old).await.unwrap(), source);
+        assert_eq!(store.import_sources(local.path(), source.len()).await.unwrap(), 0);
+        assert!(orphan.exists(), "unadmitted staging files must not be deleted");
+        // A leftover duplicate from an earlier boot needs no re-import.
+        std::fs::write(&file, &source).unwrap();
+        assert_eq!(store.import_sources(local.path(), source.len()).await.unwrap(), 1);
+        assert!(!file.exists());
         std::fs::write(&file, &changed).unwrap();
         assert!(store.import_sources(local.path(), changed.len()).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), changed, "conflicts remain available for recovery");
         assert_eq!(peer.source_bytes(&old).await.unwrap(), source);
         drop(local);
         assert_eq!(peer.source_bytes(&old).await.unwrap(), source, "removing the old disk cannot remove admitted source");
+
+        // Cross a lookup batch boundary with both missing and already shared
+        // descriptors, and distinct contents so matching the wrong row fails.
+        let local = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        let mut tx = store.pool.begin().await.unwrap();
+        for i in 0..129 {
+            let id = crate::vm::new_id();
+            let bytes = if i % 2 == 0 { &source } else { &changed };
+            Store::create_run_in(&mut tx, &id, &RunRequest::default(), &test_plan()).await.unwrap();
+            if i % 3 != 0 { Store::record_source_in(&mut tx, &id, bytes).await.unwrap(); }
+            std::fs::write(local.path().join(format!("{id}.source.json")), bytes).unwrap();
+            expected.push((id, bytes));
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(store.import_sources(local.path(), source.len().max(changed.len())).await.unwrap(), 129);
+        assert_eq!(store.import_sources(local.path(), source.len().max(changed.len())).await.unwrap(), 0);
+        assert_eq!(std::fs::read_dir(local.path()).unwrap().count(), 0);
+        for (id, bytes) in expected { assert_eq!(&peer.source_bytes(&id).await.unwrap(), bytes); }
     }
 
     #[tokio::test]
