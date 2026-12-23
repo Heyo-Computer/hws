@@ -96,7 +96,7 @@ async fn prepare_source_inner(reg: &Arc<SchemaRegistry>, database: &str, generat
     let mut settings = BTreeMap::new();
     for key in SETTINGS { let value: i32 = db.query_one("SELECT current_setting($1)::int", &[&key]).await?.get(0); settings.insert(key.into(), value); }
     let slot = format!("pgfc_phys_{}", generation.replace('-', "_"));
-    let intent = PhysicalSourceRecord { database: database.into(), generation: generation.into(), predecessor: predecessor.clone(), source_vm_id: source_vm_id.clone(), repl: Some(repl.clone()), fence: None, system_identifier: system_identifier.clone(), pg_major: pg_major as u32, slot: slot.clone(), source_lsn: source_lsn.clone(), peer: peer_name.clone(), handoff_candidate: None, handoff_complete: false, handoff: None, last_error: None };
+    let intent = PhysicalSourceRecord { database: database.into(), generation: generation.into(), predecessor: predecessor.clone(), source_vm_id: source_vm_id.clone(), repl: Some(repl.clone()), fence: None, system_identifier: system_identifier.clone(), pg_major: pg_major as u32, slot: slot.clone(), source_lsn: source_lsn.clone(), peer: peer_name.clone(), handoff_candidate: None, handoff_complete: false, superseded_by: None, handoff: None, last_error: None };
     let source = if let Some(prior) = reseed_from {
         reg.physical_sources().create_reseed(intent, prior)?
     } else if let Some(active) = &incoming {
@@ -771,12 +771,18 @@ async fn supersede_source(
     if current.generation != source.generation || current.source_vm_id != source.source_vm_id {
         return Ok(());
     }
-    reg.physical_sources().set_fence(
-        &source.database,
-        &source.generation,
-        super::physical_store::SUPERSEDED,
-        None,
-    )?;
+    // Name the promoted candidate only for this exact generation: that is
+    // the proof a later successor standby on this host must present.
+    let by = peer
+        .candidate_id
+        .clone()
+        .filter(|_| peer.generation == source.generation)
+        .map(|candidate_id| super::physical_store::PhysicalSupersession {
+            generation: peer.generation.clone(),
+            candidate_id,
+        });
+    reg.physical_sources()
+        .supersede(&source.database, &source.generation, by)?;
     let message = format!(
         "physical source {} VM {} was superseded by forced promotion of generation {} on {} (candidate {}); admission permanently closed",
         source.database,
@@ -989,6 +995,7 @@ mod tests {
             peer: "us4".into(),
             handoff_candidate: None,
             handoff_complete: false,
+            superseded_by: None,
             handoff: None,
             last_error: None,
         }

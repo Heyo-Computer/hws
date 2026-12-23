@@ -65,11 +65,10 @@ const ARTIFACT_PACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Guest timeout for the guest's own push of a packed artifact to the store
 /// (`curl -T`, see [`guest_push_command`]). This is a network upload from the
-/// guest: seconds for anything a workflow here produces, a minute or two for a
-/// slow link. A push still running at this point is a guest that cannot really
-/// reach the store, and the rest of the step's budget belongs to the fallback
-/// — reading the tarball out over the exec channel — not to waiting on it.
-const ARTIFACT_GUEST_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+/// guest, including bounded retries and checking for an upload whose final
+/// response was lost. Progressing transfers may use the remaining budget;
+/// idle connections are abandoned sooner, leaving time to retry before fallback.
+const ARTIFACT_GUEST_PUSH_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Where the submitted tree lands, and where steps run, when the `vm:` block
 /// does not say. Matches the daemon's own default mount.
@@ -5421,9 +5420,11 @@ enum Fetched {
 /// under that name. The response body is printed on failure, so a `no_space`
 /// or `unauthorized` from the store lands in the step log by name.
 ///
-/// `--max-time` sits under the exec timeout so a stalled upload comes back as
-/// curl's exit 28 with this script's output, rather than as the daemon's kill
-/// with none.
+/// Check the content-addressed blob before every attempt, including after an
+/// ambiguous failure. Only transient transport/server failures are retried.
+/// Every request shares one deadline below the exec timeout, so a slow store
+/// cannot multiply the step budget. The controller independently verifies the
+/// uploaded blob before publishing its manifest.
 fn guest_push_command(tarball: &str, with_token: bool, timeout: Duration) -> String {
     let auth = if with_token {
         " -H \"Authorization: Bearer $CI_ARTIFACT_TOKEN\""
@@ -5432,17 +5433,35 @@ fn guest_push_command(tarball: &str, with_token: bool, timeout: Duration) -> Str
     };
     let max_time = timeout.as_secs().saturating_sub(10).max(5);
     format!(
-        "f={f}; out={f}.push; \
+        "f={f}; out={f}.push; headers={f}.headers; \
          command -v curl >/dev/null 2>&1 || {{ echo 'the guest has no curl'; exit 127; }}; \
          d=$(sha256sum \"$f\" | cut -d' ' -f1) || {{ echo 'sha256sum failed'; exit 1; }}; \
          s=$(wc -c < \"$f\" | tr -d ' '); \
-         code=$(curl -sS -o \"$out\" -w '%{{http_code}}' --connect-timeout 15 --max-time {max_time} \
+         start=$(date +%s); deadline=$((start + {max_time})); code=000; rc=28; \
+         uploaded() {{ echo \"digest=$d\"; echo \"size=$s\"; echo 'http=200'; echo 'curl=0'; \
+         rm -f \"$out\" \"$headers\"; exit 0; }}; \
+         for attempt in 1 2 3 4; do \
+         now=$(date +%s); left=$((deadline - now)); [ \"$left\" -gt 0 ] || break; \
+         head_time=$left; [ \"$head_time\" -le 15 ] || head_time=15; \
+         head_code=$(curl -sS -I -o \"$headers\" -w '%{{http_code}}' --connect-timeout 15 \
+         --max-time \"$head_time\"{auth} \"$CI_ARTIFACT_URL/blobs/$d\"); head_rc=$?; \
+         length=$(awk 'tolower($1) == \"content-length:\" {{ gsub(\"[[:space:]]\", \"\", $2); print $2 }}' \"$headers\" 2>/dev/null); \
+         if [ \"$head_rc\" -eq 0 ] && [ \"$head_code\" = 200 ] && [ \"$length\" = \"$s\" ]; then uploaded; fi; \
+         [ \"$attempt\" -le 3 ] || break; \
+         now=$(date +%s); left=$((deadline - now)); [ \"$left\" -gt 0 ] || break; \
+         put_time=$((left - 15)); [ \"$put_time\" -gt 0 ] || break; \
+         stats=$(curl -sS -o \"$out\" -w '%{{http_code}} %{{size_upload}} %{{time_total}}' \
+         --connect-timeout 15 --max-time \"$put_time\" --speed-limit 1024 --speed-time 30 \
          -X PUT -H 'Content-Type: application/octet-stream'{auth} -T \"$f\" \
          \"$CI_ARTIFACT_URL/blobs/$d\"); rc=$?; \
+         set -- $stats; code=${{1:-000}}; \
+         echo \"[ci] direct upload attempt $attempt: HTTP $code, curl $rc, uploaded ${{2:-0}} bytes in ${{3:-0}} seconds\"; \
+         if [ \"$rc\" -eq 0 ]; then case \"$code\" in 2*) uploaded;; \
+         408|429|500|502|503|504) ;; *) break;; esac; \
+         else case \"$rc\" in 5|6|7|18|28|52|55|56) ;; *) break;; esac; fi; \
+         sleep 1; done; \
          echo \"digest=$d\"; echo \"size=$s\"; echo \"http=$code\"; echo \"curl=$rc\"; \
-         if [ \"$rc\" -ne 0 ]; then head -c 600 \"$out\" 2>/dev/null; echo; rm -f \"$out\"; exit 1; fi; \
-         case \"$code\" in 2*) rm -f \"$out\"; exit 0;; esac; \
-         head -c 600 \"$out\" 2>/dev/null; echo; rm -f \"$out\"; exit 1",
+         head -c 600 \"$out\" 2>/dev/null; echo; rm -f \"$out\" \"$headers\"; exit 1",
         f = shell_quote(tarball),
     )
 }
@@ -5973,12 +5992,125 @@ jobs:
         let cmd = guest_push_command("/tmp/s.artifact.tar.gz", true, Duration::from_secs(300));
         assert!(!cmd.contains('\\'), "{cmd}");
         assert!(!cmd.contains("$($("), "{cmd}");
-        assert!(cmd.contains("--max-time 290"), "{cmd}");
+        assert!(cmd.contains("deadline=$((start + 290))"), "{cmd}");
         assert!(cmd.contains("'%{http_code}'"), "{cmd}");
         // Every exit path prints a newline-terminated line last.
-        for tail in ["echo; rm -f \"$out\"; exit 1", "exit 127;", "exit 0;;"] {
+        for tail in ["echo; rm -f \"$out\" \"$headers\"; exit 1", "exit 127;", "exit 0;"] {
             assert!(cmd.contains(tail), "missing {tail:?} in {cmd}");
         }
+    }
+
+    /// Exercise the actual guest shell/curl against HTTP, including an upload
+    /// stored successfully while its final response times out. A retry must
+    /// check the stored blob rather than send its body a second time.
+    #[tokio::test]
+    async fn guest_upload_retries_transient_failures_and_reconciles_lost_responses() {
+        use axum::{body::{Body, Bytes}, extract::State, http::{Method, Response}, routing::any, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        #[derive(Clone)]
+        struct Store {
+            mode: &'static str,
+            puts: Arc<AtomicUsize>,
+            stored: Arc<AtomicBool>,
+            payload: Arc<Vec<u8>>,
+        }
+        async fn serve(State(s): State<Store>, method: Method, body: Bytes) -> Response<Body> {
+            if method == Method::HEAD {
+                let present = s.stored.load(Ordering::SeqCst) || s.mode == "wrong-size";
+                let size = s.payload.len() + usize::from(s.mode == "wrong-size");
+                return Response::builder().status(if present { 200 } else { 404 })
+                    .header("Content-Length", if present { size } else { 0 })
+                    .body(Body::empty()).unwrap();
+            }
+            assert_eq!(method, Method::PUT);
+            assert_eq!(body.as_ref(), s.payload.as_slice());
+            let attempt = s.puts.fetch_add(1, Ordering::SeqCst);
+            let status = match s.mode {
+                "forbidden" => 403,
+                "unavailable" => 503,
+                "transient" if attempt == 0 => 503,
+                _ => {
+                    s.stored.store(true, Ordering::SeqCst);
+                    if s.mode == "lost-response" {
+                        tokio::time::sleep(Duration::from_secs(40)).await;
+                    }
+                    201
+                }
+            };
+            Response::builder().status(status).body(Body::empty()).unwrap()
+        }
+        for (mode, success, puts) in [
+            ("transient", true, 2), ("lost-response", true, 1),
+            ("forbidden", false, 1), ("unavailable", false, 3), ("wrong-size", true, 1),
+        ] {
+            let payload = Arc::new(b"nonempty disposable upload payload".repeat(100));
+            let s = Store { mode, puts: Arc::new(AtomicUsize::new(0)),
+                stored: Arc::new(AtomicBool::new(false)), payload: payload.clone() };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = Router::new().route("/blobs/{digest}", any(serve)).with_state(s.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+            let file = std::env::temp_dir().join(format!("ci-upload-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&file, payload.as_slice()).unwrap();
+            let command = guest_push_command(file.to_str().unwrap(), false, Duration::from_secs(65));
+            let result = tokio::time::timeout(Duration::from_secs(65),
+                tokio::process::Command::new("sh").arg("-c").arg(command)
+                    .env("CI_ARTIFACT_URL", format!("http://{address}"))
+                    .kill_on_drop(true).output()).await.unwrap().unwrap();
+            server.abort();
+            std::fs::remove_file(&file).unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert_eq!(result.status.success(), success, "{mode}: {text}");
+            assert_eq!(s.puts.load(Ordering::SeqCst), puts, "{mode}: {text}");
+            if mode == "lost-response" {
+                assert!(text.contains("curl 28"), "the final response must actually time out: {text}");
+            }
+            let receipt = parse_guest_push(&output(result.status.code().unwrap(), &text));
+            if success {
+                assert_eq!(receipt.unwrap(), (format!("{:x}", sha2::Sha256::digest(payload.as_slice())), payload.len() as u64));
+            } else { assert!(receipt.is_err(), "{mode}: {text}"); }
+        }
+    }
+
+    /// A continuously progressing HTTP exchange must not be cut off by a
+    /// per-attempt timer before the enclosing upload budget expires.
+    #[tokio::test]
+    #[ignore = "real curl deadline regression takes five minutes; run explicitly on Linux"]
+    async fn guest_upload_allows_progress_beyond_five_minutes() {
+        use axum::{body::{Body, Bytes}, http::{Method, Response}, routing::any, Router};
+        async fn serve(method: Method, body: Bytes) -> Response<Body> {
+            if method == Method::HEAD {
+                return Response::builder().status(404).body(Body::empty()).unwrap();
+            }
+            assert_eq!(method, Method::PUT);
+            assert_eq!(body.as_ref(), b"progressing upload");
+            // Keep the real curl transfer above its low-speed threshold for
+            // longer than the former 290-second absolute attempt limit.
+            let stream = futures::stream::unfold(0, |n| async move {
+                if n == 300 { return None; }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, std::io::Error>(Bytes::from(vec![b'.'; 4096])), n + 1))
+            });
+            Response::builder().status(201).body(Body::from_stream(stream)).unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route("/blobs/{digest}", any(serve));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let file = std::env::temp_dir().join(format!("ci-upload-progress-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"progressing upload").unwrap();
+        let command = guest_push_command(file.to_str().unwrap(), false, Duration::from_secs(350));
+        let result = tokio::time::timeout(Duration::from_secs(350),
+            tokio::process::Command::new("sh").arg("-c").arg(command)
+                .env("CI_ARTIFACT_URL", format!("http://{address}"))
+                .kill_on_drop(true).output()).await.unwrap().unwrap();
+        server.abort();
+        std::fs::remove_file(file).unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success(), "{text}");
+        assert!(!text.contains("attempt 2:"), "a progressing transfer was restarted: {text}");
+        assert_eq!(parse_guest_push(&output(0, &text)).unwrap(),
+            (format!("{:x}", sha2::Sha256::digest(b"progressing upload")), 18));
     }
 
     #[test]

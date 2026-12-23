@@ -1293,7 +1293,17 @@ record remains compatibility metadata, not proof of physical-stream health.
 Once a retirement is journaled, older poolers cannot read that new journal
 field; binary rollback must retain support for it.
 
-This does not retire an entire database or a former physical writer. For
+After a successor standby (one prepared with a `predecessor`) is bound, the
+same request retires the previous VM it replaced on that host: the old source
+of the same cluster. That host must hold a source record for the VM that
+proves the standby's writer replaced it: either the irrevocable handoff grant
+to that writer's VM, or a supersession that recorded that writer's VM as the
+forced-promotion candidate. The old VM must report the same PostgreSQL system
+identifier. It is drained and deleted exactly as above, and no logical slot is
+involved. Deleting a superseded source discards any commits it acknowledged but
+never streamed; copy what you need from it first.
+
+This does not retire an entire database or a writer that is still current. For
 consumer investigation, `GET /api/schemas/<database>/sessions` returns session
 identities from the currently bound, already-warm VM, without SQL text or
 credentials. An unavailable/cold VM is an error, never an empty-session proof.
@@ -1331,8 +1341,10 @@ This protocol is operator-driven planned handoff, not automatic failover.
 For switch-back, call `physical-prepare` on the activated writer with a new
 generation. Both peers must advertise `physical_successor`. The request links
 the new operation to the preceding activation and source grant, retains the
-replication credential, and seeds a fresh VM in the other region. It never
-reuses or rewinds a former writer. Repeat `physical-handoff` after verification.
+replication credential, and seeds a fresh VM in the other region. After a
+forced promotion, the superseded source's recorded supersession takes the
+grant's place (see below). It never reuses or rewinds a former writer. Repeat
+`physical-handoff` after verification.
 Current operations and immutable history are persisted together; an old VM's
 grant permanently revokes that VM even after later switches. Stale requests
 and queued seed workers cannot mutate a newer generation.
@@ -1378,7 +1390,11 @@ Replication is asynchronous. **Commits the source acknowledged but had not
 streamed to the standby are lost.** The promoted server starts a new timeline
 at the replay position. The old source's data directory diverges from that
 point, and no path rewinds or reattaches it. To return to two regions, seed a
-fresh standby from the new writer.
+fresh standby from the new writer: once the old source host has recorded its
+supersession (below), call `physical-prepare` on the forced writer with a new
+generation, then `physical-standby-bind`, then `retire-previous` with the
+superseded source as `previous_vm_id`. A later planned handoff back to that
+host works as usual.
 
 A returning source cannot tell on its own whether it was replaced. At startup,
 the pooler marks every still-bound, unfinished source with a configured peer as
@@ -1387,7 +1403,12 @@ stays closed while it lasts. A watcher asks the peer for its physical record
 immediately and then every 15 seconds:
 
 - If the peer reports a forced promotion of this exact source VM, the source
-  durably records the fence phase `superseded`. It closes the tenant database
+  durably records the fence phase `superseded`, together with the promoted
+  candidate VM when the peer's record is of the same generation. That
+  candidate is the proof a later successor standby on this host needs; a
+  supersession recorded without one (by an older pooler, or from a record of
+  another generation) still fences, but a standby cannot be rebuilt on this
+  host from it. It closes the tenant database
   in its guest, best effort, and journals an error. `unfence`, handoff
   authorization, grants, and confirmation all refuse a superseded source,
   permanently.

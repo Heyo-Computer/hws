@@ -1780,11 +1780,22 @@ Anything reading *out* of a guest must end its output with a newline. The serial
 path frames output with newline-delimited markers, so `base64 -w0` — one
 unterminated line — hangs the operation in `running` forever.
 
-### Artifacts leave the guest the same way, in chunks
+### Artifacts upload directly, with exec chunks as a fallback
 
-`ci/upload-artifact` packs its `path` to a tarball in the guest, then reads the
-tarball out through exec and `base64` — the daemon's file routes do not reach a
-guest path in that direction either. The read is chunked (`dd … | base64`, 1 MiB
+`ci/upload-artifact` packs its `path` to a tarball in the guest. When the sink
+and admission policy allow direct uploads, the guest sends it to the artifact
+store. Transient network failures and HTTP 408, 429, 500, 502, 503 and 504 receive
+up to three PUT attempts within a shared nine-hundred-second budget, capped by
+the remaining step budget. Each attempt checks the blob's digest-addressed URL
+and length first, so a lost final response need not cause another upload. A
+progressing PUT can use the remaining budget, reserving fifteen seconds for a
+final presence check; an idle transfer has a 30-second low-speed timeout. Permanent
+rejections are not retried. Attempt logs include the status, bytes sent and
+elapsed time; CI independently verifies the blob before publishing its manifest.
+
+When direct upload is unavailable or fails, CI reads the tarball through exec
+and `base64` — the daemon's file routes do not reach a guest path in that
+direction either. The read is chunked (`dd … | base64`, 1 MiB
 of raw bytes per exec) because the output side has no argv limit but does have a
 clock: on firecracker every byte crosses the emulated serial console, and one
 exec for the whole tarball meets one fixed guest timeout. At a flat 600 seconds
@@ -2238,9 +2249,18 @@ retire the affected predictions, including passed predictions of the wrong tree.
 Candidates are immutable commits under `refs/heads/ci-candidates/`. Ordinary CI
 workers validate each exact revision. Only the oldest unresolved request can
 publish against the actual trunk base. A failed combined prediction cannot reject
-B before A resolves. All candidate workflows run with unknown changed paths, so
-path filters cannot reuse evidence from another combination. Every earlier change
-is treated as a potential dependency; path-disjoint changes do not bypass FIFO.
+B before A resolves. Candidate path filters compare the candidate's parent to
+its combined tree: B on top of A selects B's changes, while A is validated
+separately and must land before B can publish. Already-landed trunk changes do
+not select extra workflows. Each submission's entire patch becomes one commit,
+so multi-commit submissions retain all their changed paths. Workflow filters
+declare shared source, test and build inputs; they do not infer a dependency
+graph like Uber's target-hash calculation. A failed diff or non-UTF-8 path fails
+candidate preparation before its ref is pushed; neither becomes unknown paths
+or silently selects every workflow. Large diffs retain their complete path set.
+Selected workflows still validate the exact candidate; evidence is not reused
+from another combination.
+Path-disjoint changes do not bypass FIFO.
 
 Queue requests, candidate identities and validation membership survive controller
 restart. An unexpected trunk move invalidates affected predictions and schedules
