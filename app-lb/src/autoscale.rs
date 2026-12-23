@@ -877,7 +877,7 @@ impl Autoscaler {
     ///
     /// Runs after the re-probe, so a replica that recovered this tick is
     /// healthy again and left alone.
-    fn replace_unhealthy(&self, d: &Arc<Deployment>) {
+    async fn replace_unhealthy(&self, d: &Arc<Deployment>) {
         let Some(after) = d.spec.health.replace_after() else {
             return;
         };
@@ -915,6 +915,24 @@ impl Autoscaler {
                 }
                 continue;
             }
+            // A workspace successor must see the retiring VM's final capture,
+            // not the previous snapshot. Fence before freeing its capacity slot;
+            // reap_drained queues the capture later in this reconciliation pass.
+            // Keep the fence through stop/capture failures and controller restart.
+            let _creates = if Self::has_workspace(d) {
+                let guard = self.workspace_recovery_guard().await;
+                if !self.is_live(d) || crate::rollout::reserved(d) {
+                    return;
+                }
+                if let Err(error) = self.workspaces.begin_replacement(&d.spec.id, 1) {
+                    tracing::warn!(deployment = %d.spec.id, sandbox = %b.sandbox_id, %error,
+                        "could not fence unhealthy workspace replacement");
+                    continue;
+                }
+                Some(guard)
+            } else {
+                None
+            };
             if b.mark_replacing() {
                 tracing::warn!(
                     deployment = %d.spec.id,
@@ -1063,7 +1081,7 @@ impl Autoscaler {
         // a replica that stayed dead is retired here so the count below no
         // longer includes it.
         if !rolling {
-            self.replace_unhealthy(d);
+            self.replace_unhealthy(d).await;
             self.recover_retained_workloads(d, fleet).await;
         }
 
@@ -5493,8 +5511,8 @@ mod tests {
     /// The 2026-12-12 report: a replica whose program died was marked unhealthy
     /// and then left in the pool, still counted as capacity, so nothing booted
     /// a successor and every request failed until the VM was deleted by hand.
-    #[test]
-    fn a_replica_unhealthy_past_the_limit_is_retired_and_frees_its_slot() {
+    #[tokio::test]
+    async fn a_replica_unhealthy_past_the_limit_is_retired_and_frees_its_slot() {
         let mut one = spec();
         one.scaling.min_replicas = 1;
         one.scaling.max_replicas = 1;
@@ -5505,22 +5523,22 @@ mod tests {
         assert!(!d.can_grow(), "a healthy replica fills the only slot");
 
         dead.unhealthy_secs_ago(crate::config::DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS - 5);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(!dead.is_replacing(), "inside the grace period it may still come back");
 
         dead.unhealthy_secs_ago(crate::config::DEFAULT_REPLACE_UNHEALTHY_AFTER_SECS + 1);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(dead.is_replacing());
         assert!(dead.is_draining(), "a retired replica admits nothing new");
         assert!(d.can_grow(), "its successor may boot at max_replicas");
 
         // Idempotent: a second tick neither double-counts nor un-retires it.
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(dead.is_replacing() && dead.is_draining());
     }
 
-    #[test]
-    fn replace_after_zero_never_retires_a_replica() {
+    #[tokio::test]
+    async fn replace_after_zero_never_retires_a_replica() {
         let mut off = spec();
         off.health.replace_after_secs = Some(0);
         let (a, reg) = autoscaler_against("http://127.0.0.1:1", off);
@@ -5528,12 +5546,12 @@ mod tests {
         let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
         dead.unhealthy_secs_ago(86_400);
         d.set_backends(vec![dead.clone()]);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(!dead.is_replacing());
     }
 
-    #[test]
-    fn a_custom_replace_after_is_honoured() {
+    #[tokio::test]
+    async fn a_custom_replace_after_is_honoured() {
         let mut quick = spec();
         quick.health.replace_after_secs = Some(10);
         let (a, reg) = autoscaler_against("http://127.0.0.1:1", quick);
@@ -5541,14 +5559,14 @@ mod tests {
         let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
         dead.unhealthy_secs_ago(11);
         d.set_backends(vec![dead.clone()]);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(dead.is_replacing());
     }
 
     /// `retain` keeps a replica's data disk on the VM itself; without a
     /// workspace to capture first, killing it would lose that data.
-    #[test]
-    fn a_retained_replica_without_a_workspace_is_never_killed_automatically() {
+    #[tokio::test]
+    async fn a_retained_replica_without_a_workspace_is_never_killed_automatically() {
         let mut retained = spec();
         retained.scaling.idle_action = IdleAction::Retain;
         let (a, reg) = autoscaler_against("http://127.0.0.1:1", retained);
@@ -5556,7 +5574,7 @@ mod tests {
         let dead = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
         dead.unhealthy_secs_ago(3_600);
         d.set_backends(vec![dead.clone()]);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(!dead.is_replacing() && !dead.is_draining());
         assert!(!dead.note_replace_refusal(), "the refusal was already logged, once");
         dead.set_healthy(true);
@@ -5565,15 +5583,15 @@ mod tests {
 
     /// Scale-down already chose it as surplus; replacing it would boot a VM
     /// nobody asked for.
-    #[test]
-    fn a_draining_replica_is_not_replaced() {
+    #[tokio::test]
+    async fn a_draining_replica_is_not_replaced() {
         let (a, reg) = autoscaler();
         let d = reg.get("demo").unwrap();
         let leaving = Arc::new(VmBackend::new("sb-1".into(), "10.0.0.1:8080".parse().unwrap()));
         leaving.set_draining(true);
         leaving.unhealthy_secs_ago(3_600);
         d.set_backends(vec![leaving.clone()]);
-        a.replace_unhealthy(&d);
+        a.replace_unhealthy(&d).await;
         assert!(!leaving.is_replacing());
     }
 
@@ -5801,6 +5819,54 @@ mod tests {
             let mut s = spec();
             s.scaling.idle_action = IdleAction::Retain;
             s
+        }
+
+        #[tokio::test]
+        async fn unhealthy_workspace_replacement_cannot_boot_before_capture() {
+            for stop_fails in [false, true] {
+                let (url, _, server) = daemon(stop_fails).await;
+                let mut s = retained();
+                s.scaling.min_replicas = 1;
+                s.scaling.max_replicas = 1;
+                s.vm.as_mut().unwrap().workspace = Some(serde_json::from_value(
+                    serde_json::json!({"store":"/unused"}),
+                ).unwrap());
+                let (scaler, registry) = autoscaler_against(&url, s);
+                let d = registry.get("demo").unwrap();
+                let root = registry.state_dir().parent().unwrap().join("workspaces/demo");
+                let old_digest = "a".repeat(64);
+                std::fs::create_dir_all(root.join("snapshots").join(&old_digest)).unwrap();
+                let record = crate::workspace::WorkspaceRecord {
+                    initialized: true,
+                    digest: Some(old_digest.clone()),
+                    ..Default::default()
+                };
+                std::fs::write(root.join("state.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+                assert_eq!(scaler.workspaces.load(), 1);
+                scaler.workspaces.note_seeded("demo", "sb-1", Some(old_digest.clone()), 0);
+                let dead = Arc::new(VmBackend::new("sb-1".into(), "127.0.0.1:1".parse().unwrap()));
+                dead.unhealthy_secs_ago(3_600);
+                d.set_backends(vec![dead.clone()]);
+                assert_eq!(scaler.workspaces.seed_for_create(&d).unwrap().unwrap().digest, Some(old_digest.clone()));
+
+                // This is the interval that used to boot a successor from the
+                // old snapshot: replacement is marked, but retirement has not
+                // yet queued the old VM's capture.
+                scaler.replace_unhealthy(&d).await;
+                assert!(dead.is_replacing());
+                assert!(scaler.workspaces.seed_for_create(&d).is_err(), "cannot boot from the stale snapshot before retirement");
+                scaler.replace_unhealthy(&d).await;
+                scaler.reap_drained(&d).await;
+                assert_eq!(scaler.workspaces.is_pending("demo", "sb-1"), !stop_fails);
+                assert!(scaler.workspaces.seed_for_create(&d).is_err(), "a failed stop or pending capture must still block replacement");
+                assert_eq!(scaler.workspaces.status(&d).unwrap().digest, Some(old_digest));
+                // Reload the durable state, as on controller restart. Neither
+                // an empty backend pool nor an unqueued failed stop clears it.
+                scaler.workspaces.load();
+                assert!(scaler.workspaces.seed_for_create(&d).is_err());
+                server.abort();
+                std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap()).unwrap();
+            }
         }
 
         #[tokio::test]

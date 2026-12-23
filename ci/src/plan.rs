@@ -118,8 +118,8 @@ impl Plan {
             for (index, matrix) in combos.into_iter().enumerate() {
                 let key = unique_key(id, &matrix, index, &mut used_keys);
                 let display = display_label(job, id, &matrix);
-                // Job-level env is substituted against the matrix now, so
-                // `env: { TARGET: "${{ matrix.target }}" }` differs per cell.
+                // Resolve matrix-only env now; runtime scopes must survive
+                // planning until the executor has loaded secrets and vars.
                 let mut cell = JobPlan {
                     key,
                     base_id: id.clone(),
@@ -191,7 +191,7 @@ fn substitute_matrix(job: &mut JobPlan) {
     job.env = job
         .env
         .iter()
-        .map(|(k, v)| (k.clone(), ctx.substitute(v)))
+        .map(|(k, v)| (k.clone(), ctx.substitute_available(v)))
         .collect();
     job.vm.env_vars = job
         .vm
@@ -791,6 +791,10 @@ jobs:
         - "rustup target add ${{ matrix.target }}"
     env:
       JOB_TARGET: "${{ matrix.target }}"
+      CI_RUST_CACHE_MODE: "${{ vars.CI_RUST_CACHE_MODE || secrets.CI_RUST_CACHE_MODE }}"
+      CACHE_KEY: "${{ secrets.CACHE_KEY }}"
+      CACHE_PREFIX: "${{ format('{0}-{1}', matrix.target, vars.PREFIX) }}"
+      CACHE_FALLBACK: "${{ vars.MISSING || 'off' }}"
     strategy:
       matrix:
         target: [x86_64]
@@ -801,6 +805,20 @@ jobs:
         assert_eq!(p.jobs[0].vm.env_vars["TARGET"], "x86_64");
         assert_eq!(p.jobs[0].env["JOB_TARGET"], "x86_64");
         assert_eq!(p.jobs[0].vm.setup_hooks[0], "rustup target add x86_64");
+        // A retained plan carries references, never secret values. Resolve
+        // those references only once the executor has populated both scopes.
+        let job: JobPlan = serde_json::from_str(&serde_json::to_string(&p.jobs[0]).unwrap()).unwrap();
+        let mut runtime = job.base_context();
+        for vars in [serde_json::json!({"CI_RUST_CACHE_MODE":"read-write", "PREFIX":"shared"}),
+                     serde_json::json!({"PREFIX":"shared"})] {
+            runtime.set("vars", vars.clone());
+            runtime.set("secrets", serde_json::json!({"CI_RUST_CACHE_MODE":"read-only", "CACHE_KEY":"runtime-key"}));
+            let mode = if vars.get("CI_RUST_CACHE_MODE").is_some() { "read-write" } else { "read-only" };
+            assert_eq!(runtime.substitute(&job.env["CI_RUST_CACHE_MODE"]), mode);
+            assert_eq!(runtime.substitute(&job.env["CACHE_KEY"]), "runtime-key");
+            assert_eq!(runtime.substitute(&job.env["CACHE_PREFIX"]), "x86_64-shared");
+            assert_eq!(runtime.substitute(&job.env["CACHE_FALLBACK"]), "off");
+        }
     }
 
     #[test]
