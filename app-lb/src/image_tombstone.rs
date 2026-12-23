@@ -64,12 +64,13 @@ impl Record {
 }
 
 #[derive(Debug)]
-pub struct Store { local:FileCollection,shared:Option<Arc<crate::fleet_pg::PgStore>> }
+pub struct Store { local:FileCollection,shared:Option<Arc<crate::fleet_pg::PgStore>>,host:Option<String> }
 impl Store {
     pub fn new(state:&Path)->Self {Self{local:FileCollection::new(state.with_extension("image-tombstones"),".json",
-        FileOptions{private:true,..FileOptions::SYNCED}),shared:None}}
+        FileOptions{private:true,..FileOptions::SYNCED}),shared:None,host:None}}
+    pub fn with_host(mut self,host:&str)->Self {self.host=Some(host.into());self}
     pub fn with_shared(mut self,pg:Arc<crate::fleet_pg::PgStore>)->Self {self.shared=Some(pg);self}
-    pub fn host(&self)->&str {self.shared.as_ref().map(|pg|pg.host()).unwrap_or("local")}
+    pub fn host(&self)->&str {self.host.as_deref().unwrap_or_else(||self.shared.as_ref().map(|pg|pg.host()).unwrap_or("local"))}
     fn read(&self,name:&str)->Result<Option<(Vec<u8>,u64)>,String> {
         if !crate::images::is_catalog_name(name){return Err("invalid image name".into());}
         match &self.shared {
@@ -454,14 +455,20 @@ mod tests {
     #[test]
     #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
     fn shared_image_completion_waits_for_every_copy() {
-        let pg=crate::fleet_pg::tests::test_store("image_tombstone","host-a").unwrap();
-        let peer=crate::fleet_pg::tests::peer(&pg,"host-b");
+        let pg=crate::fleet_pg::tests::test_store("image_tombstone","host-a/100").unwrap();
+        let peer=crate::fleet_pg::tests::peer(&pg,"host-b/200");
         let root=tempfile::tempdir().unwrap();
-        let a=Store::new(&root.path().join("a")).with_shared(pg);
-        let b=Store::new(&root.path().join("b")).with_shared(peer);
+        let registry=|name:&str,host:&str,pg|crate::registry::Registry::new(root.path().join(name).with_extension("json"))
+            .with_fleet(Arc::new(FileCollection::new(root.path().join(name),".json",FileOptions::SYNCED)),host)
+            .with_company_deletion_store(pg);
+        let a=registry("a","host-a",pg.clone()).image_tombstones;
+        let b=registry("b","host-b",peer).image_tombstones;
         let spec=spec();
         a.reserve(&spec,"image",false).unwrap();a.finish(&spec,"image").unwrap();
         b.reserve(&spec,"image",false).unwrap();b.finish(&spec,"image").unwrap();
+        let a=registry("restarted","host-a",crate::fleet_pg::tests::peer(&pg,"host-a/300")).image_tombstones;
+        assert_eq!(a.get("image").unwrap().unwrap().copies.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["host-a".into(),"host-b".into()]));
         a.begin(&spec,"image","delete-1",false).unwrap();
         assert!(b.excluded("image"));
         acknowledge(&a,"image","erased");

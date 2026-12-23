@@ -54,17 +54,18 @@ impl Record {
 }
 
 #[derive(Debug)]
-pub struct Store { records: FileCollection, shared: Option<Arc<crate::fleet_pg::PgStore>> }
+pub struct Store { records: FileCollection, shared: Option<Arc<crate::fleet_pg::PgStore>>, host: Option<String> }
 
 impl Store {
     pub fn new(state: &Path) -> Self {
         Self { records: FileCollection::new(state.with_extension("deployment-tombstones"), ".json",
-            FileOptions { private:true, ..FileOptions::SYNCED }), shared:None }
+            FileOptions { private:true, ..FileOptions::SYNCED }), shared:None, host:None }
     }
 
+    pub fn with_host(mut self, host: &str) -> Self { self.host=Some(host.into()); self }
     pub fn with_shared(mut self, pg: Arc<crate::fleet_pg::PgStore>) -> Self { self.shared=Some(pg); self }
 
-    pub fn host(&self) -> &str { self.shared.as_ref().map(|pg|pg.host()).unwrap_or("local") }
+    pub fn host(&self) -> &str { self.host.as_deref().unwrap_or_else(||self.shared.as_ref().map(|pg|pg.host()).unwrap_or("local")) }
 
     fn read(&self, id: &str) -> Result<Option<(Vec<u8>,u64)>,String> {
         match &self.shared {
@@ -214,11 +215,14 @@ mod tests {
     #[test]
     #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
     fn shared_deployment_receipt_waits_for_offline_controller_and_retention() {
-        let pg=crate::fleet_pg::tests::test_store("deployment_tombstone","host-a").unwrap();
-        let peer=crate::fleet_pg::tests::peer(&pg,"host-b");
+        let pg=crate::fleet_pg::tests::test_store("deployment_tombstone","host-a/100").unwrap();
+        let peer=crate::fleet_pg::tests::peer(&pg,"host-b/200");
         let root=tempfile::tempdir().unwrap();
-        let a=Store::new(&root.path().join("a")).with_shared(pg);
-        let b=Store::new(&root.path().join("b")).with_shared(peer);
+        let registry=|name:&str,host:&str,pg|crate::registry::Registry::new(root.path().join(name).with_extension("json"))
+            .with_fleet(Arc::new(FileCollection::new(root.path().join(name),".json",FileOptions::SYNCED)),host)
+            .with_company_deletion_store(pg);
+        let a=registry("a","host-a",pg.clone()).deployment_tombstones;
+        let b=registry("b","host-b",peer).deployment_tombstones;
         let spec:DeploymentSpec=serde_json::from_value(serde_json::json!({
             "id":"web","account_id":"account","namespace":"team","routes":[],
             "vm":{"driver":"kvm","port":8080}})).unwrap();
@@ -226,6 +230,7 @@ mod tests {
         let record=a.begin(&spec,&DeploymentState::default(),request.clone(),20,
             BTreeSet::from(["host-a".into(),"host-b".into()])).unwrap();
         assert!(b.excludes("web"));
+        let a=registry("restarted","host-a",crate::fleet_pg::tests::peer(&pg,"host-a/300")).deployment_tombstones;
         a.acknowledge("web",false,21).unwrap();
         assert_eq!(a.get("web").unwrap().unwrap().status()["state"],"retaining");
         b.begin(&spec,&DeploymentState::default(),request,30,BTreeSet::new()).unwrap();

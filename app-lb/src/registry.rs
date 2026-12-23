@@ -358,6 +358,10 @@ impl Registry {
     pub fn with_fleet(mut self, fleet: Arc<dyn Collection>, host: &str) -> Self {
         self.fleet = Some(fleet);
         self.fleet_host = Some(host.to_string());
+        // Cleanup acknowledgements belong to a fleet member, not its current
+        // PostgreSQL writer process. Keep them valid across restarts.
+        self.deployment_tombstones = self.deployment_tombstones.with_host(host);
+        self.image_tombstones = self.image_tombstones.with_host(host);
         self
     }
 
