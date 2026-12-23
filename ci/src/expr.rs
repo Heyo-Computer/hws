@@ -87,6 +87,16 @@ impl Context {
     /// into `rm -rf /tmp/`; leaving the text in place makes the mistake visible
     /// in the log and usually fails the step.
     pub fn substitute(&self, input: &str) -> String {
+        self.substitute_scopes(input, false)
+    }
+
+    /// Resolve planning-time values without erasing expressions whose scopes
+    /// (such as secrets and vars) are only installed by the executor.
+    pub fn substitute_available(&self, input: &str) -> String {
+        self.substitute_scopes(input, true)
+    }
+
+    fn substitute_scopes(&self, input: &str, defer_missing: bool) -> String {
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
         while let Some(start) = rest.find("${{") {
@@ -98,7 +108,7 @@ impl Context {
                 return out;
             };
             let expr = &body[..end];
-            match self.eval(expr) {
+            match self.eval_scopes(expr, defer_missing) {
                 Ok(v) => out.push_str(&to_display(&v)),
                 Err(_) => out.push_str(&rest[start..start + 3 + end + 2]),
             }
@@ -129,11 +139,16 @@ impl Context {
 
     /// Evaluate one expression body (the text between `${{` and `}}`).
     pub fn eval(&self, expr: &str) -> Result<Value, ExprError> {
+        self.eval_scopes(expr, false)
+    }
+
+    fn eval_scopes(&self, expr: &str, defer_missing: bool) -> Result<Value, ExprError> {
         let tokens = tokenize(expr)?;
         let mut p = Parser {
             tokens: &tokens,
             pos: 0,
             ctx: self,
+            defer_missing,
         };
         let v = p.parse_or()?;
         if p.pos != p.tokens.len() {
@@ -397,6 +412,7 @@ struct Parser<'a> {
     tokens: &'a [Tok],
     pos: usize,
     ctx: &'a Context,
+    defer_missing: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -546,6 +562,9 @@ impl<'a> Parser<'a> {
                 }
                 // Just the scope. `parse_primary`'s postfix loop walks the rest,
                 // so a path and a call result take the same route.
+                if self.defer_missing && !self.ctx.root.contains_key(&name) {
+                    return Err(ExprError::UnavailableScope(name));
+                }
                 Ok(self.ctx.lookup(&[name]))
             }
             other => Err(ExprError::Unexpected(format!("{other:?}"))),
@@ -641,6 +660,7 @@ pub enum ExprError {
     Unexpected(String),
     Trailing(String),
     UnknownFunction(String),
+    UnavailableScope(String),
 }
 
 impl fmt::Display for ExprError {
@@ -653,6 +673,7 @@ impl fmt::Display for ExprError {
             Self::TrailingDot(p) => write!(f, "{p:?} ends with a `.` and no property"),
             Self::Unexpected(t) => write!(f, "unexpected {t} in an expression"),
             Self::Trailing(t) => write!(f, "unexpected {t} after the end of an expression"),
+            Self::UnavailableScope(s) => write!(f, "expression scope {s} is not available yet"),
             Self::UnknownFunction(n) => write!(
                 f,
                 "no such function {n}(); available: contains, startsWith, endsWith, \
