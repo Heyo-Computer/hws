@@ -951,10 +951,14 @@ impl Workspaces {
     }
 
     pub fn retirement_protects(&self, sandbox: &str) -> bool {
-        self.records.lock().unwrap().iter().any(|(id,r)|!self.workspace_disk_history_released(id) && self.registry.retirement_frozen(id)
-            && (r.seeds.contains_key(sandbox) || r.captured_from.as_deref()==Some(sandbox)
+        // Check local references first: retirement_frozen reads shared state.
+        // An unrelated workspace must not add a database round trip for every
+        // sandbox inspected during adoption or reconciliation.
+        self.records.lock().unwrap().iter().any(|(id,r)|
+            (r.seeds.contains_key(sandbox) || r.captured_from.as_deref()==Some(sandbox)
                 || r.pending.iter().any(|p|p.sandbox_id==sandbox)
-                || r.recoveries.iter().any(|o|o.request.source_sandbox_id==sandbox)))
+                || r.recoveries.iter().any(|o|o.request.source_sandbox_id==sandbox))
+            && !self.workspace_disk_history_released(id) && self.registry.retirement_frozen(id))
     }
 
     pub fn retirement_blocker(&self, id: &str) -> Option<String> {

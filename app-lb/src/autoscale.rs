@@ -3176,12 +3176,6 @@ impl Autoscaler {
             self.recover_allocations(d, &indexed).await;
         }
         for info in &fleet {
-            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
-            if self.registry.allocation_protects(&info.id) { continue; }
-            if vm::owner_of(&info.name).and_then(|id| deployments.get(id))
-                .is_some_and(|d| self.registry.company_deletions.blocks(&d.spec)) {continue;}
-            if self.registry.retirement_protects(&info.id,vm::owner_of(&info.name)) || self.workspaces.retirement_protects(&info.id) {continue;}
-            if self.workspaces.recovery_pinned(&info.id) { continue; }
             let Some(owner) = vm::owner_of(&info.name) else {
                 continue; // not ours; leave it alone
             };
@@ -3192,7 +3186,6 @@ impl Autoscaler {
                 unowned.push((info.id.clone(), owner.to_string()));
                 continue;
             };
-            if !crate::rollout::adoptable(d, &info.name, &info.id) { continue; }
             if !d.spec.is_managed() {
                 // The id was reused for a static deployment or a site since this
                 // VM was created; neither owns VMs, so nothing here will ever
@@ -3200,6 +3193,14 @@ impl Autoscaler {
                 unowned.push((info.id.clone(), owner.to_string()));
                 continue;
             }
+            // Unknown owners are already preserved above. Consult shared
+            // lifecycle records only for VMs this controller could adopt.
+            if crate::disk_tombstone::excluded(&self.registry, &info.id) { continue; }
+            if self.registry.allocation_protects(&info.id) { continue; }
+            if self.registry.company_deletions.blocks(&d.spec) { continue; }
+            if self.registry.retirement_protects(&info.id, Some(owner)) || self.workspaces.retirement_protects(&info.id) { continue; }
+            if self.workspaces.recovery_pinned(&info.id) { continue; }
+            if !crate::rollout::adoptable(d, &info.name, &info.id) { continue; }
             if !d.state().create_attempts.iter().any(|a|a.sandbox_id.as_ref()==Some(&info.id)) {
                 d.mutate_state(|s|s.allocation_history_complete=false);
                 let _=self.registry.persist_one(&d.spec.id);
