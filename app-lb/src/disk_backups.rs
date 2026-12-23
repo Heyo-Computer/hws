@@ -80,7 +80,9 @@ fn update(r: &Registry, change: impl Fn(&mut Catalogue) -> Result<(), String>) -
     }
     Err("backup catalogue is busy; retry unchanged operation".into())
 }
-fn host(r: &Registry) -> &str { r.lifecycle_pg.as_ref().map(|pg| pg.host()).unwrap_or("local") }
+// PostgreSQL's writer identity includes a PID; acknowledgements and backup
+// ownership must use the durable fleet host registered in the hosts table.
+fn host(r: &Registry) -> &str { r.fleet_host().unwrap_or_else(|| r.lifecycle_pg.as_ref().map(|pg| pg.host()).unwrap_or("local")) }
 fn aliases(uri: &str, key: &str) -> bool {
     uri == key || uri.strip_prefix("s3://").and_then(|s| s.split_once('/')).is_some_and(|(_, k)| k == key)
 }
@@ -347,11 +349,16 @@ esac
     #[tokio::test]
     #[ignore = "requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
     async fn shared_catalogue_waits_for_second_host_and_preserves_operation() {
-        let pg = crate::fleet_pg::tests::test_store("disk_backups", "host-a").unwrap();
-        let peer = crate::fleet_pg::tests::peer(&pg,"host-b");
+        let pg = crate::fleet_pg::tests::test_store("disk_backups", "host-a/100").unwrap();
+        let peer = crate::fleet_pg::tests::peer(&pg,"host-b/200");
+        pg.heartbeat("host-a",None,"boot-a",None,None).await.unwrap();
+        peer.heartbeat("host-b",None,"boot-b",None,None).await.unwrap();
         let root = tempfile::tempdir().unwrap();
-        let a = Registry::new(root.path().join("a.json")).with_company_deletion_store(pg);
-        let b = Registry::new(root.path().join("b.json")).with_company_deletion_store(peer);
+        let registry = |name: &str, host: &str, pg| Registry::new(root.path().join(format!("{name}.json")))
+            .with_fleet(std::sync::Arc::new(FileCollection::new(root.path().join(name),".json",FileOptions::SYNCED)),host)
+            .with_company_deletion_store(pg);
+        let a = registry("a","host-a",pg.clone());
+        let b = registry("b","host-b",peer);
         a.load().unwrap(); b.load().unwrap();
         for (r,uri) in [(&a,"s3://bucket/a"),(&b,"s3://bucket/b")] {
             reserve(r,"sb-one",Owner::of(&spec(),"sb-one"),uri,None).unwrap(); finish(r,"sb-one",uri).unwrap();
@@ -364,5 +371,10 @@ esac
         assert_eq!(aggregate(&a,"sb-one",native()).unwrap()["state"],"tombstoned");
         begin(&b,Owner::of(&spec(),"sb-one").unwrap(),&request(),20).await.unwrap();
         assert_eq!(read(&b).unwrap().0.disks["sb-one"].fence.as_ref().unwrap().purge_after,604810);
+        let restarted = registry("restarted","host-a",crate::fleet_pg::tests::peer(&pg,"host-a/300"));
+        restarted.load().unwrap();
+        observe(&restarted,&[]).unwrap();
+        assert_eq!(aggregate(&restarted,"sb-one",native()).unwrap()["state"],"tombstoned");
+        assert!(aggregate(&restarted,"sb-one",native()).unwrap()["backups"]["pending_hosts"].as_array().unwrap().is_empty());
     }
 }
