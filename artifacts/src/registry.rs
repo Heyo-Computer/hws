@@ -240,17 +240,17 @@ impl Registry {
     /// Admit a soft tombstone even if the producer crashed before its first
     /// upload. Absence is checked around the same CAS that admits uploads;
     /// the resulting record can never authorize deletion of unknown bytes.
-    pub async fn revoke_retained_blob(&self, digest: &Digest, owner: &str) -> Result<crate::ownership::Record> {
+    pub async fn revoke_retained_blob(&self, digest: &Digest, owner: &str, immediate: bool) -> Result<crate::ownership::Record> {
         let cache=self.ownership_cache().await?;
         let ledger=self.ownership()?;
         let record=if ledger.get(digest).await?.is_some() {
-            ledger.revoke_blob(digest,owner).await?
+            ledger.revoke_blob(digest,owner,immediate).await?
         } else {
             if self.store().has(digest).await? {
                 return Err(Error::Remote("existing cache bytes have no creation ownership".into()));
             }
             self.remote().ok_or(Error::ReadOnly)?.verify_absent(&keys::blob(digest)).await?;
-            ledger.revoke_absent_blob(digest,owner,cache).await?
+            ledger.revoke_absent_blob(digest,owner,cache,immediate).await?
         };
         if record.absence_fence { self.verify_absence_fence(digest).await?; }
         ledger.get(digest).await?.ok_or_else(||Error::Remote("artifact admission disappeared".into()))
@@ -1367,7 +1367,7 @@ mod tests {
                 let bytes = b"unattributed publication";
                 let digest = sha256(bytes);
                 if !before {
-                    first.reg.revoke_retained_blob(&digest, &owner).await.unwrap();
+                    first.reg.revoke_retained_blob(&digest, &owner, false).await.unwrap();
                 }
                 if local {
                     peer.reg.store().insert_bytes(bytes.to_vec()).await.unwrap();
@@ -1376,7 +1376,7 @@ mod tests {
                 }
                 if before {
                     let registry = if local { &peer.reg } else { &first.reg };
-                    assert!(registry.revoke_retained_blob(&digest, &owner).await.is_err());
+                    assert!(registry.revoke_retained_blob(&digest, &owner, false).await.is_err());
                     assert!(!registry.ownership().unwrap().get(&digest).await.unwrap()
                         .is_some_and(|record| record.absence_fence));
                 } else {
@@ -1413,7 +1413,7 @@ mod tests {
         let manifest = Manifest::new(crate::KIND_ROOTFS).with_entry("workspace", digest.clone(), 18);
         let md = registry.put_manifest(&manifest).await.unwrap();
         registry.set_tag(&tag("before"), &md, None).await.unwrap();
-        registry.ownership().unwrap().revoke_blob(&digest, &owner).await.unwrap();
+        registry.ownership().unwrap().revoke_blob(&digest, &owner, false).await.unwrap();
         assert!(registry.set_tag(&tag("after"), &md, None).await.is_err());
         assert!(registry.set_tag(&tag("direct"), &digest, None).await.is_err());
         assert!(registry.set_public(&digest).await.is_err());

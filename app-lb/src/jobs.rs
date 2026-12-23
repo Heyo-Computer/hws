@@ -2197,11 +2197,12 @@ impl Jobs {
         vm.image = Some(image.to_string());
         let published_build = artifact.is_some();
         vm.image_artifact = artifact.map(|(_, artifact)| artifact);
-        if published_build {
-            vm.image_download_url = None;
-            vm.image_sha256 = None;
-            vm.image_size_bytes = None;
-        }
+        // These describe the previous image, including when the new build is
+        // available only on the local daemon. Keeping its URL fetches the old
+        // bytes under the new image name.
+        vm.image_download_url = None;
+        vm.image_sha256 = None;
+        vm.image_size_bytes = None;
 
         // An ordinary pool rolls in place. Under a new restart generation
         // always: the same image name may hold new bytes (see above), so an
@@ -4324,6 +4325,28 @@ mod tests {
         assert_eq!(lent("https://art.other.com", "acme", "acme/app:v1"), None);
         assert_eq!(lent("/var/lib/art", "acme", "acme/app:v1"), None);
         assert_eq!(lent("https://hub.example.com", "", "acme/app:v1"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_build_replaces_previous_download_metadata() {
+        let dir = scratch("local-image-source");
+        let jobs = jobs_at(&dir);
+        let mut spec = deployment_spec();
+        let vm = spec.vm.as_mut().unwrap();
+        vm.image = Some("previous-image".into());
+        vm.image_download_url = Some("https://images.example.com/previous".into());
+        vm.image_sha256 = Some("a".repeat(64));
+        vm.image_size_bytes = Some(1024);
+        jobs.registry.upsert(spec);
+        jobs.roll_out("job", "web", "new-local-image", None).await.unwrap();
+        let deployment = jobs.registry.get("web").unwrap();
+        let vm = deployment.spec.vm.as_ref().unwrap();
+        assert_eq!(vm.image.as_deref(), Some("new-local-image"));
+        assert!(vm.image_artifact.is_none());
+        assert!(vm.image_download_url.is_none());
+        assert!(vm.image_sha256.is_none());
+        assert!(vm.image_size_bytes.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

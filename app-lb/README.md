@@ -3468,6 +3468,14 @@ explicitly selected resource, retain its owned data for seven days, and keep an
 identity fence after physical erasure. They never select a company's resources
 or cascade through tags. Customers choose their inventory and cleanup order.
 
+Owners can include `"immediate":true` in any tombstone POST to waive the
+seven-day delay. Omission keeps the seven-day default. The choice is fixed when
+the operation is admitted and must match on retries. Immediate deletion still
+requires ownership, drained writers, no active consumers, and every recorded
+host/storage acknowledgement; only `erased` confirms physical cleanup.
+Upgrade native daemons and artifact stores before enabling the new gateway
+behavior. An older store's seven-day receipt cannot satisfy an immediate request.
+
 | GET/POST route | POST body |
 | --- | --- |
 | `/deployments/:id/disks/:sandbox/tombstone` | `{operation_id,target}` using the exact native target returned by GET |

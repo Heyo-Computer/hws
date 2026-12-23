@@ -1343,11 +1343,11 @@ impl ImageCatalog {
 
     /// Admit one explicitly selected image. Other resources are never selected
     /// implicitly, and each host must obtain its own native receipt.
-    pub async fn tombstone(&self,spec:&crate::config::DeploymentSpec,name:&str,operation:Option<&str>)->Result<serde_json::Value,String> {
+    pub async fn tombstone(&self,spec:&crate::config::DeploymentSpec,name:&str,operation:Option<(&str,bool)>)->Result<serde_json::Value,String> {
         let _held=self.busy.lock().await;
         if operation.is_some(){self.registry.image_tombstones.enroll_legacy_publications(spec,name,&self.registry)?;}
         let record=self.registry.image_tombstones.owned(spec,name)?;
-        if let Some(operation)=operation {
+        if let Some((operation,immediate))=operation {
             if let Some(catalog)=self.store.get(name) {
                 if matches!(catalog.source,ImageSource::Build) && catalog.offloaded_to.is_some()
                     && !record.publications.values().any(|p|Some(&p.digest)==catalog.digest.as_ref() && Some(&p.store)==catalog.store.as_ref()) {
@@ -1355,7 +1355,7 @@ impl ImageCatalog {
                 }
             }
             self.check_tombstone_references(&record).await?;
-            let record=self.registry.image_tombstones.begin(spec,name,operation)?;
+            let record=self.registry.image_tombstones.begin(spec,name,operation,immediate)?;
             self.reconcile_tombstone(&record).await?;
         }
         Ok(self.registry.image_tombstones.get(name)?.ok_or("image journal missing")?.status())
@@ -1387,7 +1387,7 @@ impl ImageCatalog {
         self.check_tombstone_references(record).await?;
         let mut publication_error=None;
         for publication in record.publications.values().filter(|p|p.host==self.registry.image_tombstones.host()) {
-            if let Err(error)=self.reconcile_image_publication(&record.name,publication).await {
+            if let Err(error)=self.reconcile_image_publication(&record.name,publication,record.immediate).await {
                 self.registry.image_tombstones.publication_error(&record.name,publication,&error)?;
                 publication_error=Some(error);
             }
@@ -1406,7 +1406,8 @@ impl ImageCatalog {
                 if !matches!(live["state"].as_str(),Some("active"|"absent")) || live["target"]["name"]!=record.name {
                     return Err("native image target unavailable".into());
                 }
-                let request=serde_json::json!({"operation_id":operation,"target":live["target"]});
+                let mut request=serde_json::json!({"operation_id":operation,"target":live["target"]});
+                if record.immediate { request["immediate"]=serde_json::json!(true); }
                 self.registry.image_tombstones.native_request(&record.name,request.clone())?;
                 request
             }
@@ -1417,14 +1418,14 @@ impl ImageCatalog {
         publication_error.map_or(Ok(()),Err)
     }
 
-    async fn reconcile_image_publication(&self,name:&str,p:&crate::image_tombstone::Publication)->Result<(),String> {
+    async fn reconcile_image_publication(&self,name:&str,p:&crate::image_tombstone::Publication,immediate:bool)->Result<(),String> {
         let erase=p.receipt.as_ref().is_some_and(|r|r["purge_after"].as_u64().is_some_and(|t|now_secs()>=t));
         let action=if erase{"erasure"}else{"revocation"};
         let key=self.store_key(p.auth.as_ref(),&p.store,&p.digest).await?.ok_or("image publication service credential missing")?;
         let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60)).build().map_err(|e|e.to_string())?;
         let mut response=client.post(format!("{}/companies/{}/blobs/{}/{action}",p.store,p.owner,p.digest))
-            .header("x-api-key",key).json(&serde_json::json!({"confirm_owner":p.owner}))
+            .header("x-api-key",key).json(&serde_json::json!({"confirm_owner":p.owner,"immediate":immediate}))
             .send().await.map_err(|e|e.to_string())?;
         if !response.status().is_success(){return Err(format!("image publication {action} unconfirmed: {}",response.status()));}
         let mut bytes=Vec::new();

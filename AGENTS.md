@@ -1,5 +1,11 @@
 # hws — Heyo Web Services
 
+## Worktree Isolation
+
+- Create or reuse a dedicated task worktree under `~/dev/heyo-worktrees/` before editing files. Keep the primary checkout on `main` and free of task changes; switching it to a feature branch is not isolation.
+- Before each edit or Git mutation, verify the working directory and branch belong to the task worktree. Do not switch branches or write task changes in the primary checkout.
+- If task changes are found in the primary checkout, preserve and verify them in the task worktree before removing only those changes from the primary checkout. Leave unrelated work untouched.
+
 ## Two Regions, One Heyo System
 
 - Make the Heyo platform work across us3 and eu1 before expanding CI deployment work. CI is an application that consumes the platform, not a substitute for proving it.

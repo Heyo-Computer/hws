@@ -2436,7 +2436,7 @@ mod tests {
         assert!(ws.disk_tombstone_blocked("disk-b"));
         assert!(!ws.disk_tombstone_blocked("unrelated-disk"));
         let spec = registry.get("customer-a").unwrap().spec.clone();
-        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-a".into(), owner:tombstone::Owner {
+        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-a".into(), immediate:false, owner:tombstone::Owner {
             account_id:"customer-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone() } }).unwrap();
         assert!(!ws.disk_tombstone_blocked("disk-a"));
         assert!(ws.disk_tombstone_blocked("disk-b"));
@@ -2459,7 +2459,7 @@ mod tests {
         ws.with_record(&spec.id, |r| r.initialized = true);
         std::fs::write(ws.dir(&spec.id).join("private-data"), b"retain seven days").unwrap();
         assert!(ws.disk_tombstone_uncertain());
-        let request = tombstone::Request { operation_id: "delete-workspace-1".into(), owner: tombstone::Owner {
+        let request = tombstone::Request { operation_id: "delete-workspace-1".into(), immediate:false, owner: tombstone::Owner {
             account_id: "account-a".into(), namespace: spec.namespace.clone(), resource: spec.id.clone(),
         }};
         let mut foreign = request.clone(); foreign.owner.account_id = "account-b".into();
@@ -2515,7 +2515,7 @@ mod tests {
         let mut sibling = spec.clone(); sibling.id = "sibling".into(); registry.upsert(sibling.clone());
         ws.ensure_directory_for(&sibling).unwrap();
         ws.push_resource(&sibling, config, &digest, &bundle).await.unwrap();
-        let mut receipt = ws.tombstone_workspace(&spec, tombstone::Request { operation_id: "erase-one".into(), owner: tombstone::Owner {
+        let mut receipt = ws.tombstone_workspace(&spec, tombstone::Request { operation_id: "erase-one".into(), immediate:false, owner: tombstone::Owner {
             account_id: "account-a".into(), namespace: spec.namespace.clone(), resource: spec.id.clone(),
         }}).unwrap();
         let mut consumer = sibling.clone();
@@ -2574,7 +2574,7 @@ mod tests {
         let bundle = dir.join("bundle"); std::fs::write(&bundle, b"snapshot").unwrap();
         let digest = hex(&Sha256::digest(b"snapshot"));
         ws.push_resource(&spec, spec.vm.as_ref().unwrap().workspace.as_ref().unwrap(), &digest, &bundle).await.unwrap();
-        let request = tombstone::Request { operation_id: "delete-remote".into(), owner: tombstone::Owner {
+        let request = tombstone::Request { operation_id: "delete-remote".into(), immediate:false, owner: tombstone::Owner {
             account_id:"account-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone(),
         }};
         let receipt = ws.tombstone_workspace(&spec, request.clone()).unwrap();
@@ -2631,7 +2631,7 @@ mod tests {
         }
         let identity = crate::company_deletion::Store::identity(&spec).unwrap();
         let owner = crate::company_deletion::Store::key(&identity);
-        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-one".into(), owner:tombstone::Owner {
+        ws.tombstone_workspace(&spec, tombstone::Request { operation_id:"delete-one".into(), immediate:false, owner:tombstone::Owner {
             account_id:"account-a".into(), namespace:spec.namespace.clone(), resource:spec.id.clone() } }).unwrap();
         ws.revoke_workspace_publications(&spec.id).await.unwrap();
         assert_eq!(*revoked.lock().unwrap(), vec![(owner, selected_digest)]);

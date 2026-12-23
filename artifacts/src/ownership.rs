@@ -19,6 +19,8 @@ pub struct Tombstone {
     pub owner: String,
     pub requested_at: u64,
     pub purge_after: u64,
+    #[serde(default)]
+    pub immediate: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,7 +143,7 @@ impl Ledger {
                     return Err(Error::Remote("artifact ownership identity mismatch".into()));
                 }
                 if (record.absence_fence && record.tombstone.is_none()) || record.tombstone.as_ref().is_some_and(|t| record.owner.as_deref() != Some(t.owner.as_str())
-                    || t.purge_after < t.requested_at.saturating_add(RETENTION_SECONDS)) {
+                    || if t.immediate { t.purge_after != t.requested_at } else { t.purge_after < t.requested_at.saturating_add(RETENTION_SECONDS) }) {
                     return Err(Error::Remote("invalid artifact retention receipt".into()));
                 }
                 Ok(Some((record, etag)))
@@ -282,19 +284,19 @@ impl Ledger {
 
     /// The same CAS record admits leases and revocation. Retries preserve the
     /// original retention deadline; no owner-wide marker is changed.
-    pub async fn revoke_blob(&self, digest: &Digest, owner: &str) -> Result<Record> {
-        self.revoke_blob_inner(digest, owner, None).await
+    pub async fn revoke_blob(&self, digest: &Digest, owner: &str, immediate: bool) -> Result<Record> {
+        self.revoke_blob_inner(digest, owner, None, immediate).await
     }
 
     /// Caller verifies local and remote absence first and again after CAS.
     /// An upload uses this same key: either its reservation wins (and remains
     /// protected by its owner/lease), or this exclusion wins before any bytes.
-    pub async fn revoke_absent_blob(&self, digest: &Digest, owner: &str, cache: &str) -> Result<Record> {
+    pub async fn revoke_absent_blob(&self, digest: &Digest, owner: &str, cache: &str, immediate: bool) -> Result<Record> {
         let initial = Record { digest: digest.clone(), owner: Some(owner.into()),
             consumers: BTreeSet::from([owner.into()]), pending: BTreeSet::new(),
             caches: BTreeSet::from([cache.into()]), cleared_caches: BTreeSet::new(), conflicted_caches: BTreeSet::new(),
             revoked: false, remote_erased: false, tombstone: None, absence_fence: true, absence_conflicted: false };
-        self.revoke_blob_inner(digest, owner, Some(initial)).await
+        self.revoke_blob_inner(digest, owner, Some(initial), immediate).await
     }
 
     pub async fn absence_conflicted(&self, digest: &Digest, cache: Option<&str>) -> Result<()> {
@@ -310,17 +312,20 @@ impl Ledger {
         Ok(())
     }
 
-    async fn revoke_blob_inner(&self, digest: &Digest, owner: &str, initial: Option<Record>) -> Result<Record> {
+    async fn revoke_blob_inner(&self, digest: &Digest, owner: &str, initial: Option<Record>, immediate: bool) -> Result<Record> {
         Digest::parse(owner)?;
         let requested_at = now();
         self.update(digest, initial, |record| {
             if record.owner.as_deref() != Some(owner) {
                 return Err(Error::Remote("artifact creation owner mismatch".into()));
             }
+            if record.tombstone.as_ref().is_some_and(|t| t.immediate != immediate) {
+                return Err(Error::Remote("artifact retention choice changed".into()));
+            }
             if record.tombstone.is_none() {
                 if record.revoked { return Err(Error::ReadOnly); }
                 record.tombstone = Some(Tombstone { owner: owner.into(), requested_at,
-                    purge_after: requested_at + RETENTION_SECONDS });
+                    purge_after: requested_at + if immediate { 0 } else { RETENTION_SECONDS }, immediate });
             }
             Ok(())
         }).await
@@ -392,6 +397,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn immediate_erasure_preserves_owner_and_pending_lease_guards() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(Remote::fs(root.path()).unwrap());
+        let owner = "a".repeat(64);
+        let digest = Digest::parse(&"c".repeat(64)).unwrap();
+        let lease = ledger.write(&digest, Some(&owner), "producer", false).await.unwrap();
+        assert!(ledger.revoke_blob(&digest, &"b".repeat(64), true).await.is_err());
+        let record = ledger.revoke_blob(&digest, &owner, true).await.unwrap();
+        let tombstone = record.tombstone.unwrap();
+        assert_eq!(tombstone.purge_after, tombstone.requested_at);
+        assert!(ledger.fence_blob(&digest, &owner).await.is_err());
+        assert!(ledger.revoke_blob(&digest, &owner, false).await.is_err());
+        lease.finish().await.unwrap();
+        ledger.fence_blob(&digest, &owner).await.unwrap();
+        ledger.cache_erased(&digest, "producer").await.unwrap();
+        assert!(ledger.remote_erased(&digest).await.unwrap().complete());
+        let replay = ledger.revoke_blob(&digest, &owner, true).await.unwrap();
+        assert_eq!(replay.tombstone.unwrap().purge_after, tombstone.purge_after);
+    }
+
+    #[tokio::test]
     async fn absent_fence_and_upload_share_atomic_admission() {
         for same_owner in [false, true] {
             for _ in 0..16 {
@@ -401,7 +427,7 @@ mod tests {
                 let writer = if same_owner { owner.clone() } else { "b".repeat(64) };
                 let digest = Digest::parse(&"c".repeat(64)).unwrap();
                 let (fence, write) = tokio::join!(
-                    ledger.revoke_absent_blob(&digest, &owner, "controller"),
+                    ledger.revoke_absent_blob(&digest, &owner, "controller", false),
                     ledger.write(&digest, Some(&writer), "producer", false));
                 let record = ledger.get(&digest).await.unwrap().unwrap();
                 assert!(!record.complete());
@@ -430,8 +456,8 @@ mod tests {
         let digest = Digest::parse(&"c".repeat(64)).unwrap();
         ledger.write(&digest, Some(&owner), "first", false).await.unwrap().finish().await.unwrap();
         ledger.access(&digest, Some(&other), "second").await.unwrap().unwrap().finish().await.unwrap();
-        assert!(ledger.revoke_blob(&digest, &other).await.is_err());
-        let receipt = ledger.revoke_blob(&digest, &owner).await.unwrap();
+        assert!(ledger.revoke_blob(&digest, &other, false).await.is_err());
+        let receipt = ledger.revoke_blob(&digest, &owner, false).await.unwrap();
         assert!(!receipt.exclusive(&owner));
         assert!(ledger.access(&digest, Some(&owner), "first").await.is_err());
         assert!(ledger.access(&digest, None, "third").await.is_err());

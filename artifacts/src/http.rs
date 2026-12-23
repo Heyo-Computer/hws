@@ -468,7 +468,17 @@ async fn authorize(State(st): State<ServeState>, mut req: Request, next: Next) -
 }
 
 #[derive(serde::Deserialize)]
-struct EraseCompanyBlobs { confirm_owner: String }
+struct EraseCompanyBlobs {
+    confirm_owner: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlobTombstoneRequest {
+    confirm_owner: String,
+    #[serde(default)]
+    immediate: bool,
+}
 
 fn retained_blob_receipt(record: &crate::ownership::Record, owner: &str, status: &str) -> serde_json::Value {
     serde_json::json!({"owner":owner,"digest":record.digest,"status":status,
@@ -476,24 +486,25 @@ fn retained_blob_receipt(record: &crate::ownership::Record, owner: &str, status:
         "absence_fence":record.absence_fence,"absence_conflicted":record.absence_conflicted,
         "requested_at":record.tombstone.as_ref().map(|t| t.requested_at),
         "purge_after":record.tombstone.as_ref().map(|t| t.purge_after),
+        "immediate":record.tombstone.as_ref().is_some_and(|t| t.immediate),
         "pending":record.pending,"caches":record.caches,"cleared_caches":record.cleared_caches,
         "conflicted_caches":record.conflicted_caches})
 }
 
-async fn revoke_retained_blob(State(st): State<ServeState>, Path((owner, digest)): Path<(String, String)>, Json(body): Json<EraseCompanyBlobs>)
+async fn revoke_retained_blob(State(st): State<ServeState>, Path((owner, digest)): Path<(String, String)>, Json(body): Json<BlobTombstoneRequest>)
     -> Result<Response, ApiError> {
     st.writable()?;
     if !st.company_erasure || st.registry.remote().is_none() { return Ok(StatusCode::CONFLICT.into_response()); }
     Digest::parse(&owner).map_err(Error::from)?;
     let digest = Digest::parse(&digest).map_err(Error::from)?;
     if body.confirm_owner != owner { return Ok(StatusCode::BAD_REQUEST.into_response()); }
-    let record = st.registry.revoke_retained_blob(&digest, &owner).await?;
+    let record = st.registry.revoke_retained_blob(&digest, &owner, body.immediate).await?;
     let acknowledged = record.exclusive(&owner) && record.pending.is_empty();
     Ok((if acknowledged { StatusCode::OK } else { StatusCode::CONFLICT },
         Json(retained_blob_receipt(&record, &owner, if acknowledged { "retained" } else { "blocked" }))).into_response())
 }
 
-async fn erase_retained_blob(State(st): State<ServeState>, Path((owner, digest)): Path<(String, String)>, Json(body): Json<EraseCompanyBlobs>)
+async fn erase_retained_blob(State(st): State<ServeState>, Path((owner, digest)): Path<(String, String)>, Json(body): Json<BlobTombstoneRequest>)
     -> Result<Response, ApiError> {
     st.writable()?;
     if !st.company_erasure || st.registry.remote().is_none() { return Ok(StatusCode::CONFLICT.into_response()); }
@@ -503,7 +514,7 @@ async fn erase_retained_blob(State(st): State<ServeState>, Path((owner, digest))
     let ledger = st.registry.ownership()?;
     let record = ledger.get(&digest).await?.ok_or(Error::ReadOnly)?;
     let tombstone = record.tombstone.as_ref().ok_or(Error::ReadOnly)?;
-    if tombstone.owner != owner { return Ok(StatusCode::CONFLICT.into_response()); }
+    if tombstone.owner != owner || tombstone.immediate != body.immediate { return Ok(StatusCode::CONFLICT.into_response()); }
     if crate::ownership::now() < tombstone.purge_after {
         return Ok((StatusCode::CONFLICT, Json(retained_blob_receipt(&record, &owner, "retained"))).into_response());
     }
@@ -1304,6 +1315,41 @@ mod tests {
 
     async fn body_string(r: Response) -> String {
         String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn immediate_blob_erasure_requires_the_admitted_owner_and_policy() {
+        use sha2::{Digest as _, Sha256};
+        let d = tmpdir();
+        let remote = crate::remote::Remote::fs(d.path().join("bucket")).unwrap();
+        let store = Store::open(&Config { root:d.path().join("store"),min_free_bytes:0,
+            gc_min_age:Duration::ZERO,heyvm_images_dir:d.path().join("images") }).unwrap();
+        let registry = Registry::new(store,Some(remote),Default::default());
+        let app = router(ServeState::new(registry.clone(),Some("secret".into()),false).with_company_erasure(true));
+        let owner = "a".repeat(64);
+        let bytes = b"immediate owned blob";
+        let digest = format!("{:x}",Sha256::digest(bytes));
+        let upload = HttpRequest::put(format!("/blobs/{digest}"))
+            .header("x-api-key","secret").header("x-art-company-owner",&owner)
+            .body(Body::from(bytes.to_vec())).unwrap();
+        assert_eq!(app.clone().oneshot(upload).await.unwrap().status(),StatusCode::CREATED);
+        let action = |owner:&str,action:&str,immediate:bool| HttpRequest::post(format!("/companies/{owner}/blobs/{digest}/{action}"))
+            .header("x-api-key","secret").header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::json!({"confirm_owner":owner,"immediate":immediate}).to_string())).unwrap();
+        assert!(!app.clone().oneshot(action(&"b".repeat(64),"revocation",true)).await.unwrap().status().is_success());
+        let response = app.clone().oneshot(action(&owner,"revocation",true)).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let receipt:serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(receipt["purge_after"],receipt["requested_at"]);
+        assert_eq!(receipt["immediate"],true);
+        assert_eq!(app.clone().oneshot(action(&owner,"erasure",false)).await.unwrap().status(),StatusCode::CONFLICT);
+        for _ in 0..2 {
+            let response = app.clone().oneshot(action(&owner,"erasure",true)).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK);
+            let receipt:serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+            assert_eq!(receipt["status"],"erased");
+        }
+        assert!(registry.ownership().unwrap().get(&Digest::parse(&digest).unwrap()).await.unwrap().unwrap().complete());
     }
 
     #[tokio::test]

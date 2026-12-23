@@ -1241,7 +1241,7 @@ impl DiskStore {
                 || target.account_id != account || target.namespace != d.spec.namespace {
                 return Err("native target ownership does not match persisted deployment".into());
             }
-            journal::Request { operation_id: "validate".into(), target: target.clone() }.validate()?;
+            journal::Request { operation_id: "validate".into(), target: target.clone(), immediate:false }.validate()?;
             let Some(r) = request.as_ref() else { return Ok(live); };
             if r.target != target { return Err("native immutable target changed".into()); }
             journal::begin(&self.registry, &d.spec, r.clone())?;

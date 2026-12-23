@@ -21,6 +21,8 @@ pub struct Target {
 pub struct Request {
     pub operation_id: String,
     pub target: Target,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
 }
 
 impl Request {
@@ -120,7 +122,8 @@ pub fn validate_receipt(value: &serde_json::Value, request: &Request) -> Result<
     }) {
         return Err("native receipt has invalid retained parts".into());
     }
-    if saved != *request || requested.checked_add(7 * 24 * 60 * 60) != value["purge_after"].as_u64()
+    let retention = if request.immediate { 0 } else { 7 * 24 * 60 * 60 };
+    if saved != *request || requested.checked_add(retention) != value["purge_after"].as_u64()
         || !matches!(value["state"].as_str(), Some("retaining" | "tombstoned" | "erased"))
         || (value["state"] != "erased" && !value["erased_at"].is_null())
         || (value["state"] == "erased" && !value["erased_at"].as_u64().is_some_and(|t| t >= value["purge_after"].as_u64().unwrap_or(u64::MAX))) {
@@ -145,7 +148,7 @@ mod tests {
         let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
             "id":"web","account_id":"account","namespace":"team","routes":[],
             "vm":{"driver":"kvm","port":8080}})).unwrap();
-        let request = Request { operation_id:"delete-1".into(), target:Target {
+        let request = Request { operation_id:"delete-1".into(), immediate: false, target:Target {
             host:"native-a".into(),sandbox_id:"sb-one".into(),account_id:"account".into(),
             namespace:"team".into(),metadata_sha256:"a".repeat(64),
         }};

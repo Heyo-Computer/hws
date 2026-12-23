@@ -952,6 +952,16 @@ pub(crate) fn bind_grant(
     grant: Arc<crate::federated::Grant>,
 ) -> Arc<crate::federated::Grant> {
     if grant.fleet {
+        // Fleet permission must not skip recording ownership supplied by the
+        // auth authority. Generated-resource inventory needs that binding even
+        // when the namespace was first used by a fleet administrator.
+        for (ns, account) in &grant.accounts {
+            if ns != crate::config::DEFAULT_NAMESPACE
+                && store.get(ns).and_then(|s| s.owner_account.clone()).is_none()
+            {
+                claim_namespace(store, ns, account);
+            }
+        }
         return grant;
     }
     let mut dropped: Vec<&str> = Vec::new();
@@ -8073,7 +8083,11 @@ fn workspace_tombstone_response(receipt: crate::workspace::tombstone::Receipt) -
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImageTombstoneRequest { operation_id:String }
+struct ImageTombstoneRequest {
+    operation_id:String,
+    #[serde(default)]
+    immediate:bool,
+}
 
 async fn image_tombstone_status(State(state):State<AdminState>,axum::Extension(caller):axum::Extension<Caller>,
     Path((id,image)):Path<(String,String)>)->Response {
@@ -8095,12 +8109,13 @@ async fn admit_image_tombstone(State(state):State<AdminState>,axum::Extension(ca
     let Some(d)=state.registry.get(&id).filter(|d|recovery_authorized(&caller,&d.spec)) else {
         return match state.registry.image_tombstones.get(&image) {
             Ok(Some(record)) if record.operation_id.as_deref()==Some(request.operation_id.as_str())
+                && record.immediate==request.immediate
                 && record.owners.iter().any(|o|o.deployment==id && tombstone_caller(&caller,&id,&o.namespace)) =>
                     Json(record.status()).into_response(),
             _=>StatusCode::NOT_FOUND.into_response(),
         };
     };
-    match images.tombstone(&d.spec,&image,Some(&request.operation_id)).await {
+    match images.tombstone(&d.spec,&image,Some((&request.operation_id,request.immediate))).await {
         Ok(receipt)=>Json(receipt).into_response(),
         Err(error)=>err(StatusCode::CONFLICT,error).into_response(),
     }
@@ -13107,6 +13122,7 @@ mod tests {
                 // into a claim that its still-retained backup was erased.
                 let deletion=crate::deployment_tombstone::Request {
                     operation_id:"delete-registration".into(),expected_spec_sha256:crate::rollout::fingerprint(&d.spec),
+                    immediate:false,
                 };
                 f.registry.deployment_tombstones.begin(&d.spec,&d.state(),deletion,now_secs(),
                     std::collections::BTreeSet::new()).unwrap();
@@ -13124,6 +13140,7 @@ mod tests {
                 let d = f.registry.get("obsolete").unwrap();
                 let request = crate::deployment_tombstone::Request {
                     operation_id:"peer-admission".into(), expected_spec_sha256:crate::rollout::fingerprint(&d.spec),
+                    immediate:false,
                 };
                 // A peer admits the fleet fence before this controller has
                 // acknowledged its suspended child, then this host restarts.
@@ -19726,6 +19743,18 @@ mod tests {
             assert!(store.get("default").is_none());
             let fleet = grant(&[("team-a", AdminScope::Admin)], true);
             assert!(Arc::ptr_eq(&bind_grant(&store, fleet.clone()), &fleet));
+            bind_grant(&store, grant(&[("team-new", AdminScope::Admin), ("default", AdminScope::Admin)], true));
+            assert_eq!(owner("team-new").as_deref(), Some("acc-team-new"));
+            assert!(store.get("default").is_none());
+            // A fleet grant cannot overwrite an existing account binding.
+            let different = Arc::new(crate::federated::Grant {
+                subject: fleet.subject.clone(),
+                namespaces: fleet.namespaces.clone(),
+                accounts: [("team-a".into(), "another-account".into())].into(),
+                fleet: true,
+            });
+            bind_grant(&store, different);
+            assert_eq!(owner("team-a").as_deref(), Some("acc-team-a"));
         }
 
         #[test]

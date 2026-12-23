@@ -43,6 +43,8 @@ pub struct Record {
     pub copies:BTreeMap<String,Copy>,
     pub operation_id:Option<String>,
     #[serde(default)]
+    pub immediate:bool,
+    #[serde(default)]
     pub publications:BTreeMap<String,Publication>,
 }
 impl Record {
@@ -53,7 +55,7 @@ impl Record {
         let admitted=!self.copies.is_empty() && self.copies.values().all(|c|
             c.receipt.as_ref().is_some_and(|v|v["state"]=="tombstoned" || v["state"]=="erased"))
             && self.publications.values().all(|p|p.error.is_none() && p.receipt.as_ref().is_some_and(|r|r["status"]=="retained" || r["status"]=="erased"));
-        serde_json::json!({"image":self.name,"operation_id":self.operation_id,
+        serde_json::json!({"image":self.name,"operation_id":self.operation_id,"immediate":self.immediate,
             "state":if self.operation_id.is_none(){"live"}else if complete{"erased"}else if admitted{"tombstoned"}else{"retaining"},
             "copies":self.copies.iter().map(|(host,c)|serde_json::json!({"host":host,"receipt":c.receipt})).collect::<Vec<_>>(),
             "publications":self.publications.values().map(|p|serde_json::json!({"host":p.host,"store":p.store,"digest":p.digest,"receipt":p.receipt,"error":p.error})).collect::<Vec<_>>(),
@@ -89,7 +91,7 @@ impl Store {
         for _ in 0..16 {
             let (mut record,expected)=match self.read(name)? {
                 Some((bytes,revision))=>(serde_json::from_slice(&bytes).map_err(|e|e.to_string())?,Expect::Revision(revision)),
-                None=>(Record{name:name.into(),owners:BTreeSet::new(),copies:BTreeMap::new(),operation_id:None,publications:BTreeMap::new()},Expect::Absent),
+                None=>(Record{name:name.into(),owners:BTreeSet::new(),copies:BTreeMap::new(),operation_id:None,immediate:false,publications:BTreeMap::new()},Expect::Absent),
             };
             change(&mut record)?;
             let bytes=serde_json::to_vec(&record).map_err(|e|e.to_string())?;
@@ -239,7 +241,8 @@ impl Store {
             let requested=receipt["requested_at"].as_u64().ok_or("publication admission time missing")?;
             if receipt["owner"]!=p.owner || receipt["digest"]!=p.digest || receipt["revoked"]!=true || receipt["exclusive"]!=true
                 || !receipt["pending"].as_array().is_some_and(Vec::is_empty)
-                || !receipt["purge_after"].as_u64().is_some_and(|t|t>=requested.saturating_add(604800))
+                || !receipt["purge_after"].as_u64().is_some_and(|t|t>=requested.saturating_add(if r.immediate {0}else{604800}))
+                || receipt["immediate"].as_bool().unwrap_or(false)!=r.immediate
                 || !matches!(receipt["status"].as_str(),Some("retained"|"erased")) {
                 return Err("image publication revocation/retention acknowledgement mismatch".into());
             }
@@ -265,7 +268,7 @@ impl Store {
         }
         Ok(record)
     }
-    pub fn begin(&self,spec:&DeploymentSpec,name:&str,operation:&str)->Result<Record,String> {
+    pub fn begin(&self,spec:&DeploymentSpec,name:&str,operation:&str,immediate:bool)->Result<Record,String> {
         self.owned(spec,name)?;
         if operation.is_empty() || operation.len()>128 || !operation.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)) {
             return Err("invalid operation ID".into());
@@ -275,13 +278,14 @@ impl Store {
             if record.owners!=BTreeSet::from([owner.clone()]) || record.copies.values().any(|c|c.uncertain) {
                 return Err("image ownership changed".into());
             }
-            if record.operation_id.as_deref().is_some_and(|id|id!=operation){return Err("image tombstone operation changed".into());}
-            record.operation_id=Some(operation.into());Ok(())
+            if record.operation_id.as_deref().is_some_and(|id|id!=operation || record.immediate!=immediate){return Err("image tombstone operation changed".into());}
+            record.operation_id=Some(operation.into());record.immediate=immediate;Ok(())
         })
     }
     pub fn native_request(&self,name:&str,request:serde_json::Value)->Result<(),String> {
         self.update(name,|record|{
-            if request["operation_id"].as_str()!=record.operation_id.as_deref() || request["target"]["name"]!=name {
+            if request["operation_id"].as_str()!=record.operation_id.as_deref() || request["target"]["name"]!=name
+                || request["immediate"].as_bool().unwrap_or(false)!=record.immediate {
                 return Err("native image request identity mismatch".into());
             }
             let copy=record.copies.get_mut(self.host()).ok_or("image copy owner missing")?;
@@ -294,9 +298,9 @@ impl Store {
             let copy=record.copies.get_mut(self.host()).ok_or("image copy missing")?;
             let requested=receipt["requested_at"].as_u64().ok_or("native admission time missing")?;
             if copy.request.as_ref()!=Some(&receipt["request"])
-                || requested.checked_add(604800)!=receipt["purge_after"].as_u64()
+                || requested.checked_add(if record.immediate {0}else{604800})!=receipt["purge_after"].as_u64()
                 || !matches!(receipt["state"].as_str(),Some("retaining"|"tombstoned"|"erased"))
-                || (receipt["state"]=="erased" && !receipt["erased_at"].as_u64().is_some_and(|t|t>=requested+604800)) {
+                || (receipt["state"]=="erased" && !receipt["erased_at"].as_u64().is_some_and(|t|t>=requested.saturating_add(if record.immediate {0}else{604800}))) {
                 return Err("native image receipt identity or retention mismatch".into());
             }
             // Only the native admission receipt proves that prior imports
@@ -328,6 +332,24 @@ mod tests {
             "state":state,"erased_at":if state=="erased"{Some(604810u64)}else{None}})).unwrap();
     }
     #[test]
+    fn immediate_image_deletion_requires_matching_native_policy() {
+        let root=tempfile::tempdir().unwrap();
+        let store=Store::new(&root.path().join("state"));let spec=spec();
+        store.reserve(&spec,"owned",false).unwrap();
+        store.finish(&spec,"owned").unwrap();
+        store.begin(&spec,"owned","delete-now",true).unwrap();
+        assert!(store.begin(&spec,"owned","delete-now",false).is_err());
+        let request=serde_json::json!({"operation_id":"delete-now","immediate":true,
+            "target":{"name":"owned","host":"local"}});
+        store.native_request("owned",request.clone()).unwrap();
+        let mut receipt=serde_json::json!({"request":request,"requested_at":10,"purge_after":604810,
+            "state":"erased","erased_at":604810});
+        assert!(store.receipt("owned",receipt.clone()).is_err());
+        receipt["purge_after"]=10.into();receipt["erased_at"]=10.into();
+        store.receipt("owned",receipt).unwrap();
+        assert_eq!(store.get("owned").unwrap().unwrap().status()["state"],"erased");
+    }
+    #[test]
     fn exact_writer_retry_survives_restart_and_only_native_fencing_drains_unknown_outcomes() {
         let root=tempfile::tempdir().unwrap();let path=root.path().join("state");
         let store=Store::new(&path);let spec=spec();
@@ -338,7 +360,7 @@ mod tests {
         assert_eq!(copy.operations.len(),1);assert_eq!(copy.writers,0);assert!(!copy.uncertain);
         assert!(!copy.operations["import-digest-grow-0"]);
         // Admission may fence a crashed writer, but it is not itself a drain receipt.
-        restarted.begin(&spec,"owned","delete-1").unwrap();
+        restarted.begin(&spec,"owned","delete-1",false).unwrap();
         assert_eq!(restarted.get("owned").unwrap().unwrap().status()["state"],"retaining");
         assert!(restarted.reserve_operation(&spec,"owned","import-digest-grow-0",true).is_err());
         acknowledge(&restarted,"owned","tombstoned");
@@ -347,7 +369,7 @@ mod tests {
         restarted.finish_operation(&spec,"owned","import-digest-grow-0").unwrap();
         assert!(restarted.finish_operation(&spec,"owned","other-operation").is_err());
         restarted.reserve(&spec,"legacy-writer",false).unwrap();
-        restarted.begin(&spec,"legacy-writer","delete-1").unwrap();
+        restarted.begin(&spec,"legacy-writer","delete-1",false).unwrap();
         assert_eq!(restarted.get("legacy-writer").unwrap().unwrap().copies["local"].writers,1);
         acknowledge(&restarted,"legacy-writer","retaining");
         assert_eq!(restarted.get("legacy-writer").unwrap().unwrap().copies["local"].writers,1);
@@ -363,7 +385,7 @@ mod tests {
         let digest="a".repeat(64);
         let p=store.reserve_publication(&spec,"owned","https://store.example",&digest,None).unwrap();
         assert_eq!(store.reserve_publication(&spec,"owned","https://store.example/",&digest,None).unwrap().owner,p.owner);
-        store.begin(&spec,"owned","delete-1").unwrap();
+        store.begin(&spec,"owned","delete-1",false).unwrap();
         acknowledge(&store,"owned","erased");
         assert_eq!(store.get("owned").unwrap().unwrap().status()["state"],"retaining");
         let receipt=serde_json::json!({"owner":p.owner,"digest":digest,"status":"retained","revoked":true,
@@ -385,7 +407,7 @@ mod tests {
         assert!(store.get("external-source").unwrap().unwrap().publications.is_empty(),"importing an external source never adopts its artifact");
         let mut other=spec.clone();other.id="other-deployment".into();
         store.reference(&other,"external-source").unwrap();
-        assert!(store.begin(&spec,"external-source","delete-1").is_err());
+        assert!(store.begin(&spec,"external-source","delete-1",false).is_err());
     }
     #[test]
     fn legacy_creator_evidence_is_imported_but_pull_sources_are_not() {
@@ -413,21 +435,21 @@ mod tests {
         store.reserve(&spec,"owned",false).unwrap();
         assert_eq!(store.get("owned").unwrap().unwrap().copies["local"].writers,1);
         store.finish(&spec,"owned").unwrap();
-        store.begin(&spec,"owned","delete-1").unwrap();
+        store.begin(&spec,"owned","delete-1",false).unwrap();
         acknowledge(&store,"owned","tombstoned");
         assert_eq!(store.get("owned").unwrap().unwrap().status()["state"],"tombstoned");
         assert!(store.reserve(&spec,"owned",true).is_err());
-        assert!(store.begin(&spec,"owned","changed").is_err());
+        assert!(store.begin(&spec,"owned","changed",false).is_err());
         acknowledge(&store,"owned","erased");
         let restarted=Store::new(&path);
         assert!(restarted.excluded("owned"));
         assert_eq!(restarted.get("owned").unwrap().unwrap().status()["state"],"erased");
         store.reserve(&spec,"preexisting",true).unwrap();store.finish(&spec,"preexisting").unwrap();
-        assert!(store.begin(&spec,"preexisting","delete-1").is_err());
+        assert!(store.begin(&spec,"preexisting","delete-1",false).is_err());
         store.reserve(&spec,"shared",false).unwrap();store.finish(&spec,"shared").unwrap();
         let mut other=spec.clone();other.account_id=Some("other-account".into());
         store.reserve(&other,"shared",true).unwrap();store.finish(&other,"shared").unwrap();
-        assert!(store.begin(&spec,"shared","delete-1").is_err());
+        assert!(store.begin(&spec,"shared","delete-1",false).is_err());
     }
     #[test]
     #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
@@ -440,7 +462,7 @@ mod tests {
         let spec=spec();
         a.reserve(&spec,"image",false).unwrap();a.finish(&spec,"image").unwrap();
         b.reserve(&spec,"image",false).unwrap();b.finish(&spec,"image").unwrap();
-        a.begin(&spec,"image","delete-1").unwrap();
+        a.begin(&spec,"image","delete-1",false).unwrap();
         assert!(b.excluded("image"));
         acknowledge(&a,"image","erased");
         assert_eq!(b.get("image").unwrap().unwrap().status()["state"],"retaining");

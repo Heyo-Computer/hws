@@ -14,6 +14,14 @@ pub const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub struct Request {
     pub operation_id: String,
     pub expected_spec_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
+}
+
+impl Request {
+    fn retention_seconds(&self) -> u64 {
+        if self.immediate { 0 } else { RETENTION_SECONDS }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,7 +95,7 @@ impl Store {
         self.read(id)?.map(|(bytes, _)| {
             let record: Record = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             if record.deployment != id || record.account_id.is_empty() || record.namespace.is_empty()
-                || record.requested_at.checked_add(RETENTION_SECONDS) != Some(record.purge_after)
+                || record.requested_at.checked_add(record.request.retention_seconds()) != Some(record.purge_after)
                 || record.erased_at.is_some() != record.retained.is_none() {
                 return Err("deployment tombstone journal is invalid".into());
             }
@@ -112,10 +120,11 @@ impl Store {
             return Err("tombstone requires an operation ID and the current spec fingerprint".into());
         }
         hosts.insert(self.host().into());
+        let purge_after=now.checked_add(request.retention_seconds()).ok_or("invalid retention deadline")?;
         let record = Record { deployment:spec.id.clone(), account_id:spec.account_id.clone()
             .filter(|s| !s.is_empty()).ok_or("deployment has no account owner")?,
             namespace:spec.namespace.clone(),request,requested_at:now,
-            purge_after:now.checked_add(RETENTION_SECONDS).ok_or("invalid retention deadline")?,
+            purge_after,
             erased_at:None,retained:Some(serde_json::json!({"spec":spec,"state":state})),
             required_hosts:hosts,detached_hosts:BTreeSet::new(),erased_hosts:BTreeSet::new() };
         self.put(&record,Expect::Absent)?;
@@ -158,13 +167,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn immediate_deletion_still_waits_for_detachment() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "id":"app","account_id":"account","namespace":"team","routes":[],
+            "vm":{"driver":"kvm","port":8080}})).unwrap();
+        let request = Request {operation_id:"delete-now".into(),expected_spec_sha256:crate::rollout::fingerprint(&spec),immediate:true};
+        let store = Store::new(&path);
+        let record = store.begin(&spec,&DeploymentState::default(),request.clone(),42,BTreeSet::new()).unwrap();
+        assert_eq!(record.purge_after,42);
+        let mut changed = request.clone(); changed.immediate=false;
+        assert!(store.begin(&spec,&DeploymentState::default(),changed,42,BTreeSet::new()).is_err());
+        store.sweep(42, |_| false).unwrap();
+        assert!(store.get("app").unwrap().unwrap().retained.is_some());
+        store.sweep(42, |_| true).unwrap();
+        let restarted = Store::new(&path);
+        assert_eq!(restarted.get("app").unwrap().unwrap().status()["state"],"erased");
+        assert!(restarted.excludes("app"));
+        assert!(!restarted.excludes("other"));
+    }
+
+    #[test]
     fn retained_configuration_expires_without_reopening_identity() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state.json");
         let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
             "id":"app","account_id":"account","namespace":"team","routes":[],
             "vm":{"driver":"kvm","port":8080}})).unwrap();
-        let request = Request {operation_id:"delete-1".into(),expected_spec_sha256:crate::rollout::fingerprint(&spec)};
+        let request = Request {operation_id:"delete-1".into(),expected_spec_sha256:crate::rollout::fingerprint(&spec),immediate:false};
         let store = Store::new(&path);
         let record = store.begin(&spec, &DeploymentState::default(), request.clone(), 42, BTreeSet::new()).unwrap();
         assert!(record.status().get("retained").is_none());
@@ -191,7 +222,7 @@ mod tests {
         let spec:DeploymentSpec=serde_json::from_value(serde_json::json!({
             "id":"web","account_id":"account","namespace":"team","routes":[],
             "vm":{"driver":"kvm","port":8080}})).unwrap();
-        let request=Request{operation_id:"delete-one".into(),expected_spec_sha256:crate::rollout::fingerprint(&spec)};
+        let request=Request{operation_id:"delete-one".into(),expected_spec_sha256:crate::rollout::fingerprint(&spec),immediate:false};
         let record=a.begin(&spec,&DeploymentState::default(),request.clone(),20,
             BTreeSet::from(["host-a".into(),"host-b".into()])).unwrap();
         assert!(b.excludes("web"));

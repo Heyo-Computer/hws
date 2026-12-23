@@ -56,6 +56,14 @@ struct Publication {
 pub struct Request {
     pub operation_id: String,
     pub owner: Owner,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
+}
+
+impl Request {
+    fn retention_seconds(&self) -> u64 {
+        if self.immediate { 0 } else { RETENTION_SECS }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,7 +111,7 @@ fn authority(registry: &Registry, id: &str) -> Result<Option<(Authority, u64)>, 
             return Err("shared workspace owner/host identity mismatch".into());
         }
         if let Some(admission) = &row.admission {
-            if admission.request.owner != row.owner || admission.purge_after != admission.requested_at.saturating_add(RETENTION_SECS)
+            if admission.request.owner != row.owner || admission.purge_after != admission.requested_at.saturating_add(admission.request.retention_seconds())
                 || admission.required_hosts.is_empty() || row.inventories.keys().any(|h| !admission.required_hosts.contains(h))
                 || row.receipts.iter().any(|(host, r)| r.host.as_deref() != Some(host.as_str()) || r.request != admission.request
                     || r.requested_at != admission.requested_at || r.purge_after != admission.purge_after || r.required_hosts != admission.required_hosts) {
@@ -182,7 +190,7 @@ pub fn get(registry: &Registry, id: &str) -> Result<Option<Receipt>, String> {
     }
     store.get(id).map_err(|e| e.to_string())?.map(|(bytes, _)| {
         let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if receipt.request.owner.resource != id || receipt.purge_after != receipt.requested_at.saturating_add(RETENTION_SECS) {
+        if receipt.request.owner.resource != id || receipt.purge_after != receipt.requested_at.saturating_add(receipt.request.retention_seconds()) {
             return Err("invalid workspace tombstone identity or retention".into());
         }
         Ok(receipt)
@@ -382,7 +390,7 @@ impl Workspaces {
             return Err("workspace recovery or uncertain writer must drain before deletion".into());
         }
         let requested_at = now_secs();
-        let mut receipt = Receipt { request: request.clone(), requested_at, purge_after: requested_at.saturating_add(RETENTION_SECS),
+        let mut receipt = Receipt { request: request.clone(), requested_at, purge_after: requested_at.saturating_add(request.retention_seconds()),
             erased_at: None, erased_copies: Vec::new(), blockers: Vec::new(), directory_erasing: None,
             host: Some(host(&self.registry).into()), required_hosts: vec![host(&self.registry).into()], drained: true, publications_revoked: false,
             inventory_generation: 0 };
@@ -887,13 +895,13 @@ impl Workspaces {
             }
             WorkspaceStore::Remote(base) => {
                 let owner = if publication.owner_token.is_empty() { receipt.request.owner.token() } else { publication.owner_token.clone() };
-                self.remote_publication_lifecycle(&ws, &base, &owner, &publication.digest, true).await?;
+                self.remote_publication_lifecycle(&ws, &base, &owner, &publication.digest, true, receipt.request.immediate).await?;
             }
         }
         Ok(())
     }
 
-    async fn remote_publication_lifecycle(&self, ws: &WorkspaceSpec, base: &str, owner: &str, digest: &str, erase: bool) -> Result<(), String> {
+    async fn remote_publication_lifecycle(&self, ws: &WorkspaceSpec, base: &str, owner: &str, digest: &str, erase: bool, immediate: bool) -> Result<(), String> {
         if owner.len() != 64 || digest.len() != 64 || !owner.bytes().chain(digest.bytes()).all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid publication ownership identity".into());
         }
@@ -901,7 +909,7 @@ impl Workspaces {
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(self.cfg.timeout).build().map_err(|e| e.to_string())?;
         let mut response = self.authed(client.post(format!("{}/companies/{owner}/blobs/{digest}/{action}", base.trim_end_matches('/'))), self.api_key(ws)?.as_deref())
-            .json(&serde_json::json!({"confirm_owner":owner})).send().await.map_err(|e| e.to_string())?;
+            .json(&serde_json::json!({"confirm_owner":owner,"immediate":immediate})).send().await.map_err(|e| e.to_string())?;
         if !response.status().is_success() { return Err(format!("resource publication {action} remains unconfirmed: {}", response.status())); }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
@@ -913,7 +921,8 @@ impl Workspaces {
         let deadline = receipt["purge_after"].as_u64().ok_or("publication receipt lacks retention deadline")?;
         if receipt["owner"] != owner || receipt["digest"] != digest || receipt["revoked"] != true
             || receipt["exclusive"] != true || !receipt["pending"].as_array().is_some_and(Vec::is_empty)
-            || deadline < requested.saturating_add(RETENTION_SECS)
+            || deadline < requested.saturating_add(if immediate {0}else{RETENTION_SECS})
+            || receipt["immediate"].as_bool().unwrap_or(false)!=immediate
             || receipt["status"] != if erase { "erased" } else { "retained" } {
             return Err("publication ownership, retention or drain acknowledgement mismatch".into());
         }
@@ -961,7 +970,7 @@ impl Workspaces {
             let owner = if p.owner_token.is_empty() { inventory.owner.token() } else { p.owner_token };
             let ws = WorkspaceSpec { path: None, store: p.store, artifact_ref: None, auth: p.auth, snapshot_interval_secs: None };
             if let Some(WorkspaceStore::Remote(base)) = ws.backend() && seen.insert((base.clone(), owner.clone(), p.digest.clone())) {
-                self.remote_publication_lifecycle(&ws, &base, &owner, &p.digest, false).await?;
+                self.remote_publication_lifecycle(&ws, &base, &owner, &p.digest, false, receipt.request.immediate).await?;
             }
         }
         receipt.publications_revoked = true;
@@ -1016,7 +1025,7 @@ mod fleet_tests {
         ib.seeds.insert("seed-b".into(), true); b.save_inventory(&mut ib).unwrap();
         let mut wrong = spec.clone(); wrong.account_id = Some("other-account".into());
         assert!(b.ensure_resource_owner(&wrong, false).is_err());
-        let request = Request { operation_id:"delete-one".into(), owner:Owner::of(&spec).unwrap() };
+        let request = Request { operation_id:"delete-one".into(), owner:Owner::of(&spec).unwrap(), immediate:false };
         let first = a.tombstone_workspace_on_hosts(&spec, request.clone(), &["host-a".into(), "host-b".into()]).unwrap();
         assert!(!first.drained); assert!(first.erased_at.is_none());
         assert_eq!(b.admitted_workspace_tombstone_requests().unwrap(), vec![request.clone()]);

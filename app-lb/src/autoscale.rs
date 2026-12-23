@@ -4718,6 +4718,7 @@ mod tests {
                 let d = reg.get("demo").unwrap();
                 a.remember_suspended(&d, vec!["sb-1".into()]);
                 crate::disk_tombstone::begin(&reg, &d.spec, crate::disk_tombstone::Request {
+                    immediate:false,
                     operation_id:"delete-one".into(), target:crate::disk_tombstone::Target {
                         host:"host-a".into(), sandbox_id:"sb-1".into(), account_id:"account-a".into(),
                         namespace:d.spec.namespace.clone(), metadata_sha256:"a".repeat(64),

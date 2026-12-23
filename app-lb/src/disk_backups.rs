@@ -188,7 +188,7 @@ pub async fn begin(r: &Registry, owner: Owner, request: &Request, now: u64) -> R
         let mut required_hosts = hosts.clone();
         required_hosts.extend(d.copies.values().map(|copy| copy.host.clone()));
         d.fence = Some(Fence { request: request.clone(), requested_at: now,
-            purge_after: now.checked_add(super::DEFAULT_TTL_SECS).ok_or("backup retention overflow")?,
+            purge_after: now.checked_add(if request.immediate {0}else{super::DEFAULT_TTL_SECS}).ok_or("backup retention overflow")?,
             required_hosts, acknowledged_hosts: BTreeSet::new() });
         Ok(())
     }).map(|_| ())
