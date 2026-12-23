@@ -755,7 +755,8 @@ impl PgStore {
         let kind = kind.to_string();
         self.call_blocking(move |pool| async move {
             let c = pool.get().await.map_err(pool_failure)?;
-            let rows = c.query(&sql, &[&kind]).await.map_err(classify)?;
+            let rows = c.query_typed(&sql, &[(&kind, tokio_postgres::types::Type::TEXT)])
+                .await.map_err(classify)?;
             Ok(rows
                 .iter()
                 .map(|r| (r.get(0), r.get(1), r.get::<_, i64>(2) as Revision, r.get(3)))
@@ -768,7 +769,8 @@ impl PgStore {
         let (sql, kind) = (self.sql(LIST), kind.to_string());
         self.call_blocking(move |pool| async move {
             let c = pool.get().await.map_err(pool_failure)?;
-            let rows = c.query(&sql, &[&kind]).await.map_err(classify)?;
+            let rows = c.query_typed(&sql, &[(&kind, tokio_postgres::types::Type::TEXT)])
+                .await.map_err(classify)?;
             Ok(rows
                 .iter()
                 .map(|r| (r.get(0), r.get(1), r.get::<_, i64>(2) as Revision))
