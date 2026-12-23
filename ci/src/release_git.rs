@@ -70,7 +70,7 @@ pub(crate) async fn delete_candidate_ref(repository: &str, id: &str, sha: &str, 
     Ok(())
 }
 
-/// Construct an immutable, single-parent integration commit. No repository
+/// Construct an immutable candidate preserving the submitted history. No repository
 /// program or hook runs here; workers validate its exact tree afterward.
 pub(crate) async fn speculative_source(
     repository: &str,
@@ -108,10 +108,10 @@ pub(crate) async fn speculative_source(
             .map_err(|e| format!("candidate integration failed; resolve conflicts and resubmit: {}", safe(e)))?;
     }
     let tree = git(dir.path(), &env, &["write-tree"], None).await.map_err(safe)?;
-    let parents = git(dir.path(), &env, &["show", "-s", "--format=%P", source], None).await.map_err(safe)?;
-    // Preserve the submitted identity when it already is this exact
-    // single-parent candidate. Matching trees alone cannot prove its base.
-    let sha = if parents.trim() == base && tree.trim() == original.target_tree {
+    let ancestor = git(dir.path(), &env, &["merge-base", base, source], None).await.map_err(safe)?;
+    // A whole branch can fast-forward, including multiple commits and merges.
+    // Matching trees alone cannot prove that it includes the candidate base.
+    let sha = if ancestor.trim() == base && tree.trim() == original.target_tree {
         source.clone()
     } else {
         let date = git(dir.path(), &env, &["show", "-s", "--format=%cI", source], None).await.map_err(safe)?;
@@ -123,7 +123,9 @@ pub(crate) async fn speculative_source(
             ("GIT_AUTHOR_DATE", date.trim()), ("GIT_COMMITTER_NAME", "Heyo CI"),
             ("GIT_COMMITTER_EMAIL", "ci@heyo.computer"), ("GIT_COMMITTER_DATE", date.trim())]);
         let message = format!("{}\n\nHeyo-Submission-Source: {source}\n", subject.trim());
-        git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base], Some(message.as_bytes()))
+        // Keep both histories when integration is necessary. Publishing only
+        // the tree loses the submitted head's ancestry and leaves its PR open.
+        git(dir.path(), &commit_env, &["commit-tree", tree.trim(), "-p", base, "-p", source], Some(message.as_bytes()))
             .await.map_err(safe)?
     };
     let sha = sha.trim();
@@ -1076,7 +1078,37 @@ mod tests {
         let integrated = speculative_source(repository, &source, base.trim(), advanced.trim(), "refs/heads/ci-candidates/advanced", "", 10000).await.unwrap();
         assert_eq!(integrated.target_tree, source.target_tree);
         assert_ne!(integrated.base_revision, source.base_revision);
-        assert_eq!(run(path, &["show", "-s", "--format=%P", &integrated.base_revision]).trim(), advanced.trim());
+        assert_eq!(run(path, &["show", "-s", "--format=%P", &integrated.base_revision]).trim(), format!("{} {}", advanced.trim(), source.base_revision));
+        run(path, &["merge-base", "--is-ancestor", &source.base_revision, &integrated.base_revision]);
+
+        // A multi-commit branch that already incorporates updated main keeps
+        // its original head, including its merge commit and both parents.
+        run(path, &["checkout", "feature"]);
+        fs::write(path.join("second"), "second commit\n").unwrap();
+        commit(path, "second feature commit");
+        let multi = build_source(repository, "refs/heads/feature", None, &[], "", 10000).await.unwrap();
+        let candidate = speculative_source(repository, &multi, base.trim(), base.trim(), "refs/heads/ci-candidates/multi", "", 10000).await.unwrap();
+        assert_eq!(candidate.base_revision, multi.base_revision);
+        run(path, &["-c", "user.name=T", "-c", "user.email=t@example.test", "merge", "--no-edit", "main"]);
+        let merged = build_source(repository, "refs/heads/feature", None, &[], "", 10000).await.unwrap();
+        let candidate = speculative_source(repository, &merged, advanced.trim(), advanced.trim(), "refs/heads/ci-candidates/merged", "", 10000).await.unwrap();
+        assert_eq!(candidate.base_revision, merged.base_revision);
+        assert_eq!(candidate.target_tree, merged.target_tree);
+
+        // Publication must make the PR head reachable from main, both for a
+        // fast-forward and for a newly created integration commit.
+        for (candidate, submitted) in [(&candidate, &merged), (&integrated, &source)] {
+            let remote = TempDir::new().unwrap();
+            run(remote.path(), &["init", "--bare"]);
+            let remote_url = remote.path().to_str().unwrap();
+            run(path, &["push", remote_url, &format!("{}:refs/heads/main", advanced.trim())]);
+            let checkout = materialize(repository, candidate, "").await.unwrap();
+            let prepared = prepare(checkout.path(), advanced.trim(), &candidate.base_revision,
+                "refs/heads/main", &[], &BTreeMap::new()).await.unwrap();
+            publish(checkout.path(), remote_url, "", advanced.trim(), &prepared).await.unwrap();
+            assert_eq!(tip(remote_url, "refs/heads/main", "").await.unwrap(), candidate.base_revision);
+            run(remote.path(), &["merge-base", "--is-ancestor", &submitted.base_revision, "refs/heads/main"]);
+        }
     }
 
     #[tokio::test]
@@ -1123,12 +1155,15 @@ mod tests {
         // No trunk movement: the candidate needs only the submitted paths.
         let unchanged = speculative_source(repository, &b, old.trim(), old.trim(), "refs/heads/ci-candidates/unchanged", "", 10000).await.unwrap();
         assert_eq!(unchanged.changes, known(&["b", "custom-ci/new.yml"]));
+        assert_eq!(unchanged.base_revision, b.base_revision);
         assert_eq!(run(path, &["show", &format!("{}:a", ab.base_revision)]).trim(), "A");
         assert_eq!(run(path, &["show", &format!("{}:b", ab.base_revision)]).trim(), "B");
         assert_eq!(run(path, &["show", &format!("{}:concurrent", ab.base_revision)]).trim(), "new trunk");
         assert_ne!(ab.target_tree, bc.target_tree);
         assert!(ab.workflows.contains_key("custom-ci/new.yml"));
-        assert_eq!(run(path, &["show", "-s", "--format=%P", &ab.base_revision]).trim(), ac.base_revision);
+        assert_eq!(run(path, &["show", "-s", "--format=%P", &ab.base_revision]).trim(), format!("{} {}", ac.base_revision, b.base_revision));
+        run(path, &["merge-base", "--is-ancestor", &a.base_revision, &ab.base_revision]);
+        run(path, &["merge-base", "--is-ancestor", &b.base_revision, &ab.base_revision]);
         let replay = speculative_source(repository, &b, main.trim(), &ac.base_revision, "refs/heads/ci-candidates/ab", "", 10000).await.unwrap();
         assert_eq!(replay.base_revision, ab.base_revision);
         assert_eq!(run(path, &["rev-parse", "main"]).trim(), main.trim());
