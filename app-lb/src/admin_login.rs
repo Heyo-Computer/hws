@@ -134,7 +134,7 @@ pub(super) async fn handoff(State(state): State<AdminState>, axum::Form(input): 
     // Held to the recorded owners exactly as the admin API will hold every
     // request this session makes, so a refused namespace is refused here
     // rather than opening a dashboard that cannot load anything.
-    let grant = super::bind_grant(&state.namespaces, grant);
+    let grant = super::bind_grant(&state.namespaces, &|ns| super::namespace_in_use(&state, ns), grant);
     if !grant_opens(&grant, ns) {
         return handoff_page(StatusCode::FORBIDDEN, "No access",
             "Your Heyo account cannot reach this namespace.", None, home);

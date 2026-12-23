@@ -940,8 +940,15 @@ struct Presented<'a> {
 /// - an owner is recorded and the auth service names the same one: kept;
 /// - an owner is recorded and the auth service names another, or none: the
 ///   namespace is dropped from the grant, and the refusal logged;
-/// - no owner is recorded and the auth service names one: kept, and that
-///   owner recorded, which is how a namespace is claimed;
+/// - no owner is recorded, the auth service names one, and nothing exists
+///   here under that name yet: kept, and that owner recorded, which is how a
+///   namespace is claimed;
+/// - no owner is recorded, the auth service names one, and the namespace
+///   already exists here (declared, or holding deployments, secrets or
+///   tokens): dropped, and the refusal logged. The auth service lets any
+///   account register a name it has not seen, so its word cannot hand over
+///   resources that predate the claim; an operator pins the owner with
+///   `PUT /namespaces/:name/owner`;
 /// - neither: kept. An auth service that predates `namespaces[]` names no
 ///   owners, and there is nothing to hold it to.
 ///
@@ -949,6 +956,7 @@ struct Presented<'a> {
 /// `default` is never claimed: it is everyone's.
 pub(crate) fn bind_grant(
     store: &crate::namespaces::NamespaceStore,
+    in_use: &dyn Fn(&str) -> bool,
     grant: Arc<crate::federated::Grant>,
 ) -> Arc<crate::federated::Grant> {
     if grant.fleet {
@@ -970,8 +978,18 @@ pub(crate) fn bind_grant(
                 );
                 dropped.push(ns);
             }
-            (None, Some(n)) if ns != crate::config::DEFAULT_NAMESPACE => claim_namespace(store, ns, n),
-            (None, _) => {}
+            (None, Some(_)) if ns == crate::config::DEFAULT_NAMESPACE => {}
+            (None, Some(n)) if store.contains(ns) || in_use(ns) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    named_owner = %n,
+                    user = %grant.subject.user_id,
+                    "federated grant refused for an existing namespace with no recorded owner; pin one with PUT /namespaces/:name/owner",
+                );
+                dropped.push(ns);
+            }
+            (None, Some(n)) => claim_namespace(store, ns, n),
+            (None, None) => {}
         }
     }
     if dropped.is_empty() {
@@ -1413,7 +1431,7 @@ async fn federated_grant(state: &AdminState, header: Option<&str>, now: u64) -> 
             if !raw.starts_with(crate::federated::LOCAL_TOKEN_PREFIX)
                 && state.tokens.verify(raw, now).is_none() =>
         {
-            f.resolve(raw).await.map(|g| bind_grant(&state.namespaces, g))
+            f.resolve(raw).await.map(|g| bind_grant(&state.namespaces, &|ns| namespace_in_use(state, ns), g))
         }
         _ => None,
     }
@@ -3975,6 +3993,16 @@ async fn set_plugin(
         }
         Err(e) => plugin_set_error(e),
     }
+}
+
+/// Whether anything already lives in `ns`: a deployment (here or on another
+/// fleet host), a secret or an app-token. A federated grant may not claim
+/// such a namespace (see [`bind_grant`]).
+fn namespace_in_use(state: &AdminState, ns: &str) -> bool {
+    state.registry.deployments().values().any(|d| d.spec.namespace == ns)
+        || state.registry.foreign().values().any(|s| s.namespace == ns)
+        || !state.secrets.list(Some(ns)).is_empty()
+        || state.tokens.list().iter().any(|t| t.namespace.as_deref() == Some(ns))
 }
 
 /// Every namespace app-lb knows: declared ones and any a deployment names.
@@ -19682,12 +19710,12 @@ mod tests {
 
             // First sign-in: `team-a` is claimed for the account auth named.
             let first = grant(&[("team-a", AdminScope::Admin)], false);
-            let bound = bind_grant(&store, first.clone());
+            let bound = bind_grant(&store, &|_| false, first.clone());
             assert!(Arc::ptr_eq(&bound, &first), "nothing dropped, the grant is reused");
             assert_eq!(owner("team-a").as_deref(), Some("acc-team-a"));
 
             // The same owner again: kept.
-            assert!(bind_grant(&store, first).namespaces.contains_key("team-a"));
+            assert!(bind_grant(&store, &|_| false, first).namespaces.contains_key("team-a"));
 
             // The name reissued to another account: refused there, kept elsewhere.
             let other = |named: bool| {
@@ -19699,7 +19727,7 @@ mod tests {
                     fleet: false,
                 })
             };
-            let bound = bind_grant(&store, other(true));
+            let bound = bind_grant(&store, &|_| false, other(true));
             assert!(!bound.namespaces.contains_key("team-a"));
             assert!(!bound.accounts.contains_key("team-a"));
             assert!(bound.namespaces.contains_key("team-b"));
@@ -19707,10 +19735,10 @@ mod tests {
             assert_eq!(owner("team-b").as_deref(), Some("acc-b"));
 
             // An auth service that names no owner cannot vouch for a recorded one.
-            let bound = bind_grant(&store, other(false));
+            let bound = bind_grant(&store, &|_| false, other(false));
             assert!(!bound.namespaces.contains_key("team-a"));
             assert!(!bound.namespaces.contains_key("team-b"), "team-b is recorded now too");
-            assert!(bind_grant(&store, grant(&[], false)).namespaces.is_empty());
+            assert!(bind_grant(&store, &|_| false, grant(&[], false)).namespaces.is_empty());
             // Nothing recorded and no owner named: kept, and nothing claimed.
             let unnamed = Arc::new(crate::federated::Grant {
                 subject: serde_json::from_value(serde_json::json!({"userId": "u3"})).unwrap(),
@@ -19718,14 +19746,59 @@ mod tests {
                 accounts: Default::default(),
                 fleet: false,
             });
-            assert!(bind_grant(&store, unnamed).namespaces.contains_key("team-c"));
+            assert!(bind_grant(&store, &|_| false, unnamed).namespaces.contains_key("team-c"));
             assert!(store.get("team-c").is_none());
 
             // `default` is never claimed, and a fleet grant is never narrowed.
-            bind_grant(&store, grant(&[("default", AdminScope::Admin)], false));
+            bind_grant(&store, &|_| false, grant(&[("default", AdminScope::Admin)], false));
             assert!(store.get("default").is_none());
             let fleet = grant(&[("team-a", AdminScope::Admin)], true);
-            assert!(Arc::ptr_eq(&bind_grant(&store, fleet.clone()), &fleet));
+            assert!(Arc::ptr_eq(&bind_grant(&store, &|_| false, fleet.clone()), &fleet));
+        }
+
+        /// The auth service lets any account register a name it has not seen,
+        /// so a claim may only create a namespace, never take over one that
+        /// already holds something here.
+        #[test]
+        fn grants_cannot_claim_an_existing_unowned_namespace() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::namespaces::NamespaceStore::new(dir.path());
+            let owner = |ns: &str| store.get(ns).and_then(|s| s.owner_account.clone());
+
+            // Deployments, secrets or tokens already live in `team-a`; nothing is recorded.
+            let in_use = |ns: &str| ns == "team-a";
+            let bound = bind_grant(&store, &in_use, grant(&[("team-a", AdminScope::Admin), ("team-b", AdminScope::Admin)], false));
+            assert!(!bound.namespaces.contains_key("team-a"));
+            assert!(!bound.accounts.contains_key("team-a"));
+            assert!(owner("team-a").is_none(), "a refused claim records nothing");
+            assert!(bound.namespaces.contains_key("team-b"), "a new name is still claimed");
+            assert_eq!(owner("team-b").as_deref(), Some("acc-team-b"));
+
+            // Declared on purpose without an owner: also refused.
+            store
+                .upsert(crate::config::NamespaceSpec {
+                    name: "team-d".into(),
+                    description: None,
+                    created_at: 0,
+                    hosts: Vec::new(),
+                    owner_account: None,
+                })
+                .unwrap();
+            let bound = bind_grant(&store, &|_| false, grant(&[("team-d", AdminScope::Admin)], false));
+            assert!(bound.namespaces.is_empty());
+            assert!(owner("team-d").is_none());
+
+            // Once an operator pins the owner, that owner's grant opens it.
+            store
+                .upsert(crate::config::NamespaceSpec {
+                    name: "team-a".into(),
+                    description: None,
+                    created_at: 0,
+                    hosts: Vec::new(),
+                    owner_account: Some("acc-team-a".into()),
+                })
+                .unwrap();
+            assert!(bind_grant(&store, &in_use, grant(&[("team-a", AdminScope::Admin)], false)).namespaces.contains_key("team-a"));
         }
 
         #[test]
