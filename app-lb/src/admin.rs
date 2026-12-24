@@ -2876,7 +2876,61 @@ async fn disks(State(state): State<AdminState>, caller: Option<axum::Extension<C
 
 async fn disk_tombstone_status(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
     Path((id, sandbox)): Path<(String, String)>) -> Response {
-    disk_tombstone_call(state, caller, id, sandbox, None).await
+    use crate::disk_tombstone as journal;
+    // Status must not queue behind fleet reconciliation. It only projects
+    // durable ownership and native receipts; POST retains all mutation gates
+    // and revalidates the exact target before admitting or recovering deletion.
+    let record = match journal::get(&state.registry, &sandbox) {
+        Ok(record) => record,
+        Err(error) => return (StatusCode::CONFLICT, Json(serde_json::json!({
+            "state":"blocked","reason":error,"scope":journal::SCOPE,"limitation":journal::LIMITATION,
+            "excluded":true,"request":null,
+        }))).into_response(),
+    };
+    let deployment = state.registry.get(&id);
+    if let Some(record) = &record {
+        if record.deployment != id || !tombstone_caller(&caller, &id, &record.request.target.namespace)
+            || deployment.as_ref().is_some_and(|d| !journal::matches(record, &d.spec)) {
+            return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
+        }
+    } else if deployment.as_ref().is_none_or(|d| !recovery_authorized(&caller, &d.spec)
+        || !crate::disks::DiskStore::owns_disk(d, &sandbox)
+        || !state.registry.disk_owner_persisted(&d.spec, Some(&sandbox))) {
+        return err(StatusCode::NOT_FOUND, "disk not found in this deployment").into_response();
+    }
+    let result = async {
+        let native = state.autoscaler.vms().disk_tombstone_request(&sandbox, None).await?;
+        if let Some(record) = &record {
+            journal::validate_receipt(&native, &record.request)?;
+            crate::disks::backups::aggregate(&state.registry, &sandbox, native)
+        } else {
+            let d = deployment.as_ref().ok_or("deployment disappeared")?;
+            let target: journal::Target = serde_json::from_value(native["target"].clone())
+                .map_err(|_| "native live target unavailable")?;
+            if native["state"] != "live" || target.sandbox_id != sandbox
+                || Some(target.account_id.as_str()) != d.spec.account_id.as_deref()
+                || target.namespace != d.spec.namespace {
+                return Err("native target ownership does not match persisted deployment".into());
+            }
+            journal::Request { operation_id: "validate".into(), target, immediate: false }.validate()?;
+            Ok(native)
+        }
+    }.await;
+    match result {
+        Ok(native) => {
+            // A timed-out POST may have reached native storage without yet
+            // detaching the resumable reference. Require its exact replay;
+            // polling must not mutate the deployment or claim completion.
+            let recovering = record.is_some() && deployment.as_ref()
+                .is_some_and(|d| d.state().suspended.iter().any(|s| s == &sandbox));
+            Json(serde_json::json!({"state": if recovering { serde_json::json!("retaining") } else { native["state"].clone() },
+                "native":native,"scope":journal::SCOPE,"limitation":journal::LIMITATION})).into_response()
+        }
+        Err(reason) => (StatusCode::CONFLICT, Json(serde_json::json!({
+            "state":"blocked","reason":reason,"scope":journal::SCOPE,"limitation":journal::LIMITATION,
+            "excluded":record.is_some(),"request":record.map(|r|r.request),
+        }))).into_response(),
+    }
 }
 
 async fn admit_disk_tombstone(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
@@ -13238,7 +13292,12 @@ mod tests {
             #[tokio::test]
             async fn disk_tombstone_exact_replay_status_unknown_outcome_and_restart() {
                 let (f, receipt, fail, posts) = setup(true).await;
-                let (status, live) = call(&f, "GET", PATH, Value::Null).await;
+                // Reconciliation may hold this lease while waiting on a VM.
+                // A status read must not wait for that unrelated work.
+                let reconciliation = f.registry.retirement_gate.read().await;
+                let (status, live) = tokio::time::timeout(std::time::Duration::from_secs(1),
+                    call(&f, "GET", PATH, Value::Null)).await.expect("live disk status waited for reconciliation");
+                drop(reconciliation);
                 assert_eq!(status, StatusCode::OK, "{live}");
                 assert_eq!(live["native"]["target"], target());
                 fail.store(true, Ordering::SeqCst);
@@ -13255,14 +13314,23 @@ mod tests {
                 let mut changed = request(); changed["operation_id"] = json!("different");
                 assert_eq!(call(&f, "POST", PATH, changed).await.0, StatusCode::CONFLICT);
                 assert_eq!(posts.load(Ordering::SeqCst), 1);
-                // GET recovers the accepted request without inventing another POST.
-                let (status, admitted) = call(&f, "GET", PATH, Value::Null).await;
+                // GET reports the accepted request without changing deployment
+                // state; replaying POST performs recovery under its guards.
+                let reconciliation = f.registry.retirement_gate.read().await;
+                let (status, admitted) = tokio::time::timeout(std::time::Duration::from_secs(1),
+                    call(&f, "GET", PATH, Value::Null)).await.expect("admitted disk status waited for reconciliation");
+                drop(reconciliation);
                 assert_eq!(status, StatusCode::OK, "{admitted}");
-                assert!(f.registry.get("obsolete").unwrap().state().suspended.is_empty());
-                fail.store(false, Ordering::SeqCst);
-                assert_eq!(call(&f, "POST", PATH, request()).await.1, admitted);
+                assert_eq!(f.registry.get("obsolete").unwrap().state().suspended, ["sb-disk"]);
                 receipt.lock().unwrap()["state"] = json!("erased");
                 receipt.lock().unwrap()["erased_at"] = json!(604900);
+                let (status, recovering) = call(&f, "GET", PATH, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{recovering}");
+                assert_eq!(recovering["state"], "retaining", "native erasure does not detach the gateway reference");
+                assert_eq!(recovering["native"]["state"], "erased");
+                fail.store(false, Ordering::SeqCst);
+                assert_eq!(call(&f, "POST", PATH, request()).await.1["state"], "erased");
+                assert!(f.registry.get("obsolete").unwrap().state().suspended.is_empty());
                 let (status, erased) = call(&f, "GET", PATH, Value::Null).await;
                 assert_eq!(status, StatusCode::OK, "{erased}");
                 assert_eq!(erased["state"], "erased");
