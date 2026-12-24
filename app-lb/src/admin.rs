@@ -6312,8 +6312,9 @@ fn assume_site_root(spec: &mut DeploymentSpec, sites_dir: Option<&std::path::Pat
 }
 
 /// Confined callers cannot choose a billing identity in the deployment body.
-/// Federated grants carry one; namespace tokens use the recorded namespace
-/// owner and carry no user identity. An unowned namespace stays unattributed,
+/// The recorded namespace owner takes precedence over a cached federated
+/// grant, which may predate namespace creation. Namespace tokens carry no
+/// user identity. An unowned namespace stays unattributed for namespace tokens,
 /// including on self-hosted installations. Operator credentials and tokens
 /// without a namespace wall retain their explicit attribution behavior.
 pub(crate) fn stamp_owner(
@@ -6323,7 +6324,8 @@ pub(crate) fn stamp_owner(
 ) {
     match caller {
         Some(Caller::Federated(g)) => {
-            spec.account_id = g.account_for(&spec.namespace).map(str::to_string);
+            spec.account_id = namespaces.get(&spec.namespace).and_then(|ns| ns.owner_account.clone())
+                .or_else(|| g.account_for(&spec.namespace).map(str::to_string));
             spec.user_id = Some(g.subject.user_id.clone());
         }
         Some(Caller::Token(t)) if t.namespace.is_some() => {
@@ -19894,8 +19896,15 @@ mod tests {
             // A fleet admin deploying into a namespace it holds no grant for
             // (its own account is the fallback) is still stamped, not skipped.
             let mut spec = spec_in("team-b", None);
-            stamp_owner(&mut spec, Some(&Caller::Federated(g)), &namespaces);
+            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces);
             assert_eq!(spec.account_id.as_deref(), Some("acc-own"));
+
+            // Namespace creation can happen after this grant was cached.
+            // Its durable owner, not the operator's selected account, pays.
+            bind_grant(&namespaces, grant(&[("team-b", AdminScope::Admin)], true));
+            stamp_owner(&mut spec, Some(&Caller::Federated(g)), &namespaces);
+            assert_eq!(spec.account_id.as_deref(), Some("acc-team-b"));
+            assert_eq!(spec.user_id.as_deref(), Some("u1"));
         }
 
         /// The platform's own hands keep what they sent — including nothing.
