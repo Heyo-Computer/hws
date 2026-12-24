@@ -7505,11 +7505,15 @@ async fn get_one(State(state): State<AdminState>, Path(id): Path<String>) -> imp
         return err(StatusCode::GONE,"company resources are unavailable pending permanent deletion").into_response();
     }
     if let Some(d) = state.registry.get(&id) {
-        if d.state().rollout_revision.is_empty() { d.mutate_state(|s| s.rollout_revision = crate::rollout::revision()); }
-    }
-    if state.registry.get(&id).is_some() && !state.registry.get(&id).is_some_and(|d| crate::rollout::reserved(&d)) {
-        if state.registry.persist_one(&id).is_err() {
-            return err(StatusCode::SERVICE_UNAVAILABLE, "could not persist rollout revision").into_response();
+        // Only legacy records need initialization. Rewriting an existing
+        // revision also re-registers child references, which tombstones forbid.
+        if d.state().rollout_revision.is_empty() && !crate::rollout::reserved(&d) {
+            let mut next = (*d.state()).clone();
+            next.rollout_revision = crate::rollout::revision();
+            if state.registry.persist_snapshot(&d, &next).is_err() {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "could not persist rollout revision").into_response();
+            }
+            d.set_state(next);
         }
     }
     match state.registry.get(&id) {
@@ -13150,6 +13154,60 @@ mod tests {
             }
 
             const PATH: &str = "/deployments/obsolete/disks/sb-disk/tombstone";
+
+            #[tokio::test]
+            async fn deployment_read_preserves_revision_after_child_image_tombstone() {
+                let (f, _, _, _) = setup(true).await;
+                let mut spec = f.registry.get("obsolete").unwrap().spec.clone();
+                spec.vm.as_mut().unwrap().image = Some("im-read-test".into());
+                let d = f.registry.upsert(spec);
+                f.registry.persist_one("obsolete").unwrap();
+                let revision = d.state().rollout_revision.clone();
+                f.registry.image_tombstones.reserve(&d.spec, "im-read-test", false).unwrap();
+                f.registry.image_tombstones.finish(&d.spec, "im-read-test").unwrap();
+                f.registry.image_tombstones.begin(&d.spec, "im-read-test", "delete-image", false).unwrap();
+                let saved = std::fs::read(f.registry.state_dir().join("obsolete.json")).unwrap();
+                let image = serde_json::to_value(f.registry.image_tombstones.get("im-read-test").unwrap()).unwrap();
+
+                for _ in 0..2 {
+                    let (status, body) = call(&f, "GET", "/deployments/obsolete", Value::Null).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(body["spec"]["vm"]["image"], "im-read-test");
+                    assert_eq!(body["rollout_revision"], revision);
+                }
+                assert_eq!(std::fs::read(f.registry.state_dir().join("obsolete.json")).unwrap(), saved);
+                assert_eq!(serde_json::to_value(f.registry.image_tombstones.get("im-read-test").unwrap()).unwrap(), image);
+                // Reading must not relax the write-side tombstone fence.
+                assert!(f.registry.persist_one("obsolete").is_err());
+                assert_eq!(call(&f, "GET", "/deployments/missing", Value::Null).await.0, StatusCode::NOT_FOUND);
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+            }
+
+            #[tokio::test]
+            async fn deployment_read_persists_legacy_revision_before_exposing_it() {
+                let (f, _, _, _) = setup(true).await;
+                let d = f.registry.get("obsolete").unwrap();
+                d.mutate_state(|s| s.rollout_revision.clear());
+                f.registry.persist_one("obsolete").unwrap();
+                let path = f.registry.state_dir().join("obsolete.json");
+                let saved = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(call(&f, "GET", "/deployments/obsolete", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(d.state().rollout_revision.is_empty());
+                }
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, saved).unwrap();
+                let (status, body) = call(&f, "GET", "/deployments/obsolete", Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let revision = body["rollout_revision"].as_str().unwrap();
+                assert!(!revision.is_empty());
+                let restarted = Registry::new(f.root.join("deployments.json"));
+                restarted.load().unwrap();
+                assert_eq!(restarted.get("obsolete").unwrap().state().rollout_revision, revision);
+                assert_eq!(call(&f, "GET", "/deployments/obsolete", Value::Null).await.1["rollout_revision"], revision);
+            }
 
             #[tokio::test]
             async fn disk_status_keeps_backup_retention_after_registration_removal_and_refuses_restore() {
