@@ -66,6 +66,18 @@ impl NamespaceStore {
         self.namespaces.load().get(name).cloned()
     }
 
+    /// Admission cannot use a mirror that predates another host's owner write.
+    /// An unavailable or corrupt authority must not become a billing fallback.
+    pub fn owner_account(&self, name: &str) -> Result<Option<String>, String> {
+        let Some((bytes, _)) = self.records.get_authoritative(&key(name)).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let spec: NamespaceSpec = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        spec.validate().map_err(|e| e.to_string())?;
+        if spec.name != name { return Err("namespace record identity mismatch".into()); }
+        Ok(spec.owner_account)
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.namespaces.load().contains_key(name)
     }

@@ -1966,15 +1966,16 @@ impl DiskStore {
     /// residue, and one sweep would delete the entire fleet's state.
     pub async fn sweep(self: &Arc<Self>) -> SweepOutcome {
         let mut outcome = SweepOutcome::default();
-        // Explicit selected-resource retention is independent of ordinary TTL.
-        // Every controller acknowledges its durable inventory before erasure.
+        // Keep the existing periodic reappearance check even with TTL off.
         {
             let _gate = self.erasure_gate.lock().await;
             let result = match self.observe_backup_inventory() {
                 Ok(()) => backups::sweep(&self.registry, &self.cfg, now_secs()).await,
                 Err(error) => Err(error),
             };
-            if let Err(error) = result { tracing::warn!(%error, "explicit disk backup cleanup remains blocked"); }
+            if let Err(error) = result {
+                tracing::warn!(%error, "explicit disk backup verification remains blocked");
+            }
         }
         if self.cfg.ttl_secs == 0 {
             return outcome;
@@ -2212,6 +2213,34 @@ pub async fn discard_rootfs(vms: &VmManager, sandbox_id: &str) -> (Vec<String>, 
     (removed, failed)
 }
 
+/// Explicit requests must not wait for the hourly orphan/expiry sweep, or
+/// for its slow daemon and archive operations. This worker only acknowledges
+/// durable inventory and processes already-admitted backup tombstones.
+pub struct DiskTombstoneWorker(pub Arc<DiskStore>);
+
+#[async_trait::async_trait]
+impl pingora_core::services::background::BackgroundService for DiskTombstoneWorker {
+    async fn start(&self, mut shutdown: pingora_core::server::ShutdownWatch) {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let _gate = self.0.erasure_gate.lock().await;
+                    let result = match self.0.observe_backup_inventory() {
+                        Ok(()) => backups::sweep_pending(&self.0.registry, &self.0.cfg, now_secs()).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "explicit disk backup cleanup remains blocked");
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
+        }
+    }
+}
+
 /// The background service that runs [`DiskStore::sweep`].
 pub struct DiskSweeper {
     store: Arc<DiskStore>,
@@ -2378,6 +2407,43 @@ mod tests {
             archive_timeout: Duration::from_secs(60),
             orphan_ttl_secs: DEFAULT_ORPHAN_TTL_SECS,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_backup_acknowledgement_does_not_wait_for_expiry() {
+        use pingora_core::services::background::BackgroundService;
+        let root = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::new(root.path().join("state.json")));
+        registry.load().unwrap();
+        let vms = VmManager::new(Some("http://127.0.0.1:1".into()), None,
+            crate::mounts::MountStore::new(root.path().join("mounts"), 0)).unwrap();
+        let mut cfg = cfg_at(root.path());
+        cfg.ttl_secs = 0;
+        let store = Arc::new(DiskStore::new(cfg, vms, registry.clone()));
+        let spec = serde_json::from_value(serde_json::json!({"id":"selected","account_id":"account",
+            "namespace":"team","routes":[],"vm":{"driver":"kvm","port":8080}})).unwrap();
+        let request: crate::disk_tombstone::Request = serde_json::from_value(serde_json::json!({
+            "operation_id":"delete-1","target":{"host":"native","sandbox_id":"sb-selected",
+            "account_id":"account","namespace":"team","metadata_sha256":"a".repeat(64)}})).unwrap();
+        let now = now_secs();
+        backups::begin(&registry, backups::Owner::of(&spec, "sb-selected").unwrap(), &request, now).await.unwrap();
+        let native = serde_json::json!({"state":"tombstoned","request":request,"requested_at":now,
+            "purge_after":now + DEFAULT_TTL_SECS,"erased_at":null,"parts":[{"root":"run","device":1,"inode":2}]});
+        store.policy_load_failed.store(true, Ordering::SeqCst);
+        let (stop, watch) = tokio::sync::watch::channel(false);
+        let worker = DiskTombstoneWorker(store.clone());
+        let task = tokio::spawn(async move { worker.start(watch).await });
+        tokio::task::yield_now().await;
+        assert_eq!(backups::aggregate(&registry, "sb-selected", native.clone()).unwrap()["state"], "retaining");
+        store.policy_load_failed.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        let receipt = backups::aggregate(&registry, "sb-selected", native).unwrap();
+        assert_eq!(receipt["state"], "tombstoned");
+        assert_eq!(receipt["backups"]["pending_hosts"], serde_json::json!([]));
+        assert_eq!(receipt["backups"]["purge_after"], now + DEFAULT_TTL_SECS);
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     fn disk(state: DiskState, claimed: bool, retain: bool, modified_at: u64) -> DiskInfo {

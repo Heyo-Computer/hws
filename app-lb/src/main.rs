@@ -1730,6 +1730,7 @@ fn main() {
     // of the proxy handle. It walks directories and shells out to `aws`, and
     // neither may hold up traffic.
     if let Some(disks) = disks {
+        server.add_service(background_service("disk-tombstones", disks::DiskTombstoneWorker(disks.clone())));
         server.add_service(background_service("disks", disks::DiskSweeper::new(disks)));
     }
     // The operations watcher and the transfer sweep. Never spawned from `main`

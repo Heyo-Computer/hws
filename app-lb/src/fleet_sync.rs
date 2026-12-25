@@ -1422,6 +1422,13 @@ impl Collection for FleetCollection {
             .map(|(body, _)| (body, self.fleet.revision(&self.kind, key).unwrap_or(0))))
     }
 
+    fn get_authoritative(&self, key: &str) -> io::Result<Option<(Vec<u8>, Revision)>> {
+        let kind = self.fleet.kind(&self.kind).ok_or_else(|| io::Error::other("unregistered fleet collection"))?;
+        self.fleet.pg.get(&self.kind, key).map_err(|e| io::Error::other(e.to_string()))?
+            .map(|(body, revision)| self.fleet.opened(&kind, &self.kind, key, body).map(|body| (body, revision)))
+            .transpose()
+    }
+
     fn list(&self) -> io::Result<Vec<Entry>> {
         self.cache.list()
     }
@@ -1863,6 +1870,10 @@ mod tests {
         });
 
         a_ns.put("sam", b"v1", Expect::Any).unwrap();
+        // Admission sees committed ownership before the background feed runs;
+        // ordinary cached reads retain their offline-serving contract.
+        assert!(b_ns.get("sam").unwrap().is_none());
+        assert_eq!(b_ns.get_authoritative("sam").unwrap().unwrap().0, b"v1");
         b.poll().await.unwrap();
         b.reload_dirty();
         assert_eq!(b_ns.get("sam").unwrap().unwrap().0, b"v1");

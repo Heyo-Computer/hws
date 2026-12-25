@@ -124,6 +124,11 @@ pub struct Entry {
 /// follows.) Every caller already encodes its ids into that alphabet.
 pub trait Collection: Send + Sync + fmt::Debug {
     fn get(&self, key: &str) -> io::Result<Option<(Vec<u8>, Revision)>>;
+    /// Admission reads bypass a replicated cache. Data-plane reads keep using
+    /// `get` and remain independent of authority availability.
+    fn get_authoritative(&self, key: &str) -> io::Result<Option<(Vec<u8>, Revision)>> {
+        self.get(key)
+    }
     /// Every record. A collection that has never been written is empty, not an
     /// error. Order is unspecified.
     fn list(&self) -> io::Result<Vec<Entry>>;

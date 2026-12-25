@@ -65,8 +65,10 @@ fn update(r: &Registry, change: impl Fn(&mut Catalogue) -> Result<(), String>) -
     let _local = if r.lifecycle_pg.is_none() { Some(LOCAL_WRITER.lock().map_err(|_| "backup writer lock poisoned")?) } else { None };
     for _ in 0..32 {
         let (mut catalogue, expected) = read(r)?;
+        let before = serde_json::to_vec(&catalogue).map_err(|e| e.to_string())?;
         change(&mut catalogue)?;
         let bytes = serde_json::to_vec(&catalogue).map_err(|e| e.to_string())?;
+        if bytes == before { return Ok(catalogue); }
         let result = match &r.lifecycle_pg {
             Some(pg) => pg.put(KIND, "catalogue", &bytes, expected, None).map(|_| ()).map_err(|e| match e {
                 crate::fleet_pg::PgFailure::Store(crate::fleet_store::StoreError::Conflict { .. }) => None,
@@ -215,14 +217,25 @@ pub fn aggregate(r: &Registry, sandbox: &str, mut native: serde_json::Value) -> 
     Ok(native)
 }
 
-/// Called by the existing disk worker even when ordinary expiry is disabled.
+/// Hourly verification also checks that previously erased copies stay absent.
 pub async fn sweep(r: &Registry, cfg: &super::DiskConfig, now: u64) -> Result<(), String> {
+    sweep_inner(r, cfg, now, true).await
+}
+
+/// Promptly finish admitted deletions without rechecking every erased object
+/// in S3 on every acknowledgement tick.
+pub async fn sweep_pending(r: &Registry, cfg: &super::DiskConfig, now: u64) -> Result<(), String> {
+    sweep_inner(r, cfg, now, false).await
+}
+
+async fn sweep_inner(r: &Registry, cfg: &super::DiskConfig, now: u64, verify_erased: bool) -> Result<(), String> {
     let (c, _) = read(r)?;
     for (sandbox, d) in &c.disks {
         let Some(f) = &d.fence else { continue; };
         if now < f.purge_after || f.required_hosts != f.acknowledged_hosts || held(&c, sandbox) || d.unknown || referenced(&c, d)
             || d.copies.values().any(|v| v.writing) { continue; }
         for copy in d.copies.values().filter(|v| v.host == host(r)) {
+            if !verify_erased && copy.erased_at.is_some() && copy.verification_error.is_none() { continue; }
             if copy.endpoint != cfg.endpoint { return Err("backup endpoint changed; refusing erasure".into()); }
             let result = if copy.erased_at.is_some() { crate::erasure::verify_object_absent(cfg, &copy.uri).await }
                 else { crate::erasure::erase_object(cfg, &copy.uri).await };

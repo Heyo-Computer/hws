@@ -819,7 +819,7 @@ Configuration is environment-only:
 | `APP_LB_HEYVM_HOME` | *(unset)* | `HOME` for the `heyvm` and `art` children (their own config), when it should differ from app-lb's. A build's output no longer depends on it: `MVM_DATA_DIR` is pointed at `APP_LB_IMAGES_DIR` for the build and the image is uploaded from there |
 | `APP_LB_DISKS_PATH` | `app-lb-disks.json` | Where retention decisions persist |
 | `APP_LB_DISK_TTL_SECS` | `604800` (7 days) | How long an unclaimed disk survives. **`0` turns expiry off** |
-| `APP_LB_DISK_SWEEP_SECS` | `3600` | Gap between expiry sweeps (floor 60) |
+| `APP_LB_DISK_SWEEP_SECS` | `3600` | Gap between expiry sweeps (floor 60). Explicit tombstone acknowledgements and pending backup deletions run independently every 5 seconds, including with ordinary expiry disabled; retention and ownership guards still apply. |
 | `APP_LB_DISK_ARCHIVE_BUCKET` | *(unset)* | S3 bucket for disk archives; **setting it enables archiving** |
 | `APP_LB_DISK_ARCHIVE_PREFIX` | `app-lb/disks` | Key prefix inside the bucket |
 | `APP_LB_DISK_ARCHIVE_ENDPOINT` | *(unset)* | `--endpoint-url` for an S3-compatible store |

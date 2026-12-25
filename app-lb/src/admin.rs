@@ -4416,7 +4416,9 @@ async fn register_tunnel(
     {
         spec.placement = Some(crate::config::Placement::pinned(host));
     }
-    stamp_owner(&mut spec, caller, &state.namespaces);
+    if let Err(response) = stamp_owner(&mut spec, caller, &state.namespaces) {
+        return response;
+    }
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -6321,19 +6323,24 @@ pub(crate) fn stamp_owner(
     spec: &mut DeploymentSpec,
     caller: Option<&Caller>,
     namespaces: &crate::namespaces::NamespaceStore,
-) {
+) -> Result<(), Response> {
+    let owner = || namespaces.owner_account(&spec.namespace).map_err(|error| {
+        tracing::warn!(namespace = %spec.namespace, %error, "namespace owner unavailable at admission");
+        err(StatusCode::SERVICE_UNAVAILABLE, "namespace owner is unavailable; retry unchanged request").into_response()
+    });
     match caller {
         Some(Caller::Federated(g)) => {
-            spec.account_id = namespaces.get(&spec.namespace).and_then(|ns| ns.owner_account.clone())
+            spec.account_id = owner()?
                 .or_else(|| g.account_for(&spec.namespace).map(str::to_string));
             spec.user_id = Some(g.subject.user_id.clone());
         }
         Some(Caller::Token(t)) if t.namespace.is_some() => {
-            spec.account_id = namespaces.get(&spec.namespace).and_then(|ns| ns.owner_account.clone());
+            spec.account_id = owner()?;
             spec.user_id = None;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// A strong validator for the complete, normalized spec as represented on the
@@ -6456,7 +6463,9 @@ async fn register(
     spec.normalize();
     // Policy admission must validate the authoritative owner, not a missing
     // or caller-supplied account that namespace attribution replaces later.
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if let Err(response) = stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces) {
+        return response;
+    }
     if state.registry.deployment_tombstones.excludes(&spec.id) {
         return err(StatusCode::CONFLICT, "deployment identity is tombstoned").into_response();
     }
@@ -6651,7 +6660,9 @@ async fn update(
     assume_host(&mut spec, state.deploy_base_domain.as_deref());
     assume_site_root(&mut spec, state.jobs.sites_dir());
     spec.normalize();
-    stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces);
+    if let Err(response) = stamp_owner(&mut spec, caller.as_ref().map(|c| &c.0), &state.namespaces) {
+        return response;
+    }
     if let Err(response) = private_networks::admit(&state, &mut spec, caller.as_ref().map(|c| &c.0)).await {
         return response;
     }
@@ -19947,22 +19958,28 @@ mod tests {
             let namespaces = crate::namespaces::NamespaceStore::new(dir.path());
             let g = grant(&[("team-a", AdminScope::Admin)], false);
             let mut spec = spec_in("team-a", Some("acc-somebody-else"));
-            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces);
+            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces).unwrap();
             assert_eq!(spec.account_id.as_deref(), Some("acc-team-a"));
             assert_eq!(spec.user_id.as_deref(), Some("u1"));
 
             // A fleet admin deploying into a namespace it holds no grant for
             // (its own account is the fallback) is still stamped, not skipped.
             let mut spec = spec_in("team-b", None);
-            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces);
+            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces).unwrap();
             assert_eq!(spec.account_id.as_deref(), Some("acc-own"));
 
-            // Namespace creation can happen after this grant was cached.
-            // Its durable owner, not the operator's selected account, pays.
-            bind_grant(&namespaces, grant(&[("team-b", AdminScope::Admin)], true));
-            stamp_owner(&mut spec, Some(&Caller::Federated(g)), &namespaces);
+            // Another host records ownership after this grant and mirror were
+            // cached. Admission must use that durable write before sync runs.
+            let peer = crate::namespaces::NamespaceStore::new(dir.path());
+            bind_grant(&peer, grant(&[("team-b", AdminScope::Admin)], true));
+            assert!(namespaces.get("team-b").is_none());
+            stamp_owner(&mut spec, Some(&Caller::Federated(g.clone())), &namespaces).unwrap();
             assert_eq!(spec.account_id.as_deref(), Some("acc-team-b"));
             assert_eq!(spec.user_id.as_deref(), Some("u1"));
+            // An unreadable authority must not silently bill the caller.
+            std::fs::write(dir.path().join("team-b.json"), b"invalid").unwrap();
+            assert_eq!(stamp_owner(&mut spec, Some(&Caller::Federated(g)), &namespaces)
+                .unwrap_err().status(), StatusCode::SERVICE_UNAVAILABLE);
         }
 
         /// The platform's own hands keep what they sent — including nothing.
@@ -19972,11 +19989,11 @@ mod tests {
             let namespaces = crate::namespaces::NamespaceStore::new(dir.path());
             for caller in [None, Some(Caller::Operator), Some(Caller::Ungated)] {
                 let mut spec = spec_in("team-a", Some("acc-explicit"));
-                stamp_owner(&mut spec, caller.as_ref(), &namespaces);
+                stamp_owner(&mut spec, caller.as_ref(), &namespaces).unwrap();
                 assert_eq!(spec.account_id.as_deref(), Some("acc-explicit"));
                 assert_eq!(spec.user_id, None);
                 let mut spec = spec_in("team-a", None);
-                stamp_owner(&mut spec, caller.as_ref(), &namespaces);
+                stamp_owner(&mut spec, caller.as_ref(), &namespaces).unwrap();
                 assert_eq!(spec.account_id, None);
             }
         }
