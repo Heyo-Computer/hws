@@ -1306,6 +1306,14 @@ Create-only discovery registration also requires exact-host routes and rejects
 overlap with another deployment's routes with **409 Conflict**. This prevents a
 new deployment id from silently capturing existing production traffic.
 
+`GET /deployments/:id` reads without taking the registry change lock, so one
+deployment's status does not queue behind unrelated fleet-wide work, matching
+`GET /deployments`, which never took it. Only a legacy record whose rollout
+revision is still empty writes, and that initialization alone takes the lock and
+re-checks under it. Holding the lock for every read made these reads take 7 to
+24 seconds during cleanup and exceed callers' budgets while the list endpoint
+answered the same registry in under two seconds.
+
 `GET /deployments/:id` returns an `ETag` for the response's complete normalized
 `spec`. To make a compare-and-swap update, send that exact value in
 `If-Match` on `PUT /deployments/:id`. The comparison is made under the

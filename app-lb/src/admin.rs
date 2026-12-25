@@ -7511,14 +7511,22 @@ async fn list(
 }
 
 async fn get_one(State(state): State<AdminState>, Path(id): Path<String>) -> impl IntoResponse {
-    let _change = state.registry.change_guard().await;
     if state.registry.get(&id).is_some_and(|d| state.registry.company_deletions.blocks(&d.spec)) {
         return err(StatusCode::GONE,"company resources are unavailable pending permanent deletion").into_response();
     }
-    if let Some(d) = state.registry.get(&id) {
-        // Only legacy records need initialization. Rewriting an existing
-        // revision also re-registers child references, which tombstones forbid.
-        if d.state().rollout_revision.is_empty() && !crate::rollout::reserved(&d) {
+    // Only legacy records need initialization, and only that writes. Taking the
+    // registry-wide change lock for every read puts one deployment's status
+    // behind unrelated fleet-wide work: during cleanup these reads measured 7
+    // to 24 seconds and exceeded callers' budgets, while the list endpoint,
+    // which takes no lock, answered the same registry in under two seconds.
+    if state.registry.get(&id).is_some_and(|d| d.state().rollout_revision.is_empty() && !crate::rollout::reserved(&d)) {
+        let _change = state.registry.change_guard().await;
+        // Re-read under the guard: the lock is what keeps two readers from
+        // both initializing, so the decision has to be made while holding it.
+        if let Some(d) = state.registry.get(&id)
+            && d.state().rollout_revision.is_empty()
+            && !crate::rollout::reserved(&d)
+        {
             let mut next = (*d.state()).clone();
             next.rollout_revision = crate::rollout::revision();
             if state.registry.persist_snapshot(&d, &next).is_err() {
@@ -13218,6 +13226,37 @@ mod tests {
                 restarted.load().unwrap();
                 assert_eq!(restarted.get("obsolete").unwrap().state().rollout_revision, revision);
                 assert_eq!(call(&f, "GET", "/deployments/obsolete", Value::Null).await.1["rollout_revision"], revision);
+            }
+
+            #[tokio::test]
+            async fn deployment_read_does_not_queue_behind_unrelated_registry_work() {
+                let (f, _, _, _) = setup(true).await;
+                // Fleet-wide work holds the registry change lock for as long as
+                // it runs. An initialized deployment's status needs no write, so
+                // reading it must not wait for that lock; in production these
+                // reads took 7 to 24 seconds and exceeded callers' budgets.
+                let held = f.registry.change_guard().await;
+                let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5),
+                    call(&f, "GET", "/deployments/obsolete", Value::Null)).await
+                    .expect("read of an initialized deployment waited for the registry change lock");
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(!body["rollout_revision"].as_str().unwrap().is_empty());
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
+
+                // A legacy record still writes, so it must still serialize on
+                // that same lock rather than race another reader.
+                let d = f.registry.get("obsolete").unwrap();
+                d.mutate_state(|s| s.rollout_revision.clear());
+                f.registry.persist_one("obsolete").unwrap();
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(500),
+                    call(&f, "GET", "/deployments/obsolete", Value::Null)).await.is_err(),
+                    "legacy initialization must take the registry change lock");
+                drop(held);
+                let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5),
+                    call(&f, "GET", "/deployments/obsolete", Value::Null)).await
+                    .expect("legacy initialization did not proceed once the lock was free");
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(!body["rollout_revision"].as_str().unwrap().is_empty());
             }
 
             #[tokio::test]

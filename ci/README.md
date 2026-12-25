@@ -551,6 +551,18 @@ checkout credentials configured for the CI runner/service (normally through
 HeyoSecret). The submit token authenticates submission but is not repository
 read access, and no checkout credential is embedded in the patch.
 
+Each fetch is retried three times, and a remote still unreachable after them
+fails the step as an unreachable remote rather than as a bad source. Those
+retries need the fetch to *end*, so an HTTP transfer that stalls instead of
+failing is abandoned once it stays under 1 KB/s for `CI_CHECKOUT_STALL_SECS`
+seconds (30 by default, and deliberately small enough that both retry loops can
+exhaust inside the step's 300-second deadline). Without that floor a single
+stalled connection consumed the whole deadline and reported an opaque "could not
+run operation" with no attempt recorded, which is what failed one publication's
+merge job and left its pull request open until it was submitted again. The
+retries themselves are unchanged: a fetch that fails outright already reached
+them, and only a stall did not.
+
 Local commits and `--dirty` work when an ancestor is currently published at
 `origin`. The client checks advertised remote heads rather than trusting stale
 `origin/*` refs, uses a private index for dirty tracked files, and never pushes

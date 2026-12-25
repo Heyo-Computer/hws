@@ -4057,6 +4057,17 @@ askpass="$auth_dir/askpass"
 printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) printf %s x-access-token;; *) printf %s "${{CI_GIT_AUTH_TOKEN:-}}";; esac' > "$askpass"
 chmod 700 "$askpass"
 export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass"
+# A transfer that stalls rather than fails would otherwise hang until the step's
+# own deadline: the retries below only run when git *exits* non-zero, so one
+# stalled connection consumed the whole 300s budget and reported an opaque
+# "could not run operation" instead of an unreachable remote. Abort an HTTP
+# transfer that stays under 1 KB/s for this long, so a stall reaches the retries
+# and the {CHECKOUT_UNREACHABLE} exit below instead of the step deadline. A
+# healthy fetch of this repository moves megabytes per second and never
+# approaches the floor. Keep the default low enough that both retry loops can
+# exhaust inside the step budget: 3 attempts plus their 10s and 20s backoffs is
+# 120s per loop, so even back-to-back exhaustion reports unreachable in time.
+export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=${{CI_CHECKOUT_STALL_SECS:-30}}
 git -c core.hooksPath=/nonexistent init --quiet {wd}
 git -C {wd} remote add origin {repo}
 # Fetch history/tags for builds using git describe. Never use a fetched branch
@@ -6310,6 +6321,88 @@ pub(crate) mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("attempt 1 of 3") && stderr.contains("attempt 2 of 3") && stderr.contains("after 3 attempts"), "{stderr}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_fetch_is_abandoned_and_reported_as_an_unreachable_remote() {
+        use std::io::Write;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Answer the request, then send none of the body. The transfer stalls
+        // instead of failing, which is the production failure: the retry loop
+        // only runs when git exits non-zero, so one stalled connection
+        // consumed the step's whole 300s budget.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut holding = Vec::new();
+            while !shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/x-git-upload-pack-advertisement\r\n",
+                            "Content-Length: 1000000\r\n\r\n").as_bytes());
+                        let _ = stream.flush();
+                        holding.push(stream);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("ci-stalled-fetch-{port}"));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let patch = root.join("source.patch");
+        std::fs::write(&patch, b"").unwrap();
+        let source = crate::trigger::GitPatchSource {
+            base_revision: "a".repeat(40), target_tree: "b".repeat(40),
+            patch_base64: String::new(), workflows: BTreeMap::new(),
+            changes: crate::paths::Changes::default(),
+        };
+        let script = checkout_script(workspace.to_str().unwrap(), patch.to_str().unwrap(),
+            &format!("http://127.0.0.1:{port}/stalled.git"), &source, None);
+        let errors = root.join("stderr.log");
+        // Bound the child here rather than waiting on it: without the guard the
+        // fetch never returns, and the point is that it gives up in seconds.
+        let mut child = Command::new("sh").arg("-c").arg(script)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("CI_CHECKOUT_RETRY_DELAY", "0")
+            .env("CI_CHECKOUT_STALL_SECS", "1")
+            .stdout(std::fs::File::create(root.join("stdout.log")).unwrap())
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn().unwrap();
+        let started = std::time::Instant::now();
+        let deadline = std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let elapsed = started.elapsed();
+        let stderr = std::fs::read_to_string(&errors).unwrap_or_default();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+
+        // Without the guard git waits on the socket indefinitely, and only the
+        // step's own 300s deadline ends it, with no attempt recorded at all.
+        let status = status.unwrap_or_else(|| panic!(
+            "a stalled fetch was still running after {elapsed:?}; stderr: {stderr}"));
+        // A stall is a property of the network, never of the submitted source.
+        assert_eq!(status.code(), Some(CHECKOUT_UNREACHABLE), "{stderr}");
+        assert!(stderr.contains("after 3 attempts"), "{stderr}");
     }
 
     #[test]
