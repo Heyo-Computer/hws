@@ -309,6 +309,18 @@ and workflow-only changes need no controller replacement unless the release
 workflow explicitly selects one. A passing validation run is not deployment
 completion; inspect the coordinated release run.
 
+`ci/deploy-controller` replaces an **app-lb deployment**: it reads
+`GET /deployments/{id}`, requires an ETag matching that spec, and rolls the
+deployment to the new artifact. It therefore needs `CI_CONTROLLER_DEPLOYMENT`,
+`CI_CONTROLLER_APP_LB_URL` and `CI_CONTROLLER_APP_LB_TOKEN`, and it only applies
+to a controller that *is* such a deployment. A controller whose app-lb entry is
+instead a proxy to a process on the host — no `vm` block, only `upstreams` — has
+no artifact for this action to replace, and must not be named here: the entry
+this action would act on carries routing, not the running binary. Such a
+controller is updated on its host, and cannot be registered as a promotable
+service until it runs as a deployment itself.
+Check which shape an installation uses before configuring self-deployment.
+
 Regional self-deployment is opt-in and supports **one retained-workspace
 Firecracker CI app per region**. Both regions remain active normally and share
 authoritative CI state. This does not implement database writer handoff.
@@ -2723,6 +2735,36 @@ manual requests cannot bypass prerequisites. With no successful release recorded
 recovery is unavailable. Recovery is another managed deployment, not interruption
 of a running rollout. `GET /release-environments` includes `requires`,
 `recovery_required` and `recovery_bundle` for the panel.
+
+#### Deploying a merged revision
+
+`git submit` publishes and then deploys only the environments whose policy for
+that service is `automatic`, which is normally stage alone. A `manual`
+environment never deploys from a submission: automatic admission against it is
+refused outright, which is what keeps production an explicit operator step
+rather than a convention. So after a submission reports success, a merged
+revision is in production only once somebody promotes it.
+
+A promotion may name the revision instead of a catalog ID:
+`{"environment":"production","service":"cloud","revision":"<full merged commit>","request_id":"<unique request>"}`.
+When a ready retained candidate already holds that commit, it admits
+immediately; otherwise CI admits a release build and the promotion waits for it,
+and reconciliation admits the deployment once that build is ready. Nothing is
+built inside a promotion either way, and every check of a `bundle_id` request
+still applies. Use `bundle_id` to pin one exact catalog entry, which is also how
+rollback selects the previous retained bundle.
+
+`GET /release-environments` is the authoritative answer to whether a service can
+be deployed to an environment at all, and how: it resolves each service's
+repository, `mode`, `requires`, current and previous release, active run and
+automation hold. A service that an environment's `services` map does not contain
+cannot be promoted there, however much its release workflow appears to deploy —
+under a publication-only `submission_mode` those workflow jobs are not admitted,
+and deployment lives in `CI_RELEASE_ENVIRONMENTS` instead. Different services in
+one installation can therefore reach production by different routes: a promotion
+here, a host rollout action for a host-bound runtime, or no automated route at
+all for a controller that is not itself a deployment. Read the environment
+before assuming which applies.
 
 #### Upgrading from environment-wide promotion
 
