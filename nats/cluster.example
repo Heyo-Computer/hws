@@ -1,0 +1,22 @@
+# One cluster, described once. Copy this file somewhere outside the repository,
+# fill it in, and give it to mint.sh, which passes it on to every host.
+
+name    example                 # the cluster's name
+host    queue.example.com       # what clients connect to; app-lb holds its certificate
+monitor 8222                    # loopback port for the monitoring endpoint
+
+# node <name> <address the broker binds>. Three survive losing one.
+node a 192.0.2.11
+node b 192.0.2.12
+node c 192.0.2.13
+
+# account <name> <disk>. Accounts cannot see each other. Disk counts every copy:
+# a 1 GB stream with three replicas uses 3.
+account APPLB 6G
+account CI    9G
+
+# user <name> <account> [pub=<subjects>] [sub=<subjects>]. With neither, a user
+# may do anything inside its account. A user that only reports events, say:
+#   user reporter APPLB pub=events.usage.> sub=_INBOX.>
+user app-lb APPLB
+user ci     CI

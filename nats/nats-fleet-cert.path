@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch app-lb's certificate for the NATS cluster
+
+[Path]
+PathChanged=/var/lib/app-lb/acme/certs/@HOST@.crt.pem
+PathChanged=/var/lib/app-lb/acme/certs/@HOST@.key.pem
+
+[Install]
+WantedBy=multi-user.target
