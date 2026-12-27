@@ -44,6 +44,12 @@ pub struct Record {
 }
 
 impl Record {
+    /// Whether `host` has yet to detach, or to erase once retention is over.
+    pub fn outstanding(&self, host: &str, now: u64) -> bool {
+        self.erased_at.is_none() && self.required_hosts.contains(host)
+            && (!self.detached_hosts.contains(host) || now >= self.purge_after && !self.erased_hosts.contains(host))
+    }
+
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({"deployment":self.deployment,"request":self.request,
             "state":if self.erased_at.is_some() {"erased"} else if self.required_hosts != self.detached_hosts {"retaining"} else {"tombstoned"},

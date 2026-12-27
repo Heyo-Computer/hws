@@ -1341,24 +1341,23 @@ impl ImageCatalog {
         Ok(())
     }
 
-    /// Admit one explicitly selected image. Other resources are never selected
-    /// implicitly, and each host must obtain its own native receipt.
-    pub async fn tombstone(&self,spec:&crate::config::DeploymentSpec,name:&str,operation:Option<(&str,bool)>)->Result<serde_json::Value,String> {
-        let _held=self.busy.lock().await;
-        if operation.is_some(){self.registry.image_tombstones.enroll_legacy_publications(spec,name,&self.registry)?;}
+    /// Admit one explicitly selected image, or `None` while other image work
+    /// runs. Other resources are never selected implicitly. The caller holds
+    /// the control-plane locks and leaves the deletion itself to the worker;
+    /// each host must obtain its own native receipt.
+    pub async fn admit_tombstone(&self,spec:&crate::config::DeploymentSpec,name:&str,operation:&str,immediate:bool)
+        ->Result<Option<crate::image_tombstone::Record>,String> {
+        let Ok(_held)=self.busy.try_lock() else {return Ok(None);};
+        self.registry.image_tombstones.enroll_legacy_publications(spec,name,&self.registry)?;
         let record=self.registry.image_tombstones.owned(spec,name)?;
-        if let Some((operation,immediate))=operation {
-            if let Some(catalog)=self.store.get(name) {
-                if matches!(catalog.source,ImageSource::Build) && catalog.offloaded_to.is_some()
-                    && !record.publications.values().any(|p|Some(&p.digest)==catalog.digest.as_ref() && Some(&p.store)==catalog.store.as_ref()) {
-                    return Err("historical offloaded image has no exclusive publication creation receipt".into());
-                }
+        if let Some(catalog)=self.store.get(name) {
+            if matches!(catalog.source,ImageSource::Build) && catalog.offloaded_to.is_some()
+                && !record.publications.values().any(|p|Some(&p.digest)==catalog.digest.as_ref() && Some(&p.store)==catalog.store.as_ref()) {
+                return Err("historical offloaded image has no exclusive publication creation receipt".into());
             }
-            self.check_tombstone_references(&record).await?;
-            let record=self.registry.image_tombstones.begin(spec,name,operation,immediate)?;
-            self.reconcile_tombstone(&record).await?;
         }
-        Ok(self.registry.image_tombstones.get(name)?.ok_or("image journal missing")?.status())
+        self.check_tombstone_references(&record).await?;
+        self.registry.image_tombstones.begin(spec,name,operation,immediate).map(Some)
     }
 
     async fn check_tombstone_references(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
@@ -1380,17 +1379,6 @@ impl ImageCatalog {
             }
         }
         Ok(())
-    }
-
-    async fn reconcile_tombstone(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
-        if record.operation_id.is_none() {return Ok(());}
-        self.check_tombstone_references(record).await?;
-        self.deliver_tombstone(record).await
-    }
-
-    /// Images whose deletion has been admitted.
-    pub fn admitted_tombstones(&self)->Result<Vec<String>,String> {
-        Ok(self.registry.image_tombstones.all()?.into_iter().filter(|r|r.operation_id.is_some()).map(|r|r.name).collect())
     }
 
     /// The admitted record, once nothing on this host or in the fleet's specs
@@ -1421,6 +1409,15 @@ impl ImageCatalog {
         let Some(copy)=record.copies.get(self.registry.image_tombstones.host()) else {
             return publication_error.map_or(Ok(()),Err);
         };
+        if let Err(error)=self.reconcile_native_copy(record,operation,copy).await {
+            self.registry.image_tombstones.copy_error(&record.name,&error)?;
+            return Err(error);
+        }
+        publication_error.map_or(Ok(()),Err)
+    }
+
+    async fn reconcile_native_copy(&self,record:&crate::image_tombstone::Record,operation:&str,
+        copy:&crate::image_tombstone::Copy)->Result<(),String> {
         let request=match &copy.request {
             Some(request)=>request.clone(),
             None=>{
@@ -1441,7 +1438,7 @@ impl ImageCatalog {
         let receipt=self.vms.image_tombstone_request(&record.name,Some(&request)).await?;
         self.registry.image_tombstones.receipt(&record.name,receipt)?;
         self.present_cache.lock().unwrap().remove(&record.name);
-        publication_error.map_or(Ok(()),Err)
+        Ok(())
     }
 
     async fn reconcile_image_publication(&self,name:&str,p:&crate::image_tombstone::Publication,immediate:bool)->Result<(),String> {

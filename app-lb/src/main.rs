@@ -1576,8 +1576,7 @@ fn main() {
         fleet_stores.as_ref().map(|fs| fs.fleet.lease(fleet_sync::LEASE_SCHEDULES)),
     );
 
-    let admin_svc = background_service(
-        "admin",
+    let admin_api =
         AdminApi::new(
             cfg.admin_addr.clone(),
             registry.clone(),
@@ -1632,8 +1631,9 @@ fn main() {
         }))
         .with_operations(operations.clone())
         .with_tunnel_dialer(tunnel_dialer.clone())
-        .with_transfers(transfers.clone()),
-    );
+        .with_transfers(transfers.clone());
+    let tombstone_svc = background_service("tombstones", admin_api.tombstone_worker());
+    let admin_svc = background_service("admin", admin_api);
 
     // Where `spread` deployments' replicas run, fleet-wide.
     let placer = fleet_stores.as_ref().map(|fs| {
@@ -1707,6 +1707,9 @@ fn main() {
         server.add_service(background_service("tunnel-dialer", tunnel_dialer::Service(dialer)));
     }
     server.add_service(admin_svc);
+    // Admitted deletions. Its own service, and so its own thread: it waits on
+    // artifact stores, and the admin API must not wait with it.
+    server.add_service(tombstone_svc);
     server.add_service(background_service(
         "discovery",
         discovery::DiscoveryWatcher::new(discovery_cfg, registry, secrets),

@@ -551,7 +551,7 @@ impl Workspaces {
         Ok(())
     }
 
-    fn ensure_directory_for(&self, spec: &DeploymentSpec) -> Result<(), String> {
+    pub(crate) fn ensure_directory_for(&self, spec: &DeploymentSpec) -> Result<(), String> {
         self.check_workspace_references(spec)?;
         self.registry.generated_tags.record(spec, "workspace", &spec.id)?;
         self.ensure_directory(&spec.id)?;
@@ -1117,7 +1117,6 @@ impl Workspaces {
     async fn pass(&self) {
         let _retirement=self.registry.retirement_gate.read().await;
         let _lifecycle = self.lifecycle_guard().await;
-        self.sweep_workspace_tombstones().await;
         let ids: Vec<String> = {
             let records = self.records.lock().unwrap();
             let rt = self.runtime.lock().unwrap();
@@ -2475,7 +2474,7 @@ mod tests {
         assert!(ws.check_workspace_references(&spec).is_err());
         assert!(ws.admit_recovery(&d, RecoveryRequest { operation_id: "recover".into(), source_sandbox_id: "sb-retained".into(),
             expected_snapshot: "a".repeat(64), confirm_replace: true }).await.is_err());
-        ws.pass().await;
+        ws.sweep_workspace_tombstones().await;
         assert!(ws.dir(&spec.id).join("private-data").exists());
         let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
         restarted.load();
@@ -2527,7 +2526,7 @@ mod tests {
         let journal = FileCollection::new(registry.state_dir().join("workspace-tombstones"), ".json", FileOptions::SYNCED);
         journal.put(&spec.id, &serde_json::to_vec(&receipt).unwrap(), Expect::Any).unwrap();
         let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
-        restarted.pass().await;
+        restarted.sweep_workspace_tombstones().await;
         let done = restarted.workspace_tombstone(&spec.id).unwrap().unwrap();
         assert!(done.erased_at.is_some(), "{:?}", done.blockers);
         assert_eq!(done.erased_copies.len(), 2);
@@ -2536,11 +2535,11 @@ mod tests {
         let target = dir.join("sibling-restored");
         assert!(restarted.fetch_resource_publication(&sibling.id, &digest, &target).await.unwrap());
         assert_eq!(std::fs::read(target).unwrap(), b"snapshot");
-        restarted.pass().await;
+        restarted.sweep_workspace_tombstones().await;
         assert!(restarted.workspace_tombstone(&spec.id).unwrap().unwrap().blockers.is_empty());
         std::fs::create_dir(ws.dir(&spec.id)).unwrap();
         std::fs::write(ws.dir(&spec.id).join("replacement"), b"must not erase").unwrap();
-        restarted.pass().await;
+        restarted.sweep_workspace_tombstones().await;
         assert!(!restarted.workspace_tombstone(&spec.id).unwrap().unwrap().blockers.is_empty());
         assert!(ws.dir(&spec.id).join("replacement").exists());
         server.abort(); std::fs::remove_dir_all(dir).unwrap();
@@ -2580,11 +2579,17 @@ mod tests {
         let receipt = ws.tombstone_workspace(&spec, request.clone()).unwrap();
         assert!(!receipt.publications_revoked);
         assert!(receipt.blockers.iter().any(|b| b == "publication revocation pending"));
+        assert!(receipt.in_progress(), "waiting for the worker is not a failure");
+        let outstanding = |ws: &Workspaces| ws.outstanding_workspace_tombstones(false).unwrap().len();
+        assert_eq!(outstanding(&ws), 1);
         assert!(ws.has_retained_state(&spec.id));
         assert!(ws.revoke_workspace_publications(&spec.id).await.is_err());
         let restarted = Workspaces::new(ws.cfg.clone(), ws.vms.clone(), registry.clone(), ws.secrets.clone());
         let pending = restarted.tombstone_workspace(&spec, request).unwrap();
         assert!(!pending.publications_revoked); assert!(!pending.blockers.is_empty());
+        restarted.record_revocation_failure(&spec.id, "store unavailable").unwrap();
+        let failed = restarted.workspace_tombstone(&spec.id).unwrap().unwrap();
+        assert!(!failed.in_progress(), "a failure is reported, not hidden as progress");
         fail.store(false, Ordering::SeqCst);
         // The sweep sends without the locks. A publication that turns up in
         // the inventory meanwhile was not revoked, so nothing is acknowledged.
@@ -2603,6 +2608,8 @@ mod tests {
         restarted.revoke_workspace_publications(&spec.id).await.unwrap();
         let done = ws.workspace_tombstone(&spec.id).unwrap().unwrap();
         assert!(done.publications_revoked); assert!(done.blockers.is_empty());
+        assert_eq!(outstanding(&restarted), 0, "nothing to do until retention ends");
+        assert_eq!(restarted.outstanding_workspace_tombstones(true).unwrap().len(), 1);
         assert!(!restarted.has_retained_state(&spec.id));
         server.abort(); std::fs::remove_dir_all(dir).unwrap();
     }
