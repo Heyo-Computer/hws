@@ -2368,7 +2368,7 @@ that is the state of the deployment, and it has to belong to the deployment.
 | Field | |
 | --- | --- |
 | `path` | Guest path. Defaults to `/workspace`, which is also the only path heyvmd sizes from `disk_size_gb` — elsewhere the image is 1.5× its content with a 2 GiB floor. |
-| `store` | Where snapshots go: `s3://bucket[/prefix]` (via the `aws` CLI and its own credentials; `APP_LB_DISK_ARCHIVE_ENDPOINT` applies), an `http(s)://` `art serve`, or the absolute path of a local store. |
+| `store` | Where snapshots go: `s3://bucket[/prefix]` (via the `aws` CLI and its own credentials; `APP_LB_DISK_ARCHIVE_ENDPOINT` applies), an `http(s)://` `art serve`, or the absolute path of a local store. A namespace's own store is `https://<admin host>/namespaces/<namespace>/artifacts`; the admin host's bare address serves no store and is refused. |
 | `ref` | The tag the newest snapshot is published under in an artifact store. Defaults to `workspace-<deployment id>`. S3 keys by deployment id instead: `<prefix>/<id>/<digest>.tar.gz` plus a `latest` pointer. |
 | `auth` | A secret reference for the artifact store, like `artifact.auth`. |
 | `snapshot_interval_secs` | Recycle the replica for a snapshot at least this often (minimum `300`). Unset, a snapshot is taken only when the replica retires for another reason. See **Scheduled snapshots** below. |
@@ -2380,7 +2380,8 @@ What happens:
   daemon builds the VM its own ext4 image from it (`mke2fs -d`) and mounts it
   before `start_command` runs. With no tree on this host yet, the newest
   snapshot is restored from the store first; with none there either, the
-  workspace starts empty. An unreachable store is **not** "empty" — the pool
+  workspace starts empty. An unreachable store, or a server whose 404 is not an
+  artifact store's JSON error, is **not** "empty" — the pool
   waits and says why, because booting empty and then pushing would overwrite
   the real snapshot.
 - **Capture.** When the replica retires for any reason — drained by a rollout,

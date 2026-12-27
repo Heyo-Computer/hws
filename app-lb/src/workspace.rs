@@ -1801,7 +1801,20 @@ impl Workspaces {
                             format!("GET {url} answered something that is not a digest")
                         })?))
                     }
-                    reqwest::StatusCode::NOT_FOUND => Ok(None),
+                    reqwest::StatusCode::NOT_FOUND => {
+                        // Only a store's own 404 means "no snapshot yet". Any
+                        // other server's would boot the workspace empty.
+                        let text = resp.text().await.map_err(|e| format!("GET {url}: {e}"))?;
+                        if is_store_error(&text) {
+                            Ok(None)
+                        } else {
+                            Err(format!(
+                                "GET {url} answered 404 without an artifact store's error body, so {base} \
+                                 does not look like an artifact store; check vm.workspace.store (a \
+                                 namespace's own store is https://<admin host>/namespaces/<namespace>/artifacts)"
+                            ))
+                        }
+                    }
                     s => {
                         let text = resp.text().await.unwrap_or_default();
                         Err(format!("GET {url} answered {s}: {}", text.trim()))
@@ -2284,6 +2297,14 @@ fn s3_key(prefix: &str, deployment_id: &str, name: &str) -> String {
     }
 }
 
+/// Whether an error body is one an artifact store (or app-lb's gateway to one)
+/// wrote: a JSON object with an `error` string. A server that merely has no
+/// such route answers an empty, plain-text or HTML 404 instead.
+fn is_store_error(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v.get("error").is_some_and(|e| e.is_string()))
+}
+
 /// `GET /tags/{name}` answers either the bare digest or a small JSON object
 /// carrying one; both are accepted.
 fn parse_tag_body(text: &str) -> Option<String> {
@@ -2366,6 +2387,31 @@ mod tests {
     fn s3_keys_join_without_doubled_slashes() {
         assert_eq!(s3_key("", "fastcar", "latest"), "fastcar/latest");
         assert_eq!(s3_key("ws", "fastcar", "a.tar.gz"), "ws/fastcar/a.tar.gz");
+    }
+
+    /// A workspace whose `store` is some other HTTP server must not read that
+    /// server's 404 as "no snapshot": the replica would boot empty.
+    #[tokio::test]
+    async fn only_an_artifact_stores_own_404_means_there_is_no_snapshot() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let app = Router::new().route("/store/tags/*tag", get(|| async {
+            (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tag_not_found", "message": "no such tag"})))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (ws, _registry, dir) = store("not-a-store");
+        let mut config = workspace_spec().vm.unwrap().workspace.unwrap();
+
+        config.store = format!("{base}/store");
+        assert_eq!(ws.restore(&config, "demo").await, Ok(None));
+
+        // No such route here, so the framework answers a bare 404.
+        config.store = base;
+        let error = ws.restore(&config, "demo").await.unwrap_err();
+        assert!(error.contains("does not look like an artifact store"), "{error}");
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

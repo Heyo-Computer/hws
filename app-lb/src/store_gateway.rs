@@ -590,6 +590,41 @@ pub fn effective(spec: &ArtifactSpec, global: Option<&GlobalStore>) -> Result<Ar
     Ok(ArtifactSpec { store: global.base().to_string(), ..spec.clone() })
 }
 
+/// Why `store` cannot hold a workspace's snapshots, when it is an address of
+/// app-lb's own admin API rather than of a store.
+///
+/// The admin API serves a store only under `/namespaces/<name>/artifacts`; its
+/// bare address answers 404 to every push. `specs` is every deployment in the
+/// fleet, because the host named may be served by another member.
+pub fn admin_api_as_store<'a>(
+    store: &str,
+    namespace: &str,
+    admin_addr: &str,
+    specs: impl IntoIterator<Item = &'a crate::config::DeploymentSpec>,
+) -> Option<String> {
+    let url = reqwest::Url::parse(store.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let host = url.host_str()?;
+    let path: Vec<&str> = url.path().trim_matches('/').split('/').collect();
+    if matches!(path.as_slice(), ["namespaces", name, "artifacts"] if !name.is_empty()) {
+        return None;
+    }
+    let fronts_admin = specs.into_iter().any(|spec| {
+        spec.upstreams.iter().any(|u| crate::auth::same_listener(admin_addr, u))
+            && spec.routes.iter().any(|r| {
+                r.host.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(host))
+                    && r.path_prefix.as_deref().is_none_or(|p| p == "/")
+            })
+    });
+    fronts_admin.then(|| {
+        format!(
+            "vm.workspace.store {store:?} is app-lb's admin API, not an artifact store, so no snapshot could \
+             be saved there; use \"{}://{}/namespaces/{namespace}/artifacts\" with vm.workspace.auth",
+            url.scheme(),
+            url.authority(),
+        )
+    })
+}
+
 /// What a `/namespaces/:name/artifacts/…` request becomes at the store.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
@@ -678,6 +713,32 @@ mod tests {
             let store = GlobalStore::new(&url, Some("service-key".into())).unwrap();
             assert_eq!(store.company_cleanup(D, true).await.is_ok(), valid);
             server.abort();
+        }
+    }
+
+    #[test]
+    fn only_the_admin_apis_bare_address_is_refused_as_a_workspace_store() {
+        let spec = |routes: serde_json::Value, upstream: &str| -> crate::config::DeploymentSpec {
+            serde_json::from_value(serde_json::json!({"id": "d", "routes": routes, "upstreams": [upstream]})).unwrap()
+        };
+        let specs = [
+            spec(serde_json::json!([{"host": "admin.example.com"}]), "127.0.0.1:9090"),
+            spec(serde_json::json!([{"host": "art.example.com"}]), "127.0.0.1:8080"),
+        ];
+        let problem = |store: &str| admin_api_as_store(store, "team", "0.0.0.0:9090", &specs);
+        for store in ["https://admin.example.com", "https://ADMIN.example.com/", "https://admin.example.com/namespaces/team"] {
+            let why = problem(store).unwrap_or_else(|| panic!("{store} was accepted"));
+            assert!(why.contains("https://admin.example.com/namespaces/team/artifacts"), "{why}");
+        }
+        for store in [
+            "https://admin.example.com/namespaces/team/artifacts",
+            "https://admin.example.com/namespaces/team/artifacts/",
+            "https://art.example.com",
+            "https://elsewhere.example.com",
+            "s3://bucket/admin.example.com",
+            "/var/lib/artifacts",
+        ] {
+            assert_eq!(problem(store), None, "{store}");
         }
     }
 
