@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check that the NATS cluster member has app-lb's current certificate
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=yes
+Unit=nats-fleet-cert.service
+
+[Install]
+WantedBy=timers.target

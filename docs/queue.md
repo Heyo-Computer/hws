@@ -1,6 +1,6 @@
 # Queue
 
-The queue service is a read-only dashboard for the NATS server that HWS dispatches work through, and this page also covers running that NATS server itself as a managed microVM behind app-lb.
+The queue service is a read-only dashboard for the NATS server that HWS dispatches work through, and this page also covers running that NATS server itself as a managed microVM behind app-lb. To run a three-node cluster on the hosts instead, see [`nats/`](../nats/README.md).
 
 ## What it is
 

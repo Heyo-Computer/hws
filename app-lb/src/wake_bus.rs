@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn replicas_default_to_one_and_must_be_one_to_five() {
-        let url = (URL_ENV, "tls://queue.us.heyo.work:4222");
+        let url = (URL_ENV, "tls://queue.example.com:4222");
         assert_eq!(settings_from(&[url]).unwrap().unwrap().replicas, 1);
         assert_eq!(settings_from(&[url, (REPLICAS_ENV, "3")]).unwrap().unwrap().replicas, 3);
         for bad in ["0", "6", "three", "-1"] {
@@ -399,7 +399,7 @@ mod tests {
             assert!(err.contains(REPLICAS_ENV), "{err}");
         }
         assert!(settings_from(&[(REPLICAS_ENV, "3")]).unwrap().is_none(), "no URL, no bus");
-        assert!(settings_from(&[(URL_ENV, "tls://u:p@queue.us.heyo.work:4222")]).is_err());
+        assert!(settings_from(&[(URL_ENV, "tls://u:p@queue.example.com:4222")]).is_err());
     }
 
     /// Against a real NATS with JetStream, when `APP_LB_TEST_NATS_URL` names

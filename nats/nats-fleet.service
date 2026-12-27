@@ -1,0 +1,28 @@
+[Unit]
+Description=NATS cluster member (JetStream)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=nats-fleet
+Group=nats-fleet
+ExecStart=/usr/local/lib/nats-fleet/nats-server --config /etc/nats-fleet/nats-server.conf
+ExecReload=/bin/kill -HUP $MAINPID
+# Lame duck: move leaders and clients to the other nodes, then exit. Not an
+# ExecStop, which systemd follows with SIGTERM as soon as the kill returns.
+KillSignal=SIGUSR2
+TimeoutStopSec=60
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+StateDirectory=nats-fleet
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

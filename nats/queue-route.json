@@ -1,0 +1,10 @@
+{
+  "id": "queue",
+  "routes": [
+    {
+      "host": "queue.example.com",
+      "redirect": { "to": "https://example.com", "status": 302, "keep_path": false }
+    }
+  ],
+  "upstreams": ["127.0.0.1:9"]
+}

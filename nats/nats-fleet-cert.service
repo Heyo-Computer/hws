@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy app-lb's certificate to the NATS cluster member
+# app-lb may still be writing the second file of the pair: retry.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nats-fleet/copy-cert.sh
+Restart=on-failure
+RestartSec=5
