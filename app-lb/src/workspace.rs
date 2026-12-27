@@ -2586,6 +2586,20 @@ mod tests {
         let pending = restarted.tombstone_workspace(&spec, request).unwrap();
         assert!(!pending.publications_revoked); assert!(!pending.blockers.is_empty());
         fail.store(false, Ordering::SeqCst);
+        // The sweep sends without the locks. A publication that turns up in
+        // the inventory meanwhile was not revoked, so nothing is acknowledged.
+        let sent = restarted.plan_revocation(&spec.id).unwrap().unwrap();
+        restarted.send_revocation(&sent).await.unwrap();
+        use crate::fleet_store::{Collection, Expect};
+        let journal = restarted.workspace_journal("workspace-owners");
+        let (saved, _) = journal.get(&spec.id).unwrap().unwrap();
+        let mut grown: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let mut late = grown["publications"][0].clone(); late["digest"] = "b".repeat(64).into();
+        grown["publications"].as_array_mut().unwrap().push(late);
+        journal.put(&spec.id, &serde_json::to_vec(&grown).unwrap(), Expect::Any).unwrap();
+        assert!(restarted.finish_revocation(&spec.id, &sent).unwrap_err().contains("changed during revocation"));
+        assert!(!restarted.workspace_tombstone(&spec.id).unwrap().unwrap().publications_revoked);
+        journal.put(&spec.id, &saved, Expect::Any).unwrap();
         restarted.revoke_workspace_publications(&spec.id).await.unwrap();
         let done = ws.workspace_tombstone(&spec.id).unwrap().unwrap();
         assert!(done.publications_revoked); assert!(done.blockers.is_empty());

@@ -1383,8 +1383,34 @@ impl ImageCatalog {
     }
 
     async fn reconcile_tombstone(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
-        let Some(operation)=record.operation_id.as_ref() else {return Ok(());};
+        if record.operation_id.is_none() {return Ok(());}
         self.check_tombstone_references(record).await?;
+        self.deliver_tombstone(record).await
+    }
+
+    /// Images whose deletion has been admitted.
+    pub fn admitted_tombstones(&self)->Result<Vec<String>,String> {
+        Ok(self.registry.image_tombstones.all()?.into_iter().filter(|r|r.operation_id.is_some()).map(|r|r.name).collect())
+    }
+
+    /// The admitted record, once nothing on this host or in the fleet's specs
+    /// uses the image. The caller holds the control-plane locks, so no create
+    /// or edit can straddle the check; the durable admission refuses every
+    /// later reference, so [`Self::deliver_tombstone`] needs none of them.
+    ///
+    /// Never waits for other image work: a pull can hold `busy` for minutes,
+    /// and the caller's locks would stop the control plane for as long.
+    pub async fn unreferenced_tombstone(&self,name:&str)->Result<Option<crate::image_tombstone::Record>,String> {
+        let Ok(_held)=self.busy.try_lock() else {return Err("other image work is in progress".into());};
+        let Some(record)=self.registry.image_tombstones.get(name)?.filter(|r|r.operation_id.is_some()) else {return Ok(None);};
+        self.check_tombstone_references(&record).await?;
+        Ok(Some(record))
+    }
+
+    /// Ask the artifact stores and the daemon to carry out an admitted
+    /// deletion, and record their receipts. Slow: network calls throughout.
+    pub async fn deliver_tombstone(&self,record:&crate::image_tombstone::Record)->Result<(),String> {
+        let Some(operation)=record.operation_id.as_ref() else {return Ok(());};
         let mut publication_error=None;
         for publication in record.publications.values().filter(|p|p.host==self.registry.image_tombstones.host()) {
             if let Err(error)=self.reconcile_image_publication(&record.name,publication,record.immediate).await {
@@ -1436,16 +1462,6 @@ impl ImageCatalog {
         let receipt:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
         if erase && receipt["status"]!="erased"{return Err("image publication purge unconfirmed".into());}
         self.registry.image_tombstones.publication_receipt(name,p,receipt)
-    }
-
-    pub async fn reconcile_tombstones(&self)->Result<(),String> {
-        let _held=self.busy.lock().await;
-        for record in self.registry.image_tombstones.all()?.into_iter().filter(|r|r.operation_id.is_some()) {
-            if let Err(error)=self.reconcile_tombstone(&record).await {
-                tracing::warn!(image=%record.name,%error,"image tombstone remains pending");
-            }
-        }
-        Ok(())
     }
 
     /// Erase a recorded company-created copy after retention and writer drain.

@@ -8329,6 +8329,121 @@ async fn admit_deployment_tombstone(State(state): State<AdminState>,
     }
 }
 
+/// Every lock that keeps creates, edits, rollouts and workspace work from
+/// running, in the order all of their holders take them.
+struct ControlPlaneLocks<'a> {
+    _retirement: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _rollout: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _change: tokio::sync::MutexGuard<'a, ()>,
+    _creates: crate::autoscale::WorkspaceReplacementGuard<'a>,
+    _workspace: tokio::sync::MutexGuard<'a, ()>,
+}
+
+/// How long the sweep looks for a moment when nothing holds the retirement
+/// gate, and how often.
+const SWEEP_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+const SWEEP_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Take the control-plane locks for background work, or `None` when the host
+/// is busy; the next pass tries again.
+///
+/// Never queues on the retirement gate. A queued writer blocks every later
+/// reader, and a workspace capture or an open shell can hold the gate for as
+/// long as it lasts, so waiting here would stop all admin writes and the
+/// autoscaler until it ended.
+async fn try_control_plane_locks(state: &AdminState) -> Option<ControlPlaneLocks<'_>> {
+    let deadline = tokio::time::Instant::now() + SWEEP_LOCK_PATIENCE;
+    let retirement = loop {
+        if let Ok(guard) = state.registry.retirement_gate.try_write() { break guard; }
+        if tokio::time::Instant::now() >= deadline { return None; }
+        tokio::time::sleep(SWEEP_LOCK_POLL).await;
+    };
+    tokio::time::timeout(SWEEP_LOCK_PATIENCE, async {
+        ControlPlaneLocks {
+            _retirement: retirement,
+            _rollout: state.autoscaler.rollout_guard().await,
+            _change: state.registry.change_guard().await,
+            _creates: state.autoscaler.workspace_recovery_guard().await,
+            _workspace: state.autoscaler.workspaces().lifecycle_guard().await,
+        }
+    }).await.ok()
+}
+
+/// One pass over admitted deletions on this host: workspaces, then images,
+/// then deployments.
+///
+/// The locks are taken per resource, for the local checks only. Requests to
+/// artifact stores and to the daemon's tombstone API are made with none held:
+/// they can take tens of seconds, and admission is durable, so nothing can
+/// start using a tombstoned resource in the meantime.
+async fn sweep_tombstones(state: &AdminState) {
+    let deferred = || tracing::info!("tombstone cleanup deferred: the control plane is busy");
+    let workspaces = state.autoscaler.workspaces();
+    match workspaces.admitted_workspace_tombstone_requests() {
+        Ok(requests) => for request in requests {
+            let id = &request.owner.resource;
+            let planned = {
+                let Some(_locks) = try_control_plane_locks(state).await else { return deferred(); };
+                let local = match state.registry.lifecycle_deployment(id) {
+                    Ok(local) => local,
+                    Err(error) => {
+                        tracing::warn!(deployment=%id,%error,"workspace local lifecycle unreadable");
+                        continue;
+                    }
+                };
+                if local.is_some_and(|d|
+                    !d.backends().is_empty() || !d.pending().is_empty() || !d.state().suspending.is_empty())
+                    || state.jobs.records(Some(id)).iter().any(|j|j.status==crate::jobs::JobStatus::Running || j.reconciliation_required) {
+                    continue;
+                }
+                workspaces.acknowledge_workspace_tombstone_request(id,&request).and_then(|_| workspaces.plan_revocation(id))
+            };
+            let outcome = match planned {
+                Ok(None) => Ok(()),
+                Ok(Some(revocation)) => match workspaces.send_revocation(&revocation).await {
+                    Ok(()) => {
+                        let _retirement = state.registry.retirement_gate.read().await;
+                        let _workspace = workspaces.lifecycle_guard().await;
+                        workspaces.finish_revocation(id,&revocation)
+                    }
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {tracing::warn!(deployment=%id,%error,"workspace acknowledgement pending");}
+        },
+        Err(error) => tracing::warn!(%error,"workspace tombstone inventory unavailable"),
+    }
+    if let Some(images) = &state.images {
+        match images.admitted_tombstones() {
+            Ok(names) => for name in names {
+                let checked = {
+                    let Some(_locks) = try_control_plane_locks(state).await else { return deferred(); };
+                    images.unreferenced_tombstone(&name).await
+                };
+                let outcome = match checked {
+                    Ok(Some(record)) => images.deliver_tombstone(&record).await,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = outcome {tracing::warn!(image=%name,%error,"image tombstone remains pending");}
+            },
+            Err(error) => tracing::warn!(%error,"image tombstone reconciliation unavailable"),
+        }
+    }
+    match state.registry.deployment_tombstones.all() {
+        Ok(records) => for record in records.into_iter().filter(|r|r.erased_at.is_none()) {
+            // Detaching acts on this evidence, so it stays under the locks. Its
+            // only calls are inventory reads from the local daemon.
+            let Some(_locks) = try_control_plane_locks(state).await else { return deferred(); };
+            if let Err(error) = reconcile_deployment_tombstone(state,&record).await {
+                tracing::warn!(deployment=%record.deployment,%error,"deployment tombstone cleanup remains pending");
+            }
+        },
+        Err(error) => tracing::warn!(%error,"deployment tombstone inventory unavailable"),
+    }
+}
+
 /// Each controller acknowledges only its own inventory. Admission is a fleet
 /// fence, not evidence that an offline peer has relinquished its resources.
 async fn reconcile_deployment_tombstone(state:&AdminState, record:&crate::deployment_tombstone::Record) -> Result<(),String> {
@@ -12229,50 +12344,12 @@ impl BackgroundService for AdminApi {
         let mut retention_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            // A pass that outlasts the interval is followed by a pause, not by
+            // the passes it missed.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop { tokio::select! {
                 _ = tick.tick() => {
-                    let _retirement = retention_state.registry.retirement_gate.write().await;
-                    let _rollout = retention_state.autoscaler.rollout_guard().await;
-                    let _change = retention_state.registry.change_guard().await;
-                    let _creates = retention_state.autoscaler.workspace_recovery_guard().await;
-                    let _workspace = retention_state.autoscaler.workspaces().lifecycle_guard().await;
-                    let workspaces=retention_state.autoscaler.workspaces();
-                    match workspaces.admitted_workspace_tombstone_requests() {
-                        Ok(requests)=>for request in requests {
-                            let id=&request.owner.resource;
-                            let local=match retention_state.registry.lifecycle_deployment(id) {
-                                Ok(local)=>local,
-                                Err(error)=>{
-                                    tracing::warn!(deployment=%id,%error,"workspace local lifecycle unreadable");
-                                    continue;
-                                }
-                            };
-                            if local.is_some_and(|d|
-                                !d.backends().is_empty() || !d.pending().is_empty() || !d.state().suspending.is_empty())
-                                || retention_state.jobs.records(Some(id)).iter().any(|j|j.status==crate::jobs::JobStatus::Running || j.reconciliation_required) {
-                                continue;
-                            }
-                            let outcome=match workspaces.acknowledge_workspace_tombstone_request(id,&request) {
-                                Ok(_)=>workspaces.revoke_workspace_publications(id).await,
-                                Err(error)=>Err(error),
-                            };
-                            if let Err(error)=outcome {tracing::warn!(deployment=%id,%error,"workspace acknowledgement pending");}
-                        },
-                        Err(error)=>tracing::warn!(%error,"workspace tombstone inventory unavailable"),
-                    }
-                    if let Some(images)=&retention_state.images {
-                        if let Err(error)=images.reconcile_tombstones().await {
-                            tracing::warn!(%error,"image tombstone reconciliation unavailable");
-                        }
-                    }
-                    match retention_state.registry.deployment_tombstones.all() {
-                        Ok(records) => for record in records.into_iter().filter(|r|r.erased_at.is_none()) {
-                            if let Err(error)=reconcile_deployment_tombstone(&retention_state,&record).await {
-                                tracing::warn!(deployment=%record.deployment,%error,"deployment tombstone cleanup remains pending");
-                            }
-                        },
-                        Err(error) => tracing::warn!(%error,"deployment tombstone inventory unavailable"),
-                    }
+                    sweep_tombstones(&retention_state).await;
                 },
                 _ = retention_shutdown.changed() => break,
             } }
@@ -13226,6 +13303,87 @@ mod tests {
                 restarted.load().unwrap();
                 assert_eq!(restarted.get("obsolete").unwrap().state().rollout_revision, revision);
                 assert_eq!(call(&f, "GET", "/deployments/obsolete", Value::Null).await.1["rollout_revision"], revision);
+            }
+
+            /// A deletion admitted for an image, on a host whose daemon takes
+            /// until `release` to answer the tombstone request.
+            async fn setup_slow_image_deletion() -> (Fixture, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+                let (asked, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+                let (a, r) = (asked.clone(), release.clone());
+                let native = Router::new()
+                    .route("/images", get(|| async { Json(json!([])) }))
+                    .route("/storage/images/:name/tombstone", get(move || {
+                        let (a, r) = (a.clone(), r.clone());
+                        async move { a.notify_one(); r.notified().await; StatusCode::CONFLICT }
+                    }));
+                let mut f = fixture_with_backend(true, native, None).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true; f.state.gate_view = true;
+                let mut spec = empty().spec.clone();
+                spec.account_id = Some("account-a".into()); spec.namespace = "team-a".into();
+                spec.scaling.max_replicas = 0;
+                let d = f.registry.upsert(spec);
+                let tombstones = &f.registry.image_tombstones;
+                tombstones.reserve(&d.spec, "im-slow", false).unwrap();
+                tombstones.finish(&d.spec, "im-slow").unwrap();
+                tombstones.begin(&d.spec, "im-slow", "delete-image", true).unwrap();
+                f.registry.upsert(serde_json::from_value(json!({
+                    "id": "other", "routes": [{"host": "other.example.com"}], "upstreams": ["127.0.0.1:8080"]
+                })).unwrap());
+                let vms = f.state.autoscaler.vms().clone();
+                f.state.images = Some(crate::images::ImageCatalog::new(
+                    crate::images::ImagesConfig::default(),
+                    crate::images::ImageStore::new(f.root.join("images.d")),
+                    vms.clone(), f.registry.clone(), f.state.secrets.clone(),
+                    crate::artifact::Puller::new("art".into(), f.root.join("scratch"), None, vms),
+                ));
+                (f, asked, release)
+            }
+
+            async fn edit_other(f: &Fixture, port: u16) -> StatusCode {
+                tokio::time::timeout(std::time::Duration::from_secs(5), call(f, "PUT", "/deployments/other", json!({
+                    "id": "other", "routes": [{"host": "other.example.com"}], "upstreams": [format!("127.0.0.1:{port}")]
+                }))).await.expect("an unrelated edit waited for tombstone cleanup").0
+            }
+
+            #[tokio::test]
+            async fn a_slow_image_deletion_does_not_hold_up_unrelated_edits() {
+                let (f, asked, release) = setup_slow_image_deletion().await;
+                let state = f.state.clone();
+                let sweep = tokio::spawn(async move { sweep_tombstones(&state).await });
+                tokio::time::timeout(std::time::Duration::from_secs(5), asked.notified()).await
+                    .expect("the sweep never asked the daemon to delete the image");
+                assert_eq!(edit_other(&f, 8081).await, StatusCode::OK);
+                assert!(!sweep.is_finished(), "the edit must overlap the request");
+                release.notify_one();
+                sweep.await.unwrap();
+                assert!(f.registry.image_tombstones.excluded("im-slow"));
+            }
+
+            #[tokio::test]
+            async fn tombstone_cleanup_never_queues_behind_a_long_reader() {
+                let (f, asked, _release) = setup_slow_image_deletion().await;
+                // What a workspace capture holds, for as long as it runs.
+                let capture = f.registry.retirement_gate.read().await;
+                let state = f.state.clone();
+                let sweep = tokio::spawn(async move { sweep_tombstones(&state).await });
+                tokio::time::sleep(SWEEP_LOCK_POLL * 4).await;
+                assert!(!sweep.is_finished(), "the edit must overlap the sweep's search for the locks");
+                assert_eq!(edit_other(&f, 8082).await, StatusCode::OK);
+                tokio::time::timeout(SWEEP_LOCK_PATIENCE * 2, sweep).await.expect("the sweep must defer").unwrap();
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(50), asked.notified()).await.is_err(),
+                    "nothing may be deleted without the reference check");
+                drop(capture);
+            }
+
+            #[tokio::test]
+            async fn a_candidate_cannot_boot_from_a_tombstoned_image() {
+                let (f, _, _) = setup_slow_image_deletion().await;
+                let mut spec = empty().spec.clone();
+                spec.vm.as_mut().unwrap().image = Some("im-slow".into());
+                let error = f.state.autoscaler.create_candidate(&spec, "applb-candidate").await.unwrap_err();
+                assert!(error.contains("image is tombstoned"), "{error}");
+                assert_eq!(f.mutations.load(Ordering::SeqCst), 0);
             }
 
             #[tokio::test]

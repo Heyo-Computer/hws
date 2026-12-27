@@ -310,6 +310,9 @@ impl Autoscaler {
 
     pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
         let _permit = self.creates.acquire().await;
+        if spec.vm_spec().image.as_deref().is_some_and(|name| self.registry.image_tombstones.excluded(name)) {
+            return Err("image is tombstoned or its lifecycle authority is unavailable".into());
+        }
         crate::disks::backups::pin_restore(&self.registry, spec)?;
         self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;

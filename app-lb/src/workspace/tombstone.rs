@@ -88,6 +88,12 @@ pub struct Receipt {
     pub inventory_generation: u64,
 }
 
+/// The publications one tombstone has to revoke, as planned under the locks.
+pub(crate) struct Revocation {
+    receipt: Receipt,
+    inventory: Inventory,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Authority {
     owner: Owner,
@@ -202,7 +208,7 @@ pub fn excluded(registry: &Registry, id: &str) -> bool {
 }
 
 impl Workspaces {
-    fn workspace_journal(&self, kind: &str) -> FileCollection {
+    pub(super) fn workspace_journal(&self, kind: &str) -> FileCollection {
         FileCollection::new(self.registry.state_dir().join(kind), ".json", FileOptions { private: true, ..FileOptions::SYNCED })
     }
 
@@ -940,8 +946,16 @@ impl Workspaces {
     /// The per-digest API also handles legacy owner tokens without revoking
     /// sibling publications belonging to the same company.
     pub async fn revoke_workspace_publications(&self, id: &str) -> Result<(), String> {
-        let mut receipt = self.workspace_host_tombstone(id)?.ok_or("workspace local drain acknowledgement is missing")?;
-        if receipt.publications_revoked { return Ok(()); }
+        let Some(revocation) = self.plan_revocation(id)? else { return Ok(()); };
+        self.send_revocation(&revocation).await?;
+        self.finish_revocation(id, &revocation)
+    }
+
+    /// What has yet to be revoked, or `None` when nothing has. The caller
+    /// holds `lifecycle_guard`.
+    pub(crate) fn plan_revocation(&self, id: &str) -> Result<Option<Revocation>, String> {
+        let receipt = self.workspace_host_tombstone(id)?.ok_or("workspace local drain acknowledgement is missing")?;
+        if receipt.publications_revoked { return Ok(None); }
         if receipt.blockers.iter().any(|b| b.starts_with("legacy published snapshots")) {
             return Err("legacy publication inventory is missing".into());
         }
@@ -965,13 +979,36 @@ impl Workspaces {
                 return Err("legacy publication ownership or writer remains unconfirmed".into());
             }
         }
+        Ok(Some(Revocation { receipt, inventory }))
+    }
+
+    /// The network half. Holds no lock: the durable admission already refuses
+    /// new publications of these digests.
+    pub(crate) async fn send_revocation(&self, revocation: &Revocation) -> Result<(), String> {
+        let Revocation { receipt, inventory } = revocation;
         let mut seen = std::collections::BTreeSet::new();
-        for p in inventory.publications {
+        for p in inventory.publications.iter().cloned() {
             let owner = if p.owner_token.is_empty() { inventory.owner.token() } else { p.owner_token };
             let ws = WorkspaceSpec { path: None, store: p.store, artifact_ref: None, auth: p.auth, snapshot_interval_secs: None };
             if let Some(WorkspaceStore::Remote(base)) = ws.backend() && seen.insert((base.clone(), owner.clone(), p.digest.clone())) {
                 self.remote_publication_lifecycle(&ws, &base, &owner, &p.digest, false, receipt.request.immediate).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Record a sent revocation. The caller holds `lifecycle_guard`. The
+    /// receipt is read again, because it may have moved on while the requests
+    /// were out; what was revoked must still be all there is.
+    pub(crate) fn finish_revocation(&self, id: &str, revocation: &Revocation) -> Result<(), String> {
+        let mut receipt = self.workspace_host_tombstone(id)?.ok_or("workspace local drain acknowledgement is missing")?;
+        if receipt.request != revocation.receipt.request { return Err("workspace tombstone changed during revocation".into()); }
+        if receipt.publications_revoked { return Ok(()); }
+        let publications = |i: &Inventory| i.publications.iter()
+            .map(|p| (p.store.clone(), p.digest.clone(), p.owner_token.clone())).collect::<std::collections::BTreeSet<_>>();
+        let inventory = self.inventory(id)?.ok_or("workspace publication inventory is unavailable")?;
+        if inventory.owner != revocation.inventory.owner || publications(&inventory) != publications(&revocation.inventory) {
+            return Err("workspace publications changed during revocation".into());
         }
         receipt.publications_revoked = true;
         receipt.blockers.retain(|b| b != "publication revocation pending" && !b.starts_with("remote revocation pending:") && !b.starts_with("legacy remote publication requires per-digest revocation:"));
