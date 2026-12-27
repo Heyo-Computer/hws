@@ -210,6 +210,8 @@ struct AdminState {
     wakes: Option<Arc<crate::wake_bus::Wakes>>,
     rollouts: Arc<crate::rollout::Rollouts>,
     registry: Arc<Registry>,
+    /// Where this API listens, to recognise a spec that names it as a store.
+    admin_addr: Arc<str>,
     autoscaler: Arc<Autoscaler>,
     metrics: Arc<Metrics>,
     /// The dashboard page with the display name substituted in, rendered once at
@@ -421,9 +423,11 @@ impl AdminApi {
         // silently-open state; assert the invariant in case that check moves.
         debug_assert!(!gate_admin || auth.is_some(), "admin gate needs credentials");
 
+        let admin_addr: Arc<str> = Arc::from(addr.as_str());
         Self {
             addr,
             state: AdminState {
+                admin_addr,
                 private_network_controller: None,
                 views: None,
                 operations: None,
@@ -5585,6 +5589,28 @@ async fn delete_auth_provider(
     }
 }
 
+/// Refuse a workspace store that is this fleet's own admin API. `old` is the
+/// deployment being replaced: a store it already has is let through, so an
+/// unrelated edit to a deployment that predates this check still applies.
+fn check_workspace_store(
+    state: &AdminState,
+    spec: &DeploymentSpec,
+    old: Option<&DeploymentSpec>,
+) -> Result<(), Response> {
+    let store = |s: &DeploymentSpec| s.vm.as_ref()?.workspace.as_ref().map(|ws| ws.store.clone());
+    let Some(named) = store(spec) else { return Ok(()) };
+    if old.and_then(store).as_deref() == Some(named.as_str()) {
+        return Ok(());
+    }
+    let specs = state.registry.all_specs();
+    match crate::store_gateway::admin_api_as_store(
+        &named, &spec.namespace, &state.admin_addr, specs.iter().map(|s| s.as_ref()),
+    ) {
+        Some(why) => Err(err(StatusCode::BAD_REQUEST, why).into_response()),
+        None => Ok(()),
+    }
+}
+
 /// If `spec`'s gate inherits an auth provider, resolve it against the store now
 /// and validate the merged deployment — so a reference to a missing or
 /// incompatible provider is refused at registration (400) with the provider
@@ -6543,6 +6569,9 @@ async fn register(
     // from booting until teardown's final old-state capture has published.
     let change = state.registry.change_guard().await;
     let old = state.registry.get(&id);
+    if let Err(refused) = check_workspace_store(&state, &spec, old.as_deref().map(|d| &d.spec)) {
+        return refused;
+    }
     if let Err(error) = state.autoscaler.workspaces().check_workspace_references(&spec) {
         return err(StatusCode::CONFLICT,error).into_response();
     }
@@ -6728,6 +6757,9 @@ async fn update(
     let Some(old) = state.registry.get(&id) else {
         return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     };
+    if let Err(refused) = check_workspace_store(&state, &spec, Some(&old.spec)) {
+        return refused;
+    }
     if crate::rollout::reserved(&old) {
         return err(StatusCode::CONFLICT, "candidate rollout reserves this deployment").into_response();
     }
@@ -10643,6 +10675,7 @@ async fn start_rollout(State(state): State<AdminState>, Path(id): Path<String>, 
     let _lifecycle = state.autoscaler.rollout_guard().await;
     let _change = state.registry.change_guard().await;
     let Some(d) = state.registry.get(&id) else { return err(StatusCode::NOT_FOUND, "deployment not found").into_response(); };
+    if let Err(refused) = check_workspace_store(&state, &request.spec, Some(&d.spec)) { return refused; }
     if !d.state().adopted.is_empty() {
         return err(StatusCode::CONFLICT, "a rollout replaces the pool, and an adopted VM is never replaced; release the adoptions first").into_response();
     }
@@ -13120,7 +13153,7 @@ mod tests {
             }, vms, registry.clone()));
             let plugin_secrets = secrets.clone();
             let api = AdminApi::new(
-                "127.0.0.1:0".into(), registry.clone(), autoscaler, metrics, "test".into(),
+                "127.0.0.1:9090".into(), registry.clone(), autoscaler, metrics, "test".into(),
                 None, None, false, false, None,
                 Arc::new(crate::tls::CertStore::new(root.join("certs"), None)), None, secrets,
                 Arc::new(crate::workflows::WorkflowStore::new(root.join("workflows"))),
@@ -13226,6 +13259,40 @@ mod tests {
                 restarted.load().unwrap();
                 assert_eq!(restarted.get("obsolete").unwrap().state().rollout_revision, revision);
                 assert_eq!(call(&f, "GET", "/deployments/obsolete", Value::Null).await.1["rollout_revision"], revision);
+            }
+
+            /// `setup` names 127.0.0.1:9090 the admin address, so that upstream
+            /// is what makes `admin.example.com` this API's public name.
+            #[tokio::test]
+            async fn a_workspace_store_that_is_the_admin_api_is_refused_when_it_is_introduced() {
+                let (f, _, _, _) = setup(true).await;
+                f.registry.upsert(serde_json::from_value(json!({
+                    "id": "admin", "routes": [{"host": "admin.example.com"}], "upstreams": ["127.0.0.1:9090"]
+                })).unwrap());
+                let app = |id: &str, store: &str| json!({
+                    "id": id, "routes": [{"host": format!("{id}.example.com")}],
+                    "vm": {"driver": "firecracker", "port": 8080, "workspace": {"store": store}},
+                    "scaling": {"min_replicas": 0, "max_replicas": 0}
+                });
+                let bare = "https://admin.example.com";
+                let (status, body) = call(&f, "POST", "/deployments", app("fresh", bare)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert!(body["error"].as_str().unwrap().contains("/namespaces/default/artifacts"), "{body}");
+                assert!(f.registry.get("fresh").is_none());
+
+                f.registry.upsert(serde_json::from_value(app("moved", "s3://bucket/ws")).unwrap());
+                let (status, body) = call(&f, "PUT", "/deployments/moved", app("moved", bare)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+                // One that already names it can still be edited, and corrected.
+                f.registry.upsert(serde_json::from_value(app("legacy", bare)).unwrap());
+                let mut edit = app("legacy", bare);
+                edit["scaling"]["target_concurrency"] = json!(7);
+                let (status, body) = call(&f, "PUT", "/deployments/legacy", edit).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let fixed = "https://admin.example.com/namespaces/default/artifacts";
+                let (status, body) = call(&f, "PUT", "/deployments/legacy", app("legacy", fixed)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
             }
 
             #[tokio::test]
