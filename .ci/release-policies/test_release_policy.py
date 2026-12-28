@@ -21,6 +21,20 @@ class StagingFirstPolicy(unittest.TestCase):
         self.config = load((ROOT / "regional-environments.yml").read_text())
         self.environments = self.config["CI_RELEASE_ENVIRONMENTS"]
 
+    def test_obs_catalog_covers_managed_staging_service_targets(self):
+        catalog = json.loads((ROOT.parent.parent / "app-obs/service-targets.json").read_text())
+        mapped = {(t['service.name'], t['region'], t['namespace'], t['deployment'])
+                  for t in catalog if t['deployment.environment.name'] == 'staging'}
+        for name, service in self.environments['stage']['services'].items():
+            targets = service.get('service_targets', {})
+            if not targets:
+                continue
+            for region, job in load(service['workflow'])['jobs'].items():
+                for step in job['steps']:
+                    if step.get('uses') == 'ci/rollout-service':
+                        t = targets[step['with']['target']]
+                        self.assertIn((name, region, t['namespace'], t['deployment']), mapped)
+
     def test_ci_ingress_discovers_the_application_instead_of_a_host(self):
         deploy = ROOT.parent.parent / "ci" / "deploy"
         spec = json.loads((deploy / "ci.json").read_text())

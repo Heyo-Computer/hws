@@ -1,6 +1,104 @@
 [
   {
     "namespace": "default",
+    "deployment": "ci-us3",
+    "service.name": "ci",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "ci-eu1",
+    "service.name": "ci",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "ci-runner-us3",
+    "service.name": "ci-runner",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "ci-runner-eu1",
+    "service.name": "ci-runner",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "app-obs-stage-us3",
+    "service.name": "app-obs",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "app-obs-stage-eu1",
+    "service.name": "app-obs",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "retail-stage-us3",
+    "service.name": "retail",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "retail-stage-eu1",
+    "service.name": "retail",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "auth-us3",
+    "service.name": "auth",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "auth-eu1-staged",
+    "service.name": "auth",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "orchestrator-us3",
+    "service.name": "orchestrator",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "orchestrator-eu1",
+    "service.name": "orchestrator",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
+    "deployment": "heyosecret-us3",
+    "service.name": "heyosecret",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "heyosecret-eu1",
+    "service.name": "heyosecret",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  },
+  {
+    "namespace": "default",
     "deployment": "cloud-us3",
     "service.name": "cloud",
     "deployment.environment.name": "staging",

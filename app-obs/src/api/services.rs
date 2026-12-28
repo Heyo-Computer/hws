@@ -18,8 +18,38 @@ struct Target {
 }
 
 static CATALOG: LazyLock<Vec<Target>> = LazyLock::new(|| {
-    serde_json::from_str(SERVICE_TARGETS).expect("invalid embedded service catalog")
+    let file = std::env::var_os("APP_OBS_SERVICE_TARGETS_FILE");
+    let contents = file.map(|path| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read service catalog {path:?}: {e}"))
+    });
+    parse_catalog(contents.as_deref().unwrap_or(SERVICE_TARGETS)).expect("invalid service catalog")
 });
+
+fn parse_catalog(contents: &str) -> Result<Vec<Target>, String> {
+    let targets: Vec<Target> = serde_json::from_str(contents).map_err(|e| e.to_string())?;
+    let mut keys = BTreeSet::new();
+    for t in &targets {
+        if !is_valid_namespace(&t.namespace)
+            || is_platform_id(&t.deployment)
+            || crate::store::partition::check_deployment(&t.deployment).is_err()
+            || crate::store::partition::check_deployment(&t.service).is_err()
+            || t.environment.trim().is_empty()
+            || t.region.trim().is_empty()
+            || !keys.insert((&t.namespace, &t.deployment))
+        {
+            return Err(format!(
+                "invalid or duplicate mapping for {}/{}",
+                t.namespace, t.deployment
+            ));
+        }
+    }
+    Ok(targets)
+}
+
+pub(super) fn validate_catalog() {
+    LazyLock::force(&CATALOG);
+}
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Service<'a> {
@@ -278,15 +308,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn embedded_targets_have_unambiguous_safe_partition_keys() {
-        let mut keys = BTreeSet::new();
-        for t in CATALOG.iter() {
-            assert!(is_valid_namespace(&t.namespace));
-            assert!(crate::store::partition::check_deployment(&t.deployment).is_ok());
-            assert!(!is_platform_id(&t.deployment));
-            assert!(!t.service.is_empty() && !t.environment.is_empty() && !t.region.is_empty());
-            assert!(keys.insert((&t.namespace, &t.deployment)));
-        }
+    fn custom_catalog_rejects_ambiguous_deployments_and_invalid_namespaces() {
+        let target = r#"{"namespace":"shop","deployment":"api-1","service.name":"checkout","deployment.environment.name":"prod","region":"west"}"#;
+        assert!(parse_catalog(&format!("[{target},{target}]")).is_err());
+        assert!(parse_catalog(&format!("[{target}]").replace("shop", "../shop")).is_err());
+        let catalog = parse_catalog(&format!("[{target}]")).unwrap();
+        assert_eq!(
+            index(&catalog, Some("shop")).first().unwrap().service,
+            "checkout"
+        );
+        assert!(index(&catalog, Some("default")).is_empty());
     }
 
     #[tokio::test]

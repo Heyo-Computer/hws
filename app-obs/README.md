@@ -169,11 +169,15 @@ regions: `us3` and `eu1`. The service view combines recent logs and observed
 request/error counts, lets you narrow them to a region, and names regions with
 no data. A missing region is not a zero. Deployment detail remains available.
 
-The collector's [service catalog](service-targets.json) maps an explicit
-`service.name` and `deployment.environment.name` to namespace, deployment ID,
-and region. Keep it in sync with the release policy's service targets when
-adding or moving regions. This is expected inventory, not a list inferred from
-recent logs or deployment names. A namespace view uses only that namespace's
+The bundled [service catalog](service-targets.json) covers staging services.
+To use your fleet's own services, set `APP_OBS_SERVICE_TARGETS_FILE` to a JSON
+file in the same format on each collector and restart it. The file replaces
+the defaults; use one entry per namespace/deployment, including the expected
+region even when it isn't reporting. Unreadable or invalid catalogs stop
+startup. No binary rebuild or dashboard change is needed. Map deployment IDs
+explicitly: a CI trial or candidate does not automatically count toward CI.
+Services running directly on a host need attributed deployment telemetry
+before they can appear with meaningful counts. A namespace view uses only that namespace's
 targets and telemetry. These identity fields do not enable OTLP ingestion or
 export, and this view does not change alert evaluation.
 

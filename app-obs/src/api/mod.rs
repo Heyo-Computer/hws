@@ -117,6 +117,7 @@ pub struct ApiState {
 }
 
 pub fn router(state: ApiState) -> Router {
+    services::validate_catalog();
     let protected = Router::new()
         // The bare hostname should land somewhere useful; app-lb routes a whole
         // host here, so `/` is what someone actually types.
