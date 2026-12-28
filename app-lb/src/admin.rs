@@ -6096,8 +6096,17 @@ async fn dashboard(
       <span class="pill"><span class="dot" id="livedot"></span><span id="updated">connecting…</span></span>"#,
         r#"<button class="btn btn-sm" id="pausebtn">Pause</button>"#,
     );
+    let services_ns = namespace.as_deref().unwrap_or("default");
+    let services_link = if caller.as_ref().is_none_or(|c| c.reaches_namespace(services_ns))
+        && state.plugins.namespace_plugin("obs", services_ns).is_some_and(|p| p.enabled && p.installed)
+    {
+        format!(r#"<nav aria-label="Service observability"><a class="btn" href="/namespaces/{services_ns}/plugin-console/obs">Services →</a></nav>"#)
+    } else {
+        String::new()
+    };
     let html = state
         .dashboard_html
+        .replace("{{SERVICES_LINK}}", &services_link)
         .replace("{{MULTI_SERVER}}", if multi_server { "true" } else { "false" })
         .replace("{{CONFINED}}", if confined_caller { "true" } else { "false" })
         .replace("{{SCOPE_NAMESPACE}}", &scope_ns)
@@ -17340,6 +17349,12 @@ mod tests {
             let (status, _, v) = send(&f, "GET", "/api/plugins/obs/installs", "").await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(v["namespaces"], serde_json::json!(["team-a"]));
+
+            let link = |ns: &str| format!(r#"href="/namespaces/{ns}/plugin-console/obs""#);
+            assert!(page(&f, "/dashboard?namespace=team-a").await.1.contains(&link("team-a")));
+            assert!(!page(&f, "/dashboard").await.1.contains(&link("default")));
+            assert_eq!(send(&f, "PUT", "/namespaces/default/plugins/obs", "").await.0, StatusCode::OK);
+            assert!(page(&f, "/dashboard").await.1.contains(&link("default")));
 
             let (status, _, v) = send(&f, "GET", "/namespaces/team-a/plugins/obs/api/deployments/web/logs?level=error", "").await;
             assert_eq!(status, StatusCode::OK, "{v}");
