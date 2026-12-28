@@ -1,0 +1,12 @@
+{
+  "name": "heyo",
+  "description": "Plugins for Heyo Computer: deploy apps, sandboxes and databases from your agent.",
+  "owner": { "name": "Heyo Computer", "url": "https://heyo.computer" },
+  "plugins": [
+    {
+      "name": "heyo",
+      "source": "./plugins/heyo",
+      "description": "Deploy to Heyo from your agent: sandboxes (microVMs), apps and static sites, Postgres databases, git repos and artifacts."
+    }
+  ]
+}

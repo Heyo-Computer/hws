@@ -180,6 +180,8 @@ test("the destructive set is the one app-lb's own routes imply", () => {
     "ci_cancel_run",
     "ci_cleanup_failed_vms",
     "ci_destroy_vm",
+    // Revokes the credential everything connected with.
+    "pg_delete_database",
     // Arbitrary code in the sandbox, like applb_exec.
     "sandbox_exec",
     "sandbox_exec_start",

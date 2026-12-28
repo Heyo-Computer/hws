@@ -129,6 +129,12 @@ const GROUPS = [
     match: (n) => n.startsWith("art_"),
   },
   {
+    title: "Postgres",
+    blurb:
+      "Your namespace's databases, through app-lb's `postgres` plugin: each a dedicated database and role on the region's pg-fc pool, its credentials in the secret `pg-<name>`.",
+    match: (n) => n.startsWith("pg_"),
+  },
+  {
     title: "ci",
     blurb: "Build status and VM pool control.",
     match: (n) => n.startsWith("ci_") && n !== "ci_request",

@@ -415,7 +415,7 @@ Cross-service, shaped like the question rather than the endpoint.
 | `heyo_whoami` | read-only | What this server's credential is and what it may do: admin scope, namespace, deployment scope and expiry. |
 | `diagnose_deployment` | read-only | Everything about one deployment at once: app-lb's record and its VM pool, app-obs's bucketed series, and the most recent error-level logs. |
 | `deployment_logs` | read-only | Log lines for one deployment, newest first, with the filters app-obs supports: time window or explicit from/to, level, backend, a substring query, and a cursor for paging. |
-| `namespace_telemetry` | read-only | One namespace's telemetry: each deployment's requests, errors, latency, CPU and memory over a window, plus one deployment's series and recent errors when `deployment` is given. fleet_overview for a namespace-confined credential — call it first for 'how are my apps doing'. |
+| `namespace_telemetry` | read-only | One namespace's telemetry: each deployment's requests, errors, latency, CPU and memory over a window, plus one deployment's series and recent errors when `deployment` is given. |
 | `diagnose_vm_boot` |  | Why a VM deployment boots but never passes its health check (ready 0, boot timeouts). |
 | `fleet_overview` | read-only | The whole managed fleet in one call: app-obs's per-deployment rows with host CPU and memory, app-lb's current topology with health and drain state, and app-obs's ingest counters. |
 | `diagnose_empty_pool` | read-only | Why a deployment's VM pool is empty or will not fill. |
@@ -522,6 +522,16 @@ Your namespace's artifacts, held by app-lb (`/namespaces/{ns}/artifacts` on its 
 | `art_get_tag` | read-only | What one of your namespace's tags points at: JSON `{tag, digest}`, the digest being its manifest's. |
 | `art_get_manifest` | read-only | One manifest from your namespace's artifacts, by digest or by tag: its kind, its entries and their digests and sizes. |
 
+### Postgres
+
+Your namespace's databases, through app-lb's `postgres` plugin: each a dedicated database and role on the region's pg-fc pool, its credentials in the secret `pg-<name>`.
+
+| Tool | | Does |
+| --- | --- | --- |
+| `pg_create_database` |  | Create a Postgres database with its own role and password. |
+| `pg_list_databases` | read-only | Your namespace's Postgres databases: each one's name, physical database and role, the secret holding its credentials (pg-<name>), whether it is live, and the pooler host, port and sslmode they are all reached at. |
+| `pg_delete_database` | **destructive** | Revokes a database's credential and removes it from the namespace: everything connecting with it stops working at once. |
+
 ### ci
 
 Build status and VM pool control.
@@ -544,7 +554,7 @@ Everything without a dedicated tool. Prefer a named tool when one exists — a r
 | `obs_request` |  | Raw HTTP against app-obs, for endpoints without a dedicated tool above. |
 | `ci_request` |  | Raw HTTP against ci, for endpoints without a dedicated tool above. |
 
-_77 tools. Generated from the server's own listing by `scripts/gen-catalogue.mjs`; run `npm run catalogue` after adding one._
+_80 tools. Generated from the server's own listing by `scripts/gen-catalogue.mjs`; run `npm run catalogue` after adding one._
 
 <!-- END GENERATED CATALOGUE -->
 

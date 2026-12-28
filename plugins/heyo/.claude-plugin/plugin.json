@@ -1,0 +1,10 @@
+{
+  "name": "heyo",
+  "displayName": "Heyo",
+  "version": "0.1.0",
+  "description": "Deploy to Heyo from your agent: sandboxes (microVMs), apps and static sites, Postgres databases, git repos and artifacts.",
+  "author": { "name": "Heyo Computer", "url": "https://heyo.computer" },
+  "homepage": "https://heyo.computer",
+  "repository": "https://github.com/Heyo-Computer/heyo-public",
+  "keywords": ["heyo", "deploy", "sandbox", "microvm", "postgres", "hosting"]
+}

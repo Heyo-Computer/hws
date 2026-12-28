@@ -78,6 +78,15 @@ export interface Config {
    * is public. Survives `withForwardedAuth`, which spreads the config it is given.
    */
   readonly http?: boolean;
+  /**
+   * The caller signed in through OAuth, so this request is a customer's agent
+   * holding one namespace, reached through a connector directory listing.
+   *
+   * It narrows the tool listing (`buildTools`): the raw request tools and the
+   * tools whose routes app-lb refuses to a namespace-confined caller are not
+   * offered. Set per request by `configForSignIn`, never from the environment.
+   */
+  readonly connector?: boolean;
 }
 
 function trimUrl(raw: string): string {
