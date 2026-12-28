@@ -2285,6 +2285,15 @@ are fenced in PostgreSQL. A merge conflict fails that request without advancing
 trunk. An uncertain publication outcome pauses the queue with an error and retains
 the exact candidate for operator recovery; CI does not guess whether a push landed.
 
+Reconciliation holds its target's lock while it runs Git commands, so a stalled
+Git host delays everything else on that target. A merge waits up to ten minutes
+for the lock; submitting and retrying wait up to two. A merge that fails before
+recording its intent has pushed nothing, and its submission is rejected so the
+queue can go on. **Re-run failed jobs**, on the submission or on its merge run,
+puts it back in its old place and repeats only the merge. That is refused when a
+validation did not pass, the target has moved, the branch has a newer submission,
+or another submission is being published.
+
 The returned submission run is the completion boundary, including artifact
 retention. Candidate-publication repositories deploy through separate environment
 policies; other release modes retain their configured deployment behavior.
