@@ -16,7 +16,7 @@
       "HEYO_MCP_REQUIRE_IDENTITY": "0",
       "HEYO_MCP_TIMEOUT_MS": "30000",
       "HEYO_MCP_PUBLIC_URL": "https://mcp.heyo.work",
-      "APPLB_URL": "https://admin.us5.heyo.work",
+      "APPLB_URL": "https://hws.heyo.computer",
       "REMOTE_URL": "https://git.us5.heyo.work",
       "ART_URL": "https://hub.heyo.work"
     },

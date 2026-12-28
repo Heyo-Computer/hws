@@ -41,7 +41,7 @@ The default feature set is `cli`, which links everything `heyctl` needs. A libra
 ```rust
 use hws::{Client, ExecRequest};
 
-let lb = Client::builder("https://admin.us5.heyo.work")
+let lb = Client::builder("https://hws.heyo.computer")
     .token(std::env::var("APP_LB_TOKEN")?)
     .build()?;
 

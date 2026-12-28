@@ -10,8 +10,9 @@ either way.
 `remote.heyo.work` (its canonical name, so clone URLs say `remote.heyo.work`),
 backed by the same buckets as git.us2:
 
-- `applb_` tokens resolve against us5's own app-lb (`REMOTE_APPLB_URL`), so a
-  us2 namespace token does not work here.
+- `applb_` tokens resolve against the app-lb fleet us5 belongs to
+  (`REMOTE_APPLB_URL`, the shared name `hws.heyo.computer`), so a us2 namespace
+  token does not work here.
 - `hrm_` tokens, which live in the control bucket, and Heyo logins, via
   `auth.us2.heyo.work`, work in both regions.
 
@@ -30,8 +31,8 @@ heyctl --context us5 plugins enable remote
 ```
 
 `heyo-mcp.json` runs the hosted MCP server at `mcp.heyo.work`. It is the same
-image and gate as mcp.us2, wired to us5's own app-lb (`admin.us5`) and git
-remote (`git.us5`), and to the global store through `hub.heyo.work`. It holds
+image and gate as mcp.us2, wired to the app-lb fleet (`hws.heyo.computer`, which
+any host answers) and to us5's git remote (`git.us5`), and to the global store through `hub.heyo.work`. It holds
 the store key (`artifacts` secret, `api-key`). `mcp/src/artscope.ts` lends that
 key only to an `applb_` caller that us5's app-lb vouches for, and confines a
 namespace token to `<ns>/` refs (see `mcp/deploy/vm.md`). There is no app-obs
