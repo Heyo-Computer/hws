@@ -3863,7 +3863,7 @@ fn reclaim_budget(d: &Arc<Deployment>) -> usize {
 fn boot_stall(info: &SandboxInfo, check: &crate::config::HealthCheck, vm_port: u16) -> String {
     if info.status != heyo_sdk::SandboxStatus::Running {
         return match info.error_message.as_deref() {
-            Some(e) => format!("the daemon reports {:?}: {e}", info.status),
+            Some(e) => format!("the daemon reports {:?}: {}", info.status, vm::without_image_inventory(e)),
             None => format!("the daemon has not reported it Running yet ({:?})", info.status),
         };
     }

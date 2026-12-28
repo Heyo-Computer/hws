@@ -135,7 +135,7 @@ pub enum VmError {
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Sdk(e) => write!(f, "{e}"),
+            Self::Sdk(e) => write!(f, "{}", without_image_inventory(&e.to_string())),
             Self::NotRunning {
                 sandbox_id,
                 status,
@@ -143,7 +143,7 @@ impl std::fmt::Display for VmError {
             } => {
                 write!(f, "sandbox {sandbox_id} is {status:?}, not running")?;
                 if let Some(r) = reason {
-                    write!(f, ": {r}")?;
+                    write!(f, ": {}", without_image_inventory(r))?;
                 }
                 Ok(())
             }
@@ -193,6 +193,32 @@ impl std::fmt::Display for VmError {
             },
         }
     }
+}
+
+/// `text` without the daemon's list of the images on its host.
+///
+/// heyvm answers a create that names a missing image with every image it does
+/// have. Image names carry deployment ids, and one host serves many
+/// namespaces, while a boot error is shown to the namespace whose VM failed:
+/// in `/metrics`, its feed and its alerts. The rest of the message, the image
+/// that is missing included, is kept. `heyctl images` lists the catalog for an
+/// operator.
+pub fn without_image_inventory(text: &str) -> std::borrow::Cow<'_, str> {
+    const MARKER: &str = "Available local images:";
+    let Some(start) = text.find(MARKER) else {
+        return text.into();
+    };
+    // Image names hold no `]`. A message cut short has no end to find, and
+    // then everything after the marker goes.
+    let after = &text[start + MARKER.len()..];
+    let rest = after.find(']').map_or("", |end| &after[end + 1..]);
+    let mut out = text[..start].trim_end().to_string();
+    // The newline before the marker, when the text is still JSON-escaped.
+    while let Some(cut) = out.strip_suffix("\\n").map(|s| s.trim_end().len()) {
+        out.truncate(cut);
+    }
+    out.push_str(&without_image_inventory(rest));
+    out.into()
 }
 
 impl std::error::Error for VmError {}
@@ -1748,6 +1774,30 @@ mod guest_log_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_error_never_carries_the_hosts_image_list() {
+        let raw = "Firecracker image 'x:latest' not found locally. Build one with:\n  heyvm mvm build\n\
+                   Available local images: [\"team-b-api-0123456789ab\", \"team-c-web\"]";
+        let clean = without_image_inventory(raw);
+        assert_eq!(clean, "Firecracker image 'x:latest' not found locally. Build one with:\n  heyvm mvm build");
+        // As a JSON body quotes it, with text after it, twice, and cut short.
+        assert_eq!(without_image_inventory(r#"{"error":"no x\nAvailable local images: [\"team-b\"]"}"#), r#"{"error":"no x"}"#);
+        assert_eq!(without_image_inventory("a Available local images: [\"b\"] c Available local images: [\"d"), "a c");
+        assert_eq!(without_image_inventory("disk full"), "disk full");
+
+        let failed = VmError::NotRunning {
+            sandbox_id: "sb-1".into(), status: SandboxStatus::Failed, reason: Some(raw.into()),
+        };
+        let api = VmError::Sdk(heyo_sdk::HeyoError::Api { status: 500, message: raw.into(), body: None });
+        for e in [failed.to_string(), api.to_string()] {
+            assert!(e.contains("x:latest") && !e.contains("team-"), "{e}");
+        }
+        let saved: crate::deployment::BootFailure =
+            serde_json::from_value(serde_json::json!({"at": 1, "error": raw})).unwrap();
+        assert!(!saved.error.contains("team-"), "history from before the scrub is cleaned on load");
+    }
+
     use serde_json::json;
     use crate::config::{Driver, MountSpec};
 
