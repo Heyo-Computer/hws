@@ -3505,6 +3505,15 @@ including offline hosts. `retaining` is pending acknowledgement, `tombstoned`
 confirms admission, and `erased` confirms completion of the receipt's stated
 scope. Retention expiry alone does not prove erasure.
 
+An image or workspace POST returns once the deletion is durably admitted, before
+anything is sent to an artifact store: `202` with `"state":"retaining"`. From
+then on the resource cannot be used again. A worker on each host carries the
+deletion out; poll GET for the result. A store or daemon failure appears there
+(`error` on an image copy or publication, `blocked` with the reason for a
+workspace) and is retried every minute. Ownership and still-in-use errors are
+still returned by the POST. `503` means the host was too busy to admit the
+deletion; retry the same request.
+
 A deployment registration is tombstoned only after its children are resolved.
 It does not delete child disks, images or workspaces. Each resource has its own
 retryable lifecycle; unavailable storage leaves cleanup pending. Reboots and

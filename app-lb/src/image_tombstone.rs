@@ -21,6 +21,9 @@ pub struct Copy {
     pub operations:BTreeMap<String,bool>,
     pub request:Option<serde_json::Value>,
     pub receipt:Option<serde_json::Value>,
+    /// Why the daemon's last answer was not a receipt.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub error:Option<String>,
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -48,6 +51,23 @@ pub struct Record {
     pub publications:BTreeMap<String,Publication>,
 }
 impl Record {
+    /// Whether `host` still has something to do, or with `verify` anything to
+    /// check again. Retained copies need nothing until their deadline.
+    pub fn outstanding(&self,host:&str,now:u64,verify:bool)->bool {
+        let due=|receipt:&serde_json::Value|receipt["purge_after"].as_u64().is_none_or(|t|now>=t);
+        self.operation_id.is_some() && (self.publications.values().filter(|p|p.host==host).any(|p|
+            verify || p.error.is_some() || match &p.receipt {
+                Some(r) if r["status"]=="erased"=>false,
+                Some(r) if r["status"]=="retained"=>due(r),
+                _=>true,
+            }) || self.copies.get(host).is_some_and(|c|
+            verify || c.error.is_some() || match &c.receipt {
+                Some(r) if r["state"]=="erased"=>false,
+                Some(r) if r["state"]=="tombstoned"=>due(r),
+                _=>true,
+            }))
+    }
+
     pub fn status(&self)->serde_json::Value {
         let complete=!self.copies.is_empty() && self.copies.values().all(|c|
             c.receipt.as_ref().is_some_and(|v|v["state"]=="erased"))
@@ -57,7 +77,7 @@ impl Record {
             && self.publications.values().all(|p|p.error.is_none() && p.receipt.as_ref().is_some_and(|r|r["status"]=="retained" || r["status"]=="erased"));
         serde_json::json!({"image":self.name,"operation_id":self.operation_id,"immediate":self.immediate,
             "state":if self.operation_id.is_none(){"live"}else if complete{"erased"}else if admitted{"tombstoned"}else{"retaining"},
-            "copies":self.copies.iter().map(|(host,c)|serde_json::json!({"host":host,"receipt":c.receipt})).collect::<Vec<_>>(),
+            "copies":self.copies.iter().map(|(host,c)|serde_json::json!({"host":host,"receipt":c.receipt,"error":c.error})).collect::<Vec<_>>(),
             "publications":self.publications.values().map(|p|serde_json::json!({"host":p.host,"store":p.store,"digest":p.digest,"receipt":p.receipt,"error":p.error})).collect::<Vec<_>>(),
             "scope":"recorded native image copies and image-created publications; externally supplied source artifacts are not owned"})
     }
@@ -229,6 +249,11 @@ impl Store {
         use sha2::{Digest as _,Sha256};
         format!("{:x}",Sha256::digest(serde_json::to_vec(&("image-resource-v1",owner,name)).expect("image owner serializes")))
     }
+    pub fn copy_error(&self,name:&str,error:&str)->Result<(),String> {
+        self.update(name,|r|{
+            r.copies.get_mut(self.host()).ok_or("image copy missing")?.error=Some(error.into());Ok(())
+        }).map(|_|())
+    }
     pub fn publication_error(&self,name:&str,publication:&Publication,error:&str)->Result<(),String> {
         self.update(name,|r|{
             let p=r.publications.values_mut().find(|p|p.host==self.host() && p.store==publication.store && p.digest==publication.digest && p.owner==publication.owner).ok_or("image publication reservation missing")?;
@@ -314,7 +339,7 @@ impl Store {
                 // any individual abandoned upload completed successfully.
                 copy.writers=0;
             }
-            copy.receipt=Some(receipt.clone());Ok(())
+            copy.error=None;copy.receipt=Some(receipt.clone());Ok(())
         }).map(|_|())
     }
 }
@@ -452,6 +477,27 @@ mod tests {
         store.reserve(&other,"shared",true).unwrap();store.finish(&other,"shared").unwrap();
         assert!(store.begin(&spec,"shared","delete-1",false).is_err());
     }
+    #[test]
+    fn a_copy_is_outstanding_until_confirmed_and_again_when_its_retention_ends() {
+        let root=tempfile::tempdir().unwrap();let store=Store::new(&root.path().join("state.json"));let spec=spec();
+        store.reserve(&spec,"owned",false).unwrap();store.finish(&spec,"owned").unwrap();
+        let outstanding=|now,verify|store.get("owned").unwrap().unwrap().outstanding(store.host(),now,verify);
+        assert!(!outstanding(0,true),"nothing was asked to be deleted");
+        store.begin(&spec,"owned","delete-1",false).unwrap();
+        assert!(outstanding(0,false));
+        assert!(!store.get("owned").unwrap().unwrap().outstanding("another-host",0,true),"each host answers for its own copy");
+        acknowledge(&store,"owned","tombstoned");
+        let due=store.get("owned").unwrap().unwrap().copies[store.host()].receipt.as_ref().unwrap()["purge_after"].as_u64().unwrap();
+        assert!(!outstanding(due-1,false));
+        assert!(outstanding(due,false));
+        acknowledge(&store,"owned","erased");
+        assert!(!outstanding(u64::MAX,false));
+        assert!(outstanding(0,true),"finished copies are still checked now and then");
+        store.copy_error("owned","unreachable").unwrap();
+        assert!(outstanding(0,false));
+        assert_eq!(store.get("owned").unwrap().unwrap().status()["copies"][0]["error"],"unreachable");
+    }
+
     #[test]
     #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
     fn shared_image_completion_waits_for_every_copy() {

@@ -26,7 +26,7 @@ impl Owner {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Inventory {
+pub(crate) struct Inventory {
     owner: Owner,
     #[serde(default)]
     host: String,
@@ -86,6 +86,19 @@ pub struct Receipt {
     pub publications_revoked: bool,
     #[serde(default)]
     pub inventory_generation: u64,
+}
+
+const REVOCATION_PENDING: &str = "publication revocation pending";
+const HOST_PENDING: &str = "inventory/drain acknowledgement pending";
+const PEERS_PENDING: &str = "workspace is waiting for all host drain and revocation acknowledgements";
+
+impl Receipt {
+    /// Whether all it waits for is steps the workers have yet to take, with
+    /// nothing gone wrong. An aggregated receipt puts the host before each.
+    pub fn in_progress(&self) -> bool {
+        !self.blockers.is_empty() && self.blockers.iter().all(|b|
+            [REVOCATION_PENDING, HOST_PENDING, PEERS_PENDING].iter().any(|step| b.ends_with(step)))
+    }
 }
 
 /// The publications one tombstone has to revoke, as planned under the locks.
@@ -168,7 +181,7 @@ fn aggregate(row: &Authority) -> Option<Receipt> {
                 else { complete = false; }
             }
             _ => { complete = false; result.drained = false; result.publications_revoked = false;
-                result.blockers.push(format!("{target}: inventory/drain acknowledgement pending")); }
+                result.blockers.push(format!("{target}: {HOST_PENDING}")); }
         }
     }
     if complete { result.erased_at = Some(erased_at); }
@@ -453,7 +466,7 @@ impl Workspaces {
             p.store.starts_with("http://") || p.store.starts_with("https://")))
             || receipt.blockers.iter().any(|b| b.starts_with("legacy remote publication") || b.starts_with("legacy published snapshots"));
         receipt.publications_revoked = !remote;
-        if remote { receipt.blockers.push("publication revocation pending".into()); }
+        if remote { receipt.blockers.push(REVOCATION_PENDING.into()); }
         Ok(())
     }
 
@@ -548,31 +561,60 @@ impl Workspaces {
         Ok(crate::vm::WorkspaceSeed { tree_id: id, tree: seed.tree.clone() })
     }
 
-    pub(super) async fn sweep_workspace_tombstones(&self) {
-        let Ok(ids) = self.tombstone_ids() else { return; };
-        for id in ids {
-            let Ok(Some(mut receipt)) = self.workspace_host_tombstone(&id) else { continue; };
-            if !receipt.drained { continue; }
-            if let Err(error) = self.revoke_workspace_publications(&id).await {
-                receipt.blockers.retain(|s| !s.starts_with("remote revocation pending:"));
-                receipt.blockers.push(format!("remote revocation pending: {error}"));
-                let _ = self.save_workspace_receipt(&receipt);
-                tracing::warn!(%error, workspace = %id, "workspace remote revocation pending");
-                continue;
-            }
-            let Ok(Some(updated)) = self.workspace_host_tombstone(&id) else { continue; };
-            receipt = updated;
-            if now_secs() < receipt.purge_after { continue; }
+    /// The admitted deletions this host still has a part in, and with `verify`
+    /// the ones it has finished, to notice a copy that reappeared.
+    pub(crate) fn outstanding_workspace_tombstones(&self, verify: bool) -> Result<Vec<Request>, String> {
+        let mut requests = self.admitted_workspace_tombstone_requests()?;
+        if verify { return Ok(requests); }
+        requests.retain(|request| match self.workspace_host_tombstone(&request.owner.resource) {
+            Ok(Some(r)) => !r.publications_revoked || !r.blockers.is_empty()
+                || r.erased_at.is_none() && now_secs() >= r.purge_after,
+            // Unreadable is not finished: the worker reports it for this one.
+            Ok(None) | Err(_) => true,
+        });
+        Ok(requests)
+    }
+
+    /// Keep the reason a revocation failed where a status read shows it.
+    pub(crate) fn record_revocation_failure(&self, id: &str, error: &str) -> Result<(), String> {
+        let mut receipt = self.workspace_host_tombstone(id)?.ok_or("workspace local drain acknowledgement is missing")?;
+        receipt.blockers.retain(|s| !s.starts_with("remote revocation pending:"));
+        receipt.blockers.push(format!("remote revocation pending: {error}"));
+        self.save_workspace_receipt(&receipt)
+    }
+
+    /// This host's receipt, once its copies may be erased.
+    pub(crate) fn erasable(&self, id: &str) -> Result<Option<Receipt>, String> {
+        Ok(self.workspace_host_tombstone(id)?.filter(|r| r.drained && r.publications_revoked && now_secs() >= r.purge_after
             // Admission blockers cannot be silently forgotten on restart.
-            if receipt.blockers.iter().any(|s| s.starts_with("legacy ")) { continue; }
+            && !r.blockers.iter().any(|s| s.starts_with("legacy "))))
+    }
+
+    pub(crate) fn record_erasure(&self, mut receipt: Receipt, result: Result<(), String>) -> Result<(), String> {
+        receipt.blockers = result.as_ref().err().cloned().into_iter().collect();
+        if result.is_ok() { receipt.erased_at.get_or_insert(now_secs()); }
+        else { receipt.erased_at = None; }
+        self.save_workspace_receipt(&receipt)?;
+        result
+    }
+
+    /// One pass over every deletion, as the tombstone worker makes it but
+    /// without the control-plane locks.
+    #[cfg(test)]
+    pub(super) async fn sweep_workspace_tombstones(&self) {
+        for request in self.outstanding_workspace_tombstones(true).unwrap() {
+            let id = &request.owner.resource;
+            if self.revoke_workspace_publications(id).await.is_err() { continue; }
+            let Some(mut receipt) = self.erasable(id).unwrap() else { continue; };
             let result = self.erase_workspace_copies(&mut receipt).await;
-            receipt.blockers = result.err().into_iter().collect();
-            if receipt.blockers.is_empty() { receipt.erased_at.get_or_insert(now_secs()); }
-            else { receipt.erased_at = None; }
-            if let Err(error) = self.save_workspace_receipt(&receipt) {
-                tracing::error!(%error, "workspace erasure receipt persistence failed");
-            }
+            let _ = self.record_erasure(receipt, result);
         }
+    }
+
+    #[cfg(test)]
+    async fn erase_workspace_copies(&self, receipt: &mut Receipt) -> Result<(), String> {
+        let inventory = self.check_erasure(receipt).await?;
+        self.erase_checked(receipt, &inventory).await
     }
 
     fn save_workspace_receipt(&self, receipt: &Receipt) -> Result<(), String> {
@@ -600,7 +642,10 @@ impl Workspaces {
         Ok(())
     }
 
-    async fn erase_workspace_copies(&self, receipt: &mut Receipt) -> Result<(), String> {
+    /// That nothing uses the workspace or its copies. The caller holds
+    /// `lifecycle_guard`. The tombstone refuses every new use, so what holds
+    /// here still holds when [`Self::erase_checked`] acts on it.
+    pub(crate) async fn check_erasure(&self, receipt: &Receipt) -> Result<Inventory, String> {
         let id = receipt.request.owner.resource.clone();
         if !receipt.drained || !receipt.publications_revoked || receipt.host.as_deref() != Some(host(&self.registry)) {
             return Err("workspace host drain/revocation is incomplete".into());
@@ -611,7 +656,7 @@ impl Workspaces {
             if admission.required_hosts.iter().any(|h| !row.receipts.get(h).is_some_and(|r|
                 r.request == receipt.request && r.drained && r.publications_revoked
                 && row.inventories.get(h).is_none_or(|i| i.generation == r.inventory_generation))) {
-                return Err("workspace is waiting for all host drain and revocation acknowledgements".into());
+                return Err(PEERS_PENDING.into());
             }
             if row.inventories.values().any(|i| i.seeds.values().any(|finished| !finished) || i.publications.iter().any(|p| !p.finished)) {
                 return Err("a fleet workspace copy writer remains unconfirmed".into());
@@ -650,6 +695,13 @@ impl Workspaces {
                 return Err("workspace publication has a shared deployment reference".into());
             }
         }
+        Ok(inventory)
+    }
+
+    /// Erase this host's copies. Holds no lock: this deletes gigabytes and
+    /// calls artifact stores.
+    pub(crate) async fn erase_checked(&self, receipt: &mut Receipt, inventory: &Inventory) -> Result<(), String> {
+        let id = receipt.request.owner.resource.clone();
         for tree in inventory.seeds.keys() {
             let present = self.vms.list_trees().await.map_err(|e| e.to_string())?.iter().any(|t| &t.id == tree);
             if present && receipt.erased_copies.contains(tree) { return Err("erased runtime seed reappeared".into()); }
@@ -945,6 +997,7 @@ impl Workspaces {
     /// Call after durable admission, before acknowledging remote read hiding.
     /// The per-digest API also handles legacy owner tokens without revoking
     /// sibling publications belonging to the same company.
+    #[cfg(test)]
     pub async fn revoke_workspace_publications(&self, id: &str) -> Result<(), String> {
         let Some(revocation) = self.plan_revocation(id)? else { return Ok(()); };
         self.send_revocation(&revocation).await?;
@@ -1011,7 +1064,7 @@ impl Workspaces {
             return Err("workspace publications changed during revocation".into());
         }
         receipt.publications_revoked = true;
-        receipt.blockers.retain(|b| b != "publication revocation pending" && !b.starts_with("remote revocation pending:") && !b.starts_with("legacy remote publication requires per-digest revocation:"));
+        receipt.blockers.retain(|b| b != REVOCATION_PENDING && !b.starts_with("remote revocation pending:") && !b.starts_with("legacy remote publication requires per-digest revocation:"));
         self.save_workspace_receipt(&receipt)
     }
 }

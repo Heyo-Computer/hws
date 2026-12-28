@@ -694,6 +694,42 @@ impl Drop for ErasureLease<'_> {
     fn drop(&mut self) { self.store.archiving.lock().unwrap().remove(&self.sandbox); }
 }
 
+/// A disk whose deletion is durably admitted. Nothing can resume, adopt or
+/// archive it any more, so the daemon is asked with no control-plane lock.
+pub(crate) struct AdmittedDiskTombstone<'a> {
+    store: &'a DiskStore,
+    record: crate::disk_tombstone::Record,
+    _archive: ErasureLease<'a>,
+}
+
+impl AdmittedDiskTombstone<'_> {
+    pub(crate) async fn send(&self) -> Result<serde_json::Value, String> {
+        let request = &self.record.request;
+        let receipt = self.store.vms.disk_tombstone_request(&request.target.sandbox_id, Some(request)).await?;
+        crate::disk_tombstone::validate_receipt(&receipt, request)?;
+        Ok(receipt)
+    }
+
+    /// Caller holds the same gates as for admission.
+    ///
+    /// Native has durably excluded this ID, even after erasure. Keep the
+    /// journal forever, but it is now safe to detach the resumable reference.
+    pub(crate) fn finish(&self, receipt: serde_json::Value) -> Result<serde_json::Value, String> {
+        let (registry, sandbox) = (&self.store.registry, &self.record.request.target.sandbox_id);
+        // Read again: the deployment may have been edited or removed since.
+        if let Some(d) = registry.get(&self.record.deployment) {
+            if !crate::disk_tombstone::matches(&self.record, &d.spec) {
+                return Err("deployment ownership changed while the disk was being deleted".into());
+            }
+            let mut next = (*d.state()).clone();
+            next.suspended.retain(|id| id != sandbox);
+            registry.persist_snapshot(&d, &next).map_err(|_| "native admitted; suspended-reference persistence unresolved")?;
+            d.set_state(next);
+        }
+        backups::aggregate(registry, sandbox, receipt)
+    }
+}
+
 impl DiskStore {
     pub fn new(cfg: DiskConfig, vms: VmManager, registry: Arc<Registry>) -> Self {
         Self {
@@ -1183,8 +1219,9 @@ impl DiskStore {
 
     /// Caller holds exclusive retirement, rollout, registry, create and
     /// workspace gates. Unsupported ownership is a blocker, never inferred.
-    pub(crate) async fn tombstone(&self, d: &crate::deployment::Deployment, sandbox: &str,
-        request: Option<crate::disk_tombstone::Request>) -> Result<serde_json::Value, String> {
+    /// Durable on return; the daemon is asked by [`AdmittedDiskTombstone`].
+    pub(crate) async fn admit_tombstone(&self, d: &crate::deployment::Deployment, sandbox: &str,
+        request: crate::disk_tombstone::Request) -> Result<AdmittedDiskTombstone<'_>, String> {
         use crate::disk_tombstone as journal;
         if (self.registry.fleet_host().is_some() || d.spec.placement.is_some()) && self.registry.lifecycle_pg.is_none() {
             return Err("fleet/placement tombstone serialization requires the shared lifecycle journal".into());
@@ -1197,23 +1234,21 @@ impl DiskStore {
         let account = d.spec.account_id.as_deref().filter(|s| !s.is_empty()).ok_or("deployment has no recorded owner account")?;
         if let Some(old) = &old {
             if !journal::matches(old, &d.spec)
-                || request.as_ref().is_some_and(|r| r != &old.request) {
+                || request != old.request {
                 return Err("disk tombstone operation, host or ownership conflicts".into());
             }
         } else if !Self::owns_disk(d, sandbox) {
             return Err("disk has no recorded ownership in this deployment".into());
         }
-        if let Some(r) = &request {
-            r.validate()?;
-            if r.target.sandbox_id != sandbox
-                || r.target.account_id != account || r.target.namespace != d.spec.namespace {
-                return Err("target does not match exact host, sandbox, owner account and namespace".into());
-            }
+        request.validate()?;
+        if request.target.sandbox_id != sandbox
+            || request.target.account_id != account || request.target.namespace != d.spec.namespace {
+            return Err("target does not match exact host, sandbox, owner account and namespace".into());
         }
         if !self.archiving.lock().unwrap().insert(sandbox.to_string()) {
             return Err("disk archive or tombstone operation is in flight".into());
         }
-        let _archive = ErasureLease { store: self, sandbox: sandbox.to_string() };
+        let archive = ErasureLease { store: self, sandbox: sandbox.to_string() };
         if old.is_none() {
             let (disk, complete) = self.one(sandbox).await.map_err(|_| "local disk inventory unavailable")?;
             if self.policy_load_failed.load(Ordering::SeqCst) || !complete || disk.state == DiskState::Running
@@ -1242,23 +1277,14 @@ impl DiskStore {
                 return Err("native target ownership does not match persisted deployment".into());
             }
             journal::Request { operation_id: "validate".into(), target: target.clone(), immediate:false }.validate()?;
-            let Some(r) = request.as_ref() else { return Ok(live); };
-            if r.target != target { return Err("native immutable target changed".into()); }
-            journal::begin(&self.registry, &d.spec, r.clone())?;
+            if request.target != target { return Err("native immutable target changed".into()); }
+            journal::begin(&self.registry, &d.spec, request)?;
         }
         let record = journal::get(&self.registry, sandbox)?.ok_or("disk tombstone journal missing")?;
         backups::begin(&self.registry, backups::Owner::of(&d.spec, sandbox).ok_or("backup owner missing")?,
             &record.request, now_secs()).await?;
         self.observe_backup_inventory()?;
-        let receipt = self.vms.disk_tombstone_request(sandbox, request.as_ref()).await?;
-        journal::validate_receipt(&receipt, &record.request)?;
-        // Native has durably excluded this ID, even after erasure. Keep the
-        // journal forever, but it is now safe to detach the resumable reference.
-        let mut next = (*d.state()).clone();
-        next.suspended.retain(|id| id != sandbox);
-        self.registry.persist_snapshot(d, &next).map_err(|_| "native admitted; suspended-reference persistence unresolved")?;
-        d.set_state(next);
-        backups::aggregate(&self.registry, sandbox, receipt)
+        Ok(AdmittedDiskTombstone { store: self, record, _archive: archive })
     }
 
     fn observe_backup_inventory(&self) -> Result<(), String> {
