@@ -279,10 +279,11 @@
   <input class="text" id="w-custom" type="text" placeholder="custom · 1d"
     aria-label="Custom time range, e.g. 1d or 45m" style="min-width:0;flex:0 0 96px">
   <span class="spacer"></span>
-  <button class="ghost" id="tables" aria-pressed="false">table view</button>
 </div>
 
 <section class="view on" id="view-fleet">
+  <div class="section-title">Services by environment</div>
+  <nav class="fleet" id="services" aria-label="Services">Loading services…</nav>
   <div id="host-wrap"></div>
   <div class="section-title">Deployments</div>
   <div class="fleet" id="fleet"></div>
@@ -291,6 +292,11 @@
        poll, not from parquet: this is what is on the machine now. Their
        history is the `_unmanaged` row above, keyed by sandbox. -->
   <div id="host-sandboxes"></div>
+</section>
+
+<section class="view" id="view-service">
+  <label class="field">Region <select class="text" id="service-region"></select></label>
+  <div id="service-result" aria-live="polite"></div>
 </section>
 
 <section class="view" id="view-detail">
@@ -967,6 +973,56 @@ function renderFleetTables(data) {
   $("view-fleet").appendChild(wrap);
 }
 
+/* ---------- service view ---------- */
+
+async function loadServices(current) {
+  const list = $("services");
+  try {
+    const services = await api("api/services");
+    if (!current()) return;
+    list.innerHTML = services.map(({service, environment}) => {
+      const query = new URLSearchParams({environment});
+      return `<a class="card" href="#/s/${encodeURIComponent(service)}?${esc(query)}">${esc(service)} · ${esc(environment)}</a>`;
+    }).join("") || "No services found.";
+  } catch (e) {
+    if (current()) list.textContent = `Could not load services: ${e.message}`;
+  }
+}
+
+function renderService({regions, logs, missing, partial}) {
+  const filter = $("service-region");
+  const selected = filter.value;
+  const names = new Set([...(selected ? Array.from(filter.options, o => o.value) : []),
+    ...regions.map(r => r.region), ...logs.map(r => r.region)]);
+  names.delete("");
+  filter.innerHTML = `<option value="">All regions</option>` + [...names].sort().map(r =>
+    `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+  filter.value = selected;
+
+  const reporting = regions.filter(r => r.reporting);
+  const incomplete = partial || missing.length || reporting.length < regions.length;
+  const counts = ["requests", "errors"].map(key => {
+    const known = reporting.filter(r => r[key] != null);
+    return tile(`Observed ${key}`, known.length ? fmt(known.reduce((sum, r) => sum + r[key], 0)) : "Unknown", "",
+      `${incomplete || known.length < regions.length ? "Partial · " : ""}${known.length} reporting ${known.length === 1 ? "region" : "regions"} with a known count`);
+  }).join("");
+  const rows = [...logs].sort((a, b) => a.ts - b.ts).map(r => `<tr>
+    <td class="ts">${esc(fmtLogStamp(r.ts))}</td><td>${esc(r.region)}</td><td>${esc(r.deployment)}</td>
+    <td>${esc(r.backend || "—")}</td><td class="lvl ${levelClass(r.level)}">${esc(r.level)}</td><td class="msg">${esc(r.message)}</td></tr>`).join("");
+  const unavailable = [...new Set([...missing, ...regions.filter(r => !r.reporting).map(r => r.region)])];
+  $("service-result").innerHTML = `<div class="section-title">Traffic in the selected window</div>
+    ${incomplete ? `<div class="banner bad">Partial coverage: counts and logs include only observed data.${unavailable.length ? ` Missing: ${esc(unavailable.join(", "))}.` : ""}</div>` : ""}
+    <div class="tiles">${counts}</div>
+    <div class="section-title">Regions</div><div class="card scroll-x"><table class="data">
+    <thead><tr><th>Region</th><th>Coverage</th><th>Observed requests</th><th>Observed errors</th></tr></thead><tbody>
+    ${regions.map(r => `<tr><td>${esc(r.region)}</td><td>${r.reporting ? "Reporting" : "Not reporting"}</td><td>${r.reporting ? fmt(r.requests) : "—"}</td><td>${r.reporting ? fmt(r.errors) : "—"}</td></tr>`).join("") || `<tr><td colspan="4">No regions in this selection.</td></tr>`}
+    </tbody></table></div>
+    <div class="section-title">Observed logs · oldest first</div><div class="card scroll-x"><table class="data logs">
+    <thead><tr><th>Time</th><th>Region</th><th>Deployment</th><th>Backend</th><th>Level</th><th>Message</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="6">No log lines observed in this selection.</td></tr>`}</tbody></table></div>`;
+  stamp(Date.now());
+}
+
 /* ---------- detail view ---------- */
 
 const POOL_SERIES = [
@@ -1099,13 +1155,15 @@ function logQuery(before) {
 }
 
 async function loadLogs(append) {
-  if (state.logBusy || !state.route.id) return;
+  if ((append && state.logBusy) || state.route.view !== "detail") return;
+  const request = ++logRequest;
   state.logBusy = true;
   $("log-more").disabled = true;
   try {
     const before = append ? state.logNext : null;
     if (!append) { state.logRows = []; state.logSeen = new Set(); }
     const data = await api(`api/deployments/${encodeURIComponent(state.route.id)}/logs?${logQuery(before)}`);
+    if (request !== logRequest) return;
 
     // `before` is inclusive, so the boundary millisecond comes back twice. The
     // server cannot drop it without risking losing lines from a burst that
@@ -1128,10 +1186,12 @@ async function loadLogs(append) {
     renderLogs(added === 0 && append);
     renderRange();
   } catch (e) {
-    banner(`logs: ${e.message}`, true);
+    if (request === logRequest) banner(`logs: ${e.message}`, true);
   } finally {
-    state.logBusy = false;
-    $("log-more").disabled = false;
+    if (request === logRequest) {
+      state.logBusy = false;
+      $("log-more").disabled = false;
+    }
   }
 }
 
@@ -1273,6 +1333,9 @@ $("log-rows").addEventListener("click", async (e) => {
 
 function parseRoute() {
   const hash = location.hash.replace(/^#/, "");
+  const service = hash.match(/^\/s\/([^?]+)(?:\?(.*))?$/);
+  if (service) return { view: "service", id: decodeURIComponent(service[1]),
+    environment: new URLSearchParams(service[2]).get("environment") || "" };
   // `#/d/<id>` or `#/d/<id>?backend=<sandbox>` — the second form is how the
   // host-sandbox table lands on one sandbox's logs in one click.
   const detail = hash.match(/^\/d\/([^?]+)(?:\?(.*))?$/);
@@ -1286,36 +1349,72 @@ function stamp(generatedMs) {
   $("livedot").className = "dot" + (state.paused ? " stale" : "");
 }
 
+let refreshRequest = 0, logRequest = 0;
 async function refresh() {
+  const request = ++refreshRequest;
+  const current = () => request === refreshRequest;
   const route = state.route;
-  const view = route.view === "detail" ? $("view-detail") : $("view-fleet");
+  const view = $("view-" + route.view);
   view.classList.add("busy");
   try {
-    if (route.view === "detail") {
-      renderDetail(await api(`api/deployments/${encodeURIComponent(route.id)}?window=${state.window}`));
+    const query = new URLSearchParams({window: state.window});
+    let path = "api/fleet";
+    if (route.view === "service") {
+      path = `api/services/${encodeURIComponent(route.id)}`;
+      query.set("environment", route.environment);
+      if ($("service-region").value) query.set("region", $("service-region").value);
+    } else if (route.view === "detail") {
+      path = `api/deployments/${encodeURIComponent(route.id)}`;
     } else {
-      renderFleet(await api(`api/fleet?window=${state.window}`));
+      loadServices(current);
     }
+    const data = await api(`${path}?${query}`);
+    if (!current()) return;
     banner(null);
+    if (route.view === "service") renderService(data);
+    else if (route.view === "detail") renderDetail(data);
+    else renderFleet(data);
   } catch (e) {
+    if (!current()) return;
     // 503 is the query layer protecting ingest, not a fault. Say so, keep the
     // last good render, and try again on the next tick.
     const soft = e.status === 503 || e.status === 504;
-    banner(soft
+    banner(soft && state.data
       ? `${e.message} — showing the last successful refresh`
       : `could not refresh: ${e.message}`, !soft);
     $("livedot").className = "dot " + (soft ? "stale" : "dead");
+    if (route.view === "service") $("service-result").textContent = "Service data unavailable.";
   } finally {
-    view.classList.remove("busy");
+    if (current()) view.classList.remove("busy");
   }
 }
 
 function show() {
   state.route = parseRoute();
+  state.data = null;
+  ++logRequest;
+  state.logBusy = false;
+  banner(null);
   const detail = state.route.view === "detail";
-  $("view-fleet").classList.toggle("on", !detail);
+  const service = state.route.view === "service";
+  $("view-fleet").classList.toggle("on", !detail && !service);
+  $("view-service").classList.toggle("on", service);
+  $("tables").hidden = service;
   $("view-detail").classList.toggle("on", detail);
-  if (!detail) $("subtitle").textContent = "logs and metrics";
+  $("updated").textContent = "loading…";
+  if (service) {
+    $("subtitle").innerHTML = `<a href="#/">${esc(NS || "fleet")}</a> › ${esc(state.route.id)} · ${esc(state.route.environment)}`;
+    $("service-region").innerHTML = `<option value="">All regions</option>`;
+    $("service-result").textContent = "Loading service…";
+  } else if (detail) {
+    $("subtitle").innerHTML = `<a href="#/">fleet</a> › ${esc(state.route.id)}`;
+    for (const id of ["d-tiles", "d-charts", "d-tables", "log-rows", "log-note", "range-note", "f-backend"]) $(id).replaceChildren();
+    state.logRange = state.logNext = null;
+    $("log-more").hidden = true;
+  } else {
+    $("subtitle").textContent = "logs and metrics";
+    $("services").textContent = "Loading services…";
+  }
   // A route that names a backend cannot pick it until the detail render has
   // built the selector, so the log load waits for that render instead of
   // racing it with the filter still empty.
@@ -1342,6 +1441,7 @@ function buildWindows(labels) {
 
 function setWindow(label) {
   state.window = label;
+  if (state.route.view === "service") $("service-result").textContent = "Loading service…";
   for (const b of $("windows").children) {
     b.setAttribute("aria-pressed", String(b.dataset.w === label));
   }
@@ -1402,6 +1502,10 @@ document.addEventListener("click", (ev) => {
 });
 
 $("f-go").addEventListener("click", () => loadLogs(false));
+$("service-region").addEventListener("change", () => {
+  $("service-result").textContent = "Loading service…";
+  refresh();
+});
 $("f-q").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs(false); });
 $("f-level").addEventListener("change", () => loadLogs(false));
 $("f-backend").addEventListener("change", () => loadLogs(false));

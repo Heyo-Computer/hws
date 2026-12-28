@@ -163,6 +163,20 @@ and a filterable view of its logs — filterable by level, backend, message and 
 an explicit time range, with every line stamped to the millisecond and copyable
 on its own.
 
+For a service that spans deployments, select the service and environment rather
+than opening each deployment. For example, `cloud` in `staging` has two expected
+regions: `us3` and `eu1`. The service view combines recent logs and observed
+request/error counts, lets you narrow them to a region, and names regions with
+no data. A missing region is not a zero. Deployment detail remains available.
+
+The collector's [service catalog](service-targets.json) maps an explicit
+`service.name` and `deployment.environment.name` to namespace, deployment ID,
+and region. Keep it in sync with the release policy's service targets when
+adding or moving regions. This is expected inventory, not a list inferred from
+recent logs or deployment names. A namespace view uses only that namespace's
+targets and telemetry. These identity fields do not enable OTLP ingestion or
+export, and this view does not change alert evaluation.
+
 The JSON behind it:
 
 | Endpoint | |

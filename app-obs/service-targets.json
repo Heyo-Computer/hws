@@ -1,0 +1,16 @@
+[
+  {
+    "namespace": "default",
+    "deployment": "cloud-us3",
+    "service.name": "cloud",
+    "deployment.environment.name": "staging",
+    "region": "us3"
+  },
+  {
+    "namespace": "default",
+    "deployment": "cloud-eu1",
+    "service.name": "cloud",
+    "deployment.environment.name": "staging",
+    "region": "eu1"
+  }
+]

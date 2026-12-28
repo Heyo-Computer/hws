@@ -49,6 +49,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod security;
+mod services;
+
+const SERVICE_TARGETS: &str = include_str!("../../service-targets.json");
 
 /// The dashboard page. Self-contained — no external fetches — so it works on a
 /// host with no route to the internet, which is most of them.
@@ -120,6 +123,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/", get(|| async { Redirect::temporary("/dashboard") }))
         .route("/dashboard", get(dashboard))
         .route("/api/fleet", get(fleet))
+        .route("/api/services", get(services::list))
+        .route("/api/services/{service}", get(services::detail))
         .route("/api/platform-status", get(platform_status))
         .route("/api/deployments/{id}", get(detail))
         .route("/api/deployments/{id}/logs", get(logs))
@@ -133,6 +138,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/ns/{ns}", get(ns_redirect))
         .route("/ns/{ns}/", get(ns_dashboard))
         .route("/ns/{ns}/api/fleet", get(ns_fleet))
+        .route("/ns/{ns}/api/services", get(services::ns_list))
+        .route("/ns/{ns}/api/services/{service}", get(services::ns_detail))
         .route("/ns/{ns}/api/deployments/{id}", get(ns_detail))
         .route("/ns/{ns}/api/deployments/{id}/logs", get(ns_logs))
         .route(
@@ -804,15 +811,21 @@ async fn ns_detail(
     State(state): State<ApiState>,
     Path((ns, id)): Path<(String, String)>,
     Query(params): Query<WindowParams>,
+    Query(part): Query<services::PartParams>,
     RawQuery(query): RawQuery,
-) -> Result<Json<DetailResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let ns = namespace_param(&ns)?;
     if !visible_in(&state, ns, &id) {
         return Err(ApiError::NotFound);
     }
+    if part.view.as_deref() == Some("service") && shards::is_local_only(query.as_deref()) {
+        let (_, window) = resolve_window(params.window.as_deref());
+        let window = resolve_range(window, None, part.to);
+        return Ok(Json(services::local_part(&state, ns, &id, window).await?).into_response());
+    }
     let path = format!("/ns/{ns}/api/deployments/{id}");
     let mine = detail_view(&state, id, params, Some(ns)).await.map(|j| j.0);
-    whole(&state, &path, query.as_deref(), mine, merge_detail).await
+    Ok(whole(&state, &path, query.as_deref(), mine, merge_detail).await?.into_response())
 }
 
 async fn detail_view(
@@ -2205,9 +2218,10 @@ mod shard_tests {
     const TOKEN: &str = "svc-token";
 
     /// One member's collector: `lines` are (deployment, age in ms, message),
-    /// all in namespace `team-a`.
+    /// all in `namespace`.
     async fn member(
         name: &str,
+        namespace: &str,
         lines: &[(&str, i64, &str)],
         shards: Option<Arc<Shards>>,
     ) -> String {
@@ -2220,7 +2234,7 @@ mod shard_tests {
         let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
         let mut deployments = HashMap::new();
         for (dep, age, message) in lines {
-            deployments.insert(dep.to_string(), "team-a".to_string());
+            deployments.insert(dep.to_string(), namespace.to_string());
             writer
                 .push(Record::Log(LogRecord {
                     ts_millis: now - age,
@@ -2231,7 +2245,7 @@ mod shard_tests {
                     message: (*message).into(),
                     fields: None,
                     host: None,
-                    namespace: Some("team-a".into()),
+                    namespace: Some(namespace.into()),
                 }))
                 .unwrap();
             writer
@@ -2239,7 +2253,7 @@ mod shard_tests {
                     ts_millis: now - age,
                     deployment: (*dep).into(),
                     ready: Some(1),
-                    namespace: Some("team-a".into()),
+                    namespace: Some(namespace.into()),
                     ..Default::default()
                 }))
                 .unwrap();
@@ -2358,12 +2372,14 @@ mod shard_tests {
         let us4_lb = lb("us4", live).await;
         let us5 = member(
             "us5",
+            "team-a",
             &[("web", 1_000, "five-a"), ("web", 3_000, "five-b")],
             Some(shards_via(&us5_lb).await),
         )
         .await;
         let us4 = member(
             "us4",
+            "team-a",
             &[
                 ("web", 2_000, "four-a"),
                 ("web", 4_000, "four-b"),
@@ -2528,10 +2544,35 @@ mod shard_tests {
     #[tokio::test]
     async fn a_single_collector_answers_alone() {
         // No shards: the fleet-scope collector, exactly as before.
-        let us5 = member("solo-us5", &[("web", 1_000, "alone")], None).await;
+        let us5 = member("solo-us5", "team-a", &[("web", 1_000, "alone")], None).await;
         let (_, body) = get_json(&us5, "/api/deployments/web/logs?window=1h").await;
         assert_eq!(messages(&body), [("alone".to_string(), String::new())]);
         assert!(body.get("partial").is_none());
+    }
+
+    #[tokio::test]
+    async fn service_reads_reach_a_peer_only_region_through_the_scoped_relay() {
+        let relay = lb("us3", &["us3", "eu1"]).await;
+        let us = member("us3", "default", &[("cloud-us3", 8_000, "local")], Some(shards_via(&relay).await)).await;
+        let eu = member("eu1", "default", &[("cloud-eu1", 1_000, "remote")], None).await;
+        relay.obs.lock().unwrap().insert("eu1".into(), eu);
+        let (status, body) = get_json(&us, "/api/services/cloud?environment=staging").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["partial"], false);
+        assert_eq!(body["logs"][0]["region"], "eu1");
+        assert_eq!(body["logs"][0]["message"], "remote");
+        assert_eq!(body["logs"][1]["message"], "local");
+        let asked = relay.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|p| p.starts_with("eu1 /ns/default/api/deployments/cloud-") && p.contains("shard=local")));
+        relay.obs.lock().unwrap().clear();
+        let (status, partial) = get_json(&us, "/ns/default/api/services/cloud?environment=staging").await;
+        assert_eq!(status, 200);
+        assert_eq!(partial["partial"], true);
+        assert_eq!(partial["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["logs"][0]["message"], "local");
+        let (status, _) = get_json(&us, "/ns/other/api/services/cloud?environment=staging").await;
+        assert_eq!(status, 404);
     }
 }
 

@@ -402,6 +402,46 @@ impl Engine {
             .any(|d| d == HOST_DEPLOYMENT)
     }
 
+    /// Observed deployment-wide traffic in this collector. Difference before
+    /// merging shards: independent app-lb processes reset independently.
+    pub async fn observed_counts(
+        &self,
+        window: Window,
+        id: &str,
+        ns: &str,
+    ) -> Result<(bool, Option<u64>, Option<u64>), QueryError> {
+        use futures_util::TryStreamExt;
+
+        check_deployment(id).map_err(|_| QueryError::BadDeployment(id.into()))?;
+        let _permit = self.permit()?;
+        self.deadline(async {
+            let mut stream = self.ctx.table(Table::Metrics.name()).await?
+                .filter(scan_filter(window, Some(id), false).and(namespace_filter(ns)))?
+                .filter(col("backend").is_null())?
+                .select_columns(&["ts", "requests_total", "errors_total"])?
+                .sort(vec![col("ts").sort(true, true)])?
+                .execute_stream().await?;
+            let mut seen = false;
+            let mut prev = [None; 2];
+            let mut totals = [None::<u64>; 2];
+            while let Some(batch) = stream.try_next().await? {
+                seen |= batch.num_rows() > 0;
+                for (i, name) in ["requests_total", "errors_total"].iter().enumerate() {
+                    let counters = batch.column(i + 1).as_any().downcast_ref::<UInt64Array>()
+                        .ok_or_else(|| DataFusionError::Execution(format!("expected UInt64 {name}")))?;
+                    for value in counters.iter().flatten() {
+                        if let Some(last) = prev[i].replace(value) {
+                            // After a reset, only the new process's count is observed.
+                            let delta = value.checked_sub(last).unwrap_or(value);
+                            totals[i] = Some(totals[i].unwrap_or_default().saturating_add(delta));
+                        }
+                    }
+                }
+            }
+            Ok((seen, totals[0], totals[1]))
+        }).await
+    }
+
     /// Bucketed metrics per deployment, already rate-differenced.
     ///
     /// `deployment` of `None` covers every one of them in a single scan, which
