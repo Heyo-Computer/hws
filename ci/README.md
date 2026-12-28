@@ -2286,7 +2286,10 @@ trunk. An uncertain publication outcome pauses the queue with an error and retai
 the exact candidate for operator recovery; CI does not guess whether a push landed.
 
 Reconciliation holds its target's lock while it runs Git commands, so a stalled
-Git host delays everything else on that target. A merge waits up to ten minutes
+Git host delays everything else on that target. Git has no connect timeout, so CI
+starts a fetch or ref lookup again, up to twice, when it has printed nothing for
+8 seconds; each command is limited to 45 seconds. Pushes are never repeated, since
+an unanswered one may still have arrived. A merge waits up to ten minutes
 for the lock; submitting and retrying wait up to two. A merge that fails before
 recording its intent has pushed nothing, and its submission is rejected so the
 queue can go on. **Re-run failed jobs**, on the submission or on its merge run,

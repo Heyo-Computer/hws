@@ -22,6 +22,7 @@ async-nats = "0.47"
 # Select one provider explicitly: the SDK and NATS enable both ring and AWS-LC.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
+libc = "0.2"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
