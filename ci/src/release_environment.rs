@@ -282,8 +282,28 @@ async fn admit_revision(d: &Dispatcher, request: RevisionRequest, actor: &str) -
         environment: request.environment.clone(), service: Some(request.service.clone()),
         bundle_id, request_id: request.request_id.clone(), recover: false,
     };
+    // One request at a time decides whether this service needs a build, across
+    // CI processes: two that both saw none open would each start one. The lock
+    // lives as long as this transaction, which writes nothing.
+    let mut admission = d.store.pool().begin().await?;
+    ensure!(
+        lock_requests(&mut admission, &request.environment, &request.service).await?,
+        "another deployment of this service is being requested; refresh before retrying"
+    );
+    let open = building(&d.store, &request.environment, &request.service).await?;
+    if let Some(mut same) = open.iter().find(|r| r["revision"] == revision.as_str()).cloned() {
+        // Asked for again under a new request id: follow the one under way.
+        same["joined"] = json!(true);
+        return Ok(same);
+    }
     if let Some(bundle_id) = ready_at(&d.store, &resolved.repository, &request.service, &revision).await? {
         return admit(d, now(bundle_id), actor, false).await;
+    }
+    if let Some(other) = open.first() {
+        anyhow::bail!(
+            "revision {} is already being built for {}/{}; cancel it or let it finish first",
+            other["revision"].as_str().unwrap_or("unknown"), request.environment, request.service
+        );
     }
     // Scoped to the request, so a failed build never blocks a later request
     // for the same revision, and a retried request never builds twice.
@@ -324,13 +344,89 @@ async fn requested(store: &Store, environment: &str, service: &str, request_id: 
         .fetch_optional(store.pool()).await?)
 }
 
-/// Revision requests still building, and those that failed in the last day.
+/// Take the per-service turn to admit a revision request, or report that
+/// somebody else has it. Never waits: admission fetches source from Git.
+async fn lock_requests(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, environment: &str, service: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(serde_json::to_string(&("release-request", environment, service))?)
+        .fetch_one(&mut **tx).await?)
+}
+
+/// Revision requests of a service that have not started deploying, oldest first.
+async fn building(store: &Store, environment: &str, service: &str) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(r) || jsonb_build_object('build_status',b.status,'build_error',b.error)
+         FROM ci_release_promotion_request r JOIN ci_release_build b ON b.id=r.build_id
+         WHERE r.environment=$1 AND r.service=$2 AND r.status='building' ORDER BY r.created_at")
+        .bind(environment).bind(service).fetch_all(store.pool()).await?)
+}
+
+/// What `POST /release-cancellations` accepts: the revision request to stop.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    pub environment: String,
+    pub service: String,
+    pub request_id: String,
+}
+
+/// Stop a revision request before it deploys, and the build it was waiting for.
+///
+/// Only a request still waiting can be cancelled. Once its promotion exists,
+/// hosts may already be changing, and stopping that is a decision about the
+/// rollout's own run. [`persist`] locks the same row, so exactly one of the
+/// two wins. Repeating a cancellation finishes stopping the build.
+pub async fn cancel(store: &Store, request: CancelRequest, actor: &str) -> Result<Value> {
+    let mut tx = store.pool().begin().await?;
+    let row = sqlx::query("SELECT status,build_id FROM ci_release_promotion_request
+        WHERE environment=$1 AND service=$2 AND request_id=$3 FOR UPDATE")
+        .bind(&request.environment).bind(&request.service).bind(&request.request_id)
+        .fetch_optional(&mut *tx).await?
+        .ok_or_else(|| anyhow::anyhow!("unknown revision request"))?;
+    match row.get::<&str, _>("status") {
+        "building" => {
+            let run: Option<String> = sqlx::query_scalar("SELECT run_id FROM ci_release_service_promotion
+                WHERE environment=$1 AND service=$2 AND request_id=$3")
+                .bind(&request.environment).bind(&request.service).bind(&request.request_id)
+                .fetch_optional(&mut *tx).await?;
+            if let Some(run) = run {
+                anyhow::bail!("this revision is already deploying in run {run}");
+            }
+            sqlx::query("UPDATE ci_release_promotion_request SET status='cancelled',error=$4,updated_at=now()
+                WHERE environment=$1 AND service=$2 AND request_id=$3")
+                .bind(&request.environment).bind(&request.service).bind(&request.request_id)
+                .bind(format!("cancelled by {actor}")).execute(&mut *tx).await?;
+        }
+        "cancelled" => {}
+        "admitted" => anyhow::bail!("this revision is already past its build and was handed to a deployment"),
+        other => anyhow::bail!("this request has already {other}"),
+    }
+    let build_id: String = row.get("build_id");
+    // Only runs started for a release build, and only if nobody else waits for it.
+    let runs: Vec<String> = sqlx::query_scalar("SELECT r.id FROM ci_release_build_run m
+        JOIN ci_release_build b ON b.id=m.build_id JOIN ci_run r ON r.id=m.run_id
+        WHERE m.build_id=$1 AND b.status='building' AND r.source='release-build'
+        AND NOT EXISTS(SELECT 1 FROM ci_release_promotion_request o WHERE o.build_id=b.id AND o.status='building')")
+        .bind(&build_id).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    for run in runs {
+        store.cancel_run(&run).await?;
+    }
+    requested(store, &request.environment, &request.service, &request.request_id).await?
+        .ok_or_else(|| anyhow::anyhow!("unknown revision request"))
+}
+
+/// Revision requests still building, and those that failed or were cancelled
+/// in the last day, each with the CI runs of its build.
 async fn open_requests(store: &Store, environment: &str, service: &str) -> Result<Value> {
     let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(r) || jsonb_build_object('build_status',b.status)
+        "SELECT to_jsonb(r) || jsonb_build_object('build_status',b.status,'cancellable',r.status='building',
+            'runs',(SELECT coalesce(jsonb_agg(m.run_id ORDER BY m.workflow_path),'[]') FROM ci_release_build_run m WHERE m.build_id=b.id))
          FROM ci_release_promotion_request r JOIN ci_release_build b ON b.id=r.build_id
          WHERE r.environment=$1 AND r.service=$2
-         AND (r.status='building' OR (r.status='failed' AND r.updated_at > now() - interval '1 day'))
+         AND (r.status='building' OR (r.status IN ('failed','cancelled') AND r.updated_at > now() - interval '1 day'))
          ORDER BY r.created_at DESC LIMIT 20")
         .bind(environment).bind(service).fetch_all(store.pool()).await?;
     Ok(json!(rows))
@@ -980,6 +1076,13 @@ async fn persist(
         return Ok(json!({"run_id":saved["run_id"],"environment":request.environment,
             "service":service,"bundle_id":request.bundle_id,"request_id":request.request_id}));
     }
+    // The revision request this promotion fulfils, if any. The lock settles a
+    // race with `cancel`: a cancelled request must never deploy.
+    let asked: Option<String> = sqlx::query_scalar("SELECT status FROM ci_release_promotion_request
+        WHERE environment=$1 AND service=$2 AND request_id=$3 FOR UPDATE")
+        .bind(&request.environment).bind(&service).bind(&request.request_id)
+        .fetch_optional(&mut *tx).await?;
+    ensure!(asked.as_deref() != Some("cancelled"), "this revision request was cancelled");
     if let Some(group) = &policy.serialization_group {
         let busy: bool = sqlx::query_scalar("SELECT EXISTS(
             SELECT 1 FROM ci_release_service_environment e
@@ -1236,7 +1339,8 @@ pub async fn list(d: &Dispatcher) -> Result<Value> {
             "allow_branch_builds":policy.allow_branch_builds,
             "services":services}));
     }
-    Ok(json!({"environments":environments}))
+    // Where a person can open the runs named here.
+    Ok(json!({"environments":environments,"ci_url":d.config.public_url}))
 }
 
 #[derive(Deserialize)]
@@ -2163,6 +2267,116 @@ mod tests {
         let open = open_requests(&store, "production", "api").await.unwrap();
         let open: Vec<&str> = open.as_array().unwrap().iter().map(|r| r["request_id"].as_str().unwrap()).collect();
         assert!(open.contains(&"r-building") && open.contains(&"r-failed") && !open.contains(&"r-ready"), "{open:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable CI_TEST_DATABASE_URL"]
+    async fn a_cancelled_revision_request_stops_its_build_and_never_deploys() {
+        let base = std::env::var("CI_TEST_DATABASE_URL").unwrap();
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let schema = format!("cancel_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&admin).await.unwrap();
+        admin.close().await;
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.query_pairs_mut().append_pair("options", &format!("-c search_path={schema}"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(url.as_str(), dir.path().join("logs"), Duration::from_secs(10))
+            .await.unwrap();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap();
+
+        let revision = "c".repeat(40);
+        for (build, run, source) in [("mine", "run-mine", "release-build"),
+            ("shared", "run-shared", "release-build"), ("submitted", "run-submitted", "submit"),
+            ("late", "run-late", "release-build")] {
+            sqlx::query("INSERT INTO ci_release_build(id,repository,name,revision,git_ref,policy,created_by,status) VALUES($1,'repo',$1,$2,'refs/heads/main','{}','test','building')")
+                .bind(build).bind(&revision).execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_run(id,workflow_id,workflow_path,repo_url,git_ref,sha,status,source) VALUES($1,'platform','api.yml','repo','refs/heads/main',$2,'running',$3)")
+                .bind(run).bind(&revision).bind(source).execute(store.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ci_release_build_run(build_id,workflow_path,run_id) VALUES($1,'api.yml',$2)")
+                .bind(build).bind(run).execute(store.pool()).await.unwrap();
+        }
+        for (environment, request, build) in [("production", "r-mine", "mine"), ("production", "r-shared", "shared"),
+            ("stage", "r-shared-too", "shared"), ("production", "r-submitted", "submitted"), ("stage", "r-late", "late")] {
+            sqlx::query("INSERT INTO ci_release_promotion_request(environment,service,request_id,revision,build_id,actor)
+                VALUES($1,'api',$2,$3,$4,'asker')")
+                .bind(environment).bind(request).bind(&revision).bind(build).execute(store.pool()).await.unwrap();
+        }
+        let ask = |environment: &str, request: &str| CancelRequest {
+            environment: environment.into(), service: "api".into(), request_id: request.into(),
+        };
+        let run_status = |run: &'static str| {
+            let store = &store;
+            async move { store.get_run(run).await.unwrap().unwrap().status }
+        };
+
+        let open = open_requests(&store, "production", "api").await.unwrap();
+        let mine = open.as_array().unwrap().iter().find(|r| r["request_id"] == "r-mine").unwrap().clone();
+        assert_eq!(mine["cancellable"], true);
+        assert_eq!(mine["runs"], json!(["run-mine"]));
+        assert_eq!(building(&store, "production", "api").await.unwrap().len(), 3);
+
+        let cancelled = cancel(&store, ask("production", "r-mine"), "operator").await.unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["error"], "cancelled by operator");
+        assert_eq!(run_status("run-mine").await, "cancelled");
+        assert_eq!(cancel(&store, ask("production", "r-mine"), "someone").await.unwrap()["error"],
+            "cancelled by operator", "a repeated cancellation changes nothing");
+        assert!(building(&store, "production", "api").await.unwrap().iter().all(|r| r["request_id"] != "r-mine"),
+            "a cancelled request no longer stands in the way of another");
+        let open = open_requests(&store, "production", "api").await.unwrap();
+        let mine = open.as_array().unwrap().iter().find(|r| r["request_id"] == "r-mine").unwrap().clone();
+        assert_eq!(mine["cancellable"], false);
+
+        cancel(&store, ask("production", "r-shared"), "operator").await.unwrap();
+        assert_eq!(run_status("run-shared").await, "running", "another request still waits for this build");
+        cancel(&store, ask("stage", "r-shared-too"), "operator").await.unwrap();
+        assert_eq!(run_status("run-shared").await, "cancelled");
+        cancel(&store, ask("production", "r-submitted"), "operator").await.unwrap();
+        assert_eq!(run_status("run-submitted").await, "running", "a submission's own run is not ours to stop");
+        assert!(cancel(&store, ask("stage", "r-mine"), "operator").await.unwrap_err().to_string().contains("unknown"));
+
+        // The build finishes anyway, as a step already executing can. Neither
+        // reconciliation nor a promotion already under way may deploy it.
+        let manifest = json!({"version":2,"retained":true,"build_id":"mine","repository":"repo","revision":revision,
+            "components":{"api":{"id":"artifact","run_id":"run-mine","workflow":"api.yml","job":"linux",
+            "name":"binary","sink":"artifacts","uri":"retained-api","sha256":"d".repeat(64),"size_bytes":73}}});
+        sqlx::query("UPDATE ci_release_build SET status='ready' WHERE id='mine'").execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,manifest,manifest_sha256,created_by,build_id) VALUES('mine','repo','mine',$1,$2,'test','mine')")
+            .bind(&manifest).bind(hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap())))
+            .execute(store.pool()).await.unwrap();
+        settle_requests(&store, |_, _| async { Ok(false) },
+            |request, _| async move { panic!("admitted {}", request.request_id) }).await.unwrap();
+        let bundle = super::bundle(&store, "mine").await.unwrap();
+        let policy = policy();
+        let source = serde_json::to_vec(&crate::trigger::GitPatchSource {
+            base_revision: revision.clone(), target_tree: "b".repeat(40),
+            patch_base64: String::new(), workflows: BTreeMap::new(),
+            changes: crate::paths::Changes::unknown("cancel test"),
+        }).unwrap();
+        let deploy = |environment: &str, request: &str| Request {
+            environment: environment.into(), service: Some("api".into()),
+            bundle_id: "mine".into(), request_id: request.into(), recover: false,
+        };
+        let plan_for = |environment: &str| super::plan(environment, &policy).unwrap();
+        let refused = persist(&store, &deploy("production", "r-mine"), &policy, &bundle,
+            &plan_for("production"), &source, "asker", false).await.unwrap_err();
+        assert!(refused.to_string().contains("was cancelled"), "{refused:#}");
+
+        // The other way round: once the promotion exists, it is too late.
+        persist(&store, &deploy("stage", "r-late"), &policy, &bundle,
+            &plan_for("stage"), &source, "asker", false).await.unwrap();
+        let late = cancel(&store, ask("stage", "r-late"), "operator").await.unwrap_err();
+        assert!(late.to_string().contains("already deploying"), "{late:#}");
+        assert_eq!(run_status("run-late").await, "running");
+
+        // Admission of one service is one at a time, and independent of others.
+        let mut first = store.pool().begin().await.unwrap();
+        let mut second = store.pool().begin().await.unwrap();
+        assert!(lock_requests(&mut first, "production", "api").await.unwrap());
+        assert!(!lock_requests(&mut second, "production", "api").await.unwrap());
+        assert!(lock_requests(&mut second, "production", "worker").await.unwrap());
+        drop(first);
     }
 
     #[tokio::test]

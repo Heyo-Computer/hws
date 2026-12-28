@@ -100,6 +100,7 @@ pub fn router(
         .route("/release-builds", get(release_builds).post(build_release))
         .route("/release-environments", get(release_environments))
         .route("/release-promotions", post(promote_release))
+        .route("/release-cancellations", post(cancel_release))
         .route("/release-automation", post(release_automation))
         .route("/release-mode", post(release_mode))
         .route("/maintenance", get(maintenance_status))
@@ -231,6 +232,18 @@ async fn promote_release(State(state): State<AppState>, headers: HeaderMap,
     let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
     match crate::release_environment::promote(&state.dispatcher, request, actor).await {
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
+    }
+}
+
+/// `POST /release-cancellations` — stop a revision request that is still
+/// building, so it never deploys.
+async fn cancel_release(State(state): State<AppState>, headers: HeaderMap,
+    Json(request): Json<crate::release_environment::CancelRequest>) -> axum::response::Response {
+    let who = match may_release(&state, &headers).await { Ok(who) => who, Err(response) => return response };
+    let actor = who.as_ref().map(|who| who.subject.as_str()).unwrap_or("local-admin");
+    match crate::release_environment::cancel(&state.store, request, actor).await {
+        Ok(value) => Json(value).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
     }
 }

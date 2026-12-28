@@ -3022,7 +3022,15 @@ does not copy that state or run another rollout engine. The console shows releas
 versions, recent builds, each environment's last complete success, previous
 version, active run and deployment history. It can build a release, deploy a
 selected version, roll back by promoting the previous version, and hold/resume
-automatic deployment. Refresh status to follow progress.
+automatic deployment.
+
+Whatever is running, in any environment, stays at the top of the page: the
+service, revision, who started it and when, each target's status during a
+rollout, and a link to its CI run. The page refreshes itself, every 10 seconds
+while something runs and every 30 otherwise. While a revision is being built,
+the service takes no second revision. **Cancel build** stops it before it
+deploys; CI finishes the step it is running, then stops. A rollout that has
+started may already have changed a host, so stopping one is done from its CI run.
 
 Set `APP_LB_RELEASE_CI_URL=https://<authenticated-ci-ingress>` on each gateway.
 This is an operator-selected HTTPS origin, not a browser-supplied backend URL.
@@ -3045,7 +3053,9 @@ Database/schema compatibility remains the release author's responsibility.
 For fixture-based browser verification, run
 `PLAYWRIGHT_MODULE=<installed-playwright> SCREENSHOT_DIR=<directory> node app-lb/testdata/releases.cjs`.
 It exercises selection, rollback and hold/resume payloads, disabled controls,
-responsive rendering and CI-unavailable errors. These fixtures are not live
+responsive rendering and CI-unavailable errors. `releases-running.cjs` beside it
+takes the same variables and covers running builds and rollouts, cancellation and
+duplicate prevention. These fixtures are not live
 rollout or multi-region availability evidence.
 
 ### Operator VM recovery

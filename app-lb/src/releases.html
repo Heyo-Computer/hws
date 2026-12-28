@@ -37,6 +37,14 @@
     .facts div { min-width:0; } .facts strong { display:block; overflow-wrap:anywhere; font-size:13px; margin-top:6px; }
     .actions { justify-content:flex-start; } .actions .btn { flex:1; white-space:normal; }
     #message { font-size:13px; white-space:pre-wrap; margin:14px 0; min-height:20px; }
+    #activity { position:sticky; top:0; z-index:5; display:grid; gap:12px; margin:0 0 20px; padding:12px 0; background:var(--bg-dark); }
+    #activity[hidden] { display:none; }
+    .running { display:flex; align-items:center; gap:18px; padding:18px 20px; background:var(--bg-panel); border:1px solid var(--accent); border-left-width:6px; border-radius:12px; }
+    .running > div:nth-child(2) { flex:1; min-width:0; } .running h2 { overflow-wrap:anywhere; text-transform:none; letter-spacing:0; } .running .btn { white-space:nowrap; }
+    .running .actions { flex-wrap:nowrap; } .running .actions .btn { flex:none; }
+    .pulse { flex:none; width:12px; height:12px; border-radius:50%; background:var(--accent); animation:pulse 1.4s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity:.25; } }
+    @media(prefers-reduced-motion:reduce) { .pulse { animation:none; } }
     details summary { cursor:pointer; padding:16px 20px; } .build-form { display:grid; gap:12px; padding:0 20px 20px; }
     .history-item { padding:16px 20px; border-bottom:1px solid var(--border-color); }
     .history-item:last-child { border:0; } .history-item .sub { overflow-wrap:anywhere; }
@@ -44,7 +52,7 @@
     dialog::backdrop { background:#0009; } dialog .actions { margin-top:24px; } dialog h2 { font-size:21px; }
     a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
     @media(max-width:1000px) { .workspace { grid-template-columns:1fr; } }
-    @media(max-width:650px) { .actions { flex-direction:column; align-items:stretch; } #inventory { max-height:360px; } .section-head label { width:100%; } #search { box-sizing:border-box; }
+    @media(max-width:650px) { #activity { position:static; } .running { flex-wrap:wrap; } .running .actions { width:100%; } .actions { flex-direction:column; align-items:stretch; } #inventory { max-height:360px; } .section-head label { width:100%; } #search { box-sizing:border-box; }
       #service-releases table,#service-releases tbody { display:block; }
       #service-releases thead { display:none; }
       #service-releases tr { display:grid; grid-template-columns:1fr 1fr; border-bottom:1px solid var(--border-color); }
@@ -69,6 +77,7 @@
     <div class="topbar-right"><span>{{WHO}}</span><button class="theme-toggle" data-theme-toggle>Theme</button></div>
   </header>
   <div class="page-head"><div><span class="eyebrow">Deployment workspace</span><h1>Releases</h1><p class="muted">Review recorded deployments. See exactly what a release will change.</p></div><button id="refresh" class="btn">Refresh status</button></div>
+  <section id="activity" aria-label="Running now" hidden></section>
   <div class="toolbar"><label>Deployment environment<select id="environment" aria-label="Deployment environment"></select></label><label>Service<select id="service" aria-label="Service"></select></label><label>Deployment policy<select id="deployment-mode"><option value="automatic">Automatic</option><option value="manual">Manual</option></select></label><button id="save-mode" class="btn" disabled>Save policy</button><div id="policy"></div><span id="updated" class="sub">Not refreshed</span></div>
   <p id="policy-help" class="sub"></p>
   <p id="message" role="status" aria-live="polite">Loading release catalog…</p>
@@ -81,7 +90,7 @@
     </div>
     <aside class="release-sidebar">
       <section class="panel" aria-labelledby="selection-title"><div class="section-head"><h2 id="selection-title">Selected version</h2></div><div class="panel-body"><input id="candidate" type="hidden"><p class="sub">Select a version from the release list. Its details appear here.</p><div id="selection"></div></div></section>
-      <section class="panel" aria-labelledby="revision-title"><div class="section-head"><h2 id="revision-title">Deploy a revision</h2></div><form id="deploy-revision" class="build-form"><label>Merged revision<input name="revision" required pattern="[0-9a-fA-F]{40}" placeholder="Full 40-character SHA on main"></label><button class="btn" type="submit">Deploy revision…</button><p class="sub">Uses the retained candidate for this revision. If there is none, CI builds it first and deploys it when the build succeeds; a failed build deploys nothing.</p></form><div id="requests"></div></section>
+      <section class="panel" aria-labelledby="revision-title"><div class="section-head"><h2 id="revision-title">Deploy a revision</h2></div><form id="deploy-revision" class="build-form"><label>Merged revision<input name="revision" required pattern="[0-9a-fA-F]{40}" placeholder="Full 40-character SHA on main"></label><button class="btn" type="submit">Deploy revision…</button><p id="deploy-blocked" class="warn"></p><p class="sub">Uses the retained candidate for this revision. If there is none, CI builds it first and deploys it when the build succeeds; a failed build deploys nothing.</p></form><div id="requests"></div></section>
       <details class="panel"><summary>Build a candidate for the selected service</summary><form id="build" class="build-form"><label>Repository<input name="repository" readonly required placeholder="Select an environment"></label><label>Candidate name<input name="name" required maxlength="128" placeholder="2026-10-07.1"></label><label>Merged revision (optional)<input name="revision" placeholder="Full SHA; blank uses branch tip"></label><button class="btn" type="submit">Build service candidate</button><p class="sub">Unchanged declared inputs reuse a retained candidate. Other services are not rebuilt.</p></form><div id="builds"></div></details>
     </aside>
   </div>
@@ -91,11 +100,13 @@
 (() => {
   const $ = id => document.getElementById(id);
   const esc = x => String(x ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  let releases = [], environments = [], builds = [], fleet = null, services = [], inventoryError = '', serviceError = '', busy = false, confirmation = null;
+  let releases = [], environments = [], builds = [], fleet = null, services = [], ciUrl = '', inventoryError = '', serviceError = '', busy = false, confirmation = null;
   const pending = new Map();
   const components = r => Object.keys(r?.manifest?.components || {}).sort();
   const scope = r => components(r).length === 1 ? `${components(r)[0]} only` : components(r).length ? `${components(r).length} components` : 'Contents unknown';
   const chips = r => components(r).map(c => `<span class="tag">${esc(c)}</span>`).join('') || '<span class="bad">No component manifest</span>';
+  // A revision request that has not started deploying: at most one per service.
+  const waiting = service => (service?.requests || []).find(q => q.status === 'building');
   const release = id => releases.find(r => r.id === id);
   // Presence, including explicit null, is authoritative on repaired backends.
   const deployment = (service, kind) => {
@@ -155,6 +166,42 @@
       seen.add(after);
     }
   }
+  // Everything running in any environment, not only the selected service: this
+  // is what stops somebody starting the same deployment twice.
+  function activity() {
+    const items = [], requested = new Set();
+    for (const e of environments) for (const s of e.services || []) {
+      const target = {environment:e.name,service:s.service};
+      for (const q of s.requests || []) {
+        requested.add(q.build_id);
+        if (q.status === 'building') items.push({...target,kind:q.build_status === 'ready' ? 'waiting' : 'building',id:q.request_id,revision:q.revision,since:q.created_at,actor:q.actor,run:q.runs?.[0],cancellable:q.cancellable === true});
+      }
+      const run = s.state?.active_run;
+      if (run) {
+        const entry = (s.history || []).find(h => h.run_id === run);
+        items.push({...target,kind:'deploying',id:run,run,revision:entry?.revision || release(entry?.bundle_id)?.manifest?.revision,since:entry?.created_at,actor:entry?.actor,targets:entry?.deployments || []});
+      }
+    }
+    for (const b of builds) if (b.status === 'building' && b.created_by !== 'submission' && !requested.has(b.id))
+      items.push({kind:'candidate',id:b.id,service:Object.keys(b.policy?.components || {}).join(', '),revision:b.revision,since:b.created_at,actor:b.created_by,run:Object.values(b.runs || {})[0]});
+    return items;
+  }
+  const activityKey = () => JSON.stringify(activity().map(a => [a.kind,a.id]));
+  function elapsed(since) {
+    const minutes = Math.floor((Date.now() - new Date(since).getTime()) / 60000);
+    return !Number.isFinite(minutes) ? '' : minutes < 1 ? 'started just now' : minutes < 60 ? `started ${minutes} min ago` : `started ${Math.floor(minutes / 60)} h ${minutes % 60} min ago`;
+  }
+  const runLink = run => /^https?:\/\//.test(ciUrl) && run ? `<a class="btn" href="${esc(ciUrl)}/runs/${esc(encodeURIComponent(run))}" target="_blank" rel="noopener noreferrer">Open run in CI</a>` : '';
+  function renderActivity() {
+    const items = activity(), step = {building:'Building',waiting:'Built, waiting to deploy',deploying:'Deploying',candidate:'Building candidate'};
+    const next = {building:'It deploys automatically when the build succeeds.',waiting:'The rollout starts once this service is free.',candidate:'This build does not deploy.'};
+    const html = items.map(a => `<div class="running" data-running="${esc(a.kind)}"><span class="pulse"></span><div><h2>${step[a.kind]} ${esc(a.service)}${a.environment ? ` → ${esc(a.environment)}` : ''}</h2><span class="sub">${a.revision ? `<code title="${esc(a.revision)}">${esc(short(a.revision))}</code>` : 'Revision not recorded'}${[elapsed(a.since),a.actor].filter(Boolean).map(x => ' · ' + esc(x)).join('')}</span>${(a.targets || []).length ? `<span class="sub">${a.targets.map(t => `<span class="tag ${t.status === 'passed' ? 'good' : t.status === 'failed' ? 'bad' : ''}">${esc(t.service)} · ${esc(t.status)}</span>`).join('')}</span>` : ''}${next[a.kind] ? `<span class="sub">${next[a.kind]}</span>` : ''}</div><div class="actions">${runLink(a.run)}${a.cancellable ? `<button class="btn bad" data-cancel="${esc(a.id)}">${a.kind === 'building' ? 'Cancel build' : 'Cancel deployment'}</button>` : ''}</div></div>`).join('');
+    const focused = document.activeElement?.dataset?.cancel;
+    if ($('activity').innerHTML !== html) $('activity').innerHTML = html;
+    $('activity').hidden = !items.length;
+    if (focused) [...$('activity').querySelectorAll('[data-cancel]')].find(b => b.dataset.cancel === focused)?.focus();
+    document.title = (items.length ? `● ${step[items[0].kind]} ${items[0].service} · ` : '') + 'Releases · Heyo control panel';
+  }
   function renderInventory() {
     if (!fleet?.configured) { $('inventory').innerHTML = `<p class="empty bad">${esc(inventoryError || 'Fleet inventory is not configured.')}</p>`; return; }
     const gateways = fleet.gateways || [], query = $('search').value.toLowerCase();
@@ -211,7 +258,9 @@
     $('build').elements.repository.value = policy(service).repository || '';
     $('build').querySelector('button').disabled = !configured(service);
     $('build').closest('details').open = configured(service) && !choices.length;
-    $('deploy-revision').querySelector('button').disabled = !configured(service) || !!service?.state?.active_run;
+    const open = waiting(service);
+    $('deploy-revision').querySelector('button').disabled = !configured(service) || !!service?.state?.active_run || !!open;
+    $('deploy-blocked').textContent = open ? `${short(open.revision)} is already on its way for this service. Cancel it above to deploy another revision.` : service?.state?.active_run ? 'A deployment of this service is in progress.' : '';
     $('requests').innerHTML = (service?.requests || []).map(q => `<div class="history-item"><div class="section-head" style="padding:0;border:0"><code title="${esc(q.revision)}">${esc(short(q.revision))}</code><span class="tag ${q.status === 'failed' ? 'bad' : ''}">${q.status === 'building' ? (q.build_status === 'ready' ? 'deploying' : 'building') : esc(q.status)}</span></div><span class="sub">${esc(date(q.created_at))} · ${esc(q.actor)}</span>${q.error ? `<p class="bad">${esc(q.error)}</p>` : ''}</div>`).join('');
     $('builds').innerHTML = builds.filter(b => b.repository === policy(service).repository && Object.keys(b.policy?.components || {}).includes(service?.service)).map(b => `<div class="history-item"><strong>${esc(b.name)}</strong><span class="sub">${esc(b.status)} · ${esc(short(b.revision))}</span>${b.error ? `<p class="bad">${esc(b.error)}</p>` : ''}</div>`).join('');
     $('history-title').textContent = service ? `${service.service} deployment history` : 'Deployment history';
@@ -230,18 +279,38 @@
     $('service').innerHTML = (e?.services || []).map(s => `<option>${esc(s.service)}</option>`).join('');
     if (e?.services?.some(s => s.service === selected)) $('service').value = selected;
     $('service').disabled = !e?.services?.length;
-    $('service-releases').innerHTML = e?.services?.length ? `<table><thead><tr><th>Service</th><th>Last successful recorded deployment</th><th>Previous recorded deployment</th><th>Candidates / status</th></tr></thead><tbody>${e.services.map(s => `<tr><td><button class="btn" data-service="${esc(s.service)}">${esc(s.service)}</button></td><td>${esc(deploymentLabel(deployment(s, 'current')))}${deploymentDetails(s, deployment(s, 'current'))}</td><td>${esc(deploymentLabel(deployment(s, 'previous')))}${deploymentDetails(s, deployment(s, 'previous'))}</td><td>${candidates(s.service).length} candidates<span class="sub">${s.state?.active_run ? 'Deploying' : s.recovery_required ? 'Recovery required' : 'No active rollout'}</span></td></tr>`).join('')}</tbody></table>` : '<p class="empty">No service-scoped release policies reported. The regional inventory below remains visible.</p>';
+    $('service-releases').innerHTML = e?.services?.length ? `<table><thead><tr><th>Service</th><th>Last successful recorded deployment</th><th>Previous recorded deployment</th><th>Candidates / status</th></tr></thead><tbody>${e.services.map(s => `<tr><td><button class="btn" data-service="${esc(s.service)}">${esc(s.service)}</button></td><td>${esc(deploymentLabel(deployment(s, 'current')))}${deploymentDetails(s, deployment(s, 'current'))}</td><td>${esc(deploymentLabel(deployment(s, 'previous')))}${deploymentDetails(s, deployment(s, 'previous'))}</td><td>${candidates(s.service).length} candidates<span class="sub">${s.state?.active_run ? 'Deploying' : waiting(s) ? 'Building, then deploying' : s.recovery_required ? 'Recovery required' : 'No active rollout'}</span></td></tr>`).join('')}</tbody></table>` : '<p class="empty">No service-scoped release policies reported. The regional inventory below remains visible.</p>';
     renderService();
+    renderActivity();
   }
   async function refresh() {
     const [available, env, buildResult] = await Promise.all([catalog(),api('release-environments'),api('release-builds')]);
-    releases = available; environments = env.environments; builds = buildResult.builds;
+    releases = available; environments = env.environments; ciUrl = env.ci_url || ''; builds = buildResult.builds;
     const selected = $('environment').value;
     $('environment').innerHTML = environments.map(e => `<option>${esc(e.name)}</option>`).join('');
     if (environments.some(e => e.name === selected)) $('environment').value = selected;
     renderEnvironment(); $('updated').textContent = 'Refreshed ' + new Date().toLocaleTimeString();
     if ($('inventory').closest('details').open) void refreshInventory();
   }
+  // Follow what is running without a click. The full page redraws only when
+  // something starts, moves on or ends, so it never disturbs a form in use.
+  let timer;
+  function schedule() { clearTimeout(timer); timer = setTimeout(poll, activity().length ? 10000 : 30000); }
+  async function poll() {
+    if (!busy && !document.hidden && !$('confirmation').open) {
+      try {
+        const [env, buildResult] = await Promise.all([api('release-environments'),api('release-builds')]);
+        if (!busy && !$('confirmation').open) {
+          const before = activityKey();
+          environments = env.environments; ciUrl = env.ci_url || ''; builds = buildResult.builds;
+          if (activityKey() !== before) await refresh();
+          else { renderActivity(); $('updated').textContent = 'Refreshed ' + new Date().toLocaleTimeString(); }
+        }
+      } catch (error) { $('updated').textContent = 'Could not refresh: ' + error.message; }
+    }
+    schedule();
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); void poll(); } });
   let inventoryLoading = false;
   async function refreshInventory() {
     if (inventoryLoading) return;
@@ -260,11 +329,22 @@
   async function perform(operation) {
     if (busy) return;
     busy = true; $('refresh').disabled = true; $('message').textContent = 'Working…';
-    try { await operation(); await refresh(); $('message').textContent = 'Status updated. Release scope is shown beside each action.'; }
+    try { const said = await operation(); await refresh(); $('message').textContent = said || 'Status updated. Release scope is shown beside each action.'; }
     catch (error) { $('message').textContent = error.message + '\nDisplayed data may be stale. Refresh before retrying an interrupted operation.'; }
-    finally { busy = false; $('refresh').disabled = false; }
+    finally { busy = false; $('refresh').disabled = false; schedule(); }
   }
   $('refresh').onclick = () => perform(async () => {});
+  $('activity').onclick = event => {
+    const button = event.target.closest('[data-cancel]'); if (!button || busy) return;
+    const item = activity().find(a => a.cancellable && a.id === button.dataset.cancel); if (!item) return;
+    if (!confirm(`Cancel ${short(item.revision)} for ${item.environment} / ${item.service}?\n\nIt will not be deployed. CI finishes the step it is running, then stops.`)) return;
+    perform(async () => {
+      await api('release-cancellations',{environment:item.environment,service:item.service,request_id:item.id});
+      // Asking for this revision again must be a new request, not a retry of the cancelled one.
+      pending.delete(`${item.environment}:${item.service}:revision:${item.revision}`);
+      return `Cancelled ${short(item.revision)}. It will not be deployed.`;
+    });
+  };
   $('deployment-mode').onchange = () => { $('save-mode').disabled = !selectedService()?.policy_editable || $('deployment-mode').value === policy(selectedService()).mode; };
   $('save-mode').onclick = () => {
     if (busy || !selectedService()?.policy_editable) return;
@@ -286,7 +366,7 @@
   $('deploy-revision').onsubmit = event => {
     event.preventDefault();
     const e = selectedEnv(), service = selectedService();
-    if (busy || !configured(service)) return;
+    if (busy || !configured(service) || service.state?.active_run || waiting(service)) return;
     const sha = event.target.elements.revision.value.trim().toLowerCase();
     if (!/^[0-9a-f]{40}$/.test(sha)) return;
     const existing = candidates(service.service).find(r => String(revision(r) || '').toLowerCase() === sha);
@@ -313,6 +393,8 @@
     $('confirm').disabled = false;
     $('confirm').textContent = action === 'rollback' ? 'Confirm rollback' : 'Confirm deployment';
     $('confirm-body').insertAdjacentHTML('beforeend', `<p>${prLink(r)}</p>`);
+    const open = waiting(service);
+    if (open) $('confirm-body').insertAdjacentHTML('beforeend', `<div class="notice"><strong>Another revision is on its way</strong>${esc(short(open.revision))} will deploy after this one, when its build succeeds. Cancel it first if this version should stay.</div>`);
     $('confirmation').showModal();
   };
   $('cancel').onclick = () => $('confirmation').close();
@@ -325,7 +407,12 @@
     const key = revision ? `${environment}:${service}:revision:${revision}` : `${environment}:${service}:${bundle}:${recover}`;
     if (!pending.has(key)) pending.set(key,crypto.randomUUID());
     const body = revision ? {environment,service,revision,request_id:pending.get(key)} : {environment,service,bundle_id:bundle,request_id:pending.get(key),recover};
-    perform(async () => { await api('release-promotions',body); pending.delete(key); if (revision) $('deploy-revision').reset(); });
+    perform(async () => {
+      const accepted = await api('release-promotions',body);
+      pending.delete(key); if (revision) $('deploy-revision').reset();
+      window.scrollTo({top:0});
+      return accepted.joined ? `${short(revision)} was already on its way. No second deployment was started.` : '';
+    });
   };
   perform(async () => {});
 })();

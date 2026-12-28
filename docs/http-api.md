@@ -1161,7 +1161,7 @@ These routes are always authenticated and refuse an ungated listener. They obser
 | `GET /fleet/tokens` | Fleet view, operator | The fleet-token export that gateways mirror. `409` on a non-authority. |
 | `GET /services[?after=]` | Fleet view, operator | Orchestrator services from the configured control plane. |
 | `GET /control-plane/config`, `PUT /control-plane/config` | CRUD, fleet admin | `{"expected_revision": N, "config": {"gateways": [...], "control_plane": [...]}}`. Read-only when `APP_LB_FLEET_FILE`/`APP_LB_CONTROL_PLANE_FILE` are set. |
-| `GET /releases`, `GET /api/releases/:resource`, `POST /api/releases/:resource` | CRUD, always authenticated | Release console transport to ci. `GET` accepts the resources `releases`, `release-builds` and `release-environments`. `POST` accepts `release-builds`, `release-promotions` and `release-automation`. |
+| `GET /releases`, `GET /api/releases/:resource`, `POST /api/releases/:resource` | CRUD, always authenticated | Release console transport to ci. `GET` accepts the resources `releases`, `release-builds` and `release-environments`. `POST` accepts `release-builds`, `release-promotions`, `release-cancellations`, `release-automation` and `release-mode`. |
 
 See [multi-region](multi-region.md) and [discovery and regions](app-lb.md#discovery-and-regions).
 

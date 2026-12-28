@@ -24,7 +24,11 @@ fn endpoint(
         ),
         "POST" => matches!(
             resource,
-            "release-builds" | "release-promotions" | "release-automation" | "release-mode"
+            "release-builds"
+                | "release-promotions"
+                | "release-cancellations"
+                | "release-automation"
+                | "release-mode"
         ),
         _ => false,
     };
@@ -133,6 +137,13 @@ mod tests {
         assert!(endpoint("https://ci.example", "../secrets", &get).is_err());
         assert!(endpoint("https://ci.example", "release-promotions", &get).is_err());
         assert!(endpoint("https://ci.example", "releases", &axum::http::Method::POST).is_err());
+        assert!(endpoint("https://ci.example", "release-cancellations", &get).is_err());
+        assert_eq!(
+            endpoint("https://ci.example", "release-cancellations", &axum::http::Method::POST)
+                .unwrap()
+                .as_str(),
+            "https://ci.example/release-cancellations"
+        );
     }
 
     /// Deploying a revision is one promotion request; CI decides whether to

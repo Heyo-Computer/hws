@@ -2695,6 +2695,20 @@ removed from configuration remain visible but cannot admit new deployments.
 Unattributed historical state is under `legacy`; it is not a live service version.
 These endpoints use the same admin identity and origin checks as release builds.
 
+`POST /release-promotions` also accepts `revision` in place of `bundle_id`: a
+retained candidate at that commit deploys at once, otherwise CI builds one and
+deploys it when it is ready. A service has at most one such request open per
+environment. Asking again for the same revision returns the open request with
+`"joined": true`; another revision that needs a build is refused until the first
+finishes or is cancelled. Promoting a retained bundle is never blocked by a
+build, so a rollback stays possible.
+
+`POST /release-cancellations` with `{"environment","service","request_id"}` stops
+an open request and the build started for it. The request becomes `cancelled` and
+can never deploy, even if its build still completes: a job stops only after the
+step it is running. A build another request waits for keeps running. Once the
+promotion exists the cancellation is refused; stop the rollout from its run page.
+
 Automatic mode selects this service's latest ready build by **build admission time**, not
 completion time. An older slow build cannot displace a newer completed build.
 Manual promotion does not create an automation hold. The active run prevents
