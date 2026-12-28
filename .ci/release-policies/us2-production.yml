@@ -239,6 +239,9 @@ CI_RELEASE_ENVIRONMENTS:
         workflow_id: Heyo-Mono
         service_targets:
           auth-prod-fleet:
+            # One host by name, not the shared admin name: a rollout's record
+            # stays on the host that admitted it. Another host answers 404 for
+            # it, which the controller reads as "not started" and posts again.
             url: https://admin.us5.heyo.work
             deployment: heyo-auth
             namespace: default
@@ -293,6 +296,9 @@ CI_RELEASE_ENVIRONMENTS:
         workflow_id: Heyo-Mono
         service_targets:
           cloud-prod-fleet:
+            # One host by name, not the shared admin name: a rollout's record
+            # stays on the host that admitted it. Another host answers 404 for
+            # it, which the controller reads as "not started" and posts again.
             url: https://admin.us5.heyo.work
             deployment: heyo-cloud
             namespace: default

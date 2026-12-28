@@ -23,7 +23,7 @@ An `applb_` token only works with the app-lb that minted it. Each region's MCP s
 | app-lb | `APP_LB_ONBOARDING_MCP_URL` | `APP_LB_ONBOARDING_MCP_NAME` |
 | --- | --- | --- |
 | us2 (`admin.us2.heyo.work`) | `https://mcp.us2.heyo.work/mcp` | `heyo` |
-| us5 (`admin.us5.heyo.work`) | `https://mcp.heyo.work/mcp` | `heyo-us5` |
+| production fleet (`hws.heyo.computer`) | `https://mcp.heyo.work/mcp` | `heyo-us5` |
 
 Without `APP_LB_ONBOARDING_MCP_URL`, the card leaves the MCP step out and points at `heyctl`. The name defaults to `heyo`, and only letters, digits, `-` and `_` are accepted, because it is pasted into a shell command. A distinct name per region lets one person add both servers.
 

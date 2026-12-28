@@ -29,7 +29,7 @@ npm test             # optional: node --test over dist/*.test.js
 
 ### Claude Code, hosted server
 
-Heyo runs the server at `https://mcp.heyo.work/mcp` (streamable HTTP), next to the production app-lb in us5 (`admin.us5.heyo.work`). Point Claude Code at it with an app-lb token:
+Heyo runs the server at `https://mcp.heyo.work/mcp` (streamable HTTP), for the production app-lb fleet (`hws.heyo.computer`). Point Claude Code at it with an app-lb token:
 
 ```sh
 claude mcp add --transport http heyo https://mcp.heyo.work/mcp \
@@ -46,7 +46,7 @@ A namespace on us2 (`admin.us2.heyo.work`) uses that region's server, `https://m
 
 ```sh
 claude mcp add heyo \
-  -e APPLB_URL=https://admin.us5.heyo.work -e APPLB_TOKEN=applb_… \
+  -e APPLB_URL=https://hws.heyo.computer -e APPLB_TOKEN=applb_… \
   -- node /path/to/hws/mcp/dist/index.js
 ```
 
@@ -75,7 +75,7 @@ After connecting, call `heyo_status` first. It reports which services the server
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `APPLB_URL` | unset | app-lb's admin API, for example `https://admin.us5.heyo.work` or `http://127.0.0.1:9090`. Required by every app-lb and sandbox tool. |
+| `APPLB_URL` | unset | app-lb's admin API, for example `https://hws.heyo.computer` or `http://127.0.0.1:9090`. Required by every app-lb and sandbox tool. |
 | `APPLB_NAMESPACE` | the token's own | The namespace tools name when the caller does not. Without it, a namespace token's namespace comes from app-lb's `/whoami`. |
 | `APPLB_TOKEN` | unset | Bearer token for app-lb: an `applb_…` app token. |
 | `APPLB_BASIC` | unset | `user:pass`, or a complete `Basic …` header, for a password-gated app-lb. Sent byte for byte. |
@@ -96,7 +96,7 @@ After connecting, call `heyo_status` first. It reports which services the server
 A namespace on Heyo's app-lb. The token covers sandboxes and deployments, and its namespace comes from app-lb:
 
 ```sh
-APPLB_URL=https://admin.us5.heyo.work
+APPLB_URL=https://hws.heyo.computer
 APPLB_TOKEN=applb_…
 ```
 

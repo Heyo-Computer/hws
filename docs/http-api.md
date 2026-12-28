@@ -1185,7 +1185,7 @@ These routes return HTML for browsers, not data. They are listed so the route in
 This walkthrough boots an Alpine microVM from the public hub image, runs commands in it, gives it a public route, reads its logs, and deletes it. Each call is plain curl with a token confined to `team-a`. The steps mirror [`app-lb/heyctl/tests/e2e_live.rs`](../app-lb/heyctl/tests/e2e_live.rs).
 
 ```sh
-LB=https://admin.us5.heyo.work          # or https://server.heyo.computer/namespaces/team-a/lb
+LB=https://hws.heyo.computer         # or https://server.heyo.computer/namespaces/team-a/lb
 AUTH="Authorization: Bearer $TOKEN"     # applb_… namespace admin token, or heyo_api_… through the door
 JSON='content-type: application/json'
 ```

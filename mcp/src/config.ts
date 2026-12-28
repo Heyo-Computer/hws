@@ -11,7 +11,7 @@
  * load-bearing enough to state here rather than leave to a 401.
  *
  * **The minimal configuration is `APPLB_URL` and a token.** `APPLB_URL` is
- * app-lb's admin API (`https://admin.us5.heyo.work`, or a self-hosted
+ * app-lb's admin API (`https://hws.heyo.computer`, or a self-hosted
  * listener), and `APPLB_TOKEN` an app-lb token (`applb_…`). A namespace token's
  * namespace comes from app-lb's own `/whoami` (see `clients/index.ts`).
  *
@@ -304,7 +304,7 @@ export interface CredentialFault {
 export function credentialFaults(config: Config): CredentialFault[] {
   const faults: CredentialFault[] = [];
   const migrate =
-    "Set APPLB_URL to app-lb's admin API (for example https://admin.us5.heyo.work) and " +
+    "Set APPLB_URL to app-lb's admin API (for example https://hws.heyo.computer) and " +
     "APPLB_TOKEN to an app-lb token (`applb_…`, minted from the app-lb dashboard). Sandboxes " +
     "are app-lb deployments now, so that one credential reaches every tool.";
   if (config.applb && /\/namespaces\/[^/]+\/lb$/.test(config.applb.baseUrl)) {

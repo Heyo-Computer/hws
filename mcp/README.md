@@ -19,7 +19,7 @@ join and carry what it cost to learn which endpoint answers what.
 ## An app-lb URL and a token
 
 ```bash
-APPLB_URL=https://admin.us5.heyo.work   # app-lb's admin API
+APPLB_URL=https://hws.heyo.computer   # app-lb's admin API
 APPLB_TOKEN=applb_…                     # an app-lb token, from its dashboard
 ```
 
