@@ -17,8 +17,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Where the lock lives when nothing says otherwise. `/run` is per boot and
-/// root-owned, which is exactly the scope of "the app-lb on this host".
+/// root-owned, which is exactly the scope of "the app-lb on this host". macOS
+/// has no `/run`, and its root volume is read-only; `/var/run` is the same thing.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_PATH: &str = "/run/app-lb/instance.lock";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PATH: &str = "/var/run/app-lb/instance.lock";
 
 /// What `APP_LB_INSTANCE_LOCK` asks for.
 #[derive(Debug, PartialEq, Eq)]

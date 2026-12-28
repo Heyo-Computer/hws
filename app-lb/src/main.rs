@@ -365,7 +365,7 @@ fn fleet_mode(cfg: &LbConfig) -> Option<fleet_sync::FleetStores> {
     let host = std::env::var("APP_LB_FLEET_HOST")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
+        .or_else(host_name)
         .unwrap_or_else(|| "app-lb".into());
     if !config::is_valid_fleet_host(&host) {
         tracing::error!(host = %host, "APP_LB_FLEET_HOST must be letters, digits, `-`, `_` and `.`; refusing to start");
@@ -425,6 +425,18 @@ fn init_tracing(events: Option<obs::LogSink>) {
         .with(tracing_subscriber::fmt::layer())
         .with(events.map(obs::EventLayer::new))
         .init();
+}
+
+/// What this host calls itself.
+fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is writable for the length given.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+    let name = name.to_str().ok()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn main() {
@@ -823,7 +835,7 @@ fn main() {
         registry.clone(), secrets.clone(), plugin_store.dir().join("state"),
         registry.fleet_host().map(str::to_owned)
             .or_else(|| std::env::var("APP_LB_FLEET_HOST").ok())
-            .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
+            .or_else(host_name)
             .unwrap_or_else(|| "local".into()),
     );
     let plugin_host = Arc::new(plugins::PluginHost::new(

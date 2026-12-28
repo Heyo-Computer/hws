@@ -72,7 +72,9 @@ pub struct CreateDeploymentArgs {
     #[arg(long, value_name = "PORT", help_heading = "VM pool")]
     pub port: Option<u16>,
     /// Hypervisor driver: firecracker, kvm, libvirt (reached through the host
-    /// port the daemon forwards to --port) or lxc.
+    /// port the daemon forwards to --port), apple_virt (macOS hosts; needs
+    /// --image), apple_container (macOS hosts; needs an OCI --image and
+    /// --start-command) or lxc.
     #[arg(long, value_name = "DRIVER", default_value = "firecracker", help_heading = "VM pool")]
     pub driver: String,
     /// Command the guest runs at boot.

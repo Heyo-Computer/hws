@@ -27,6 +27,10 @@
 //! exits after `APP_LB_WORKER_ORPHAN_SECS` (default 120). Setting it to `0`
 //! turns all of this off: the worker dies with its manager, as before.
 //!
+//! **Only on Linux.** pingora hands listening sockets over nowhere else, so on
+//! macOS the worker always dies with its manager, and a restart closes the
+//! listeners until the next worker binds them.
+//!
 //! **Admission state** a request holds in the manager is released when the
 //! request completes, or — if its connection breaks first — when the worker
 //! that held it exits. Which worker is the connection's peer pid
@@ -78,8 +82,13 @@ fn env_secs(name: &str) -> Option<u64> {
 }
 
 /// How long a worker waits for a manager before draining and exiting.
-/// `None` when handoff is off: the worker dies with its manager.
+/// `None` when handoff is off: the worker dies with its manager. Always off
+/// where pingora cannot pass listening sockets between processes: a worker
+/// that outlived its manager there would hold the ports against the next one.
 pub fn orphan_timeout() -> Option<Duration> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     match env_secs(ORPHAN_ENV) {
         Some(0) => None,
         Some(secs) => Some(Duration::from_secs(secs)),
@@ -128,6 +137,7 @@ struct WorkerRecord {
 /// A process's start time in clock ticks since boot (`/proc/<pid>/stat`
 /// field 22), which tells a pid from a later reuse of it. `None` when it is
 /// gone or a zombie.
+#[cfg(not(target_os = "macos"))]
 fn start_time(pid: i32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesized and may contain spaces.
@@ -137,6 +147,56 @@ fn start_time(pid: i32) -> Option<u64> {
         return None;
     }
     fields.get(19)?.parse().ok()
+}
+
+/// The same on macOS, from `proc_pidinfo`: microseconds since the epoch.
+#[cfg(target_os = "macos")]
+fn start_time(pid: i32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// This binary, even if the file it was started from has since been replaced:
+/// the worker must speak this manager's protocol.
+#[cfg(target_os = "linux")]
+fn own_binary() -> Result<PathBuf, String> {
+    Ok(PathBuf::from("/proc/self/exe"))
+}
+
+/// Elsewhere there is only the path, so a worker restarted after the file was
+/// replaced runs the new one. A bootstrap whose version differs is refused.
+#[cfg(not(target_os = "linux"))]
+fn own_binary() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))
+}
+
+/// Exit when the manager does. Linux has the kernel do this
+/// (`PR_SET_PDEATHSIG`); elsewhere a killed manager would leave this worker
+/// holding the listeners, which the next manager's worker could never bind.
+#[cfg(not(target_os = "linux"))]
+fn exit_with_manager() {
+    let manager = unsafe { libc::getppid() };
+    std::thread::spawn(move || {
+        while unsafe { libc::getppid() } == manager {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        tracing::warn!("the manager is gone; forwarding worker exiting");
+        std::process::exit(1);
+    });
 }
 
 fn alive(record: WorkerRecord) -> bool {
@@ -291,9 +351,7 @@ impl Supervisor {
     }
 
     fn spawn(&self, takeover: bool) -> Result<(Child, WorkerRecord), String> {
-        // This binary, even if the file it was started from has since been
-        // replaced: the worker must speak this manager's protocol.
-        let mut command = Command::new("/proc/self/exe");
+        let mut command = Command::new(own_binary()?);
         command.arg("--forwarding-worker").arg(&self.dir);
         if takeover {
             command.arg("--takeover");
@@ -677,6 +735,8 @@ pub fn run(dir: PathBuf, takeover: bool) -> ! {
     crate::init_tracing(None);
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let _ = REQUESTS.set(dir.join("requests"));
+    #[cfg(not(target_os = "linux"))]
+    exit_with_manager();
     let initial = {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -800,7 +860,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc process identity")]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "requires process identity")]
     fn a_process_is_known_by_pid_and_start_time() {
         let me = std::process::id() as i32;
         let started = start_time(me).expect("this process has a start time");
@@ -828,7 +888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc process exit detection")]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "requires process exit detection")]
     async fn exits_fire_when_the_process_goes() {
         let exits = Exits::default();
         assert!(
@@ -857,6 +917,18 @@ mod tests {
         // only the parsing is tested here.
         assert_eq!(env_secs("APP_LB_TEST_UNSET_VARIABLE"), None);
         assert_eq!(DEFAULT_ORPHAN, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn a_worker_outlives_its_manager_only_where_listeners_can_be_handed_over() {
+        if std::env::var_os(ORPHAN_ENV).is_none() {
+            assert_eq!(handoff_enabled(), cfg!(target_os = "linux"));
+        }
+    }
+
+    #[test]
+    fn the_worker_is_started_from_a_binary_that_exists() {
+        assert!(own_binary().unwrap().exists());
     }
 
     #[test]

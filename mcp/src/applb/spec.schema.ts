@@ -393,6 +393,16 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
           "description": "A QEMU VM under libvirt, on user-mode (SLIRP) networking.",
           "type": "string",
           "const": "libvirt"
+        },
+        {
+          "description": "A Linux VM under Apple's Virtualization framework, on a macOS host.",
+          "type": "string",
+          "const": "apple_virt"
+        },
+        {
+          "description": "A container under Apple's `container` tool, on a macOS host: an OCI image in a lightweight VM of its own.",
+          "type": "string",
+          "const": "apple_container"
         }
       ]
     },
@@ -689,7 +699,7 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
       "description": "How a *static* (proxy_pass) deployment's backend is updated: a working directory on the app-lb host, and commands to run in it. (Call applb_spec_schema with block \"UpdateSpec\" for the full shape; everything it accepted is still accepted.)"
     },
     "VmSpec": {
-      "description": "The VM template. (11 more fields — correlated_creates, env_from, image_artifact, image_download_url, image_sha256, image_size_bytes, mounts, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
+      "description": "The VM template. (13 more fields — company_policy, correlated_creates, env_from, image_artifact, image_download_url, image_sha256, image_size_bytes, mounts, private_network, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
       "type": "object",
       "properties": {
         "disk_size_gb": {
@@ -702,7 +712,7 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
           "minimum": 0
         },
         "driver": {
-          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM, reached through forwarded host ports) or `lxc` (an Incus system container from an OCI image).",
+          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM, reached through forwarded host ports), `apple_virt` (a Linux VM under Apple's Virtualization framework, on a m…",
           "$ref": "#/$defs/Driver"
         },
         "env_vars": {
@@ -1291,6 +1301,72 @@ export const DEPLOYMENT_SPEC_FULL = {
         }
       }
     },
+    "CompanyIngressRule": {
+      "type": "object",
+      "properties": {
+        "destination_port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "from_role": {
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/CompanyProtocol"
+        },
+        "source_port": {
+          "description": "Explicit stateless reverse permission; this does not track connections.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_role",
+        "protocol"
+      ]
+    },
+    "CompanyPolicy": {
+      "description": "Account/namespace are supplied by the authenticated deployment door, never\nby this policy. Rules cannot cross either boundary or the company boundary.",
+      "type": "object",
+      "properties": {
+        "company": {
+          "type": "string"
+        },
+        "ingress": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CompanyIngressRule"
+          }
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "company",
+        "role"
+      ]
+    },
+    "CompanyProtocol": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
     "DiscoverySource": {
       "type": "object",
       "properties": {
@@ -1357,7 +1433,7 @@ export const DEPLOYMENT_SPEC_FULL = {
           ]
         },
         {
-          "description": "A system container under Incus, booted from an OCI image. Not a heyvm\ndriver: app-lb talks to Incus itself, so [`Driver::heyvm`] is `None`.",
+          "description": "A system container under Incus, booted from an OCI image. Not a heyvm\ndriver: app-lb talks to Incus itself.",
           "type": "string",
           "const": "lxc"
         },
@@ -1365,6 +1441,16 @@ export const DEPLOYMENT_SPEC_FULL = {
           "description": "A QEMU VM under libvirt, on user-mode (SLIRP) networking. Reached\nthrough host ports the daemon forwards rather than a guest IP, so it\nneeds a daemon on this host, like every other heyvm driver here.",
           "type": "string",
           "const": "libvirt"
+        },
+        {
+          "description": "A Linux VM under Apple's Virtualization framework, on a macOS host. Its\nguest IP comes from macOS's NAT network and is routable from this host,\nso it is reached the way a Firecracker guest is.",
+          "type": "string",
+          "const": "apple_virt"
+        },
+        {
+          "description": "A container under Apple's `container` tool, on a macOS host: an OCI image\nin a lightweight VM of its own. Its address is on macOS's NAT network,\nlike an `apple_virt` guest's.",
+          "type": "string",
+          "const": "apple_container"
         }
       ]
     },
@@ -1780,6 +1866,25 @@ export const DEPLOYMENT_SPEC_FULL = {
       },
       "required": [
         "command"
+      ]
+    },
+    "PrivateNetworkSelection": {
+      "type": "object",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "network": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "network",
+        "groups"
       ]
     },
     "Providers": {
@@ -2366,6 +2471,17 @@ export const DEPLOYMENT_SPEC_FULL = {
       "description": "The VM template. Mirrors `SandboxCreateOptions`, minus the fields the LB owns\n(`name` is generated per-replica; `wait_for_ready` is always zero because the\nautoscaler polls readiness itself rather than blocking its reconcile loop).\n\nNote the SDK cannot express vcpu/memory directly — `size_class` is the only\nresource knob, and the daemon resolves it host-side. It cannot express\n`mounts` either, which is why [`crate::vm::VmManager::create`] builds the\ncreate body itself rather than handing the SDK a `SandboxCreateOptions`.\n`PartialEq` is load-bearing: an in-place edit keeps the running pool only\nwhen the VM *template* is unchanged, so the update path compares old and new\n`VmSpec`s to decide whether the VMs must be rebuilt.",
       "type": "object",
       "properties": {
+        "company_policy": {
+          "description": "Same-host company isolation and explicit ingress permissions. Requires\ncorrelated creates and a daemon with company-policy-v1 admission.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompanyPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "correlated_creates": {
           "description": "Require durable heyvmd operation receipts for autoscaler allocations.\nRequires an internal daemon credential and /sandbox-creations support;\nunknown outcomes never fall back to legacy create or name matching.",
           "type": "boolean"
@@ -2380,7 +2496,7 @@ export const DEPLOYMENT_SPEC_FULL = {
           "minimum": 0
         },
         "driver": {
-          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,\nreached through forwarded host ports) or `lxc` (an Incus system\ncontainer from an OCI image). `firecracker_containerd` is rejected at\nregistration.",
+          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,\nreached through forwarded host ports), `apple_virt` (a Linux VM under\nApple's Virtualization framework, on a macOS host), `apple_container` (an\nOCI image under Apple's `container` tool, on a macOS host) or `lxc` (an\nIncus system container from an OCI image). `firecracker_containerd` is\nrejected at registration.",
           "$ref": "#/$defs/Driver"
         },
         "env_from": {
@@ -2462,6 +2578,16 @@ export const DEPLOYMENT_SPEC_FULL = {
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0
+        },
+        "private_network": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivateNetworkSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rootfs": {
           "description": "How the VM's root filesystem relates to its image.\n\n`copy` (the default) boots from a private copy of the image that heyvm\nmakes on every cold boot — a reflink where the filesystem can, a full\ncopy where it cannot (ext4). `shared` attaches the image itself\nread-only, so no copy is made at all: the image must bring its own\nwritable layer (the hub's base images mount tmpfs over the paths that\nneed writing), and anything that must persist lives on the data disk or\nthe workspace mount. The reuse a `/workspace` VM wants.\n\nheyvm versions without per-sandbox `rootfs_mode` ignore it and copy.",

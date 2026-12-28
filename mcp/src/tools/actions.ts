@@ -484,7 +484,12 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
             blocks: Object.keys(defs).sort(),
           });
         }
-        return json({ block: key, schema: defs[key], rules: rulesFor(key).map((r) => r.rule) });
+        // Past the usual limit: this tool's promise is the block in full, and
+        // a schema cut short is not even JSON.
+        return json(
+          { block: key, schema: defs[key], rules: rulesFor(key).map((r) => r.rule) },
+          32_000,
+        );
       },
     },
     {

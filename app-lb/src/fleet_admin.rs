@@ -1347,7 +1347,7 @@ pub fn merge_metrics(me: &str, mut mine: Value, theirs: Vec<(String, Value)>, un
 /// The drivers an app-lb boots through heyvmd, of those the daemon says it
 /// supports. `lxc` is not among them: app-lb runs it through Incus itself, so
 /// heyvmd never lists it, and [`FactsService::lxc`] adds it instead.
-const APP_LB_DRIVERS: &[&str] = &["firecracker", "kvm", "libvirt"];
+const APP_LB_DRIVERS: &[&str] = &["firecracker", "kvm", "libvirt", "apple_virt", "apple_container"];
 
 /// `APP_LB_FLEET_DRIVERS`, when set: the operator's word on what this host
 /// boots. heyvmd's `/capabilities` lists every driver it was built with on

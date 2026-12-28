@@ -93,7 +93,7 @@ All configuration comes from the environment. Boolean flags accept `1`/`true`/`y
 | `APP_LB_TOKENS_PATH` | `app-lb-tokens.json` | App-token store (hashes only), written `0600`. |
 | `APP_LB_AUTH_KEY` | `app-lb-auth-key` | Session signing key, generated `0600` on first use. |
 | `APP_LB_GUARD_PATH` | `app-lb-guard.json` | Persisted block/allow rules. |
-| `APP_LB_INSTANCE_LOCK` | `/run/app-lb/instance.lock` | Single-instance lock path, or `off`. |
+| `APP_LB_INSTANCE_LOCK` | `/run/app-lb/instance.lock` (macOS: `/var/run/app-lb/instance.lock`) | Single-instance lock path, or `off`. |
 | `APP_LB_NAME` | `app-lb` | Name shown in the dashboard header. |
 | `RUST_LOG` | `info,app_lb=debug` | Log filter. |
 
@@ -331,8 +331,8 @@ When a base domain is configured (`APP_LB_DEPLOY_BASE_DOMAIN`, or the first `APP
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `driver` | `firecracker` | `firecracker` or `kvm` (heyvm microVMs), `libvirt` (a heyvm QEMU VM, reached on this host through the port the daemon forwards to `port`; needs heyvm 0.54+, read-only mounts, health on `port`, no `workspace`, `rootfs: shared` or `idle_action: retain`), or `lxc` (Incus system container from an OCI image). `firecracker_containerd` is rejected. |
-| `image` | daemon default (`ubuntu:24.04`) | Image name in the daemon catalog. For `lxc`, a required OCI reference. |
+| `driver` | `firecracker` | `firecracker` or `kvm` (heyvm microVMs), `libvirt` (a heyvm QEMU VM, reached on this host through the port the daemon forwards to `port`; needs heyvm 0.54+, read-only mounts, health on `port`, no `workspace`, `rootfs: shared` or `idle_action: retain`), `apple_virt` (a Linux VM on a macOS host; the image must already be on the daemon; no `build`, `artifact`, `disk_size_gb`, `workspace`, writable mounts or `idle_action: suspend`), `apple_container` (an OCI image under Apple's `container` tool on a macOS host; needs `start_command`; the same limits as `apple_virt`), or `lxc` (Incus system container from an OCI image). `firecracker_containerd` is rejected. |
+| `image` | daemon default (`ubuntu:24.04`) | Image name in the daemon catalog. For `lxc` and `apple_container`, a required OCI reference. |
 | `rootfs` | `copy` | `copy` boots each replica from a private copy of the image (heyvm copies it on every cold boot; a full copy on ext4). `shared` attaches the image itself read-only, so nothing is copied: the image must supply its own writable layer (the hub's base images do), and what must persist lives on the data disk or the workspace. Needs a heyvm with per-sandbox `rootfs_mode`; an older one ignores it and copies. Refused for `lxc`. |
 | `port` | required | Guest port traffic is proxied to. |
 | `start_command` | | Shell command run once per replica after boot. It must return, so daemonize the workload (`setsid nohup prog </dev/null &`). Its stdout and stderr go to `/var/log/heyvm-start.log` and `.err.log` inside the guest, and from there to app-obs when the image has `socat` (see below). Don't redirect them to a file of your own: that output then never leaves the guest. |

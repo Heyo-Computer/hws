@@ -640,7 +640,7 @@
           ]
         },
         {
-          "description": "A system container under Incus, booted from an OCI image. Not a heyvm\ndriver: app-lb talks to Incus itself, so [`Driver::heyvm`] is `None`.",
+          "description": "A system container under Incus, booted from an OCI image. Not a heyvm\ndriver: app-lb talks to Incus itself.",
           "type": "string",
           "const": "lxc"
         },
@@ -648,6 +648,16 @@
           "description": "A QEMU VM under libvirt, on user-mode (SLIRP) networking. Reached\nthrough host ports the daemon forwards rather than a guest IP, so it\nneeds a daemon on this host, like every other heyvm driver here.",
           "type": "string",
           "const": "libvirt"
+        },
+        {
+          "description": "A Linux VM under Apple's Virtualization framework, on a macOS host. Its\nguest IP comes from macOS's NAT network and is routable from this host,\nso it is reached the way a Firecracker guest is.",
+          "type": "string",
+          "const": "apple_virt"
+        },
+        {
+          "description": "A container under Apple's `container` tool, on a macOS host: an OCI image\nin a lightweight VM of its own. Its address is on macOS's NAT network,\nlike an `apple_virt` guest's.",
+          "type": "string",
+          "const": "apple_container"
         }
       ]
     },
@@ -1693,7 +1703,7 @@
           "minimum": 0
         },
         "driver": {
-          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,\nreached through forwarded host ports) or `lxc` (an Incus system\ncontainer from an OCI image). `firecracker_containerd` is rejected at\nregistration.",
+          "description": "`firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,\nreached through forwarded host ports), `apple_virt` (a Linux VM under\nApple's Virtualization framework, on a macOS host), `apple_container` (an\nOCI image under Apple's `container` tool, on a macOS host) or `lxc` (an\nIncus system container from an OCI image). `firecracker_containerd` is\nrejected at registration.",
           "$ref": "#/$defs/Driver"
         },
         "env_from": {

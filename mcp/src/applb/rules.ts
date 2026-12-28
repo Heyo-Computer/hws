@@ -117,10 +117,24 @@ export const SPEC_RULES: readonly SpecRule[] = [
   {
     blocks: ["Driver"],
     rule:
-      "`libvirt` and `firecracker_containerd` parse and are then refused at registration " +
-      "(UnsupportedDriver). They exist as variants so a spec naming one gets an " +
+      "`firecracker_containerd` parses and is then refused at registration " +
+      "(UnsupportedDriver). It exists as a variant so a spec naming it gets an " +
       "explanation instead of a deserialization error. The drivers that work are " +
-      "`firecracker`, `kvm` and `lxc`.",
+      "`firecracker`, `kvm`, `libvirt`, `apple_virt`, `apple_container` and `lxc`.",
+  },
+  {
+    blocks: ["Driver", "VmSpec"],
+    rule:
+      "Driver `apple_virt` (a macOS host) requires `vm.image` to name an image already on " +
+      "the daemon, and forbids `build`, `artifact`, `image_artifact`, `rootfs: shared`, " +
+      "`disk_size_gb`, `correlated_creates`, writable mounts and a `suspend` idle policy.",
+  },
+  {
+    blocks: ["Driver", "VmSpec"],
+    rule:
+      "Driver `apple_container` (a macOS host) requires `vm.image` to be an OCI reference " +
+      "and `vm.start_command` to be set, because the image's own entrypoint and command " +
+      "are not run. It forbids a Dockerfile as `vm.image` and everything `apple_virt` does.",
   },
   {
     blocks: ["HealthCheck"],
@@ -292,10 +306,10 @@ export function checkSpec(spec: unknown, opts: CheckOptions = {}): string[] {
         problems.push("`vm.workspace` requires the `firecracker` driver.");
       }
     }
-    if (vm.driver === "libvirt" || vm.driver === "firecracker_containerd") {
+    if (vm.driver === "firecracker_containerd") {
       problems.push(
-        `\`${String(vm.driver)}\` parses and is then refused at registration. The drivers ` +
-          "that work are `firecracker`, `kvm` and `lxc`.",
+        "`firecracker_containerd` parses and is then refused at registration. The drivers " +
+          "that work are `firecracker`, `kvm`, `libvirt`, `apple_virt`, `apple_container` and `lxc`.",
       );
     }
   }

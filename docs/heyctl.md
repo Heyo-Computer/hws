@@ -307,7 +307,7 @@ heyctl top vms -w
 | --- | --- |
 | General | `-n/--namespace` (default `default`), `--dry-run` |
 | Routing | `--host`, `--host-suffix`, `--path-prefix` (together one rule), `--route RULE` (repeatable: `host=a.example.com,path=/api`, `*.example.com`, `/api`), `--no-route` |
-| VM pool | `--image`, `--port` (required for managed), `--driver` (`firecracker`; `libvirt` is rejected), `--start-command`, `--size` (`micro`..`xlarge`), `--disk-gb`, `--workdir`, `-e/--env KEY=VALUE`, `--setup-hook`, `--open-port`, `--ttl` |
+| VM pool | `--image`, `--port` (required for managed), `--driver` (`firecracker` by default; `kvm`, `libvirt`, `apple_virt`, `apple_container` or `lxc`), `--start-command`, `--size` (`micro`..`xlarge`), `--disk-gb`, `--workdir`, `-e/--env KEY=VALUE`, `--setup-hook`, `--open-port`, `--ttl` |
 | Static site | `--site-root DIR`, `--site-index`, `--site-404`, `--site-spa`, `--site-cache-control` |
 | Static upstreams | `--upstream ADDR` (repeatable), `--discovery-service SERVICE` |
 | Build source | `--repo` or `--build-store`, `--ref`, `--dockerfile`, `--build-context`, `--image-name`, `--size-mb`, `--secret NAME[/KEY]` |

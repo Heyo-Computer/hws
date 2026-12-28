@@ -655,27 +655,59 @@ pub enum Driver {
     Firecracker,
     Kvm,
     /// A system container under Incus, booted from an OCI image. Not a heyvm
-    /// driver: app-lb talks to Incus itself, so [`Driver::heyvm`] is `None`.
+    /// driver: app-lb talks to Incus itself.
     Lxc,
     /// A QEMU VM under libvirt, on user-mode (SLIRP) networking. Reached
     /// through host ports the daemon forwards rather than a guest IP, so it
     /// needs a daemon on this host, like every other heyvm driver here.
     Libvirt,
+    /// A Linux VM under Apple's Virtualization framework, on a macOS host. Its
+    /// guest IP comes from macOS's NAT network and is routable from this host,
+    /// so it is reached the way a Firecracker guest is.
+    #[serde(rename = "apple_virt")]
+    AppleVirt,
+    /// A container under Apple's `container` tool, on a macOS host: an OCI image
+    /// in a lightweight VM of its own. Its address is on macOS's NAT network,
+    /// like an `apple_virt` guest's.
+    #[serde(rename = "apple_container")]
+    AppleContainer,
     #[serde(rename = "firecracker_containerd")]
     FirecrackerContainerd,
 }
 
 impl Driver {
-    /// The SDK's name for this driver, or `None` when the daemon has none —
-    /// which is what makes "can heyvmd boot this?" a compile-time question at
-    /// every call site rather than a string comparison.
-    pub fn heyvm(self) -> Option<SandboxDriver> {
+    /// The SDK's name for this driver, or `None` when the SDK has none. That is
+    /// not the same as heyvmd being unable to boot it: see [`Driver::is_heyvm`].
+    pub fn sdk(self) -> Option<SandboxDriver> {
         match self {
             Self::Firecracker => Some(SandboxDriver::Firecracker),
             Self::Kvm => Some(SandboxDriver::Kvm),
             Self::Libvirt => Some(SandboxDriver::Libvirt),
+            // heyo-sdk 0.1.15 predates these; the create body carries the name
+            // itself (`vm::create_request`).
+            Self::AppleVirt | Self::AppleContainer => None,
             Self::Lxc | Self::FirecrackerContainerd => None,
         }
+    }
+
+    /// Whether heyvmd boots this driver's VMs for app-lb.
+    pub fn is_heyvm(self) -> bool {
+        match self {
+            Self::Firecracker | Self::Kvm | Self::Libvirt | Self::AppleVirt | Self::AppleContainer => true,
+            Self::Lxc | Self::FirecrackerContainerd => false,
+        }
+    }
+
+    /// Whether a VM's own disk is all the state it has. Firecracker and KVM
+    /// guests boot from a rootfs that is copied again on every cold boot, so a
+    /// stopped one's copy can be thrown away. These keep one disk for life.
+    pub fn disk_is_the_state(self) -> bool {
+        matches!(self, Self::Libvirt | Self::AppleVirt | Self::AppleContainer)
+    }
+
+    /// Whether the daemon runs this driver through macOS's own virtualization.
+    pub fn is_apple(self) -> bool {
+        matches!(self, Self::AppleVirt | Self::AppleContainer)
     }
 
     pub fn is_lxc(self) -> bool {
@@ -689,6 +721,8 @@ impl Driver {
             Self::Kvm => "kvm",
             Self::Lxc => "lxc",
             Self::Libvirt => "libvirt",
+            Self::AppleVirt => "apple_virt",
+            Self::AppleContainer => "apple_container",
             Self::FirecrackerContainerd => "firecracker_containerd",
         }
     }
@@ -1228,9 +1262,11 @@ pub struct VmSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company_policy: Option<CompanyPolicy>,
     /// `firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,
-    /// reached through forwarded host ports) or `lxc` (an Incus system
-    /// container from an OCI image). `firecracker_containerd` is rejected at
-    /// registration.
+    /// reached through forwarded host ports), `apple_virt` (a Linux VM under
+    /// Apple's Virtualization framework, on a macOS host), `apple_container` (an
+    /// OCI image under Apple's `container` tool, on a macOS host) or `lxc` (an
+    /// Incus system container from an OCI image). `firecracker_containerd` is
+    /// rejected at registration.
     pub driver: Driver,
     /// Require durable heyvmd operation receipts for autoscaler allocations.
     /// Requires an internal daemon credential and /sandbox-creations support;
@@ -1679,6 +1715,14 @@ impl MountSpec {
         }
         if !self.read_only && driver == Driver::Libvirt {
             return Err(SpecError::WritableMountOnLibvirt(self.guest_path().to_string()));
+        }
+        if !self.read_only && driver.is_apple() {
+            return Err(SpecError::NotForApple {
+                driver,
+                field: "vm.mounts[].read_only: false",
+                why: "the mount is a live VirtioFS share of the content-addressed tree every \
+                      other replica boots from, so a guest write would change it for all of them",
+            });
         }
         Ok(())
     }
@@ -4935,6 +4979,13 @@ pub enum SpecError {
         field: &'static str,
         why: &'static str,
     },
+    /// An `apple_virt` or `apple_container` spec asks for something that driver
+    /// cannot do.
+    NotForApple {
+        driver: Driver,
+        field: &'static str,
+        why: &'static str,
+    },
     /// A secret reference somewhere in the spec is malformed. Carries the field
     /// it came from: four blocks can hold one, and "a secret ref is unusable"
     /// with no idea which is not an error message anyone can act on.
@@ -5552,6 +5603,9 @@ impl std::fmt::Display for SpecError {
             Self::NotForLibvirt { field, why } => {
                 write!(f, "{field} is not supported on driver libvirt: {why}")
             }
+            Self::NotForApple { driver, field, why } => {
+                write!(f, "{field} cannot be used on driver {driver}: {why}")
+            }
             Self::WritableMountOnKvm(p) => write!(
                 f,
                 "mount {p:?} is read_only: false on the kvm driver, which syncs a writable \
@@ -5832,6 +5886,79 @@ impl DeploymentSpec {
                 why: "a libvirt guest is reached through the host port forwarded to vm.port, \
                       so health has to be served on vm.port",
             });
+        }
+        Ok(())
+    }
+
+    /// What a VM under either macOS driver cannot honour, refused here rather
+    /// than accepted and dropped by the daemon.
+    fn validate_apple(&self, vm: &VmSpec) -> Result<(), SpecError> {
+        let driver = vm.driver;
+        let container = driver == Driver::AppleContainer;
+        let refuse = |field, why| Err(SpecError::NotForApple { driver, field, why });
+        let image = vm.image.as_deref().map(str::trim).unwrap_or_default();
+        if image.is_empty() {
+            return refuse(
+                "an empty vm.image",
+                if container {
+                    "name an OCI image, such as node:22 or ghcr.io/org/image:tag"
+                } else {
+                    "the daemon's default image is not an apple_virt one; name an image from \
+                     ~/.heyo/images/apple_virt, such as alpine-3.21 or ubuntu-24.04"
+                },
+            );
+        }
+        if container {
+            // Spellings heyvm reads as a Dockerfile on its own disk.
+            let lower = image.to_ascii_lowercase();
+            if lower.starts_with("dockerfile:") || lower == "dockerfile" || lower.ends_with("/dockerfile") {
+                return refuse(
+                    "a Dockerfile as vm.image",
+                    "heyvm would build it again for every replica. Build it once with \
+                     `container build -t <name>` and name the result",
+                );
+            }
+            if vm.start_command.as_deref().is_none_or(|cmd| cmd.trim().is_empty()) {
+                return refuse(
+                    "an empty vm.start_command",
+                    "heyvm does not run an image's own entrypoint or command, so nothing \
+                     would listen on vm.port. Name the command to run",
+                );
+            }
+        }
+        if self.build.is_some() || self.artifact.is_some() || vm.image_artifact.is_some() {
+            return refuse(
+                "build, artifact or vm.image_artifact",
+                if container {
+                    "each produces a bare ext4 rootfs, and a container boots an OCI image. \
+                     Push one to a registry, or build it on the host with `container build`, \
+                     and name it in vm.image"
+                } else {
+                    "each produces a bare ext4 rootfs, and an apple_virt image is a directory \
+                     holding a kernel, an initrd and a rootfs. Build one on the host with \
+                     `heyvm images build --backend apple_virt` and name it in vm.image"
+                },
+            );
+        }
+        if vm.rootfs == RootfsMode::Shared {
+            return refuse(
+                "vm.rootfs: shared",
+                "only firecracker shares a read-only rootfs; each replica here already \
+                 boots from an APFS clone of the image, which copies nothing",
+            );
+        }
+        if vm.disk_size_gb.is_some() {
+            return refuse(
+                "vm.disk_size_gb",
+                "the daemon attaches no data disk to a VM on this driver and would ignore \
+                 it; its one disk is as large as the image makes it",
+            );
+        }
+        if vm.correlated_creates {
+            return refuse(
+                "vm.correlated_creates",
+                "it is a Linux-daemon protocol that has not been verified for this driver",
+            );
         }
         Ok(())
     }
@@ -6300,7 +6427,7 @@ impl DeploymentSpec {
                     || !vm.image.as_ref().is_some_and(|image| image.ends_with(&format!("-{}", artifact.artifact_ref)))
                     || artifact.grow_gb.is_some()
                     || artifact.strip_components.is_some()
-                    || vm.driver.heyvm().is_none()
+                    || !vm.driver.is_heyvm()
                 {
                     return Err(SpecError::BadBuiltImageReference);
                 }
@@ -6309,6 +6436,7 @@ impl DeploymentSpec {
                 Driver::Firecracker | Driver::Kvm => {}
                 Driver::Lxc => self.validate_lxc(vm)?,
                 Driver::Libvirt => self.validate_libvirt(vm)?,
+                Driver::AppleVirt | Driver::AppleContainer => self.validate_apple(vm)?,
                 d @ Driver::FirecrackerContainerd => {
                     return Err(SpecError::UnsupportedDriver(d));
                 }
@@ -8848,7 +8976,116 @@ mod tests {
         let mut s = spec();
         s.vm.as_mut().unwrap().driver = Driver::Libvirt;
         s.validate().expect("a plain libvirt spec registers");
-        assert_eq!(Driver::Libvirt.heyvm(), Some(SandboxDriver::Libvirt));
+        assert_eq!(Driver::Libvirt.sdk(), Some(SandboxDriver::Libvirt));
+        assert!(Driver::Libvirt.is_heyvm());
+    }
+
+    fn apple_virt_spec() -> DeploymentSpec {
+        let mut s = spec();
+        let vm = s.vm.as_mut().unwrap();
+        vm.driver = Driver::AppleVirt;
+        vm.image = Some("alpine-3.21".into());
+        vm.disk_size_gb = None;
+        s
+    }
+
+    #[test]
+    fn accepts_apple_virt_as_a_heyvm_driver() {
+        apple_virt_spec().validate().expect("a plain apple_virt spec registers");
+        assert!(Driver::AppleVirt.is_heyvm());
+        assert!(Driver::AppleVirt.disk_is_the_state());
+        assert!(!Driver::Firecracker.disk_is_the_state());
+
+        // Its guest IP is routable, so unlike libvirt health may use any port.
+        let mut s = apple_virt_spec();
+        s.health.port = Some(s.vm.as_ref().unwrap().port + 1);
+        s.validate().unwrap();
+        // It resumes within the daemon timeout, so idling may keep the VM.
+        s.scaling.idle_action = IdleAction::Retain;
+        s.validate().unwrap();
+        // It cannot save memory.
+        s.scaling.idle_action = IdleAction::Suspend;
+        assert!(matches!(s.validate(), Err(SpecError::InvalidSuspend(_))));
+    }
+
+    /// Every field the daemon would silently drop is refused by name.
+    #[test]
+    fn apple_virt_refuses_what_it_cannot_honour() {
+        type Edit = fn(&mut DeploymentSpec);
+        let cases: [(&str, Edit); 5] = [
+            ("vm.image", |s| s.vm.as_mut().unwrap().image = None),
+            ("vm.rootfs", |s| s.vm.as_mut().unwrap().rootfs = RootfsMode::Shared),
+            ("vm.disk_size_gb", |s| s.vm.as_mut().unwrap().disk_size_gb = Some(20)),
+            ("vm.correlated_creates", |s| s.vm.as_mut().unwrap().correlated_creates = true),
+            ("read_only", |s| {
+                s.vm.as_mut().unwrap().mounts =
+                    vec![MountSpec { read_only: false, ..a_mount("/scratch") }]
+            }),
+        ];
+        for (named, edit) in cases {
+            let mut s = apple_virt_spec();
+            edit(&mut s);
+            let err = s.validate().unwrap_err();
+            assert!(matches!(err, SpecError::NotForApple { driver: Driver::AppleVirt, .. }), "{named}: {err}");
+            assert!(err.to_string().contains(named), "{named}: {err}");
+        }
+        let mut s = apple_virt_spec();
+        s.vm.as_mut().unwrap().mounts = vec![a_mount("/data")];
+        s.validate().expect("a read-only mount is fine");
+    }
+
+    fn apple_container_spec() -> DeploymentSpec {
+        let mut s = apple_virt_spec();
+        let vm = s.vm.as_mut().unwrap();
+        vm.driver = Driver::AppleContainer;
+        vm.image = Some("ghcr.io/org/app:1.2".into());
+        vm.start_command = Some("node server.js".into());
+        s
+    }
+
+    #[test]
+    fn accepts_apple_container_as_a_heyvm_driver() {
+        let mut s = apple_container_spec();
+        s.validate().expect("a plain apple_container spec registers");
+        assert!(Driver::AppleContainer.is_heyvm());
+        assert!(!Driver::AppleContainer.is_lxc());
+        // A container keeps its writable layer across a stop.
+        assert!(Driver::AppleContainer.disk_is_the_state());
+        s.scaling.idle_action = IdleAction::Retain;
+        s.validate().unwrap();
+        s.vm.as_mut().unwrap().mounts = vec![a_mount("/data")];
+        s.validate().expect("a read-only mount is fine");
+        s.scaling.idle_action = IdleAction::Suspend;
+        assert!(matches!(s.validate(), Err(SpecError::InvalidSuspend(_))));
+    }
+
+    #[test]
+    fn apple_container_refuses_what_it_cannot_honour() {
+        type Edit = fn(&mut VmSpec);
+        let cases: [(&str, Edit); 9] = [
+            ("vm.image", |vm| vm.image = None),
+            ("Dockerfile", |vm| vm.image = Some("dockerfile:/srv/app/Dockerfile".into())),
+            ("Dockerfile", |vm| vm.image = Some("/srv/app/Dockerfile".into())),
+            ("vm.start_command", |vm| vm.start_command = None),
+            ("vm.start_command", |vm| vm.start_command = Some(" ".into())),
+            ("vm.rootfs", |vm| vm.rootfs = RootfsMode::Shared),
+            ("vm.disk_size_gb", |vm| vm.disk_size_gb = Some(20)),
+            ("vm.correlated_creates", |vm| vm.correlated_creates = true),
+            ("read_only", |vm| {
+                vm.mounts = vec![MountSpec { read_only: false, ..a_mount("/scratch") }]
+            }),
+        ];
+        for (named, edit) in cases {
+            let mut s = apple_container_spec();
+            edit(s.vm.as_mut().unwrap());
+            let err = s.validate().unwrap_err();
+            assert!(
+                matches!(err, SpecError::NotForApple { driver: Driver::AppleContainer, .. }),
+                "{named}: {err}"
+            );
+            assert!(err.to_string().contains(named), "{named}: {err}");
+            assert!(err.to_string().contains("driver apple_container"), "{err}");
+        }
     }
 
     /// Each field a libvirt VM cannot honour is refused at registration, with
@@ -8906,6 +9143,8 @@ mod tests {
             ("kvm", Driver::Kvm),
             ("lxc", Driver::Lxc),
             ("libvirt", Driver::Libvirt),
+            ("apple_virt", Driver::AppleVirt),
+            ("apple_container", Driver::AppleContainer),
             ("firecracker_containerd", Driver::FirecrackerContainerd),
         ] {
             let quoted = format!("\"{json}\"");
