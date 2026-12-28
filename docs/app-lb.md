@@ -332,7 +332,7 @@ When a base domain is configured (`APP_LB_DEPLOY_BASE_DOMAIN`, or the first `APP
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `driver` | `firecracker` | `firecracker` or `kvm` (heyvm microVMs), `libvirt` (a heyvm QEMU VM, reached on this host through the port the daemon forwards to `port`; needs heyvm 0.54+, read-only mounts, health on `port`, no `workspace`, `rootfs: shared` or `idle_action: retain`), or `lxc` (Incus system container from an OCI image). `firecracker_containerd` is rejected. |
-| `image` | daemon default (`ubuntu:24.04`) | Image name in the daemon catalog. For `lxc`, a required OCI reference. |
+| `image` | daemon default (`ubuntu:24.04`) | Image name in the daemon catalog. For `lxc`, a required OCI reference. A credential confined to a namespace is refused (`409`) an image built by another namespace's deployment, and a path instead of a name. |
 | `rootfs` | `copy` | `copy` boots each replica from a private copy of the image (heyvm copies it on every cold boot; a full copy on ext4). `shared` attaches the image itself read-only, so nothing is copied: the image must supply its own writable layer (the hub's base images do), and what must persist lives on the data disk or the workspace. Needs a heyvm with per-sandbox `rootfs_mode`; an older one ignores it and copies. Refused for `lxc`. |
 | `port` | required | Guest port traffic is proxied to. |
 | `start_command` | | Shell command run once per replica after boot. It must return, so daemonize the workload (`setsid nohup prog </dev/null &`). Its stdout and stderr go to `/var/log/heyvm-start.log` and `.err.log` inside the guest, and from there to app-obs when the image has `socat` (see below). Don't redirect them to a file of your own: that output then never leaves the guest. |

@@ -6459,6 +6459,78 @@ fn refuse_unclaimable(state: &AdminState, caller: Option<&Caller>, spec: &Deploy
     )
 }
 
+/// The image `spec` names, when it is one app-lb built for a deployment of
+/// another namespace. heyvm's catalog is one flat list per host and boots any
+/// name in it, so a name is all it would take to run another namespace's code.
+///
+/// An image is another namespace's when a deployment there builds and runs it,
+/// or when it has the name such a deployment's builds are given
+/// (`<deployment>-<version>[-<digest>]`), which also covers its earlier
+/// builds. A deployment of the spec's own namespace with an equal claim wins.
+/// Images nobody here built (base images, public pulls) belong to no one.
+///
+/// heyvm also takes a path to any `.ext4` on the host, another VM's disk
+/// included, and joins a relative one under its catalog. Neither is a name in
+/// the catalog, so neither is a namespace's to use.
+fn foreign_image<'a>(registry: &Registry, spec: &'a DeploymentSpec) -> Option<&'a str> {
+    let vm = spec.vm.as_ref()?;
+    let named = vm.image.as_deref()?;
+    if vm.driver.heyvm().is_some() && (named.contains(['/', '\\'])) {
+        return Some(named);
+    }
+    // heyvm drops this suffix before it looks a name up.
+    let image = named.strip_suffix(".ext4").unwrap_or(named);
+    let mut foreign = false;
+    for other in registry.all_specs() {
+        let Some(build) = other.build.as_ref() else { continue };
+        let runs = other.vm.as_ref().and_then(|vm| vm.image.as_deref()) == Some(image);
+        if !runs && !is_build_of(&build.image_for(&other.id, ""), image) {
+            continue;
+        }
+        if other.namespace == spec.namespace {
+            return None;
+        }
+        foreign = true;
+    }
+    foreign.then_some(named)
+}
+
+/// Whether `image` is `<base>-<version>` or `<base>-<version>-<sha256>`, the
+/// names a build of `base` is given.
+fn is_build_of(base: &str, image: &str) -> bool {
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let Some(rest) = image.strip_prefix(base).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let (version, digest) = match rest.split_once('-') {
+        Some((version, digest)) => (version, Some(digest)),
+        None => (rest, None),
+    };
+    version.len() == 12 && hex(version) && digest.is_none_or(|d| d.len() == 64 && hex(d))
+}
+
+/// Refuse a confined caller's spec that would boot another namespace's image.
+/// Keeping the image a deployment already runs is always allowed.
+fn refuse_foreign_image(
+    state: &AdminState,
+    caller: Option<&Caller>,
+    old: Option<&DeploymentSpec>,
+    spec: &DeploymentSpec,
+) -> Option<Response> {
+    caller.filter(|c| c.confined())?;
+    let image = foreign_image(&state.registry, spec)?;
+    let kept = old.is_some_and(|old| {
+        old.namespace == spec.namespace && old.vm.as_ref().and_then(|vm| vm.image.as_deref()) == Some(image)
+    });
+    (!kept).then(|| {
+        err(
+            StatusCode::CONFLICT,
+            format!("image {image:?} is not available to namespace {:?}", spec.namespace),
+        )
+        .into_response()
+    })
+}
+
 async fn register(
     State(state): State<AdminState>,
     caller: Option<axum::Extension<Caller>>,
@@ -6581,6 +6653,9 @@ async fn register(
         return err(StatusCode::CONFLICT, "discovery bootstrap needs an unclaimed exact-host route").into_response();
     }
     if let Some(refused) = refuse_unclaimable(&state, caller.as_ref().map(|c| &c.0), &spec) {
+        return refused;
+    }
+    if let Some(refused) = refuse_foreign_image(&state, caller.as_ref().map(|c| &c.0), old.as_ref().map(|d| &d.spec), &spec) {
         return refused;
     }
     if old.as_ref().is_some_and(|d| crate::rollout::reserved(d)) {
@@ -6754,6 +6829,9 @@ async fn update(
         return err(StatusCode::CONFLICT, why).into_response();
     }
     if let Some(refused) = refuse_unclaimable(&state, caller.as_ref().map(|c| &c.0), &spec) {
+        return refused;
+    }
+    if let Some(refused) = refuse_foreign_image(&state, caller.as_ref().map(|c| &c.0), Some(&old.spec), &spec) {
         return refused;
     }
     // Compare while holding the same writer guard that covers fencing, the
@@ -10669,13 +10747,16 @@ async fn get_job(
     }
 }
 
-async fn start_rollout(State(state): State<AdminState>, Path(id): Path<String>, Json(mut request): Json<crate::rollout::Request>) -> Response {
+async fn start_rollout(State(state): State<AdminState>, caller: Option<axum::Extension<Caller>>, Path(id): Path<String>, Json(mut request): Json<crate::rollout::Request>) -> Response {
     if request.spec.id != id { return err(StatusCode::BAD_REQUEST, "spec.id must match deployment").into_response(); }
     request.spec.normalize();
     if let Err(refused) = check_provider_ref(&state, &request.spec) { return refused; }
     let _lifecycle = state.autoscaler.rollout_guard().await;
     let _change = state.registry.change_guard().await;
     let Some(d) = state.registry.get(&id) else { return err(StatusCode::NOT_FOUND, "deployment not found").into_response(); };
+    if let Some(refused) = refuse_foreign_image(&state, caller.as_ref().map(|c| &c.0), Some(&d.spec), &request.spec) {
+        return refused;
+    }
     if !d.state().adopted.is_empty() {
         return err(StatusCode::CONFLICT, "a rollout replaces the pool, and an adopted VM is never replaced; release the adoptions first").into_response();
     }
@@ -17249,6 +17330,55 @@ mod tests {
             assert!(pools[0]["pool"].get("last_boot_error").is_none());
             let op_view: serde_json::Value = serde_json::from_str(&body(metrics(Caller::Operator).await.into_response()).await).unwrap();
             assert!(op_view["host"].is_object());
+        }
+
+        /// heyvm boots any image name on the host, so a namespace token must not
+        /// be able to name one built for somebody else — by the name it runs
+        /// now or by the name of an earlier build.
+        #[tokio::test]
+        async fn a_namespace_token_cannot_boot_another_namespaces_image() {
+            let f = fixture(true).await;
+            let sha = "ab".repeat(32);
+            let spec = |id: &str, ns: &str, image: &str, build: bool| -> DeploymentSpec {
+                let mut v = serde_json::json!({
+                    "id": id, "namespace": ns, "routes": [], "scaling": {"min_replicas": 0},
+                    "vm": {"driver": "firecracker", "port": 8080, "image": image}
+                });
+                if build { v["build"] = serde_json::json!({"repo": "https://git.example/x.git"}); }
+                serde_json::from_value(v).unwrap()
+            };
+            let theirs = format!("their-api-0123456789ab-{sha}");
+            f.registry.upsert(spec("their-api", "team-b", &theirs, true));
+            f.registry.upsert(spec("their-base", "team-b", "shared-base", false));
+            let own = format!("my-api-0123456789ab-{sha}");
+            f.registry.upsert(spec("my-api", "team-a", &own, true));
+            let (summary, _) = f.state.tokens.mint(crate::tokens::NewToken {
+                tunnel: false, name: "ns".into(), admin: crate::tokens::AdminScope::Admin,
+                namespace: Some("team-a".into()), deployments: vec![], expires_in_secs: None, fleet: false,
+            }, now_secs()).unwrap();
+            let caller = Caller::Token(f.state.tokens.get(&summary.id).unwrap());
+            let post = |image: &str, c: Caller| register(State(f.state.clone()), Some(axum::Extension(c)),
+                axum::http::HeaderMap::new(), Json(spec("probe", "team-a", image, false)));
+
+            let earlier = format!("their-api-ffffffffffff-{}", "cd".repeat(32));
+            let (suffixed, path) = (format!("{theirs}.ext4"), format!("/images/{theirs}.ext4"));
+            for image in [theirs.as_str(), earlier.as_str(), "their-api-ffffffffffff",
+                suffixed.as_str(), path.as_str(), "../run/sb-1/rootfs"] {
+                let r = post(image, caller.clone()).await.into_response();
+                assert_eq!(r.status(), StatusCode::CONFLICT, "{image}");
+                assert!(f.registry.get("probe").is_none());
+            }
+            // Its own build, an image nobody built here, and a name that only
+            // looks similar all pass; so does an operator.
+            for image in [own.as_str(), "shared-base", "their-api-notes", "ubuntu-24.04"] {
+                let r = post(image, caller.clone()).await.into_response();
+                assert!(r.status().is_success(), "{image}: {}", r.status());
+            }
+            // An edit cannot smuggle it in either.
+            let r = update(State(f.state.clone()), Path("probe".into()), Some(axum::Extension(caller.clone())),
+                axum::http::HeaderMap::new(), Json(spec("probe", "team-a", &theirs, false))).await.into_response();
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            assert!(post(&theirs, Caller::Operator).await.into_response().status().is_success());
         }
 
         /// A namespace token watches the jobs of its own deployments — the pull
