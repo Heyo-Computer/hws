@@ -19210,6 +19210,7 @@ mod tests {
                     .replace("{{LEDE}}", "")
                     .replace("{{CARDS}}", "")
                     // The dashboard's view facts, filled by its own handler.
+                    .replace("{{SERVICES_LINK}}", "")
                     .replace("{{MULTI_SERVER}}", "false")
                     .replace("{{CONFINED}}", "false")
                     .replace("{{SCOPE_NAMESPACE}}", "")
