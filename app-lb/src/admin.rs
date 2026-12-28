@@ -6568,7 +6568,7 @@ async fn register(
     }
     // Validation is the gate that keeps unroutable VMs (e.g. libvirt, which has
     // no guest_ip) from ever being booted.
-    if let Err(e) = spec.validate() {
+    if let Err(e) = state.registry.validate_submitted(&spec) {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
     // In a fleet, a deployment that says nothing about where it runs runs
@@ -6760,7 +6760,7 @@ async fn update(
     if let Err(response) = private_networks::admit(&state, &mut spec, caller.as_ref().map(|c| &c.0)).await {
         return response;
     }
-    if let Err(e) = spec.validate() {
+    if let Err(e) = state.registry.validate_submitted(&spec) {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
     // In a fleet, a deployment that says nothing about where it runs runs
@@ -6809,7 +6809,7 @@ async fn update(
     if spec.vm.as_ref().and_then(|vm|vm.image.as_deref()).is_some_and(|name|state.registry.image_tombstones.excluded(name)) {
         return err(StatusCode::CONFLICT,"image is tombstoned or its lifecycle authority is unavailable").into_response();
     }
-    if let Err(e) = spec.validate() {
+    if let Err(e) = state.registry.validate_submitted(&spec) {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
     let Some(old) = state.registry.get(&id) else {
@@ -7148,7 +7148,7 @@ fn patch_scaling(
         return Err(err(StatusCode::CONFLICT, "stateful lifecycle is a boot-time contract; create a new deployment instead of changing it on an existing VM pool").into_response());
     }
     // Catches min > max, zero target_concurrency, etc.
-    if let Err(e) = spec.validate() {
+    if let Err(e) = spec.validate_stored() {
         return Err(err(StatusCode::BAD_REQUEST, e.to_string()).into_response());
     }
 
