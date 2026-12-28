@@ -1358,17 +1358,17 @@ async function refresh() {
   view.classList.add("busy");
   try {
     const query = new URLSearchParams({window: state.window});
-    let path = "api/fleet";
+    let data;
     if (route.view === "service") {
-      path = `api/services/${encodeURIComponent(route.id)}`;
       query.set("environment", route.environment);
       if ($("service-region").value) query.set("region", $("service-region").value);
+      data = await api(`api/services/${encodeURIComponent(route.id)}?${query}`);
     } else if (route.view === "detail") {
-      path = `api/deployments/${encodeURIComponent(route.id)}`;
+      data = await api(`api/deployments/${encodeURIComponent(route.id)}?${query}`);
     } else {
       loadServices(current);
+      data = await api(`api/fleet?${query}`);
     }
-    const data = await api(`${path}?${query}`);
     if (!current()) return;
     banner(null);
     if (route.view === "service") renderService(data);
