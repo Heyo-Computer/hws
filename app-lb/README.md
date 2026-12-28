@@ -3520,9 +3520,17 @@ anything is sent to an artifact store: `202` with `"state":"retaining"`. From
 then on the resource cannot be used again. A worker on each host carries the
 deletion out; poll GET for the result. A store or daemon failure appears there
 (`error` on an image copy or publication, `blocked` with the reason for a
-workspace) and is retried every minute. Ownership and still-in-use errors are
+workspace) and is retried, at least every ten minutes. Ownership and still-in-use errors are
 still returned by the POST. `503` means the host was too busy to admit the
 deletion; retry the same request.
+
+The stored tombstone is the deletion; how a host learns of it only decides how
+soon it starts. With `APP_LB_NATS_URL` set, admission publishes which tombstone
+to look at (stream `<PREFIX>_DELETIONS`, subject `<prefix>.deletions`). Each
+host has a durable consumer and acknowledges once its own part is finished;
+until then the message returns, after 30 seconds at first and up to ten minutes.
+A scan every ten minutes finds what no message brings, such as a retention that
+ended. Without NATS, or while a host is not receiving, it scans every minute.
 
 A deployment registration is tombstoned only after its children are resolved.
 It does not delete child disks, images or workspaces. Each resource has its own
@@ -3713,17 +3721,17 @@ consumer and holds the wakes for deployments it runs, and `Nats-Msg-Id`
 (deployment, schedule, fire time) collapses a repeat from the next tick or a
 second planner after a lease handover. A hold is an absolute expiry, so a
 duplicate that does get through changes nothing, and a host that was down
-catches up from its consumer. Without NATS, or while it is unreachable, each
+catches up from its consumer. Without NATS, or while it is not receiving, each
 host holds its own deployments' schedules directly, and a manual wake must be
 sent to the host that runs the deployment.
 
 | Variable | Meaning |
 |---|---|
-| `APP_LB_NATS_URL` | NATS servers, comma-separated. Unset: no wake bus. |
+| `APP_LB_NATS_URL` | NATS servers, comma-separated. Unset: no wake bus, and deletions are found by scanning. |
 | `APP_LB_NATS_CREDS` | Path to a `.creds` file. |
 | `APP_LB_NATS_TOKEN` | A token, when there is no creds file. |
 | `APP_LB_NATS_PREFIX` | Stream and subject prefix; default `hws`. |
-| `APP_LB_NATS_REPLICAS` | The wake stream's replicas on a JetStream cluster, 1 to 5; default 1. A stream with fewer is raised at startup, never lowered. Set 3 on a three-node cluster. |
+| `APP_LB_NATS_REPLICAS` | The wake and deletion streams' replicas on a JetStream cluster, 1 to 5; default 1. A stream with fewer is raised at startup, never lowered. Set 3 on a three-node cluster. |
 
 These are controller primitives, not automatic GitHub integration. A GitHub
 controller must independently establish that no job is running or queued and

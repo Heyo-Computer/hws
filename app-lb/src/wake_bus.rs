@@ -21,6 +21,7 @@
 //! planner applies wakes to its own host directly.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer::pull::Config as PullConfig};
@@ -49,6 +50,8 @@ pub struct WakeBus {
     js: jetstream::Context,
     subject: String,
     stream: String,
+    /// Set while the consumer is attached, cleared when it fails.
+    listening: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for WakeBus {
@@ -96,18 +99,20 @@ impl Settings {
     }
 }
 
-impl WakeBus {
-    pub async fn connect(settings: &Settings) -> Result<Self, String> {
-        let mut opts = async_nats::ConnectOptions::new().name("app-lb");
-        if let Some(path) = &settings.creds {
+impl Settings {
+    /// A JetStream context on a connection of its own, named for the server's
+    /// connection list. It reconnects by itself once made.
+    pub(crate) async fn connect(&self, name: &str) -> Result<jetstream::Context, String> {
+        let mut opts = async_nats::ConnectOptions::new().name(name);
+        if let Some(path) = &self.creds {
             opts = opts
                 .credentials_file(path)
                 .await
                 .map_err(|e| format!("{CREDS_ENV}: {e}"))?;
-        } else if let Some(token) = &settings.token {
+        } else if let Some(token) = &self.token {
             opts = opts.token(token.clone());
         }
-        let servers = settings
+        let servers = self
             .servers
             .iter()
             .map(|s| s.parse::<async_nats::ServerAddr>())
@@ -116,19 +121,36 @@ impl WakeBus {
         let client = opts
             .connect(servers)
             .await
-            .map_err(|e| format!("could not connect to NATS ({}): {e}", settings.servers.join(",")))?;
-        let js = jetstream::new(client);
-        let stream = format!("{}_WAKE", settings.prefix.to_uppercase().replace('-', "_"));
-        let subject = format!("{}.wake", settings.prefix);
+            .map_err(|e| format!("could not connect to NATS ({}): {e}", self.servers.join(",")))?;
+        Ok(jetstream::new(client))
+    }
+
+    /// A stream or subject name under this installation's prefix.
+    pub(crate) fn stream_name(&self, suffix: &str) -> String {
+        format!("{}_{suffix}", self.prefix.to_uppercase().replace('-', "_"))
+    }
+
+    pub(crate) fn subject(&self, suffix: &str) -> String {
+        format!("{}.{suffix}", self.prefix)
+    }
+
+    /// Get or make `stream`, where every host reads every message: kept for
+    /// [`MAX_AGE`] whether or not it was read.
+    pub(crate) async fn fan_out_stream(
+        &self,
+        js: &jetstream::Context,
+        stream: &str,
+        subject: &str,
+    ) -> Result<(), String> {
         let mut existing = js
             .get_or_create_stream(jetstream::stream::Config {
-                name: stream.clone(),
-                subjects: vec![subject.clone()],
+                name: stream.to_string(),
+                subjects: vec![subject.to_string()],
                 retention: RetentionPolicy::Limits,
                 storage: StorageType::File,
                 max_age: MAX_AGE,
                 duplicate_window: DUPLICATE_WINDOW,
-                num_replicas: settings.replicas,
+                num_replicas: self.replicas,
                 ..Default::default()
             })
             .await
@@ -142,14 +164,37 @@ impl WakeBus {
             .map_err(|e| format!("JetStream stream {stream}: {e}"))?
             .config
             .clone();
-        if config.num_replicas < settings.replicas {
+        if config.num_replicas < self.replicas {
             let from = config.num_replicas;
-            js.update_stream(jetstream::stream::Config { num_replicas: settings.replicas, ..config })
+            js.update_stream(jetstream::stream::Config { num_replicas: self.replicas, ..config })
                 .await
-                .map_err(|e| format!("JetStream stream {stream}: raising replicas to {}: {e}", settings.replicas))?;
-            tracing::info!(stream = %stream, from, to = settings.replicas, "wake bus: raised the stream's replicas");
+                .map_err(|e| format!("JetStream stream {stream}: raising replicas to {}: {e}", self.replicas))?;
+            tracing::info!(%stream, from, to = self.replicas, "raised the stream's replicas");
         }
-        Ok(Self { js, subject, stream })
+        Ok(())
+    }
+}
+
+/// `role`'s durable consumer name on this host.
+pub(crate) fn durable_name(role: &str, host: &str) -> String {
+    format!("{role}-{host}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+impl WakeBus {
+    pub async fn connect(settings: &Settings) -> Result<Self, String> {
+        let js = settings.connect("app-lb").await?;
+        let stream = settings.stream_name("WAKE");
+        let subject = settings.subject("wake");
+        settings.fan_out_stream(&js, &stream, &subject).await?;
+        Ok(Self { js, subject, stream, listening: Arc::default() })
+    }
+
+    /// Whether this host is receiving wakes now, not merely connected once.
+    pub fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
     }
 
     /// Publish one wake and wait for JetStream to store it (or drop it as a
@@ -171,10 +216,7 @@ impl WakeBus {
     /// joins does not replay a day of wakes; after that it resumes where it
     /// left off.
     async fn consumer(&self, host: &str) -> Result<jetstream::consumer::PullConsumer, String> {
-        let durable: String = format!("app-lb-wake-{host}")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
+        let durable = durable_name("app-lb-wake", host);
         let stream = self.js.get_stream(&self.stream).await.map_err(|e| format!("stream {}: {e}", self.stream))?;
         stream
             .get_or_create_consumer(
@@ -196,7 +238,9 @@ impl WakeBus {
     pub fn spawn_consumer(self: Arc<Self>, host: String, registry: Arc<crate::registry::Registry>) {
         tokio::spawn(async move {
             loop {
-                match self.consume(&host, &registry).await {
+                let ended = self.consume(&host, &registry).await;
+                self.listening.store(false, Ordering::Relaxed);
+                match ended {
                     Ok(()) => tracing::warn!("wake consumer ended; reconnecting"),
                     Err(e) => tracing::warn!(error = %e, "wake consumer failed; retrying"),
                 }
@@ -208,6 +252,7 @@ impl WakeBus {
     async fn consume(&self, host: &str, registry: &crate::registry::Registry) -> Result<(), String> {
         let consumer = self.consumer(host).await?;
         let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
+        self.listening.store(true, Ordering::Relaxed);
         while let Some(message) = messages.next().await {
             let message = message.map_err(|e| e.to_string())?;
             match serde_json::from_slice::<Wake>(&message.payload) {
@@ -292,6 +337,16 @@ impl Wakes {
         self.planner.as_ref().is_none_or(|l| l.held().is_some())
     }
 
+    /// The planner sends every wake. Any other host relies on receiving them,
+    /// so one that is not receiving holds its own deployments' schedules.
+    async fn tick(&self, planner: bool) {
+        if planner {
+            self.plan_once().await;
+        } else if !self.bus.get().is_some_and(|bus| bus.listening()) {
+            self.hold_own().await;
+        }
+    }
+
     async fn plan_once(&self) {
         let now = crate::deployment::now_secs() as i64;
         let specs = self.registry.all_specs();
@@ -306,7 +361,7 @@ impl Wakes {
     }
 
     /// A host that is not the planner still holds its own deployments'
-    /// schedules when there is no bus: without one, nothing else would.
+    /// schedules when no bus reaches it: nothing else would.
     async fn hold_own(&self) {
         let now = crate::deployment::now_secs() as i64;
         let own: Vec<_> = self.registry.deployments().values().map(|d| d.spec.clone()).collect();
@@ -351,12 +406,25 @@ impl pingora_core::services::background::BackgroundService for Scheduler {
                 _ = shutdown.changed() => return,
                 _ = tick.tick() => {}
             }
-            if wakes.is_planner() {
-                wakes.plan_once().await;
-            } else if wakes.bus.get().is_none() {
-                wakes.hold_own().await;
-            }
+            wakes.tick(wakes.is_planner()).await;
         }
+    }
+}
+
+/// A real NATS with JetStream for tests, when `APP_LB_TEST_NATS_URL` names one,
+/// under names of the test's own.
+#[cfg(test)]
+pub(crate) fn test_settings(name: &str) -> Option<Settings> {
+    let url = std::env::var("APP_LB_TEST_NATS_URL").ok()?;
+    let prefix = format!("applbtest{name}{}", std::process::id());
+    Some(Settings { servers: vec![url], creds: None, token: None, prefix, replicas: 1 })
+}
+
+#[cfg(test)]
+impl Settings {
+    /// The one test server's address, and the same settings through another.
+    pub(crate) fn through(&self, url: String) -> (String, Self) {
+        (self.servers[0].trim_start_matches("nats://").to_string(), Self { servers: vec![url], ..self.clone() })
     }
 }
 
@@ -404,15 +472,9 @@ mod tests {
 
     /// Against a real NATS with JetStream, when `APP_LB_TEST_NATS_URL` names
     /// one (e.g. `docker run --rm -p 4222:4222 nats:2 -js`); skipped otherwise.
-    fn test_settings() -> Option<Settings> {
-        let url = std::env::var("APP_LB_TEST_NATS_URL").ok()?;
-        let prefix = format!("applbtest{}", std::process::id());
-        Some(Settings { servers: vec![url], creds: None, token: None, prefix, replicas: 1 })
-    }
-
     #[tokio::test]
     async fn a_published_wake_reaches_the_host_that_runs_it_once() {
-        let Some(settings) = test_settings() else {
+        let Some(settings) = test_settings("wake") else {
             eprintln!("APP_LB_TEST_NATS_URL unset; skipping");
             return;
         };
@@ -426,6 +488,7 @@ mod tests {
             .unwrap(),
         );
         let bus = Arc::new(WakeBus::connect(&settings).await.unwrap());
+        assert!(!bus.listening(), "connected is not receiving");
         // The durable consumer delivers only what arrives after it exists.
         bus.consumer("test-host").await.unwrap();
         bus.clone().spawn_consumer("test-host".into(), registry.clone());
@@ -453,6 +516,7 @@ mod tests {
         }
         assert_eq!(d.demand_lease_until("schedule-am"), Some((now + 600) as u64));
         assert_eq!(d.desired_replicas(), 1);
+        assert!(bus.listening());
 
         // Another namespace's deployment of the same id is not woken.
         let other = Wake { namespace: "acme".into(), lease: "schedule-pm".into(), ..wake.clone() };
@@ -461,6 +525,46 @@ mod tests {
         assert_eq!(d.demand_lease_until("schedule-pm"), None);
 
         bus.js.delete_stream(&bus.stream).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A bus that connected once and then lost its servers must not leave a
+    /// host that is not the planner without its own schedules.
+    #[tokio::test]
+    async fn a_host_that_stopped_receiving_holds_its_own_schedules() {
+        let dir = std::env::temp_dir().join(format!("applb-wake-down-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(crate::registry::Registry::new(dir.join("deployments.json")));
+        registry.upsert(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent", "routes": [], "vm": {"driver": "firecracker", "port": 8080},
+                "scaling": {"schedules": [{"name": "am", "cron": "* * * * *", "awake_for_secs": 600}]}
+            }))
+            .unwrap(),
+        );
+        let wakes = Wakes::new(None, registry.clone(), Some("b".into()), None);
+        // Nothing listens on this port; the client keeps trying by itself.
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let bus = WakeBus {
+            js: jetstream::new(client),
+            subject: "hws.wake".into(),
+            stream: "HWS_WAKE".into(),
+            listening: Arc::default(),
+        };
+        let listening = bus.listening.clone();
+        wakes.bus.set(Arc::new(bus)).unwrap();
+        let held = || registry.get("agent").unwrap().demand_lease_until("schedule-am");
+
+        listening.store(true, Ordering::Relaxed);
+        wakes.tick(false).await;
+        assert_eq!(held(), None, "the planner's wake is on its way");
+        listening.store(false, Ordering::Relaxed);
+        wakes.tick(false).await;
+        assert!(held().is_some(), "no wake can arrive");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

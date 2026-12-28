@@ -23,6 +23,7 @@ mod bots;
 mod cli;
 mod company_deletion;
 mod config;
+mod deletion_bus;
 mod deployment;
 mod deployment_tombstone;
 mod discovery;
@@ -1569,6 +1570,11 @@ fn main() {
     // lease) and NATS, when configured, carries each wake to the host that
     // runs the deployment; alone, this host does both.
     let wake_settings = wake_bus::Settings::from_env().unwrap_or_else(|e| panic!("{e}"));
+    // The same servers carry admitted deletions to every host's worker.
+    let deletions = Arc::new(deletion_bus::DeletionBus::new(
+        wake_settings.clone(),
+        fleet_stores.as_ref().map(|fs| fs.host.clone()),
+    ));
     let wakes = wake_bus::Wakes::new(
         wake_settings,
         registry.clone(),
@@ -1624,6 +1630,7 @@ fn main() {
         .with_artifact_store(store_slot.clone())
         .with_private_network_controller(cfg.private_network_controller.clone())
         .with_wakes(wakes.clone())
+        .with_deletions(deletions)
         .with_fleet_store(fleet_stores.as_ref().map(|fs| fs.fleet.clone()))
         .with_fleet_admin(fleet_admin.clone())
         .with_obs_alerts(fleet_stores.as_ref().map(|fs| {

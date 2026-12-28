@@ -2,8 +2,10 @@
 //!
 //! The durable tombstones are the queue: [`scan`] lists what this host still
 //! owes and [`process`] does one item, so a restart loses nothing. A handler
-//! saves a tombstone and wakes the worker; the tick finds what peers admitted
-//! and retries what failed. Nothing else depends on how an item arrives.
+//! saves a tombstone, wakes the worker and tells the other hosts through
+//! [`crate::deletion_bus`], which also brings back what failed. While this
+//! host is not receiving from it, a scan every [`TICK`] does both. Nothing
+//! else depends on how an item arrives.
 //!
 //! Requests to artifact stores and to the daemon's tombstone API can take
 //! tens of seconds. They are made with no control-plane lock held, which is
@@ -12,6 +14,8 @@
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
+use crate::deletion_bus::{Delivery, Kind, Notice};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 /// How long an admission looks for a moment when nothing holds the locks.
@@ -27,6 +31,11 @@ const INNER_PATIENCE: Duration = Duration::from_secs(5);
 pub(super) const LOCK_POLL: Duration = Duration::from_millis(50);
 
 const TICK: Duration = Duration::from_secs(60);
+/// The longest between scans while the queue delivers. A scan finds what no
+/// message will bring: a retention that ended, or a message that was lost.
+const BACKSTOP: Duration = Duration::from_secs(10 * 60);
+/// When the queue brings back an item that found the control plane busy.
+pub(super) const BUSY_AGAIN: Duration = Duration::from_secs(5);
 /// How often finished deletions are checked again, in case a copy reappeared.
 const VERIFY: Duration = Duration::from_secs(60 * 60);
 /// Deletions in progress at once, so one slow store does not hold up the rest.
@@ -93,10 +102,67 @@ pub(super) enum Item {
     Deployment(String),
 }
 
+impl Item {
+    fn is(&self, notice: &Notice) -> bool {
+        match (self, notice.kind) {
+            (Item::Workspace(request), Kind::Workspace) => request.owner.resource == notice.id,
+            (Item::Image(name), Kind::Image) => *name == notice.id,
+            (Item::Deployment(id), Kind::Deployment) => *id == notice.id,
+            _ => false,
+        }
+    }
+}
+
+/// A deletion was durably admitted: start on it here and tell the other hosts.
+pub(super) fn admitted(state: &AdminState, kind: Kind, id: &str, operation_id: &str) {
+    state.tombstone_wake.notify_one();
+    state.deletions.publish(Notice { kind, id: id.into(), operation_id: operation_id.into() });
+}
+
+/// How a try at one item ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Done,
+    /// The locks were not to be had.
+    Busy,
+    Failed,
+}
+
+/// When to look again at an item that failed on its `attempt`th delivery.
+fn backoff(attempt: u32) -> Duration {
+    (Duration::from_secs(30) * 2u32.pow(attempt.saturating_sub(1).min(5))).min(BACKSTOP)
+}
+
+/// Whether this tick scans: always when nothing else would find the work.
+fn scan_due(listening: bool, since_last: Option<Duration>) -> bool {
+    !listening || since_last.is_none_or(|since| since >= BACKSTOP)
+}
+
+/// Answer the queue. Whether the item is finished is the record's to say, not
+/// the outcome's: a step can succeed and leave others.
+async fn settle(state: &AdminState, delivery: Delivery, outcome: Outcome) {
+    let (items, complete) = inventory(state, false);
+    let outstanding = !complete || items.iter().any(|item| item.is(&delivery.notice));
+    match outcome {
+        _ if !outstanding => delivery.done().await,
+        Outcome::Busy => delivery.again_in(BUSY_AGAIN).await,
+        Outcome::Done | Outcome::Failed => {
+            let delay = backoff(delivery.attempt);
+            delivery.again_in(delay).await;
+        }
+    }
+}
+
 /// What this host still has to do, and with `verify` what it has finished.
 /// Deployments come last: theirs waits for their children.
 pub(super) fn scan(state: &AdminState, verify: bool) -> Vec<Item> {
+    inventory(state, verify).0
+}
+
+/// [`scan`], and whether every kind of record could be read.
+fn inventory(state: &AdminState, verify: bool) -> (Vec<Item>, bool) {
     let now = now_secs();
+    let mut complete = true;
     let mut items = Vec::new();
     match state
         .autoscaler
@@ -104,7 +170,10 @@ pub(super) fn scan(state: &AdminState, verify: bool) -> Vec<Item> {
         .outstanding_workspace_tombstones(verify)
     {
         Ok(requests) => items.extend(requests.into_iter().map(Item::Workspace)),
-        Err(error) => tracing::warn!(%error, "workspace tombstone inventory unavailable"),
+        Err(error) => {
+            complete = false;
+            tracing::warn!(%error, "workspace tombstone inventory unavailable");
+        }
     }
     if state.images.is_some() {
         let tombstones = &state.registry.image_tombstones;
@@ -115,7 +184,10 @@ pub(super) fn scan(state: &AdminState, verify: bool) -> Vec<Item> {
                     .filter(|r| r.outstanding(tombstones.host(), now, verify))
                     .map(|r| Item::Image(r.name)),
             ),
-            Err(error) => tracing::warn!(%error, "image tombstone inventory unavailable"),
+            Err(error) => {
+                complete = false;
+                tracing::warn!(%error, "image tombstone inventory unavailable");
+            }
         }
     }
     let tombstones = &state.registry.deployment_tombstones;
@@ -126,23 +198,32 @@ pub(super) fn scan(state: &AdminState, verify: bool) -> Vec<Item> {
                 .filter(|r| r.outstanding(tombstones.host(), now))
                 .map(|r| Item::Deployment(r.deployment)),
         ),
-        Err(error) => tracing::warn!(%error, "deployment tombstone inventory unavailable"),
+        Err(error) => {
+            complete = false;
+            tracing::warn!(%error, "deployment tombstone inventory unavailable");
+        }
     }
-    items
+    (items, complete)
 }
 
 /// Do what can be done for one item now. What remains stays in its record,
 /// with the reason, for a later pass.
-pub(super) async fn process(state: &AdminState, item: &Item) {
+pub(super) async fn process(state: &AdminState, item: &Item) -> Outcome {
     let outcome = match item {
         Item::Workspace(request) => workspace(state, request).await,
         Item::Image(name) => image(state, name).await,
         Item::Deployment(id) => deployment(state, id).await,
     };
     match outcome {
-        Ok(true) => {}
-        Ok(false) => tracing::info!(?item, "deletion deferred: the control plane is busy"),
-        Err(error) => tracing::warn!(?item, %error, "deletion remains pending"),
+        Ok(true) => Outcome::Done,
+        Ok(false) => {
+            tracing::info!(?item, "deletion deferred: the control plane is busy");
+            Outcome::Busy
+        }
+        Err(error) => {
+            tracing::warn!(?item, %error, "deletion remains pending");
+            Outcome::Failed
+        }
     }
 }
 
@@ -257,30 +338,66 @@ impl AdminApi {
 #[async_trait]
 impl BackgroundService for TombstoneWorker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
+        let deliveries = self.0.deletions.deliveries();
+        self.run(deliveries, &mut shutdown).await;
+    }
+}
+
+impl TombstoneWorker {
+    pub(super) async fn run(&self, mut deliveries: mpsc::Receiver<Delivery>, shutdown: &mut ShutdownWatch) {
         let state = &self.0;
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut verify = tokio::time::interval_at(tokio::time::Instant::now() + VERIFY, VERIFY);
         verify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut scanned: Option<tokio::time::Instant> = None;
         let mut waiting = VecDeque::new();
+        // A delivered item, with the answer it still owes the queue. One at a
+        // time: the rest wait in the queue.
+        let mut delivered: Option<(Item, Delivery)> = None;
         let mut running = JoinSet::new();
         // Never two of the same item: its record has one writer at a time.
         let mut in_flight: HashMap<tokio::task::Id, Item> = HashMap::new();
         loop {
-            while running.len() < CONCURRENCY
-                && let Some(item) = waiting.pop_front()
-            {
+            while running.len() < CONCURRENCY {
+                let (item, delivery) = match delivered.take() {
+                    Some((item, delivery)) => (item, Some(delivery)),
+                    None => match waiting.pop_front() {
+                        Some(item) => (item, None),
+                        None => break,
+                    },
+                };
                 if in_flight.values().any(|other| *other == item) {
+                    // The try in progress may be the last one needed.
+                    if let Some(delivery) = delivery {
+                        delivery.again_in(BUSY_AGAIN).await;
+                    }
                     continue;
                 }
                 let (state, task) = (state.clone(), item.clone());
-                let handle = running.spawn(async move { process(&state, &task).await });
+                let handle = running.spawn(async move {
+                    let outcome = process(&state, &task).await;
+                    if let Some(delivery) = delivery {
+                        settle(&state, delivery, outcome).await;
+                    }
+                });
                 in_flight.insert(handle.id(), item);
             }
             tokio::select! {
-                _ = tick.tick() => waiting = scan(state, false).into(),
+                _ = tick.tick() => {
+                    if scan_due(state.deletions.listening(), scanned.map(|at| at.elapsed())) {
+                        scanned = Some(tokio::time::Instant::now());
+                        waiting = scan(state, false).into();
+                    }
+                }
                 _ = verify.tick() => waiting = scan(state, true).into(),
                 _ = state.tombstone_wake.notified() => waiting = scan(state, false).into(),
+                Some(delivery) = deliveries.recv(), if delivered.is_none() => {
+                    match scan(state, false).into_iter().find(|item| item.is(&delivery.notice)) {
+                        Some(item) => delivered = Some((item, delivery)),
+                        None => settle(state, delivery, Outcome::Failed).await,
+                    }
+                }
                 Some(done) = running.join_next_with_id(), if !running.is_empty() => {
                     let id = match done {
                         Ok((id, ())) => id,
@@ -296,5 +413,24 @@ impl BackgroundService for TombstoneWorker {
                 _ = shutdown.changed() => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failing_deletion_is_tried_less_and_less_often_but_never_given_up() {
+        let waits: Vec<u64> = [0, 1, 2, 3, 5, 6, u32::MAX].map(|n| backoff(n).as_secs()).into();
+        assert_eq!(waits, [30, 30, 60, 120, 480, 600, 600]);
+    }
+
+    #[test]
+    fn every_tick_scans_unless_the_queue_is_delivering() {
+        assert!(scan_due(false, Some(TICK)), "nothing else would find it");
+        assert!(!scan_due(true, Some(TICK)), "the queue is relied on");
+        assert!(scan_due(true, Some(BACKSTOP)), "a lost message only delays it");
+        assert!(scan_due(true, None), "what was admitted before this start");
     }
 }

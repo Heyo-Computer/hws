@@ -44,6 +44,7 @@ mod vm_recovery_console;
 
 #[path = "admin_tombstones.rs"]
 mod tombstones;
+use crate::deletion_bus::Kind;
 use tombstones::{ADMISSION_PATIENCE, try_control_plane_locks};
 
 /// The live dashboard page. Self-contained (no external fetches beyond the
@@ -208,6 +209,8 @@ struct AdminState {
     images: Option<Arc<crate::images::ImageCatalog>>,
     /// Tells the tombstone worker that a deletion was admitted.
     tombstone_wake: Arc<Notify>,
+    /// Tells every host's worker the same, over NATS when it is configured.
+    deletions: Arc<crate::deletion_bus::DeletionBus>,
     /// The global artifact store `/namespaces/:name/artifacts` fronts, with
     /// the key only app-lb holds. `None` when `APP_LB_ARTIFACT_STORE` is unset.
     artifact_store: Arc<crate::store_gateway::StoreSlot>,
@@ -442,6 +445,7 @@ impl AdminApi {
                 token_sync: Default::default(),
                 images: None,
                 tombstone_wake: Arc::default(),
+                deletions: Arc::default(),
                 artifact_store: Arc::default(),
                 wakes: None,
                 rollouts: Arc::new(crate::rollout::Rollouts::new(registry.clone(), autoscaler.clone(), jobs.clone())),
@@ -538,6 +542,11 @@ impl AdminApi {
 
     pub fn with_private_network_controller(mut self, config: Option<crate::config::PrivateNetworkController>) -> Self {
         self.state.private_network_controller = config;
+        self
+    }
+
+    pub fn with_deletions(mut self, deletions: Arc<crate::deletion_bus::DeletionBus>) -> Self {
+        self.state.deletions = deletions;
         self
     }
 
@@ -8220,7 +8229,7 @@ async fn admit_image_tombstone(State(state):State<AdminState>,axum::Extension(ca
     };
     match admitted {
         Ok(record)=>{
-            state.tombstone_wake.notify_one();
+            tombstones::admitted(&state,Kind::Image,&image,&request.operation_id);
             image_tombstone_response(&record)
         }
         Err(error)=>err(StatusCode::CONFLICT,error).into_response(),
@@ -8285,7 +8294,7 @@ async fn admit_workspace_tombstone(State(state): State<AdminState>,
         return err(StatusCode::CONFLICT,error).into_response();
     }
     // Revoking the published snapshots is the worker's: it calls the store.
-    state.tombstone_wake.notify_one();
+    tombstones::admitted(&state,Kind::Workspace,&id,&receipt.request.operation_id);
     match workspaces.workspace_tombstone(&id) {
         Ok(Some(receipt)) => workspace_tombstone_response(receipt,StatusCode::ACCEPTED),
         _ => err(StatusCode::SERVICE_UNAVAILABLE,"workspace acknowledgement unavailable").into_response(),
@@ -8346,7 +8355,7 @@ async fn admit_deployment_tombstone(State(state): State<AdminState>,
         Ok(record) => record,
         Err(error) => return err(StatusCode::CONFLICT,error).into_response(),
     };
-    state.tombstone_wake.notify_one();
+    tombstones::admitted(&state,Kind::Deployment,&id,&record.request.operation_id);
     match reconcile_deployment_tombstone(&state,&record).await {
         Ok(()) => deployment_tombstone_status(State(state.clone()),axum::Extension(caller),Path(id)).await,
         Err(error) => err(StatusCode::CONFLICT,error).into_response(),
@@ -13292,6 +13301,51 @@ mod tests {
                 within("the slow deletion", || image_state(&f, "im-slow") == "erased").await;
                 assert_eq!(delete_image(&f, "im-slow").await.0, StatusCode::OK, "a finished deletion is not pending");
                 assert_eq!(posts.load(Ordering::SeqCst), 2, "a finished deletion is not sent again");
+                stop.send(true).unwrap();
+                worker.await.unwrap();
+            }
+
+            /// What a peer does: the record is there, and this host was not told.
+            async fn admitted_elsewhere(f: &Fixture, image: &str) {
+                let spec = f.registry.get("obsolete").unwrap().spec.clone();
+                f.state.images.as_ref().unwrap().admit_tombstone(&spec, image, "delete-image", true).await.unwrap().unwrap();
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_delivered_deletion_is_started_at_once_and_answered_from_its_record() {
+                use crate::deletion_bus::{Delivery, Notice};
+                let answer = std::time::Duration::from_secs(10);
+                let (f, _, _, posts) = setup_images().await;
+                f.state.deletions.set_listening(true);
+                let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+                let (deliver, deliveries) = tokio::sync::mpsc::channel(4);
+                let worker = tombstones::TombstoneWorker::for_state(f.state.clone());
+                let worker = tokio::spawn(async move { worker.run(deliveries, &mut shutdown).await });
+                // Let the scan it starts with find nothing.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                admitted_elsewhere(&f, "im-fast").await;
+                let send = |attempt| {
+                    let notice = Notice { kind: Kind::Image, id: "im-fast".into(), operation_id: "delete-image".into() };
+                    let (delivery, answered) = Delivery::for_test(notice, attempt);
+                    let deliver = deliver.clone();
+                    async move { deliver.send(delivery).await.ok().unwrap(); answered }
+                };
+
+                // Busy: not done, and wanted back soon.
+                let capture = f.registry.retirement_gate.read().await;
+                let mut answered = send(1).await;
+                assert_eq!(tokio::time::timeout(answer, answered.recv()).await.unwrap(), Some(Some(tombstones::BUSY_AGAIN)));
+                assert_eq!((image_state(&f, "im-fast"), posts.load(Ordering::SeqCst)), (json!("retaining"), 0));
+                drop(capture);
+
+                let mut answered = send(2).await;
+                assert_eq!(tokio::time::timeout(answer, answered.recv()).await.unwrap(), Some(None), "done");
+                assert_eq!((image_state(&f, "im-fast"), posts.load(Ordering::SeqCst)), (json!("erased"), 1));
+
+                // A repeat of a finished deletion is answered and not run.
+                let mut answered = send(3).await;
+                assert_eq!(tokio::time::timeout(answer, answered.recv()).await.unwrap(), Some(None));
+                assert_eq!(posts.load(Ordering::SeqCst), 1);
                 stop.send(true).unwrap();
                 worker.await.unwrap();
             }
