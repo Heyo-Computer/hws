@@ -798,33 +798,6 @@ impl Jobs {
         Ok(image.to_string())
     }
 
-    /// Publish host-only images in the background, one deployment at a time:
-    /// a first pass shortly after startup, then every ten minutes for
-    /// whatever failed or appeared since. A failure waits an hour.
-    pub fn spawn_publish_backfill(self: &Arc<Self>) {
-        let jobs = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-            loop {
-                jobs.publish_backfill_pass().await;
-                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            }
-        });
-    }
-
-    /// Publish the host-only images a deployment on another host is waiting
-    /// for, whatever `APP_LB_PUBLISH_HOST_IMAGES` says: without it that
-    /// deployment can never boot. Only wanted images are uploaded.
-    pub fn spawn_publish_wanted(self: &Arc<Self>) {
-        let jobs = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                jobs.publish_pass(|registry, spec| registry.wanted_elsewhere(spec)).await;
-            }
-        });
-    }
-
     async fn publish_backfill_pass(self: &Arc<Self>) {
         self.publish_pass(|_, _| true).await;
     }
@@ -2998,6 +2971,56 @@ impl Jobs {
                     tail.join(" / ")
                 }
             ))
+        }
+    }
+}
+
+/// Publishes host-only images in the background. A service, not a task spawned
+/// while `main` wires things up: no Tokio runtime exists until the server runs.
+pub struct ImagePublisher {
+    jobs: Arc<Jobs>,
+    /// Every image this host alone has (`APP_LB_PUBLISH_HOST_IMAGES`).
+    all: bool,
+    /// Those a deployment on another host is waiting for, whatever `all` says:
+    /// without them it can never boot. Only wanted images are uploaded.
+    wanted: bool,
+}
+
+impl ImagePublisher {
+    pub fn new(jobs: Arc<Jobs>, all: bool, wanted: bool) -> Self {
+        Self { jobs, all, wanted }
+    }
+
+    /// A first pass shortly after startup, then every ten minutes for whatever
+    /// failed or appeared since. A failure waits an hour.
+    async fn publish_all(&self) {
+        if !self.all {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        loop {
+            self.jobs.publish_backfill_pass().await;
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    }
+
+    async fn publish_wanted(&self) {
+        if !self.wanted {
+            return;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            self.jobs.publish_pass(|registry, spec| registry.wanted_elsewhere(spec)).await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl pingora_core::services::background::BackgroundService for ImagePublisher {
+    async fn start(&self, mut shutdown: pingora_core::server::ShutdownWatch) {
+        tokio::select! {
+            _ = async { tokio::join!(self.publish_all(), self.publish_wanted()) } => {}
+            _ = shutdown.changed() => {}
         }
     }
 }

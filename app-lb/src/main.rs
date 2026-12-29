@@ -1391,12 +1391,11 @@ fn main() {
     // Off unless asked for: a host's first pass uploads every host-only image
     // it runs (us5: 68 images, ~65 GB). `POST /deployments/:id/publish-image`
     // publishes one on demand either way.
-    if matches!(std::env::var("APP_LB_PUBLISH_HOST_IMAGES").as_deref(), Ok("1" | "true" | "yes" | "on")) {
-        jobs.spawn_publish_backfill();
-    }
-    if registry.fleet_host().is_some() {
-        jobs.spawn_publish_wanted();
-    }
+    let image_publisher = jobs::ImagePublisher::new(
+        jobs.clone(),
+        matches!(std::env::var("APP_LB_PUBLISH_HOST_IMAGES").as_deref(), Ok("1" | "true" | "yes" | "on")),
+        registry.fleet_host().is_some(),
+    );
     autoscaler.set_images(image_catalog.clone());
     // Each fleet host pulls its own copy of every `spread` site placed on it.
     let site_sync = registry
@@ -1795,6 +1794,7 @@ fn main() {
     server.add_service(background_service("schedules", wake_bus::Scheduler(wakes)));
     // Offloads idle images one at a time, standing down while pools boot.
     server.add_service(background_service("images", images::ImagePacer::new(image_catalog.clone())));
+    server.add_service(background_service("image-publisher", image_publisher));
     // Pulls and holds APP_LB_IMAGE_WARM, so its first VM is never a cold fetch.
     server.add_service(background_service("image-warmer", images::ImageWarmer::new(image_catalog)));
     let proxy_handle = server.add_service(proxy_svc);

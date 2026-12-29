@@ -1,0 +1,140 @@
+//! Starts the real program and waits until it serves.
+//!
+//! `main` wires everything up before any Tokio runtime exists, so a stray
+//! `tokio::spawn` there compiles, passes every unit test and stops app-lb from
+//! starting. Nothing here reaches a real daemon, store or network service.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct AppLb(Child, tempfile::TempDir);
+impl Drop for AppLb {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        // The forwarding worker is built to outlive app-lb, in a process group
+        // of its own. This one's control directory is inside the test's.
+        let ours = self.1.path().to_string_lossy().into_owned();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<libc::pid_t>() else { continue };
+            let args = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let args = String::from_utf8_lossy(&args);
+            if args.contains("--forwarding-worker") && args.contains(&ours) {
+                // SAFETY: a plain signal to the worker just identified.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+fn get(addr: SocketAddr, path: &str) -> Option<String> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    Some(out)
+}
+
+/// Every optional background task that needs no outside service is on.
+fn starts(extra: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, admin, nowhere) = (free_addr(), free_addr(), free_addr());
+    let log = dir.path().join("log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_app-lb"));
+    command
+        .env_clear()
+        .current_dir(dir.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("APP_LB_INSTANCE_LOCK", dir.path().join("instance.lock"))
+        .env("APP_LB_STATE_PATH", dir.path().join("state.json"))
+        .env("APP_LB_SECRETS_PATH", dir.path().join("secrets.json"))
+        .env("APP_LB_TOKENS_PATH", dir.path().join("tokens.json"))
+        .env("APP_LB_GUARD_PATH", dir.path().join("guard.json"))
+        .env("APP_LB_ACME_DIR", dir.path().join("acme"))
+        .env("APP_LB_BUILD_DIR", dir.path().join("builds"))
+        .env("APP_LB_SITES_DIR", dir.path().join("sites"))
+        .env("APP_LB_PROXY_ADDR", proxy.to_string())
+        .env("APP_LB_ADMIN_ADDR", admin.to_string())
+        .env("APP_LB_DAEMON_URL", format!("http://{nowhere}"))
+        .env("APP_LB_NATS_URL", format!("nats://{nowhere}"))
+        .env("APP_LB_PUBLISH_HOST_IMAGES", "1")
+        .envs(extra.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out);
+    let mut app = AppLb(command.spawn().unwrap(), dir);
+    let report = |what: &str| -> ! {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<_> = text.lines().rev().take(25).collect();
+        panic!("{what}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = app.0.try_wait().unwrap() {
+            report(&format!("app-lb exited while starting: {status}"));
+        }
+        // The listener is up and a request crosses the forwarding worker.
+        if get(admin, "/healthz").is_some_and(|r| r.starts_with("HTTP/1.1 200"))
+            && get(proxy, "/").is_some_and(|r| r.starts_with("HTTP/1.1 "))
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            report("app-lb did not serve within a minute");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Services start together; one that panics at once would show up by now.
+    std::thread::sleep(Duration::from_secs(1));
+    if let Some(status) = app.0.try_wait().unwrap() {
+        report(&format!("app-lb exited just after starting: {status}"));
+    }
+    if std::fs::read_to_string(&log).unwrap().contains("panicked at") {
+        report("a part of app-lb panicked while starting");
+    }
+}
+
+#[test]
+fn a_single_host_starts() {
+    starts(&[]);
+}
+
+/// A fleet host runs tasks a single host does not. In a database of its own:
+/// the fleet store is one per database and is seeded by its first host.
+#[test]
+#[ignore = "requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
+fn a_fleet_host_starts() {
+    let url = std::env::var("APP_LB_FLEET_TEST_DATABASE_URL").expect("APP_LB_FLEET_TEST_DATABASE_URL");
+    let name = format!("startup_{}", std::process::id());
+    let sql = |statement: String| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            client.batch_execute(&statement).await.unwrap();
+        });
+    };
+    let mut own = reqwest::Url::parse(&url).unwrap();
+    own.set_path(&name);
+    sql(format!("CREATE DATABASE {name}"));
+    let result = std::panic::catch_unwind(|| {
+        starts(&[
+            ("APP_LB_FLEET_DATABASE_URL", own.as_str()),
+            ("APP_LB_FLEET_HOST", "host-a"),
+            ("APP_LB_SECRET_KEY", "a test key that seals nothing real"),
+        ])
+    });
+    sql(format!("DROP DATABASE {name} WITH (FORCE)"));
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
