@@ -233,19 +233,22 @@ fn decide(
     if hash != intent.desired_spec_sha256 {
         return Decision::ConcurrentEdit;
     }
-    if matches!(phase, "rolling_back" | "verifying_rollback") || expired {
+    let rollback_started = matches!(phase, "rolling_back" | "verifying_rollback");
+    if !rollback_started && workspace_ready(snapshot)
+        && singleton(snapshot).is_some_and(|(id, healthy)| healthy && id != intent.source_sandbox_id)
+    {
+        // A late observation of a ready replacement still needs the exact live
+        // revision check. A failed check after the deadline starts rollback.
+        return Decision::VerifyReplacement;
+    }
+    if rollback_started || expired {
         return if workspace_ready(snapshot) {
             Decision::PutRollback
         } else {
             Decision::WaitRollbackCapture
         };
     }
-    match singleton(snapshot) {
-        Some((id, true)) if id != intent.source_sandbox_id && workspace_ready(snapshot) => {
-            Decision::VerifyReplacement
-        }
-        _ => Decision::WaitReplacement,
-    }
+    Decision::WaitReplacement
 }
 
 async fn snapshot(http: &reqwest::Client, endpoint: &str, token: &str) -> Result<Value> {
@@ -690,7 +693,10 @@ async fn reconcile(
                 }
             }
             Decision::ConcurrentEdit => {
-                let note = masker.mask("deployment spec changed concurrently; stateful rollout outcome remains unresolved");
+                let note = masker.mask(&format!(
+                    "deployment spec differs from rollout intent (observed {}, original {}, desired {}); stateful rollout outcome remains unresolved",
+                    digest(&current["spec"]), intent.original_spec_sha256, intent.desired_spec_sha256,
+                ));
                 d.store
                     .update_service_deployment(
                         &id,
@@ -886,6 +892,19 @@ mod tests {
             decide(&s, &i, "verifying", false, false),
             Decision::WaitReplacement
         );
+    }
+    #[test]
+    fn late_verification_does_not_roll_back_a_ready_replacement() {
+        let i = intent();
+        let mut s = json!({"spec":desired_spec(spec(),&target(),"https://store.test","new-artifact","same-revision").unwrap(),
+            "vms":[{"sandbox_id":"new-vm","healthy":true,"draining":false}],"workspace":{"phase":"idle","push_pending":false}});
+        assert_eq!(decide(&s, &i, "verifying", true, true), Decision::VerifyReplacement);
+        assert_eq!(decide(&s, &i, "rolling_back", true, true), Decision::PutRollback);
+        s["workspace"]["push_pending"] = json!(true);
+        assert_eq!(decide(&s, &i, "verifying", true, true), Decision::WaitRollbackCapture);
+        s["workspace"]["push_pending"] = json!(false);
+        s["vms"][0]["healthy"] = json!(false);
+        assert_eq!(decide(&s, &i, "verifying", true, true), Decision::PutRollback);
     }
     #[test]
     fn identical_fingerprint_is_verified_without_put() {
