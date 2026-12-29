@@ -652,6 +652,47 @@ jobs:
         assert!(crate::submission_queue::publication_guard(&store, "ab").await.is_err());
     }
 
+    /// The queue holds its lane through Git commands that can take far longer
+    /// than any one statement may.
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
+    async fn publication_outwaits_a_busy_lane_beyond_the_statement_timeout() {
+        use std::time::Duration;
+        let (first, url, dir) = fixture().await;
+        add_run(&first, "A", "release.yml", "queued").await;
+        add_run(&first, "a", "release.yml", "queued").await;
+        sqlx::raw_sql("INSERT INTO ci_submission_queue(id,repository,target_ref,request,policy)
+                VALUES('A','repo','refs/heads/main','{}','{}');
+            INSERT INTO ci_submission_candidate(id,request_id,base_sha,release_run_id) VALUES('a','A','M','a');
+            INSERT INTO ci_submission_lane VALUES('repo','refs/heads/main','M')").execute(first.pool()).await.unwrap();
+        add_run(&first, "a-test", "build.yml", "success").await;
+        let mut tx = first.pool().begin().await.unwrap();
+        record(&mut tx, "a", &["a-test".into()]).await.unwrap();
+        tx.commit().await.unwrap();
+        let store = Store::connect(&url, dir.path().join("short"), Duration::from_millis(300)).await.unwrap();
+        let hold = async || {
+            let mut lane = first.pool().begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('repo:refs/heads/main', 18))")
+                .execute(&mut *lane).await.unwrap();
+            lane
+        };
+
+        let lane = hold().await;
+        let (guard, ()) = tokio::join!(crate::submission_queue::publication_guard(&store, "a"), async {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            lane.rollback().await.unwrap();
+        });
+        let mut guard = guard.unwrap().unwrap();
+        // Only the wait is exempt from the limit.
+        assert!(sqlx::query("SELECT pg_sleep(1)").execute(&mut *guard).await.is_err());
+        drop(guard);
+
+        let _lane = hold().await;
+        let error = crate::submission_queue::publication_guard_within(&store, "a", Duration::from_millis(500))
+            .await.unwrap_err().to_string();
+        assert!(error.contains("stayed busy") && error.contains("nothing was published"), "{error}");
+    }
+
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
     async fn frozen_gate_handles_reverse_completion_restart_and_artifact_scope() {

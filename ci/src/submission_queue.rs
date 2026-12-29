@@ -15,6 +15,34 @@ use serde_json::Value;
 use sqlx::Row;
 use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, sync::Arc, time::Duration};
 
+/// How long a publication waits for its lane. The lane's holder may be waiting
+/// out several stalled Git commands, and giving up here throws away finished
+/// validations.
+const PUBLICATION_PATIENCE: Duration = Duration::from_secs(600);
+/// The same for a request someone is waiting on.
+const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Take the lane's lock until `tx` ends, waiting up to `patience` whatever the
+/// connection's statement timeout is. PostgreSQL grants it in order of arrival,
+/// so the reconciler cannot keep taking it first.
+async fn lock_lane(tx: &mut sqlx::PgConnection, repository: &str, target: &str, patience: Duration) -> Result<()> {
+    let usual: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')").fetch_one(&mut *tx).await?;
+    let limit = "SELECT set_config('statement_timeout',$1,true)";
+    sqlx::query(limit).bind(patience.as_millis().to_string()).execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 18))")
+        .bind(format!("{repository}:{target}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| match error.as_database_error().and_then(|e| e.code()).as_deref() {
+            Some("57014") => anyhow::anyhow!(
+                "the submission queue for {target} stayed busy for {} seconds, usually because Git is not answering; nothing was published",
+                patience.as_secs()),
+            _ => error.into(),
+        })?;
+    sqlx::query(limit).bind(usual).execute(&mut *tx).await?;
+    Ok(())
+}
+
 pub(crate) async fn admit(
     d: &Dispatcher,
     submitted: &SubmitRequest,
@@ -48,10 +76,7 @@ pub(crate) async fn admit(
     let request = serde_json::to_value(&req)?;
     let policy = serde_json::to_value(policy)?;
     let mut tx = d.store.pool().begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 18))")
-        .bind(format!("{}:{target}", run.repo_url))
-        .execute(&mut *tx)
-        .await?;
+    lock_lane(&mut tx, &run.repo_url, &target, REQUEST_PATIENCE).await?;
     let previous: Option<String> = sqlx::query_scalar(
         "SELECT id FROM ci_submission_queue
         WHERE repository=$1 AND target_ref=$2 AND request=$3 AND policy=$4 AND status='pending'",
@@ -162,6 +187,14 @@ pub(crate) async fn publication_guard(
     store: &Store,
     run: &str,
 ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+    publication_guard_within(store, run, PUBLICATION_PATIENCE).await
+}
+
+pub(crate) async fn publication_guard_within(
+    store: &Store,
+    run: &str,
+    patience: Duration,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
     let row = sqlx::query(
         "SELECT q.id,q.repository,q.target_ref FROM ci_submission_candidate c
         JOIN ci_submission_queue q ON q.id=c.request_id WHERE c.release_run_id=$1",
@@ -171,14 +204,7 @@ pub(crate) async fn publication_guard(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let mut tx = store.pool().begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 18))")
-        .bind(format!(
-            "{}:{}",
-            row.get::<&str, _>("repository"),
-            row.get::<&str, _>("target_ref")
-        ))
-        .execute(&mut *tx)
-        .await?;
+    lock_lane(&mut tx, row.get("repository"), row.get("target_ref"), patience).await?;
     sqlx::query("SELECT id FROM ci_run WHERE id=ANY($1) ORDER BY id FOR SHARE")
         .bind(vec![run, row.get::<&str, _>("id")])
         .fetch_all(&mut *tx)
@@ -194,7 +220,10 @@ pub(crate) async fn publication_guard(
 /// normal merge action (including artifact publication), never synthesize its
 /// success from a Git ref. Cancelled owners and unresolved workers stay fenced.
 pub(crate) async fn recover_publication(d: &Dispatcher, run: &str) -> Result<bool> {
-    let Some(mut tx) = publication_guard(&d.store, run).await? else { return Ok(false) };
+    let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_release WHERE run_id=$1)")
+        .bind(run).fetch_one(d.store.pool()).await?;
+    if !recorded { return revive_publication(d, run).await; }
+    let Some(mut tx) = publication_guard_within(&d.store, run, REQUEST_PATIENCE).await? else { return Ok(false) };
     // publication_guard holds share locks for cancellation. Upgrade the release
     // row before admitting a retry so two callers cannot both reset its jobs.
     let status: String = sqlx::query_scalar("SELECT status FROM ci_run WHERE id=$1 FOR UPDATE")
@@ -204,24 +233,7 @@ pub(crate) async fn recover_publication(d: &Dispatcher, run: &str) -> Result<boo
         AND status IN ('prepared','unknown','published'))")
         .bind(run).fetch_one(&mut *tx).await?;
     if !receipt { return Ok(false); }
-    ensure!(!d.store.has_unresolved_execution(run).await?, "publication still owns unresolved execution");
-    let jobs = sqlx::query("SELECT id,status,plan FROM ci_job WHERE run_id=$1 FOR UPDATE")
-        .bind(run).fetch_all(&mut *tx).await?;
-    let mut merge = None;
-    for job in &jobs {
-        let plan: crate::plan::JobPlan = serde_json::from_value(job.get("plan"))?;
-        let is_merge = plan.steps.iter().any(|s| s.uses.as_deref() == Some("ci/merge-release"));
-        if is_merge {
-            if job.get::<&str,_>("status") == "success" { return Ok(false); }
-            ensure!(merge.is_none() && plan.steps.len() == 1 && job.get::<&str,_>("status") == "failure",
-                "publication recovery requires one failed merge-only job");
-            merge = Some(job.get::<String,_>("id"));
-        }
-    }
-    let merge = merge.ok_or_else(|| anyhow::anyhow!("publication has no merge job"))?;
-    ensure!(jobs.iter().all(|job| job.get::<&str,_>("id") == merge
-        || matches!(job.get::<&str,_>("status"), "success" | "skipped")),
-        "other release work must settle before publication recovery");
+    let Some(merge) = failed_merge(d, &mut tx, run).await? else { return Ok(false) };
     let owner = sqlx::query("SELECT q.status,r.status AS parent_status,q.policy,q.repository
         FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
         JOIN ci_run r ON r.id=q.id WHERE c.release_run_id=$1")
@@ -231,17 +243,127 @@ pub(crate) async fn recover_publication(d: &Dispatcher, run: &str) -> Result<boo
     let policy = crate::release_policy::select(d.config.release_policies.as_deref(), owner.get("repository"))?
         .ok_or_else(|| anyhow::anyhow!("publication policy was removed"))?;
     ensure!(owner.get::<Value,_>("policy") == serde_json::to_value(policy)?, "publication policy changed");
+    requeue_merge(&mut tx, run, &merge, "explicit recovery replays the exact persisted publication").await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// The one job to repeat: a merge-only job that failed when every other job of
+/// the run had settled. `None` when the merge itself succeeded.
+async fn failed_merge(d: &Dispatcher, tx: &mut sqlx::PgConnection, run: &str) -> Result<Option<String>> {
+    ensure!(!d.store.has_unresolved_execution(run).await?, "publication still owns unresolved execution");
+    let jobs = sqlx::query("SELECT id,status,plan FROM ci_job WHERE run_id=$1 FOR UPDATE")
+        .bind(run).fetch_all(&mut *tx).await?;
+    let mut merge = None;
+    for job in &jobs {
+        let plan: crate::plan::JobPlan = serde_json::from_value(job.get("plan"))?;
+        let is_merge = plan.steps.iter().any(|s| s.uses.as_deref() == Some("ci/merge-release"));
+        if is_merge {
+            if job.get::<&str,_>("status") == "success" { return Ok(None); }
+            ensure!(merge.is_none() && plan.steps.len() == 1 && job.get::<&str,_>("status") == "failure",
+                "publication recovery requires one failed merge-only job");
+            merge = Some(job.get::<String,_>("id"));
+        }
+    }
+    let merge = merge.ok_or_else(|| anyhow::anyhow!("publication has no merge job"))?;
+    ensure!(jobs.iter().all(|job| job.get::<&str,_>("id") == merge
+        || matches!(job.get::<&str,_>("status"), "success" | "skipped")),
+        "other release work must settle before publication recovery");
     ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ci_submission WHERE retry_of=$1)")
         .bind(run).fetch_one(&mut *tx).await?, "publication already has a retry descendant");
+    Ok(Some(merge))
+}
+
+async fn requeue_merge(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, run: &str, merge: &str, reason: &str) -> Result<()> {
     sqlx::query("UPDATE ci_step SET status='pending',finished_at=NULL,exit_code=NULL,error=NULL
-        WHERE job_id=$1").bind(&merge).execute(&mut *tx).await?;
+        WHERE job_id=$1").bind(merge).execute(&mut **tx).await?;
     sqlx::query("UPDATE ci_job SET status='pending',finished_at=NULL,error=NULL,executor_boot=NULL,
         runner_hd_id=NULL,sandbox_id=NULL,fingerprint=NULL WHERE run_id=$1 AND (id=$2 OR status='skipped')")
-        .bind(run).bind(&merge).execute(&mut *tx).await?;
+        .bind(run).bind(merge).execute(&mut **tx).await?;
     sqlx::query("UPDATE ci_run SET status='queued',finished_at=NULL,error=NULL WHERE id=$1")
+        .bind(run).execute(&mut **tx).await?;
+    Store::add_event(tx, run, Some(merge), None, None, "ci.run.status.v1", "queued",
+        Some(reason)).await?;
+    Ok(())
+}
+
+/// The failed publication of a submission, when `owner` is one that ended
+/// before anything was published.
+pub(crate) async fn unpublished_attempt(store: &Store, owner: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT c.release_run_id FROM ci_submission_candidate c
+        JOIN ci_submission_queue q ON q.id=c.request_id JOIN ci_run r ON r.id=c.release_run_id
+        WHERE q.id=$1 AND q.status='failure' AND r.status='failure'
+        AND NOT EXISTS(SELECT 1 FROM ci_release p WHERE p.run_id=r.id)
+        ORDER BY r.finished_at DESC NULLS LAST,r.id DESC LIMIT 1")
+        .bind(owner).fetch_optional(store.pool()).await?)
+}
+
+/// Repeat only the merge of a submission that passed validation and then failed
+/// before its intent was recorded, so nothing can have been pushed. By now the
+/// queue has usually rejected the submission; it gets its old place back.
+///
+/// Its validations describe one exact tree on one exact base, so this is
+/// refused once the target has moved or a newer head was submitted.
+async fn revive_publication(d: &Dispatcher, run: &str) -> Result<bool> {
+    let Some(row) = sqlx::query("SELECT q.id,q.repository,q.target_ref,q.policy,c.base_sha,r.workflow_id
+        FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
+        JOIN ci_run r ON r.id=q.id WHERE c.release_run_id=$1")
+        .bind(run).fetch_optional(d.store.pool()).await? else { return Ok(false) };
+    let (owner, repository, target): (&str, &str, &str) = (row.get("id"), row.get("repository"), row.get("target_ref"));
+    let policy = crate::release_policy::select(d.config.release_policies.as_deref(), repository)?
+        .ok_or_else(|| anyhow::anyhow!("publication policy was removed"))?;
+    ensure!(row.get::<Value,_>("policy") == serde_json::to_value(&policy)?, "publication policy changed");
+    registration(d, owner, policy.namespace.as_deref().unwrap_or("")).await?;
+    let token = merge_token(d, &policy, row.get("workflow_id")).await?;
+
+    let mut tx = d.store.pool().begin().await?;
+    lock_lane(&mut tx, repository, target, REQUEST_PATIENCE).await?;
+    sqlx::query("SELECT id FROM ci_run WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+        .bind(vec![run, owner]).fetch_all(&mut *tx).await?;
+    let state = sqlx::query("SELECT q.status,r.status AS run_status,p.status AS parent_status,
+        c.sha IS NOT NULL AND c.ref_cleanup_started_at IS NULL AS retained,
+        EXISTS(SELECT 1 FROM ci_release WHERE run_id=r.id) AS recorded,
+        EXISTS(SELECT 1 FROM ci_submission_validation v WHERE v.release_run_id=r.id)
+            AND NOT EXISTS(SELECT 1 FROM ci_submission_validation v JOIN ci_run x ON x.id=v.validation_run_id
+                WHERE v.release_run_id=r.id AND x.status<>'success') AS validated,
+        EXISTS(SELECT 1 FROM ci_submission_queue n JOIN ci_run nr ON nr.id=n.id
+            WHERE n.repository=q.repository AND n.target_ref=q.target_ref AND n.position>q.position
+            AND nr.git_ref=p.git_ref AND nr.namespace=p.namespace) AS superseded,
+        EXISTS(SELECT 1 FROM ci_submission_queue o JOIN ci_submission_candidate oc ON oc.request_id=o.id
+            WHERE o.repository=q.repository AND o.target_ref=q.target_ref AND o.status='pending' AND o.id<>q.id
+            AND (EXISTS(SELECT 1 FROM ci_release p WHERE p.run_id=oc.release_run_id)
+                OR EXISTS(SELECT 1 FROM ci_job j WHERE j.run_id=oc.release_run_id
+                    AND j.status IN ('queued','running')))) AS publishing
+        FROM ci_submission_candidate c JOIN ci_submission_queue q ON q.id=c.request_id
+        JOIN ci_run r ON r.id=c.release_run_id JOIN ci_run p ON p.id=q.id WHERE c.release_run_id=$1")
+        .bind(run).fetch_one(&mut *tx).await?;
+    if state.get::<&str,_>("run_status") != "failure" { return Ok(false); }
+    ensure!(!state.get::<bool,_>("recorded"), "publication was recorded meanwhile; retry");
+    ensure!(matches!(state.get::<&str,_>("status"), "pending" | "failure")
+        && state.get::<&str,_>("parent_status") != "cancelled",
+        "cancelled or completed submissions cannot recover publication");
+    ensure!(state.get::<bool,_>("validated"), "the submission did not pass validation; submit a fix");
+    ensure!(state.get::<bool,_>("retained"), "the validated candidate is no longer retained; submit the source branch again");
+    ensure!(!state.get::<bool,_>("superseded"), "this branch has a newer submission; retry that one");
+    ensure!(!state.get::<bool,_>("publishing"), "another submission is being published; retry when it has finished");
+    let Some(merge) = failed_merge(d, &mut tx, run).await? else { return Ok(false) };
+    // Read under the lock: nothing else that publishes through CI can move it.
+    let base: &str = row.get("base_sha");
+    let head = crate::release_git::tip(repository, target, &token).await.map_err(anyhow::Error::msg)?;
+    ensure!(head == base, "{target} moved after this submission was validated; submit the source branch again");
+
+    sqlx::query("INSERT INTO ci_submission_lane(repository,target_ref,sha) VALUES($1,$2,$3)
+        ON CONFLICT(repository,target_ref) DO UPDATE SET sha=EXCLUDED.sha")
+        .bind(repository).bind(target).bind(&head).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_submission_candidate SET obsolete=false,retired_at=NULL WHERE release_run_id=$1")
         .bind(run).execute(&mut *tx).await?;
-    Store::add_event(&mut tx, run, Some(&merge), None, None, "ci.run.status.v1", "queued",
-        Some("explicit recovery replays the exact persisted publication")).await?;
+    sqlx::query("UPDATE ci_submission_queue SET status='pending',error=NULL WHERE id=$1")
+        .bind(owner).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ci_run SET status='queued',finished_at=NULL,error=NULL WHERE id=$1")
+        .bind(owner).execute(&mut *tx).await?;
+    let reason = "explicit recovery repeats a merge that failed before publishing anything";
+    Store::add_event(&mut tx, owner, None, None, None, "ci.run.status.v1", "queued", Some(reason)).await?;
+    requeue_merge(&mut tx, run, &merge, reason).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -1356,6 +1478,7 @@ mod tests {
         assert!(d.store.jobs_of(&ab_run).await.unwrap().iter().all(|job|
             job.status == "failure" && job.error.as_deref().unwrap_or("").contains("cancelled")));
         assert_eq!(git(&["rev-parse", "main"]), published_tip);
+        if repo.is_none() { exercise_unpublished_recovery(&d, &requests[0], &git).await; }
         }
         let d = Arc::new(d);
         if deep {
@@ -1418,6 +1541,104 @@ mod tests {
             .execute(&admin)
             .await
             .unwrap();
+    }
+
+    /// The merge fails before recording anything, as when its lane stays busy:
+    /// the queue rejects the submission, and a retry repeats only the merge.
+    async fn exercise_unpublished_recovery(d: &Dispatcher, like: &SubmitRequest, git: &impl Fn(&[&str]) -> String) {
+        // What came before leaves an uncertain publication, which pauses the lane.
+        sqlx::query("UPDATE ci_submission_queue SET status='cancelled' WHERE status='pending'")
+            .execute(d.store.pool()).await.unwrap();
+        let repository = like.repository.url.as_str();
+        let workflow = ".ci/workflows/build.yml";
+        git(&["checkout", "main"]);
+        let valid = git(&["show", &format!("main~1:{workflow}")]);
+        std::fs::write(std::path::Path::new(repository).join(workflow), valid + "\n").unwrap();
+        git(&["commit", "-am", "repair the workflow"]);
+        let trunk = git(&["rev-parse", "main"]);
+        git(&["checkout", "-b", "late"]);
+        std::fs::write(std::path::Path::new(repository).join("late"), "late").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "late"]);
+        git(&["checkout", "--detach", "main"]);
+        let source = crate::release_git::build_source(repository, "refs/heads/late", None, &[workflow.into()], "", 10000).await.unwrap();
+        let mut request = like.clone();
+        request.r#ref = "refs/heads/late".into();
+        request.after = source.base_revision.clone();
+        request.repository.release_base_sha = Some(trunk.clone());
+        request.source.bytes = None;
+        request.source.content_base64 = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&source).unwrap());
+        let owner = d.submit(&request, None, None).await.unwrap().submission.unwrap();
+        reconcile(d).await.unwrap();
+        let candidate = sqlx::query("SELECT sha,release_run_id FROM ci_submission_candidate WHERE request_id=$1 AND NOT obsolete")
+            .bind(&owner).fetch_one(d.store.pool()).await.unwrap();
+        let (sha, run): (String, String) = (candidate.get("sha"), candidate.get("release_run_id"));
+        let validations = crate::submission::validations(&d.store, &run).await.unwrap();
+        let validated = async |status: &str| {
+            sqlx::query("UPDATE ci_run SET status=$2 WHERE id=ANY($1)")
+                .bind(&validations).bind(status).execute(d.store.pool()).await.unwrap();
+        };
+        for validation in &validations {
+            for job in d.store.jobs_of(validation).await.unwrap() {
+                let plan: crate::plan::JobPlan = serde_json::from_value(job.plan.clone()).unwrap();
+                for (index, _) in plan.steps.iter().enumerate() {
+                    let step = crate::store::step_id(&job.id, index);
+                    d.store.create_step(&step, &job.id, index as i32, "fixture", None).await.unwrap();
+                    d.store.finish_step(&step, crate::store::StepStatus::Success, Some(0), None).await.unwrap();
+                }
+                d.store.set_job_status(&job.id, crate::store::JobStatus::Success, None).await.unwrap();
+            }
+        }
+        let status = async |id: &str| d.store.get_run(id).await.unwrap().unwrap().status;
+        let fail_merge = async || {
+            for table in ["UPDATE ci_job SET status='failure' WHERE run_id=$1", "UPDATE ci_run SET status='failure' WHERE id=$1"] {
+                sqlx::query(table).bind(&run).execute(d.store.pool()).await.unwrap();
+            }
+            reconcile(d).await.unwrap();
+            assert_eq!(status(&owner).await, "failure");
+        };
+        let refused = async |why: &str| {
+            let error = d.rerun(&owner, true, None).await.err().expect("must be refused").to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(status(&owner).await, "failure");
+        };
+        fail_merge().await;
+
+        validated("failure").await;
+        refused("did not pass validation").await;
+        validated("success").await;
+        // Its validations say nothing about a target that moved since.
+        git(&["checkout", "main"]);
+        git(&["commit", "--allow-empty", "-m", "moved"]);
+        refused("moved after this submission was validated").await;
+        git(&["reset", "--hard", &trunk]);
+        git(&["checkout", "--detach"]);
+        // Nor may an older head overtake a newer one of the same branch.
+        let mut newer = request.clone();
+        newer.before = trunk.clone();
+        let newer = d.submit(&newer, None, None).await.unwrap().submission.unwrap();
+        assert_ne!(newer, owner);
+        refused("newer submission").await;
+        sqlx::query("DELETE FROM ci_submission_queue WHERE id=$1").bind(&newer).execute(d.store.pool()).await.unwrap();
+
+        // By either id: the submission's, which people see, or the merge run's.
+        let count = async || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ci_run").fetch_one(d.store.pool()).await.unwrap();
+        let runs = count().await;
+        for id in [&run, &owner] {
+            let retried = d.rerun(id, true, None).await.unwrap();
+            assert_eq!(retried.run_ids, [run.clone()]);
+            assert_eq!(status(&owner).await, "queued");
+            reconcile(d).await.unwrap();
+            assert_eq!(gate(&d.store, &run).await.unwrap(), Gate::Ready);
+            if id == &run { fail_merge().await; }
+        }
+        assert_eq!(count().await, runs, "nothing is validated or built again");
+        let job = d.store.jobs_of(&run).await.unwrap().remove(0);
+        d.store.start_job(&job.id, "fixture", "fixture", "fixture", 1).await.unwrap();
+        let msg = crate::bus::JobMessage { run_id: run.clone(), job_id: job.id.clone(), job_key: job.job_key.clone() };
+        let plan = serde_json::from_value(job.plan.clone()).unwrap();
+        crate::release::merge(&d.store, &msg, &plan, &[], &Default::default(), "fixture").await.unwrap();
+        assert_eq!(git(&["rev-parse", "main"]), sha);
     }
 
     async fn exercise_budget(d: &mut Dispatcher, owners: &[String], base: &str, git: &impl Fn(&[&str]) -> String) {

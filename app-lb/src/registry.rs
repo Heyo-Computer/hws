@@ -486,7 +486,7 @@ impl Registry {
                 continue;
             };
             record.spec.normalize();
-            if let Err(e) = record.spec.validate() {
+            if let Err(e) = record.spec.validate_stored() {
                 tracing::warn!(id = %record.spec.id, error = %e, "skipping an invalid fleet deployment");
                 continue;
             }
@@ -631,15 +631,63 @@ impl Registry {
     /// Carry a published image's immutable source when another deployment in
     /// the same namespace names it. Fleet snapshots include remote builders.
     pub(crate) fn inherit_image_artifact(&self, spec: &mut DeploymentSpec) {
-        let Some(vm) = spec.vm.as_mut() else { return; };
-        if vm.image_artifact.is_some() || spec.artifact.is_some() { return; }
-        let Some(image) = vm.image.as_ref() else { return; };
-        vm.image_artifact = self.all_specs().iter()
+        if let Some(artifact) = self.sibling_image_artifact(spec) {
+            spec.vm.as_mut().expect("a sibling artifact is for a VM image").image_artifact = Some(artifact);
+        }
+    }
+
+    /// Where the image `spec` names is published, when `spec` does not say and
+    /// another deployment of its namespace, on any fleet host, does.
+    pub(crate) fn sibling_image_artifact(&self, spec: &DeploymentSpec) -> Option<crate::config::ArtifactSpec> {
+        let vm = spec.vm.as_ref()?;
+        if vm.image_artifact.is_some() || spec.artifact.is_some() { return None; }
+        let image = vm.image.as_ref()?;
+        self.all_specs().iter()
             .filter(|source| source.namespace == spec.namespace)
             .filter_map(|source| source.vm.as_ref())
             .filter(|source| source.image.as_ref() == Some(image))
             .filter_map(|source| source.image_artifact.clone())
-            .find(|artifact| artifact.image_name.as_ref() == Some(image));
+            .find(|artifact| artifact.image_name.as_ref() == Some(image))
+    }
+
+    /// The deployment on another host that built the image `spec` names and
+    /// has not published it: its host publishes it for `spec`
+    /// ([`Self::wanted_elsewhere`]), so a create here waits for that.
+    pub(crate) fn unpublished_builder(&self, spec: &DeploymentSpec) -> Option<Arc<DeploymentSpec>> {
+        let image = spec.vm.as_ref()?.image.as_ref()?;
+        self.foreign.load().values()
+            .filter(|source| source.namespace == spec.namespace && source.id != spec.id)
+            .find(|source| host_only_image(source) == Some(image.as_str()))
+            .cloned()
+    }
+
+    /// Whether a deployment of `spec`'s namespace placed on another host names
+    /// the image `spec` runs and has no source for it.
+    pub(crate) fn wanted_elsewhere(&self, spec: &DeploymentSpec) -> bool {
+        let Some(image) = host_only_image(spec) else { return false };
+        self.foreign.load().values().any(|other| {
+            other.namespace == spec.namespace
+                && other.id != spec.id
+                && other.artifact.is_none()
+                && other.vm.as_ref().is_some_and(|vm| {
+                    vm.image.as_deref() == Some(image) && vm.image_artifact.is_none()
+                })
+        })
+    }
+
+    /// Validate a submitted spec. The one thing taken on the registry's word
+    /// is a published copy it recorded itself, for this image in this
+    /// namespace, under a name from before names carried their digest: a client
+    /// that reads such a deployment and writes it back must not be refused.
+    pub(crate) fn validate_submitted(&self, spec: &DeploymentSpec) -> Result<(), crate::config::SpecError> {
+        let recorded = spec.vm.as_ref().is_some_and(|vm| {
+            vm.image_artifact.is_some()
+                && self.all_specs().iter().any(|held| {
+                    held.namespace == spec.namespace
+                        && held.vm.as_ref().is_some_and(|h| h.image == vm.image && h.image_artifact == vm.image_artifact)
+                })
+        });
+        if recorded { spec.validate_stored() } else { spec.validate() }
     }
 
     /// Every sandbox a deployment on this host has adopted in place — the set
@@ -1499,7 +1547,7 @@ impl Registry {
             record.spec.normalize();
             // Persisted state predates any validation change; skip bad entries
             // rather than refusing to start.
-            if let Err(e) = record.spec.validate() {
+            if let Err(e) = record.spec.validate_stored() {
                 tracing::warn!(id = %record.spec.id, error = %e, "skipping invalid persisted deployment");
                 skipped = true;
                 continue;
@@ -1738,9 +1786,75 @@ fn rebuilds(old: &DeploymentSpec, new: &DeploymentSpec) -> bool {
     }
 }
 
+/// The image a deployment runs from bytes that exist only on its host: a VM
+/// image that app-lb built (`build`, not a pulled `artifact` or a hand-placed
+/// image) with no published copy recorded.
+pub(crate) fn host_only_image(spec: &DeploymentSpec) -> Option<&str> {
+    if spec.build.is_none() || spec.artifact.is_some() || spec.site.is_some() {
+        return None;
+    }
+    let vm = spec.vm.as_ref()?;
+    if vm.image_artifact.is_some() {
+        return None;
+    }
+    vm.image.as_deref().filter(|name| crate::images::is_catalog_name(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image built before names carried their digest, then published: the
+    /// record must survive a restart, and be writable by whoever read it,
+    /// without letting a new spec claim such a name for bytes of its own.
+    #[test]
+    fn a_published_image_with_an_old_name_loads_and_can_be_edited() {
+        let spec = |ns: &str, digest: &str| -> DeploymentSpec {
+            serde_json::from_value(serde_json::json!({
+                "id": "api", "namespace": ns, "routes": [],
+                "build": {"repo": "https://git.example/x.git"},
+                "vm": {"driver": "firecracker", "port": 8080, "image": "api-0123456789ab",
+                       "image_artifact": {"store": "https://art.example", "ref": digest, "image_name": "api-0123456789ab"}}
+            })).unwrap()
+        };
+        let held = spec("team-a", &"a".repeat(64));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let r = Registry::new(path.clone());
+        assert!(r.validate_submitted(&held).is_err(), "nothing recorded yet");
+        r.upsert(held.clone());
+        r.persist_one("api").unwrap();
+        assert!(r.validate_submitted(&held).is_ok());
+        assert!(r.validate_submitted(&spec("team-a", &"b".repeat(64))).is_err(), "other bytes");
+        assert!(r.validate_submitted(&spec("team-b", &"a".repeat(64))).is_err(), "another namespace");
+
+        let reloaded = Registry::new(path);
+        reloaded.load().unwrap();
+        assert!(reloaded.get("api").is_some(), "a restart must not drop it");
+    }
+
+    /// Only an image a deployment of the namespace on another host cannot get
+    /// otherwise is worth an upload nobody asked for.
+    #[test]
+    fn a_host_only_image_is_wanted_by_its_own_namespace_elsewhere() {
+        let spec = |id: &str, ns: &str, extra: serde_json::Value| -> DeploymentSpec {
+            let mut v = serde_json::json!({"id": id, "namespace": ns, "routes": [],
+                "vm": {"driver": "firecracker", "port": 8080, "image": "api-0123456789ab"}});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let build = serde_json::json!({"build": {"repo": "https://git.example/x.git"}});
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().join("state.json"));
+        let source = spec("api", "team-a", build.clone());
+        assert!(!r.wanted_elsewhere(&source));
+        r.set_foreign_for_test(vec![spec("copy", "team-b", serde_json::json!({}))]);
+        assert!(!r.wanted_elsewhere(&source), "another namespace never triggers a publish");
+        r.set_foreign_for_test(vec![spec("copy", "team-a", serde_json::json!({}))]);
+        assert!(r.wanted_elsewhere(&source));
+        assert!(!r.wanted_elsewhere(&spec("api", "team-a", serde_json::json!({}))), "not built here");
+    }
+
     use crate::config::{DiscoverySpec, HealthCheck, RouteRule, ScalingPolicy, VmSpec};
     use crate::config::Driver;
     use std::path::Path;

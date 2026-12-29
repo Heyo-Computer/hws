@@ -9,12 +9,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use toml_edit::{DocumentMut, value};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long Git may take, and what to do about a connection that never opens.
+///
+/// Git has no connect timeout: when the first packets are lost it waits for
+/// minutes, while a new connection would answer at once. Reads print something
+/// as soon as the server answers (fetches run with `--progress` for this), so
+/// one that has printed nothing for `silence` is started again. A slow transfer
+/// has printed something and is left alone.
+#[derive(Clone, Copy)]
+struct Patience {
+    limit: Duration,
+    silence: Duration,
+    /// How often a silent read is started again. The last try gets all of `limit`.
+    restarts: usize,
+}
+const PATIENCE: Patience = Patience {
+    limit: Duration::from_secs(45),
+    silence: Duration::from_secs(8),
+    restarts: 2,
+};
 
 /// Observe a branch without downloading its history on every queue tick.
 pub(crate) async fn tip(repository: &str, reference: &str, token: &str) -> Result<String, String> {
@@ -201,7 +219,7 @@ pub async fn build_source_scoped(
         ("GIT_CONFIG_KEY_2", key.as_str()), ("GIT_CONFIG_VALUE_2", auth.as_str())];
     let safe = |e| redact_git_error(e, token);
     git(dir.path(), &env, &["init", "--quiet"], None).await.map_err(safe)?;
-    git(dir.path(), &env, &["fetch", "--quiet", "--no-tags", repository, git_ref], None).await.map_err(safe)?;
+    git(dir.path(), &env, &["fetch", "--progress", "--no-tags", repository, git_ref], None).await.map_err(safe)?;
     let tip = git(dir.path(), &env, &["rev-parse", "FETCH_HEAD^{commit}"], None).await.map_err(safe)?;
     let sha = revision.unwrap_or(tip.trim()).to_lowercase();
     git(dir.path(), &env, &["merge-base", "--is-ancestor", &sha, tip.trim()], None).await
@@ -263,8 +281,8 @@ pub async fn materialize(repository:&str,descriptor:&crate::trigger::GitPatchSou
     let safe=|e|redact_git_error(e,token);
     git(dir.path(),&env,&["init","--quiet"],None).await.map_err(safe)?;
     git(dir.path(),&env,&["remote","add","origin",repository],None).await.map_err(safe)?;
-    git(dir.path(),&env,&["fetch","--quiet","--tags","origin","+refs/heads/*:refs/remotes/origin/*"],None).await.map_err(safe)?;
-    if git(dir.path(),&env,&["cat-file","-e",&format!("{}^{{commit}}",descriptor.base_revision)],None).await.is_err(){git(dir.path(),&env,&["fetch","--quiet","origin",&descriptor.base_revision],None).await.map_err(safe)?;}
+    git(dir.path(),&env,&["fetch","--progress","--tags","origin","+refs/heads/*:refs/remotes/origin/*"],None).await.map_err(safe)?;
+    if git(dir.path(),&env,&["cat-file","-e",&format!("{}^{{commit}}",descriptor.base_revision)],None).await.is_err(){git(dir.path(),&env,&["fetch","--progress","origin",&descriptor.base_revision],None).await.map_err(safe)?;}
     git(dir.path(),&env,&["-c","core.hooksPath=/dev/null","checkout","--quiet","--detach",&descriptor.base_revision],None).await.map_err(safe)?;
     let patch=descriptor.patch().map_err(|e|e.to_string())?;
     if !patch.is_empty(){return Err("release publication requires an exact published source commit, not a patched submission".into())}
@@ -1008,6 +1026,52 @@ async fn git_bytes(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
+    git_patiently(source, env, args, stdin, PATIENCE).await
+}
+
+async fn git_patiently(
+    source: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    patience: Patience,
+) -> Result<Vec<u8>, String> {
+    // Only reads: whether a silent push reached the server is unknowable here.
+    if matches!(args.first(), Some(&"ls-remote" | &"fetch")) {
+        for restart in 1..=patience.restarts {
+            if let Some(result) = git_once(source, env, args, stdin, patience.limit, Some(patience.silence)).await {
+                return result;
+            }
+            tracing::info!(command = args[0], restart, "Git got no answer from the remote; connecting again");
+        }
+    }
+    git_once(source, env, args, stdin, patience.limit, None)
+        .await
+        .unwrap_or_else(|| Err("Git command timed out".into()))
+}
+
+/// Git's network helpers are children of its own and survive it, holding their
+/// connection. Kill the whole group unless the command ended by itself.
+struct Group(Option<libc::pid_t>);
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: signals only the group made for this child, which has not
+            // been waited for, so its id cannot belong to anything else.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// `None` when it printed nothing for `silence` without ending.
+async fn git_once(
+    source: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    limit: Duration,
+    silence: Option<Duration>,
+) -> Option<Result<Vec<u8>, String>> {
     let mut c = Command::new("git");
     c.current_dir(source)
         .args(args)
@@ -1019,27 +1083,73 @@ async fn git_bytes(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
-    let mut child = c.spawn().map_err(|e| format!("start Git: {e}"))?;
-    if let Some(data) = stdin {
-        child
-            .stdin
-            .take()
-            .ok_or("open Git stdin")?
-            .write_all(data)
-            .await
-            .map_err(|e| format!("write Git stdin: {e}"))?
+    let mut child = match c.spawn() {
+        Ok(child) => child,
+        Err(e) => return Some(Err(format!("start Git: {e}"))),
+    };
+    let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
+    let (input, out, err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(out), Some(err)) = (out, err) else { return Some(Err("open Git output".into())) };
+    let spoke = tokio::sync::Notify::new();
+    let work = async {
+        let write = async {
+            if let (Some(mut input), Some(data)) = (input, stdin) {
+                input.write_all(data).await.map_err(|e| format!("write Git stdin: {e}"))?;
+            }
+            Ok(())
+        };
+        let read = |e: std::io::Error| format!("read Git output: {e}");
+        let ((), out, err) = tokio::try_join!(
+            write,
+            async { drain(out, &spoke).await.map_err(read) },
+            async { drain(err, &spoke).await.map_err(read) },
+        )?;
+        let status = child.wait().await.map_err(|e| format!("wait for Git: {e}"))?;
+        if status.success() {
+            Ok(out)
+        } else {
+            Err(format!("Git command failed: {}", failure(&String::from_utf8_lossy(&err))))
+        }
+    };
+    let silent = async {
+        match silence {
+            Some(silence) if timeout(silence, spoke.notified()).await.is_err() => {}
+            _ => std::future::pending().await,
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        done = timeout(limit, work) => done,
+        () = silent => return None,
+    };
+    let Ok(result) = result else { return Some(Err("Git command timed out".into())) };
+    // Without an id it has been waited for: that one may be another's by now.
+    if child.id().is_none() {
+        group.0 = None;
     }
-    let out = timeout(GIT_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| "Git command timed out".to_string())?
-        .map_err(|e| format!("wait for Git: {e}"))?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!("Git command failed: {}", stderr.trim()))
+    Some(result)
+}
+
+async fn drain(mut from: impl tokio::io::AsyncRead + Unpin, spoke: &tokio::sync::Notify) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    while from.read_buf(&mut all).await? > 0 {
+        spoke.notify_one();
     }
+    Ok(all)
+}
+
+/// Git's reason for failing, without the progress a fetch prints before it.
+fn failure(stderr: &str) -> String {
+    let progress = ["Enumerating objects", "Counting objects", "Compressing objects", "Receiving objects", "Resolving deltas", "Total "];
+    stderr
+        .split(['\r', '\n'])
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !progress.iter().any(|p| line.trim_start_matches("remote: ").starts_with(p)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -1662,5 +1772,115 @@ mod tests {
         assert!(bump_version("1.2.3-", Bump::Patch).is_err());
         assert!(bump_version("01.2.3", Bump::Patch).is_err());
         assert!(bump_version(&format!("{}.0.0", u64::MAX), Bump::Major).is_err());
+    }
+
+    /// A repository over HTTP whose first `stuck` connections are accepted and
+    /// never answered. Yields the address, how many connections were made, and
+    /// how many stuck ones the client has given up.
+    async fn flaky_remote(stuck: usize) -> (TempDir, String, std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = TempDir::new().unwrap();
+        let bare = root.path().join("r.git");
+        fs::create_dir(&bare).unwrap();
+        run(&bare, &["init", "--bare", "-b", "main"]);
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        run(&work, &["init", "-b", "main"]);
+        fs::write(work.join("f"), "f").unwrap();
+        commit(&work, "first");
+        run(&work, &["push", bare.to_str().unwrap(), "main"]);
+        run(&bare, &["update-server-info"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let (count, files) = (seen.clone(), root.path().to_path_buf());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let number = count[0].fetch_add(1, SeqCst);
+                let (count, files) = (count.clone(), files.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        if socket.read_buf(&mut request).await.unwrap_or(0) == 0 { return; }
+                    }
+                    if number < stuck {
+                        while socket.read_buf(&mut request).await.unwrap_or(0) > 0 {}
+                        count[1].fetch_add(1, SeqCst);
+                        return;
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let path = request.split([' ', '?']).nth(1).unwrap().trim_start_matches('/');
+                    let (status, body) = match fs::read(files.join(path)) {
+                        Ok(body) => ("200 OK", body),
+                        Err(_) => ("404 Not Found", Vec::new()),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (root, url, seen)
+    }
+
+    const HASTY: Patience = Patience { limit: Duration::from_secs(20), silence: Duration::from_millis(1500), restarts: 2 };
+    const PLAIN: [(&str, &str); 3] = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TERMINAL_PROMPT", "0")];
+
+    async fn gave_up(seen: &[std::sync::atomic::AtomicUsize; 2], expected: usize) {
+        for _ in 0..50 {
+            if seen[1].load(std::sync::atomic::Ordering::SeqCst) == expected { return; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Git's network helper outlived it");
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_connection_is_never_answered_connects_again() {
+        for command in ["ls-remote", "fetch"] {
+            let (_root, url, seen) = flaky_remote(2).await;
+            let into = TempDir::new().unwrap();
+            run(into.path(), &["init"]);
+            let args: &[&str] = if command == "fetch" { &["fetch", "--progress", &url, "main"] } else { &["ls-remote", &url, "refs/heads/main"] };
+            let out = git_patiently(into.path(), &PLAIN, args, None, HASTY).await.unwrap();
+            if command == "fetch" {
+                assert_eq!(run(into.path(), &["show", "FETCH_HEAD:f"]), "f");
+            } else {
+                assert!(String::from_utf8(out).unwrap().contains("refs/heads/main"));
+            }
+            gave_up(&seen, 2).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_fetch_that_has_begun_is_left_alone() {
+        let (root, _, _) = flaky_remote(0).await;
+        let into = TempDir::new().unwrap();
+        run(into.path(), &["init"]);
+        let (starts, script) = (root.path().join("starts"), root.path().join("slow.sh"));
+        fs::write(&script, format!("echo x >>{}\necho begun >&2\nsleep 3\nexec git upload-pack {}\n",
+            starts.display(), root.path().join("r.git").display())).unwrap();
+        let mut env = PLAIN.to_vec();
+        env.push(("GIT_ALLOW_PROTOCOL", "ext"));
+        let url = format!("ext::sh {}", script.display());
+        git_patiently(into.path(), &env, &["fetch", "--progress", &url, "main"], None, HASTY).await.unwrap();
+        assert_eq!(fs::read_to_string(starts).unwrap(), "x\n");
+    }
+
+    #[tokio::test]
+    async fn a_push_is_never_repeated_and_its_helper_does_not_outlive_it() {
+        let (root, url, seen) = flaky_remote(9).await;
+        let brief = Patience { limit: Duration::from_secs(4), ..HASTY };
+        let error = git_patiently(&root.path().join("work"), &PLAIN, &["push", &url, "main:other"], None, brief).await.unwrap_err();
+        assert_eq!(error, "Git command timed out");
+        gave_up(&seen, 1).await;
+        assert_eq!(seen[0].load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_fetch_reports_the_reason_and_not_its_progress() {
+        let stderr = "remote: Enumerating objects: 5, done.        \nremote: Counting objects:  20% (1/5)        \rremote: Counting objects: 100% (5/5), done.        \n\
+            Receiving objects:  40% (2/5)\rremote: access denied\nfatal: early EOF\n";
+        assert_eq!(failure(stderr), "remote: access denied\nfatal: early EOF");
     }
 }

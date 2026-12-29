@@ -858,6 +858,14 @@ impl Dispatcher {
             )));
         }
 
+        // Nothing of a queued submission runs under its own id. When its merge
+        // failed before publishing, that merge is the failed job to repeat.
+        let attempt = if failed_only {
+            crate::submission_queue::unpublished_attempt(&self.store, run_id).await
+                .map_err(|e| DispatchError::Workflow(format!("inspect submission: {e}")))?
+        } else { None };
+        let run_id = attempt.as_deref().unwrap_or(run_id);
+
         // A published release is not an ordinary partial submit. Re-planning
         // it would remove the release workflow, and running the merge again
         // could publish a second candidate. Admit a failed-only attempt from

@@ -6,6 +6,15 @@ CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED: true
 # Install on the existing staging deployment owner, not the US5 publisher.
 # PREVIEW_CI_READ_TOKEN must exist in both repositories' workflow secret scopes.
 CI_RELEASE_IMPORTS:
+  preview-public-app-obs:
+    api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
+    namespace: heyo-ci
+    token_secret: PREVIEW_CI_READ_TOKEN
+    repository: https://github.com/Heyo-Computer/heyo-public.git
+    workflow: .ci/workflows/app-obs.yml
+    job: release
+    artifact: app-obs
+    services: [app-obs]
   preview-heyo-auth:
     api_url: https://admin.us5.heyo.work/namespaces/heyo-ci/plugins/ci/api
     namespace: heyo-ci
@@ -93,6 +102,10 @@ CI_RELEASE_BUILDS:
     git_ref: refs/heads/main
     network: default
     components:
+      app-obs:
+        workflow: .ci/workflows/app-obs.yml
+        job: release
+        artifact: app-obs
       orchestrator:
         workflow: .ci/workflows/orchestrator.yml
         job: release
@@ -146,6 +159,69 @@ CI_RELEASE_ENVIRONMENTS:
     require_verification: true
     network: default
     services:
+      app-obs:
+        repository: https://github.com/Heyo-Computer/heyo-public.git
+        workflow_id: heyo-public
+        mode: automatic
+        workflow: |
+          'on': promotion
+          jobs:
+            us3:
+              vm: &vm
+                driver: firecracker
+                build: {dockerfile: .ci/image/ci/Dockerfile, context: .ci/image/ci, size_mb: 6144}
+                size_class: small
+                disk_size_gb: 10
+                ttl_seconds: 7200
+              timeout-minutes: 60
+              steps:
+                - uses: ci/rollout-stateful-service
+                  timeout-minutes: 50
+                  with:
+                    target: us3
+                    token: ${{ secrets.APP_LB_US3_TOKEN }}
+                    workflow: .ci/workflows/app-obs.yml
+                    artifact: app-obs
+            eu1:
+              needs: [us3]
+              vm: *vm
+              timeout-minutes: 60
+              steps:
+                - uses: ci/rollout-stateful-service
+                  timeout-minutes: 50
+                  with:
+                    target: eu1
+                    token: ${{ secrets.APP_LB_EU1_TOKEN }}
+                    workflow: .ci/workflows/app-obs.yml
+                    artifact: app-obs
+        stateful_targets:
+          us3:
+            url: https://admin.us3.heyo.work
+            deployment: app-obs-stage-us3
+            namespace: default
+            mount_path: /opt/app-obs-release
+            working_directory: /opt/app-obs-release
+            start_command: /opt/app-obs-release/start.sh
+            revision_env: APP_OBS_REVISION
+            health_url: https://admin.us3.heyo.work/staging-obs/healthz
+          eu1:
+            url: https://admin.eu1.heyo.work
+            deployment: app-obs-stage-eu1
+            namespace: default
+            mount_path: /opt/app-obs-release
+            working_directory: /opt/app-obs-release
+            start_command: /opt/app-obs-release/start.sh
+            revision_env: APP_OBS_REVISION
+            health_url: https://admin.eu1.heyo.work/staging-obs/healthz
+        verification:
+          us3:
+            probes:
+              - {name: revision, url: https://admin.us3.heyo.work/staging-obs/healthz, status: 200, revision_header: x-heyo-revision}
+              - {name: services, url: https://admin.us3.heyo.work/namespaces/default/plugins/obs/api/services/app-obs, status: 200, token_secret: APP_LB_US3_TOKEN, json: {/service: app-obs, /environment: staging}}
+          eu1:
+            probes:
+              - {name: revision, url: https://admin.eu1.heyo.work/staging-obs/healthz, status: 200, revision_header: x-heyo-revision}
+              - {name: services, url: https://admin.eu1.heyo.work/namespaces/default/plugins/obs/api/services/app-obs, status: 200, token_secret: APP_LB_EU1_TOKEN, json: {/service: app-obs, /environment: staging}}
       orchestrator:
         workflow: |
           'on': promotion

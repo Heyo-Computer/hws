@@ -35,6 +35,17 @@ fields ships records itself over HTTP or syslog, as below. Note an app that
 both prints to stdout *and* pushes the same lines will store them twice, under
 different `source` values — pick one per line.
 
+**Gateway access logs.** A static site has no application process in a VM, and
+a proxy target's stdout belongs to its upstream. For both, app-lb can send a
+record for each request with `source=access`. For a single-port managed
+collector, use the [managed host example](examples/app-obs-managed-host.json):
+bind ingest and the API to the same port and give the regional gateway the
+matching `APP_LB_OBS_TOKEN` through its secret configuration. Point
+`APP_LB_OBS_URL` at the regional collector's trusted ingest origin, not the
+namespace plugin URL. Do not distribute this credential to tenants: it lets
+the sender attribute records to deployments. Avoid routing the shipper's own
+POST through a gateway that logs that POST back into the same collector.
+
 Metrics are polled from app-lb, which already measures everything worth
 keeping.
 
@@ -277,7 +288,7 @@ Configuration is environment-only:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `APP_OBS_DATA_DIR` | `/var/lib/app-obs/data` | Parquet root |
-| `APP_OBS_INGEST_ADDR` | `0.0.0.0:9500` | HTTP ingest; must be reachable from every tap gateway |
+| `APP_OBS_INGEST_ADDR` | `0.0.0.0:9500` | HTTP ingest. Set it to the same address as `APP_OBS_API_ADDR` to serve `/ingest` on the managed service port. Shared-port mode requires separate, nonempty API and ingest tokens. |
 | `APP_OBS_SYSLOG_ADDR` | `0.0.0.0:9514` | Syslog, UDP and TCP |
 | `APP_OBS_API_ADDR` | `127.0.0.1:9600` | Query API and dashboard |
 | `APP_OBS_API_TOKEN` | *(unset)* | Bearer token for dashboard/query routes; `/healthz` stays open |
@@ -287,7 +298,7 @@ Configuration is environment-only:
 | `APP_LB_PASSWORD` | *(unset)* | Set when app-lb has `APP_LB_ADMIN_AUTH=1` |
 | `APP_OBS_SOURCE` | `app-lb` | Stable collector/edge name carried in status snapshots |
 | `APP_OBS_REQUIRE_INSTALL` | `1` | Collect a tenant namespace only once app-lb's obs plugin is installed in it; `0` collects every namespace |
-| `HEYVM_URL` | *(unset)* | Sandbox daemon whose native log streams to tail (e.g. `http://127.0.0.1:34099`); **unset disables native tailing** |
+| `HEYVM_URL` | *(unset)* | Sandbox daemon whose native log streams to tail. Not needed when `APP_OBS_RELAY_LOGS=1` tails managed VMs through app-lb. |
 | `HEYVM_TOKEN` | *(unset)* | Bearer token for the daemon, needed when it runs with `JWT_SECRET` |
 | `APP_OBS_POLL_SECS` | `10` | Metrics poll interval |
 | `APP_OBS_RETAIN_DAYS` | `30` | Partitions older than this are deleted |

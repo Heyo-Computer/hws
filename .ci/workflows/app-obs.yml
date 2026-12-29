@@ -251,6 +251,9 @@ jobs:
           esac
           echo "ok: app-obs links cleanly"
 
+      - name: Verify managed collector read and write credentials
+        run: sh /workspace/app-obs/deploy/test-managed-ingest.sh "$CARGO_TARGET_DIR/release/app-obs"
+
       # See app-lb.yml for why the binaries are copied into the workspace
       # (`ci/upload-artifact` tars relative to /workspace) and stripped on the
       # way (the fallback transport is base64 over the serial console).

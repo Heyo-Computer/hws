@@ -561,7 +561,14 @@ pub struct Adoption {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct BootFailure {
     pub at: u64,
+    #[serde(deserialize_with = "boot_error_without_inventory")]
     pub error: String,
+}
+
+/// History saved before errors were scrubbed still names the host's images.
+fn boot_error_without_inventory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let error = String::deserialize(d)?;
+    Ok(crate::vm::without_image_inventory(&error).into_owned())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]

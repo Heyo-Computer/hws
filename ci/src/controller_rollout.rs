@@ -148,7 +148,7 @@ fn desired_spec(mut spec: Value, digest: &str, sha: &str) -> Result<Value, Strin
     mount["digest"] = json!(digest);
     spec["vm"]["env_vars"]["CI_EXPECTED_SHA"] = json!(sha);
     let boot = base64::engine::general_purpose::STANDARD.encode(include_str!("../deploy/start-artifact.sh"));
-    spec["vm"]["start_command"] = json!(format!("echo {boot} | base64 -d > /tmp/ci-start-artifact.sh; setsid nohup bash /tmp/ci-start-artifact.sh /opt/ci-release /opt/ci /workspace/ci-state </dev/null >/workspace/ci-state.log 2>&1 &"));
+    spec["vm"]["start_command"] = json!(format!("echo {boot} | base64 -d > /tmp/ci-start-artifact.sh; exec bash /tmp/ci-start-artifact.sh /opt/ci-release /opt/ci /workspace/ci-state"));
     Ok(spec)
 }
 

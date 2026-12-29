@@ -1393,6 +1393,9 @@ fn main() {
     if matches!(std::env::var("APP_LB_PUBLISH_HOST_IMAGES").as_deref(), Ok("1" | "true" | "yes" | "on")) {
         jobs.spawn_publish_backfill();
     }
+    if registry.fleet_host().is_some() {
+        jobs.spawn_publish_wanted();
+    }
     autoscaler.set_images(image_catalog.clone());
     // Each fleet host pulls its own copy of every `spread` site placed on it.
     let site_sync = registry
