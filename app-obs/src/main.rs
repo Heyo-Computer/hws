@@ -115,18 +115,29 @@ async fn run(cfg: Config) {
         sink: sink.clone(),
         token: cfg.ingest_token.clone().map(Arc::new),
     };
-    let ingest_addr = cfg.ingest_addr.clone();
-    tokio::spawn(async move {
-        match tokio::net::TcpListener::bind(&ingest_addr).await {
-            Ok(listener) => {
-                tracing::info!(addr = %ingest_addr, "ingest listening");
-                if let Err(e) = axum::serve(listener, ingest::http::router(ingest_state)).await {
-                    tracing::error!(error = %e, "ingest server stopped");
+    let ingest_routes = ingest::http::router(ingest_state);
+    let shared_ingest = if cfg.ingest_addr == cfg.api_addr {
+        assert!(cfg.ingest_token.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && cfg.api_token.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && cfg.ingest_token != cfg.api_token,
+            "sharing the API listener requires distinct nonempty ingest and API tokens");
+        Some(ingest_routes)
+    } else {
+        let ingest_addr = cfg.ingest_addr.clone();
+        tokio::spawn(async move {
+            match tokio::net::TcpListener::bind(&ingest_addr).await {
+                Ok(listener) => {
+                    tracing::info!(addr = %ingest_addr, "ingest listening");
+                    let routes = ingest_routes.route("/healthz", axum::routing::get(api::health));
+                    if let Err(e) = axum::serve(listener, routes).await {
+                        tracing::error!(error = %e, "ingest server stopped");
+                    }
                 }
+                Err(e) => tracing::error!(addr = %ingest_addr, error = %e, "ingest failed to bind"),
             }
-            Err(e) => tracing::error!(addr = %ingest_addr, error = %e, "ingest failed to bind"),
-        }
-    });
+        });
+        None
+    };
 
     let syslog_config = ingest::syslog::SyslogConfig {
         addr: cfg.syslog_addr.clone(),
@@ -284,7 +295,11 @@ async fn run(cfg: Config) {
         match tokio::net::TcpListener::bind(&api_addr).await {
             Ok(listener) => {
                 tracing::info!(addr = %api_addr, "api listening");
-                if let Err(e) = axum::serve(listener, api::router(api_state)).await {
+                let mut routes = api::router(api_state);
+                if let Some(ingest) = shared_ingest {
+                    routes = routes.merge(ingest);
+                }
+                if let Err(e) = axum::serve(listener, routes).await {
                     tracing::error!(error = %e, "api server stopped");
                 }
             }

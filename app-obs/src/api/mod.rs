@@ -168,7 +168,7 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> impl IntoResponse {
+pub(crate) async fn health() -> impl IntoResponse {
     health_response(std::env::var("APP_OBS_REVISION").ok())
 }
 
