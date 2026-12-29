@@ -690,10 +690,21 @@ identity, exact running/on-disk executable hash, immutable compiled revision,
 unchanged mapped configuration, and public 2xx health with that exact header.
 Command success or generic health is never sufficient.
 
+**Rollback.** After the restart the helper watches the mapped program. When the
+supervisor reports it stopped for 10 seconds, or the new executable has started
+four times without running for 15 seconds, the helper puts `.previous` back and
+restarts once more. If that stays up, the operation ends as `rolled_back` with
+the reason in `error`, and the next update is admitted normally. The helper is
+the predecessor's code, so a host has this only for updates made after the one
+that installed it. A process that stays up but is unhealthy is not rolled back:
+its health may be failing for reasons outside this host.
+
 Interrupted staging/launch with no definitive helper evidence remains fenced;
 replay **does not launch again**. A surviving helper can finish across HTTP
-process restart; GET reconciles the replacement. Ambiguous switch/restart or
-failure never triggers rollback, unit recycling, or VM deletion. CI cancellation
+process restart; GET reconciles the replacement. An ambiguous switch or restart
+(the supervisor does not answer, another process runs, or the executable was
+changed meanwhile) never triggers rollback, and nothing triggers unit recycling
+or VM deletion. CI cancellation
 stops waiting, not accepted remote work. Inspect the recorded operation and
 its stable helper unit before operator reconciliation; do not remove its ledger
 to manufacture a retry. There is intentionally no force/unlock shortcut.

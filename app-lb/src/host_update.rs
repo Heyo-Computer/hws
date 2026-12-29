@@ -51,6 +51,12 @@ pub struct Operation {
     pub readiness_verified: bool,
 }
 
+impl Operation {
+    /// Nothing is left to find out: the host runs the requested executable, or
+    /// was seen running the previous one again.
+    fn settled(&self) -> bool { matches!(self.status.as_str(), "succeeded" | "rolled_back") }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger { operations: Vec<Operation> }
 
@@ -176,6 +182,12 @@ fn compiled_revision() -> String {
 }
 
 async fn command(program: &str, args: &[&str]) -> Result<String> {
+    let output = run(program, args).await?;
+    if !output.status.success() { return Err(format!("systemd command failed ({})", output.status)); }
+    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+}
+
+async fn run(program: &str, args: &[&str]) -> Result<std::process::Output> {
     #[cfg(test)]
     let fake = TEST_HOST.try_with(|root| root.join(Path::new(program).file_name().unwrap())).ok();
     #[cfg(test)]
@@ -196,10 +208,8 @@ async fn command(program: &str, args: &[&str]) -> Result<String> {
             Err(e) => return Err(e.to_string()),
         }
     };
-    let output = tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await
-        .map_err(|_| "systemd command timed out; outcome unknown")?.map_err(|e| e.to_string())?;
-    if !output.status.success() { return Err(format!("systemd command failed ({})", output.status)); }
-    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await
+        .map_err(|_| "systemd command timed out; outcome unknown")?.map_err(|e| e.to_string())
 }
 
 async fn unit(config: &Config) -> Result<(String, String)> {
@@ -214,12 +224,14 @@ async fn unit(config: &Config) -> Result<(String, String)> {
         }
         Process::Supervisor { .. } => String::new(), // explicit config_files cover Supervisor and environment
     };
-    let pid = process_pid(config).await?;
-    let process = process_path(pid);
-    let stat = fs::read_to_string(process.join("stat")).map_err(|e| e.to_string())?;
+    Ok((config_text, invocation(process_pid(config).await?)?))
+}
+
+fn invocation(pid: u32) -> Result<String> {
+    let stat = fs::read_to_string(process_path(pid).join("stat")).map_err(|e| e.to_string())?;
     let started = stat.rsplit_once(')').and_then(|(_,rest)| rest.split_whitespace().nth(19))
         .filter(|value| value.parse::<u64>().is_ok()).ok_or("invalid process start-time evidence")?;
-    Ok((config_text, format!("{pid}:{started}")))
+    Ok(format!("{pid}:{started}"))
 }
 
 fn process_path(pid: u32) -> PathBuf {
@@ -229,11 +241,22 @@ fn process_path(pid: u32) -> PathBuf {
 }
 
 async fn process_pid(config: &Config) -> Result<u32> {
-    let text = match &config.process {
-        Process::Systemd { unit } => command("/usr/bin/systemctl", &["show", unit, "--property=MainPID", "--value"]).await?,
-        Process::Supervisor { program } => command("/usr/bin/supervisorctl", &["pid", program]).await?,
+    supervised_pid(config).await?.ok_or("mapped service has no running process".into())
+}
+
+/// `None` only when the supervisor itself says nothing is running; not being
+/// able to ask is an error. `supervisorctl pid` exits 7 for a stopped program.
+async fn supervised_pid(config: &Config) -> Result<Option<u32>> {
+    let output = match &config.process {
+        Process::Systemd { unit } => run("/usr/bin/systemctl", &["show", unit, "--property=MainPID", "--value"]).await?,
+        Process::Supervisor { program } => run("/usr/bin/supervisorctl", &["pid", program]).await?,
     };
-    text.trim().parse::<u32>().ok().filter(|p| *p > 0).ok_or("mapped service has no running process".into())
+    let pid = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok();
+    match pid {
+        Some(0) if output.status.success() || output.status.code() == Some(7) => Ok(None),
+        Some(pid) if pid > 0 && output.status.success() => Ok(Some(pid)),
+        _ => Err(format!("supervisor did not report a process ({})", output.status)),
+    }
 }
 
 async fn is_service_process(config: &Config) -> Result<bool> {
@@ -267,7 +290,7 @@ fn admit(config: &Config, request: Request, binary: &str, fingerprint: &str, inv
         || [&request.expected_binary_sha256, &request.expected_config_sha256, &request.artifact_sha256, &request.binary_sha256].iter().any(|s| !valid_sha(s, 64)) {
         return Err("invalid operation or artifact identity".into());
     }
-    if state.operations.last().is_some_and(|o| o.status != "succeeded") {
+    if state.operations.last().is_some_and(|o| !o.settled()) {
         return Err("prior host update requires reconciliation".into());
     }
     if binary != request.expected_binary_sha256 || fingerprint != request.expected_config_sha256 {
@@ -389,7 +412,8 @@ pub async fn get(config: &Config, id: &str) -> Result<Operation> {
 }
 
 /// Runs in a systemd-owned process outside the service being restarted. Every
-/// filesystem change is preceded by intent; uncertain restart is never retried.
+/// filesystem change is preceded by intent. An uncertain restart is never
+/// retried; one that certainly left nothing serving is rolled back.
 async fn apply(path: &Path, id: &str) -> Result<()> {
     let config = load_config(path)?;
     let execution = config.state_dir.join("executor");
@@ -418,16 +442,105 @@ async fn apply(path: &Path, id: &str) -> Result<()> {
             fs::create_dir(config.state_dir.join("operations.writing")).map_err(|e| e.to_string())?;
         }
         update(&config, id, |o| o.phase = "restarting".into())?;
-        match &config.process {
-            Process::Systemd { unit } => { command("/usr/bin/systemctl", &["restart", unit]).await?; }
-            Process::Supervisor { program } => { command("/usr/bin/supervisorctl", &["restart", program]).await?; }
+        // What runs afterwards decides, not the exit code: a program that dies
+        // while starting and a lost reply both fail the command.
+        let restarted = restart(&config).await;
+        match settle(&config, id, &op.request.binary_sha256, &op.source_invocation).await {
+            Settled::Steady => Ok(()),
+            Settled::Unclear => Err(restarted.err().unwrap_or("the restart's outcome could not be observed".into())),
+            Settled::Failed(why) => roll_back(&config, &op.request, &format!("the new version {why}")).await,
         }
-        Ok(())
     }.await;
     if let Err(error) = &result {
-        let _ = update(&config, id, |o| { if o.status != "succeeded" { o.error = Some(error.clone()); o.status = "reconciliation_required".into(); } });
+        let _ = update(&config, id, |o| { if !o.settled() { o.error = Some(error.clone()); o.status = "reconciliation_required".into(); } });
     }
     result
+}
+
+async fn restart(config: &Config) -> Result<()> {
+    match &config.process {
+        Process::Systemd { unit } => command("/usr/bin/systemctl", &["restart", unit]).await?,
+        Process::Supervisor { program } => command("/usr/bin/supervisorctl", &["restart", program]).await?,
+    };
+    Ok(())
+}
+
+struct Timing { poll: Duration, steady: Duration, down: Duration, limit: Duration }
+/// A process is up once it has run for `steady`. One that is gone for `down`
+/// is not coming back: a supervisor retries within a few seconds or gives up.
+#[cfg(not(test))]
+const TIMING: Timing = Timing { poll: Duration::from_secs(1), steady: Duration::from_secs(15), down: Duration::from_secs(10), limit: Duration::from_secs(150) };
+#[cfg(test)]
+const TIMING: Timing = Timing { poll: Duration::from_millis(10), steady: Duration::from_millis(200), down: Duration::from_millis(200), limit: Duration::from_secs(3) };
+/// This many starts without one lasting `steady` is a crash loop.
+const STARTS: usize = 4;
+
+enum Settled { Steady, Failed(&'static str), Unclear }
+
+/// Watches the restarted program. `Failed` needs proof: the supervisor says
+/// that nothing runs, or the wanted executable keeps dying. An unreachable
+/// supervisor or any other process in its place stays `Unclear`.
+async fn settle(config: &Config, id: &str, wanted: &str, before: &str) -> Settled {
+    let begun = tokio::time::Instant::now();
+    let mut up: Option<(String, tokio::time::Instant)> = None;
+    let mut down: Option<tokio::time::Instant> = None;
+    let mut starts = 0;
+    while begun.elapsed() < TIMING.limit {
+        // A GET has already verified the new process and its public health.
+        if ledger(config).is_ok_and(|l| l.operations.last().is_some_and(|o| o.request.operation_id == id && o.status == "succeeded")) {
+            return Settled::Steady;
+        }
+        match supervised_pid(config).await {
+            Ok(None) => {
+                up = None;
+                if down.get_or_insert_with(tokio::time::Instant::now).elapsed() >= TIMING.down {
+                    return Settled::Failed("did not stay running");
+                }
+            }
+            Ok(Some(pid)) => {
+                down = None;
+                match invocation(pid) {
+                    Ok(now) if up.as_ref().is_some_and(|(seen, _)| *seen == now) => {
+                        if up.as_ref().is_some_and(|(_, since)| since.elapsed() >= TIMING.steady) { return Settled::Steady; }
+                    }
+                    Ok(now) if now != before && file_sha(&process_path(pid).join("exe")).is_ok_and(|sha| sha == wanted) => {
+                        starts += 1;
+                        if starts >= STARTS { return Settled::Failed("keeps restarting"); }
+                        up = Some((now, tokio::time::Instant::now()));
+                    }
+                    _ => up = None,
+                }
+            }
+            Err(_) => down = None,
+        }
+        tokio::time::sleep(TIMING.poll).await;
+    }
+    Settled::Unclear
+}
+
+/// Puts the preserved executable back. Always returns an error: the requested
+/// update did not happen, whether or not the host is serving again.
+async fn roll_back(config: &Config, request: &Request, why: &str) -> Result<()> {
+    let id = &request.operation_id;
+    let op = update(config, id, |o| if !o.settled() { o.phase = "rolling_back".into(); o.error = Some(why.into()); })?;
+    if op.status == "succeeded" { return Ok(()); }
+    let previous = fs::read(config.state_dir.join(format!("{id}.previous"))).map_err(|e| format!("{why}; read previous version: {e}"))?;
+    if sha(&previous) != request.expected_binary_sha256 { return Err(format!("{why}; preserved predecessor identity mismatch")); }
+    // Someone else's repair must not be overwritten.
+    if file_sha(&config.executable)? != request.binary_sha256 { return Err(format!("{why}; the executable was changed meanwhile and was left alone")); }
+    let mode = fs::metadata(&config.executable).map_err(|e| e.to_string())?.permissions().mode() & 0o777;
+    atomic(&config.executable, &previous, mode)?;
+    let restarted = restart(config).await;
+    match settle(config, id, &request.expected_binary_sha256, "").await {
+        Settled::Steady => {
+            let error = format!("{why}; the previous version is running again");
+            update(config, id, |o| { o.status = "rolled_back".into(); o.phase = "rolled_back".into(); o.error = Some(error.clone()); })?;
+            Err(error)
+        }
+        Settled::Failed(again) => Err(format!("{why}; the previous version was put back and also {again}")),
+        Settled::Unclear => Err(format!("{why}; the previous version was put back but could not be observed running{}",
+            restarted.err().map(|e| format!(": {e}")).unwrap_or_default())),
+    }
 }
 
 pub fn helper_main() -> Option<i32> {
@@ -456,6 +569,7 @@ mod tests {
         fs::create_dir(root.join("proc")).unwrap();
         fs::write(root.join("running"), b"\x7fELFprevious executable").unwrap();
         fs::copy(root.join("running"), root.join("installed")).unwrap();
+        fs::copy(root.join("running"), root.join("original")).unwrap();
         std::os::unix::fs::symlink(root.join("running"), root.join("proc/exe")).unwrap();
         fs::write(root.join("revision"), "a".repeat(40)).unwrap();
         let old_stat = format!("1 (app-lb) {}100\n", "0 ".repeat(19));
@@ -471,15 +585,23 @@ mod tests {
 set -eu
 pwd >> '{}'
 cd '{}'
+flap() {{
+ if [ -e flap-new ] && ! cmp -s running original; then
+  n=$(cat starts 2>/dev/null || echo 300); n=$((n+1)); echo $n > starts
+  sed "s/200\$/$n/" next-stat > proc/stat
+ fi
+}}
 case "$1" in
 cat) cat unit;;
-show) case "$*" in *MainPID*) echo {};; *) printf 'LoadState=loaded\nUser=root\n';; esac;;
-pid) echo {};;
+show) case "$*" in *MainPID*) flap; if [ -e down ]; then echo 0; else echo {}; fi;; *) printf 'LoadState=loaded\nUser=root\n';; esac;;
+pid) [ ! -e no-answer ] || exit 1; flap; if [ -e down ]; then echo 0; exit 7; fi; echo {};;
 restart)
  printf '%s\n' "$*" >> restarts
  [ ! -e fail-restart ] || exit 1
  cp installed running
  cp next-stat proc/stat
+ rm -f down
+ if [ -e crash-any ] || {{ [ -e crash-new ] && ! cmp -s installed original; }}; then touch down; exit 7; fi
  ;;
 *) exit 9;;
 esac
@@ -594,6 +716,66 @@ esac
                 assert_eq!(fs::read_to_string(f.dir.path().join("launches")).unwrap().lines().count(),1);
                 assert!(f.config.state_dir.join("ci-host-operation.previous").exists());
                 assert_eq!(fs::read_to_string(f.dir.path().join("preserve-workspace")).unwrap(),"never touched");
+            }).await;
+        }
+    }
+
+    /// The new version exits at once, or over and over: the host must be back on
+    /// the previous one, and free to take the next update.
+    #[tokio::test]
+    async fn host_update_that_does_not_stay_up_is_rolled_back() {
+        for supervisor in [false,true] {
+            for fault in ["crash-new","flap-new"] {
+                let f = fixture(supervisor).await;
+                TEST_HOST.scope(f.dir.path().to_path_buf(), async {
+                    launch(&f).await;
+                    fs::write(f.dir.path().join(fault),"").unwrap();
+                    let error = apply(&f.path,&f.request.operation_id).await.unwrap_err();
+                    assert!(error.contains("the previous version is running again"),"{fault}: {error}");
+                    assert_eq!(fs::read(&f.config.executable).unwrap(),b"\x7fELFprevious executable");
+                    assert_eq!(fs::read(f.dir.path().join("running")).unwrap(),b"\x7fELFprevious executable");
+                    let op = get(&load_config(&f.path).unwrap(),&f.request.operation_id).await.unwrap();
+                    assert_eq!((op.status.as_str(),op.phase.as_str(),op.readiness_verified),("rolled_back","rolled_back",false));
+                    assert_eq!(fs::read_to_string(f.dir.path().join("restarts")).unwrap().lines().count(),2);
+                    assert!(apply(&f.path,&f.request.operation_id).await.is_err(),"the helper never runs twice");
+                    let (text,invocation) = unit(&f.config).await.unwrap();
+                    let mut next = f.request.clone(); next.operation_id="another".into();
+                    assert!(admit(&f.config,next,&f.request.expected_binary_sha256,&config_sha(&f.config,&text).unwrap(),&invocation).unwrap().1);
+                }).await;
+            }
+        }
+    }
+
+    /// Without proof that nothing runs, or once someone else has stepped in,
+    /// the host is left for an operator.
+    #[tokio::test]
+    async fn host_update_rolls_back_only_what_it_knows_failed() {
+        for fault in ["no-answer","fail-restart","crash-any","repaired"] {
+            let f = fixture(true).await;
+            TEST_HOST.scope(f.dir.path().to_path_buf(), async {
+                launch(&f).await;
+                let root = f.dir.path().to_path_buf();
+                if fault == "repaired" {
+                    fs::write(root.join("crash-new"),"").unwrap();
+                    let (root,installed) = (root.clone(),f.config.executable.clone());
+                    std::thread::spawn(move || {
+                        while !root.join("down").exists() { std::thread::sleep(Duration::from_millis(2)); }
+                        fs::write(installed,b"an operator's repair").unwrap();
+                    });
+                } else if fault == "no-answer" {
+                    let root = root.clone();
+                    std::thread::spawn(move || {
+                        while !root.join("restarts").exists() { std::thread::sleep(Duration::from_millis(2)); }
+                        fs::write(root.join("no-answer"),"").unwrap();
+                    });
+                    fs::write(f.dir.path().join("crash-new"),"").unwrap();
+                } else { fs::write(root.join(fault),"").unwrap(); }
+                apply(&f.path,&f.request.operation_id).await.unwrap_err();
+                let op = ledger(&f.config).unwrap().operations.pop().unwrap();
+                assert_eq!(op.status,"reconciliation_required","{fault}");
+                let restarts = fs::read_to_string(root.join("restarts")).unwrap().lines().count();
+                assert_eq!(restarts, if fault == "crash-any" {2} else {1},"{fault}");
+                if fault == "repaired" { assert_eq!(fs::read(&f.config.executable).unwrap(),b"an operator's repair"); }
             }).await;
         }
     }
