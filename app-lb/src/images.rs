@@ -1803,8 +1803,29 @@ impl ImageCatalog {
                 Err(_) => return vm.image_artifact.is_none(),
             },
             // No image at all: heyvm's default, unless the spec means to pull.
-            None if !has_artifact => return true,
+            None if !has_artifact && d.spec.build.is_none() => return true,
+            // The build names the image. Until one has, heyvm's default would
+            // boot in its place, or fail and leave the pool in its boot
+            // backoff when the build does land.
+            None if !has_artifact => {
+                d.set_image_wait(Some(unbuilt_reason(&id, self.registry.fleet_host())));
+                return false;
+            }
             None => {}
+        }
+        let sibling = self.registry.sibling_image_artifact(&d.spec);
+        // Built for this namespace on another host, which publishes it now
+        // that this deployment names it. Not an attempt, so nothing backs off
+        // and the pull starts as soon as the copy is recorded.
+        if sibling.is_none() && !has_artifact && vm.image_artifact.is_none() && d.spec.build.is_none()
+            && let Some(builder) = self.registry.unpublished_builder(&d.spec)
+        {
+            let host = builder.placement.as_ref().and_then(|p| p.home.as_deref()).unwrap_or("another host");
+            d.set_image_wait(Some(format!(
+                "image {} exists only on {host}, where {} was built; waiting for {host} to publish it",
+                image.as_deref().unwrap_or_default(), builder.id
+            )));
+            return false;
         }
 
         let now = now_secs();
@@ -1845,7 +1866,7 @@ impl ImageCatalog {
             }
             return false;
         }
-        let pinned = vm.image_artifact.clone().or_else(|| d.spec.artifact.clone()
+        let pinned = vm.image_artifact.clone().or(sibling).or_else(|| d.spec.artifact.clone()
             .filter(|_| crate::fleet_placement::spreads(&d.spec))).filter(|a| {
             !a.store.trim().is_empty()
                 && a.artifact_ref.len() == 64
@@ -1954,6 +1975,25 @@ impl ImageCatalog {
                 true
             }
         }
+    }
+}
+
+/// Why a pool with a `build` and no image yet boots nothing, and what would
+/// change that. A home without Docker cannot run the build at all.
+fn unbuilt_reason(id: &str, host: Option<&str>) -> String {
+    static BUILDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let builds = *BUILDS.get_or_init(|| {
+        crate::fleet_admin::builds_images_from_env()
+            .unwrap_or_else(|| crate::fleet_admin::docker_on(std::env::var_os("PATH").as_deref()))
+    });
+    if builds {
+        format!("no image has been built yet; start one with POST /deployments/{id}/build")
+    } else {
+        format!(
+            "no image has been built yet, and this deployment's host{} cannot build images (no Docker); \
+             place it on a host that can",
+            host.map(|h| format!(" {h}")).unwrap_or_default()
+        )
     }
 }
 
@@ -2895,6 +2935,12 @@ mod tests {
             h.catalog.ensure_image(&deployment(None)).await,
             "no image and no artifact: heyvm's default"
         );
+        // A pool that builds its image boots nothing before the first build.
+        let mut unbuilt = deployment(None).spec.clone();
+        unbuilt.build = Some(serde_json::from_value(serde_json::json!({"repo": "https://git.example/x.git"})).unwrap());
+        let unbuilt = Arc::new(Deployment::new(unbuilt));
+        assert!(!h.catalog.ensure_image(&unbuilt).await, "never heyvm's default");
+        assert!(unbuilt.image_wait().unwrap().contains("no image has been built yet"));
         assert!(
             h.catalog
                 .ensure_image(&deployment(Some("built-elsewhere")))
@@ -2927,6 +2973,46 @@ mod tests {
         assert!(!h.catalog.ensure_image(&deleted).await,"a cached image cannot revive a deleted company");
         assert!(!h.catalog.ensure_mounts(&deleted).await);
         assert!(h.catalog.ensure_image(&deployment(None)).await,"unrelated deployments still use their default image");
+    }
+
+    /// The two halves of moving a host-only image between hosts: the host that
+    /// lacks it waits, saying for whom, then pulls the copy the builder
+    /// recorded, although its own spec never names one.
+    #[tokio::test]
+    async fn an_image_built_on_another_host_is_waited_for_then_pulled() {
+        let h = harness(&[]).await;
+        let spec = |id: &str, ns: &str, build: bool| -> crate::config::DeploymentSpec {
+            let mut v = serde_json::json!({
+                "id": id, "namespace": ns, "routes": [], "placement": {"mode": "pinned", "home": "host-b"},
+                "vm": {"driver": "firecracker", "port": 8080, "image": "api-0123456789ab"}
+            });
+            if build { v["build"] = serde_json::json!({"repo": "https://git.example/x.git"}); }
+            serde_json::from_value(v).unwrap()
+        };
+        let registry = &h.catalog.registry;
+        let d = Arc::new(Deployment::new(spec("copy", "team-a", false)));
+
+        registry.set_foreign_for_test(vec![spec("api", "team-b", true)]);
+        assert!(h.catalog.ensure_image(&d).await, "another namespace's build is no source");
+        assert!(d.image_wait().is_none());
+
+        let d = Arc::new(Deployment::new(spec("copy", "team-a", false)));
+        let mut builder = spec("api", "team-a", true);
+        registry.set_foreign_for_test(vec![builder.clone()]);
+        for _ in 0..3 {
+            assert!(!h.catalog.ensure_image(&d).await, "held, not failed");
+        }
+        assert!(d.image_wait().unwrap().contains("exists only on host-b"));
+
+        builder.vm.as_mut().unwrap().image_artifact = Some(ArtifactSpec {
+            store: h.url.clone(), artifact_ref: "c".repeat(64),
+            image_name: Some("api-0123456789ab".into()), auth: None, grow_gb: None, strip_components: None,
+        });
+        registry.set_foreign_for_test(vec![builder]);
+        // The first deployment's failed attempt started a backoff under this id.
+        h.catalog.thaws.lock().unwrap().clear();
+        assert!(!h.catalog.ensure_image(&d).await, "held while it is pulled");
+        assert!(d.image_wait().unwrap().contains("pulling image api-0123456789ab"));
     }
 
     #[tokio::test]

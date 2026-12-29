@@ -6081,6 +6081,21 @@ impl DeploymentSpec {
     }
 
     pub fn validate(&self) -> Result<(), SpecError> {
+        self.validate_with(true)
+    }
+
+    /// [`validate`](Self::validate) for a spec app-lb already holds: one read
+    /// back from its state, or derived from one. `POST …/publish-image` records
+    /// a published copy for images built before names carried their digest, and
+    /// such a record must load, scale and be edited like any other.
+    pub fn validate_stored(&self) -> Result<(), SpecError> {
+        self.validate_with(false)
+    }
+
+    /// `digest_names`: `vm.image_artifact` is only taken for an image whose name
+    /// ends in the digest. Without that rule a submitted spec could have this
+    /// host file bytes of its choosing under a name another deployment boots.
+    fn validate_with(&self, digest_names: bool) -> Result<(), SpecError> {
         if self.id.trim().is_empty() {
             return Err(SpecError::EmptyId);
         }
@@ -6297,7 +6312,9 @@ impl DeploymentSpec {
                 if !artifact.is_remote()
                     || !crate::store_gateway::is_digest(&artifact.artifact_ref)
                     || artifact.image_name != vm.image
-                    || !vm.image.as_ref().is_some_and(|image| image.ends_with(&format!("-{}", artifact.artifact_ref)))
+                    || vm.image.is_none()
+                    || digest_names
+                        && !vm.image.as_ref().is_some_and(|image| image.ends_with(&format!("-{}", artifact.artifact_ref)))
                     || artifact.grow_gb.is_some()
                     || artifact.strip_components.is_some()
                     || vm.driver.heyvm().is_none()

@@ -1841,32 +1841,24 @@ mod repo_workflow {
         let release = Workflow::parse("regional-release.yml", include_str!("../../.ci/workflows/regional-release.yml")).unwrap();
         let plan = crate::plan::Plan::build(&sdk).unwrap();
         crate::submission::validate_validation_plan(&plan).unwrap();
-        for (paths, rust, typescript, app_lb) in [
-            (vec!["app-lb/heyctl/src/private_networks.rs"], true, false, false),
-            (vec!["app-lb/heyctl/Cargo.toml", "app-lb/heyctl/Cargo.lock"], true, false, false),
-            (vec!["app-lb/sdk/typescript/package.json", "app-lb/sdk/typescript/package-lock.json"], false, true, false),
-            (vec!["app-lb/heyctl/Cargo.toml", "app-lb/sdk/typescript/src/client.ts"], true, true, false),
-            (vec!["app-lb/testdata/wire/deployment.json"], true, true, true),
-            (vec!["app-lb/src/main.rs"], false, false, true),
-            (vec!["app-lb/Cargo.toml", "app-lb/Cargo.lock"], false, false, true),
-            (vec!["app-lb/heyctl/src/lib.rs", "app-lb/src/main.rs"], true, false, true),
-            (vec!["pg-fc/api/src/lib.rs"], false, false, true),
-            (vec![".ci/workflows/sdk.yml"], true, true, false),
-            (vec!["README.md"], false, false, false),
+        for (paths, packages, app_lb) in [
+            (vec!["app-lb/heyctl/src/private_networks.rs"], true, false),
+            (vec!["app-lb/heyctl/Cargo.toml", "app-lb/heyctl/Cargo.lock"], true, false),
+            (vec!["app-lb/sdk/typescript/package.json", "app-lb/sdk/typescript/package-lock.json"], true, false),
+            (vec!["app-lb/heyctl/Cargo.toml", "app-lb/sdk/typescript/src/client.ts"], true, false),
+            (vec!["app-lb/testdata/wire/deployment.json"], true, true),
+            (vec!["app-lb/src/main.rs"], false, true),
+            (vec!["app-lb/Cargo.toml", "app-lb/Cargo.lock"], false, true),
+            (vec!["app-lb/heyctl/src/lib.rs", "app-lb/src/main.rs"], true, true),
+            (vec!["pg-fc/api/src/lib.rs"], false, true),
+            (vec![".ci/workflows/sdk.yml"], true, false),
+            (vec!["README.md"], false, false),
         ] {
             let changes = crate::paths::Changes::known(paths.iter().map(|p| (*p).into()).collect());
             let mut ctx = crate::expr::Context::new();
             ctx.set("ci", serde_json::json!({"changes_known":true,"changed_files":paths}));
-            assert_eq!(sdk.on_submit.admits("feature", &changes).is_ok(), rust || typescript, "{paths:?}");
+            assert_eq!(sdk.on_submit.admits("feature", &changes).is_ok(), packages, "{paths:?}");
             assert_eq!(server.on_submit.admits("feature", &changes).is_ok(), app_lb, "{paths:?}");
-            for job in &plan.jobs {
-                let expected = match job.base_id.as_str() {
-                    "rust" => rust,
-                    "typescript" => typescript,
-                    other => panic!("unexpected SDK job: {other}"),
-                };
-                assert_eq!(ctx.eval_condition(job.condition.as_deref().unwrap()).unwrap(), expected, "{paths:?}: {}", job.base_id);
-            }
             for (_, job) in &release.jobs {
                 for step in &job.steps {
                     if step.uses.as_deref() == Some("ci/rollout-host-app-lb") {
@@ -1875,11 +1867,10 @@ mod repo_workflow {
                 }
             }
         }
-        // Missing diff information must keep both SDK checks and server gates.
-        let unknown = crate::expr::Context::new();
-        for job in &plan.jobs {
-            assert!(unknown.eval_condition(job.condition.as_deref().unwrap()).unwrap());
-        }
+        // The merge gate refuses a submission with a skipped job, so a change to
+        // one package must still run both.
+        let jobs: Vec<_> = plan.jobs.iter().map(|job| (job.base_id.as_str(), job.condition.as_deref())).collect();
+        assert_eq!(jobs, [("rust", None), ("typescript", None)]);
     }
 
     #[test]

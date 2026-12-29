@@ -19,7 +19,7 @@ private networking configured by the platform operator.
 ```ts
 import { Hws } from "@heyocomputer/hws";
 
-const lb = new Hws({ server: "https://admin.us5.heyo.work", token: process.env.APP_LB_TOKEN });
+const lb = new Hws({ server: "https://hws.heyo.computer", token: process.env.APP_LB_TOKEN });
 const networks = lb.privateNetworks("team-a");
 const network = await networks.create({
   id: "backend", subnet: "10.80.0.0/24",

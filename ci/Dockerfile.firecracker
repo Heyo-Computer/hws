@@ -10,7 +10,8 @@ RUN cargo test --locked --manifest-path ci/Cargo.toml -- --test-threads=1 \
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssh-server iproute2 ca-certificates curl git python3 libssl3 \
+    openssh-server iproute2 ca-certificates curl git python3 libssl3 socat \
+    && socat -V | grep -q 'WITH_VSOCK 1' \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
     && printf 'PermitRootLogin prohibit-password\nPermitEmptyPasswords no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-heyo.conf \

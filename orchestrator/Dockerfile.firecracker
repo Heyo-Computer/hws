@@ -20,8 +20,10 @@ FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-server \
     iproute2 \
+    socat \
     ca-certificates \
     curl \
+    && socat -V | grep -q 'WITH_VSOCK 1' \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
     && printf 'PermitRootLogin prohibit-password\nPermitEmptyPasswords no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-heyo.conf \

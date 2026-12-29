@@ -9,7 +9,7 @@
     "size_class": "small",
     "ttl_seconds": 0,
     "working_directory": "/workspace",
-    "start_command": "setsid nohup bash /workspace/start.sh </dev/null >/workspace/ci-state.log 2>&1 &",
+    "start_command": "exec bash /workspace/start.sh",
     "env_vars": {
       "CI_NAME": "ci-us3-trial",
       "CI_LISTEN_ADDR": "0.0.0.0:9500",

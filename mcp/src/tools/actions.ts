@@ -64,6 +64,12 @@ export function compactExec(r: GuestExec): GuestExec {
  * another namespace, the POST is what refuses it.
  */
 /**
+ * A block is cut off at this length. Well above the usual cap: the answer is
+ * promised in full, and a truncated schema is not JSON any more.
+ */
+const SPEC_SCHEMA_CHARS = 40_000;
+
+/**
  * The spec as `applb_deploy` advertises it: every top-level field and its
  * one-line description, without the nested block definitions.
  *
@@ -471,7 +477,7 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
             top_level: DEPLOYMENT_SPEC_FULL.properties,
             required: DEPLOYMENT_SPEC_FULL.required,
             rules: rulesFor().map((r) => r.rule),
-          });
+          }, SPEC_SCHEMA_CHARS);
         }
         // Case-insensitively, because a caller reading `vm.workspace` in a spec
         // is more likely to ask for "workspace" than for "WorkspaceSpec".
@@ -484,7 +490,7 @@ export function actionTools(clients: Clients, config: Config): Tool[] {
             blocks: Object.keys(defs).sort(),
           });
         }
-        return json({ block: key, schema: defs[key], rules: rulesFor(key).map((r) => r.rule) });
+        return json({ block: key, schema: defs[key], rules: rulesFor(key).map((r) => r.rule) }, SPEC_SCHEMA_CHARS);
       },
     },
     {

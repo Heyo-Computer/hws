@@ -125,7 +125,7 @@ class StagingFirstPolicy(unittest.TestCase):
             self.assertEqual(functional["json"], {
                 "/applicationId": "ci", "/deploymentId": f"ci-{region}", "/admissionsOpen": "true"})
         self.assertEqual(set(stage["services"]), {
-            "orchestrator", "heyosecret", "app-lb", "pg-fc", "ci",
+            "orchestrator", "heyosecret", "app-lb", "app-obs", "pg-fc", "ci",
             "auth", "cloud", "retail", "heyvm", "heyvmd"})
         for name, service in stage["services"].items():
             self.assertEqual(service.get("mode", stage["mode"]),
@@ -139,7 +139,7 @@ class StagingFirstPolicy(unittest.TestCase):
 
     def test_promotions_consume_retained_artifacts_and_require_verification(self):
         verified_actions = {
-            "ci/rollout-service", "ci/rollout-site", "ci/rollout-pooler",
+            "ci/rollout-service", "ci/rollout-site", "ci/rollout-pooler", "ci/rollout-stateful-service",
             "ci/rollout-host-app-lb", "ci/rollout-host-heyvmd",
             "ci/host-heyvm-maintenance", "ci/deploy-controller"}
         for environment, policy in self.environments.items():

@@ -168,7 +168,10 @@ test("the listing stays within its size budget", () => {
   // applb_scale's generated ScalingPolicy now carries. Both are the
   // scheduled-wake feature's whole tool surface; the ScheduleSpec interior
   // stays collapsed, one applb_spec_schema call away.
-  const BUDGET = 65_600;
+  //
+  // 2026-12-29: 65,688 bytes. +`resource_tags`, one more top-level field in
+  // app-lb's generated deployment schema.
+  const BUDGET = 65_800;
   const bytes = JSON.stringify(toolListing(everything())).length;
   assert.ok(
     bytes <= BUDGET,

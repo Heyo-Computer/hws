@@ -38,7 +38,8 @@ not compilation or process restarts on an ingress host.
 ## SDK validation
 
 `sdk.yml` validates Rust and TypeScript registry packages in separate jobs.
-SDK-only changes do not build app-lb, run gateway/drain integration tests, or
+A change to either package runs both, because a submission with a skipped job
+cannot merge. SDK-only changes do not build app-lb, run gateway/drain integration tests, or
 replace staging services. Mixed SDK/server changes retain both sets of checks;
 wire-fixture changes run both SDK jobs and the server tests. Unknown change sets
 keep all gates enabled.

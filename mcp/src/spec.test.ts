@@ -143,6 +143,9 @@ test("applb_spec_schema takes the name a caller would actually type", async () =
     const parsed = JSON.parse(await spec.handler({ block: asked })) as { block?: string };
     assert.equal(parsed.block, "VmSpec", `asking for ${asked} did not reach VmSpec`);
   }
+  // The index is the longest answer; cut short it would not parse.
+  const index = JSON.parse(await spec.handler({})) as { rules?: string[] };
+  assert.ok(index.rules && index.rules.length > 0);
   // An unknown block lists what exists rather than failing blankly.
   const miss = JSON.parse(await spec.handler({ block: "nonsense" })) as { blocks?: string[] };
   assert.ok(Array.isArray(miss.blocks) && miss.blocks.length > 0);
