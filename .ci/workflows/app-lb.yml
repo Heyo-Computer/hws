@@ -387,6 +387,17 @@ jobs:
           sh /workspace/.ci/rust-cache.sh cargo build --locked --manifest-path app-lb/Cargo.toml --bin app-lb --features reqwest/rustls-tls-native-roots
         timeout-minutes: 60
 
+      # Same features and revision as the build above, so it is reused.
+      - name: Start the real program
+        working-directory: /workspace
+        env: *rust_cache_env
+        run: |
+          set -eu
+          export HEYO_BUILD_GIT_SHA='${{ ci.sha }}'
+          export APP_LB_FLEET_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/postgres?sslmode=disable
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --manifest-path app-lb/Cargo.toml --features reqwest/rustls-tls-native-roots --test startup -- --include-ignored
+        timeout-minutes: 20
+
       - name: Verify proxy protocol compatibility
         working-directory: /workspace
         run: APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb" python3 -u -B app-lb/testdata/gateway_smoke.py
