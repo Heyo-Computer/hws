@@ -10,8 +10,8 @@ on:
       - '.ci/rust-cache.sh'
       - '.ci/image/ci/**'
 jobs:
+  # Both jobs always run: the merge gate rejects a submission with a skipped job.
   rust:
-    if: ${{ changed('app-lb/heyctl/**', 'app-lb/testdata/wire/**', '.ci/workflows/sdk.yml', '.ci/rust-cache.sh', '.ci/image/ci/**') }}
     vm: &sdk_vm
       driver: firecracker
       build:
@@ -61,7 +61,6 @@ jobs:
           path: sdk-packages/rust
 
   typescript:
-    if: ${{ changed('app-lb/sdk/typescript/**', 'app-lb/testdata/wire/**', '.ci/workflows/sdk.yml', '.ci/image/ci/**') }}
     vm: *sdk_vm
     timeout-minutes: 10
     steps:
