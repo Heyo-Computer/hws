@@ -266,7 +266,7 @@ async fn admit(m: Manifest, intent: &str) -> Result<Value> {
     preflight(&m).await?;
     let guard = lock(&m.config.state_dir)?;
     if path.exists() { return Ok(output(&load(&path,Some(intent))?)); }
-    if ledger(&m.config)?.operations.iter().any(|o| o.status != "succeeded") { return Err("normal host update remains unresolved".into()); }
+    if ledger(&m.config)?.operations.iter().any(|o| !o.settled()) { return Err("normal host update remains unresolved".into()); }
     let mut originals = vec![original(&m.config.executable,host_bundle::LIMIT as usize)?];
     for f in &m.files { originals.push(original(&f.path,LIMIT)?); }
     let j = Journal {manifest:m,intent_sha256:intent.into(),originals,status:"running".into(),phase:"preserving".into(),error:None,supersedes:None};
@@ -352,7 +352,7 @@ async fn replan(m: Manifest, intent: &str, expected_old: &str) -> Result<Value> 
     let guard=lock(&c.state_dir)?;
     let raw=read(&path,LIMIT*2)?;
     if canonical(&load(&path,None)?)? != canonical(&old)? { return Err("bootstrap journal changed during replan".into()); }
-    if ledger(c)?.operations.iter().any(|o| o.status != "succeeded") { return Err("normal host update remains unresolved".into()); }
+    if ledger(c)?.operations.iter().any(|o| !o.settled()) { return Err("normal host update remains unresolved".into()); }
     for (i,original_file) in old.originals.iter().enumerate() {
         if original(&original_file.path,if i == 0 {host_bundle::LIMIT as usize} else {LIMIT})? != *original_file {
             return Err("preserved preimage or mode changed".into());

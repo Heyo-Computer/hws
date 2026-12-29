@@ -170,6 +170,7 @@ fn verify(value: &Value, intent: &Intent) -> Result<bool> {
     match value["status"].as_str() {
         Some("running") => Ok(false),
         Some("succeeded") => { ensure!(value["readiness_verified"] == true && value["phase"] == "complete", "host did not verify exact replacement"); Ok(true) }
+        Some("rolled_back") => anyhow::bail!("host update was rolled back: {}", value["error"].as_str().unwrap_or("no reason given")),
         _ => anyhow::bail!("host update requires operator reconciliation"),
     }
 }
@@ -231,6 +232,16 @@ mod tests {
     use super::*;
     use axum::{Router, extract::State, routing::{get,post}, Json, http::StatusCode, response::IntoResponse};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_rolled_back_host_fails_the_rollout_and_says_why() {
+        let target = Target { repository:"https://repo.test/source.git".into(), url:"https://admin.test".into(), deployment:"host".into(),
+            namespace:"default".into(), health_url:"https://admin.test/healthz".into() };
+        let intent = Intent { target, store:"https://store.test".into(), request:json!({"operation_id":"op"}) };
+        let error = verify(&json!({"request":{"operation_id":"op"},"deployment":"host","namespace":"default","status":"rolled_back",
+            "phase":"rolled_back","readiness_verified":false,"error":"the new version did not stay running"}),&intent).unwrap_err();
+        assert_eq!(error.to_string(),"host update was rolled back: the new version did not stay running");
+    }
 
     #[test]
     fn host_rollout_identity_mapping_and_validation_gate_are_strict() {
