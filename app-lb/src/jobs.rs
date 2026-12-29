@@ -717,7 +717,7 @@ impl Jobs {
     pub async fn publish_host_image(self: &Arc<Self>, deployment_id: &str) -> Result<Option<String>, String> {
         let Some(deployment) = self.registry.get(deployment_id) else { return Ok(None) };
         if self.registry.company_deletions.blocks(&deployment.spec) { return Ok(None); }
-        let Some(image) = host_only_image(&deployment.spec).map(str::to_string) else { return Ok(None) };
+        let Some(image) = crate::registry::host_only_image(&deployment.spec).map(str::to_string) else { return Ok(None) };
         // Recording is refused mid-rollout, so do not upload gigabytes for it.
         if deployment.state().rollout_progress.as_ref().is_some_and(|p| p.is_active()) {
             return Ok(None);
@@ -761,7 +761,7 @@ impl Jobs {
         // Re-read: the spec may have moved on while the bytes uploaded.
         let current = self.registry.get(deployment_id)
             .ok_or_else(|| format!("deployment {deployment_id:?} was removed while its image was publishing"))?;
-        if current.spec.namespace != namespace || host_only_image(&current.spec) != Some(image.as_str()) {
+        if current.spec.namespace != namespace || crate::registry::host_only_image(&current.spec) != Some(image.as_str()) {
             return Err(format!("deployment {deployment_id:?} changed while {image} was publishing; not recorded"));
         }
         self.registry.record_image_artifact(deployment_id, artifact)
@@ -779,7 +779,7 @@ impl Jobs {
         let deployment = self.registry.get(deployment_id)
             .ok_or_else(|| StartError::NoDeployment(deployment_id.to_string()))?;
         let spec = &deployment.spec;
-        let image = host_only_image(spec).ok_or_else(|| StartError::BadRef(
+        let image = crate::registry::host_only_image(spec).ok_or_else(|| StartError::BadRef(
             match spec.vm.as_ref() {
                 Some(vm) if vm.image_artifact.is_some() => format!("{deployment_id:?} already runs a published image"),
                 _ => format!("{deployment_id:?} does not run an image app-lb built here (it needs `build`, `vm.image` and no `artifact`)"),
@@ -812,9 +812,26 @@ impl Jobs {
         });
     }
 
+    /// Publish the host-only images a deployment on another host is waiting
+    /// for, whatever `APP_LB_PUBLISH_HOST_IMAGES` says: without it that
+    /// deployment can never boot. Only wanted images are uploaded.
+    pub fn spawn_publish_wanted(self: &Arc<Self>) {
+        let jobs = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                jobs.publish_pass(|registry, spec| registry.wanted_elsewhere(spec)).await;
+            }
+        });
+    }
+
     async fn publish_backfill_pass(self: &Arc<Self>) {
+        self.publish_pass(|_, _| true).await;
+    }
+
+    async fn publish_pass(self: &Arc<Self>, wanted: impl Fn(&Registry, &crate::config::DeploymentSpec) -> bool) {
         let mut ids: Vec<String> = self.registry.deployments().iter()
-            .filter(|(_, d)| host_only_image(&d.spec).is_some())
+            .filter(|(_, d)| crate::registry::host_only_image(&d.spec).is_some() && wanted(&self.registry, &d.spec))
             .map(|(id, _)| id.to_string())
             .collect();
         ids.sort();
@@ -2985,20 +3002,6 @@ impl Jobs {
     }
 }
 
-/// The image a deployment runs from bytes that exist only on its host: a VM
-/// image that app-lb built (`build`, not a pulled `artifact` or a hand-placed
-/// image) with no published copy recorded.
-fn host_only_image(spec: &crate::config::DeploymentSpec) -> Option<&str> {
-    if spec.build.is_none() || spec.artifact.is_some() || spec.site.is_some() {
-        return None;
-    }
-    let vm = spec.vm.as_ref()?;
-    if vm.image_artifact.is_some() {
-        return None;
-    }
-    vm.image.as_deref().filter(|name| crate::images::is_catalog_name(name))
-}
-
 /// Frees a deployment's job slot however the task ends, panic included.
 struct JobSlot {
     jobs: Arc<Jobs>,
@@ -3995,15 +3998,15 @@ mod tests {
     #[test]
     fn only_a_built_unpublished_vm_image_is_host_only() {
         let mut spec = deployment_spec();
-        assert_eq!(host_only_image(&spec), None, "a pulled artifact is already in a store");
+        assert_eq!(crate::registry::host_only_image(&spec), None, "a pulled artifact is already in a store");
         spec.artifact = None;
-        assert_eq!(host_only_image(&spec), None, "an image app-lb did not build is not its to publish");
+        assert_eq!(crate::registry::host_only_image(&spec), None, "an image app-lb did not build is not its to publish");
         spec.build = Some(build_spec());
-        assert_eq!(host_only_image(&spec), Some("old"));
+        assert_eq!(crate::registry::host_only_image(&spec), Some("old"));
         spec.vm.as_mut().unwrap().image_artifact = Some(serde_json::from_value(serde_json::json!({
             "store": "https://art.example", "ref": "0".repeat(64), "image_name": "old"
         })).unwrap());
-        assert_eq!(host_only_image(&spec), None, "already published");
+        assert_eq!(crate::registry::host_only_image(&spec), None, "already published");
     }
 
     #[tokio::test]

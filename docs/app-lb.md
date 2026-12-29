@@ -434,6 +434,10 @@ Pulls bytes that already exist in an [artifacts](artifacts.md) store. Nothing is
 
 A deployment with an `artifact` block boots nothing until its image is on heyvm. Registering one, or scaling one whose image was offloaded, starts the pull (or the thaw) automatically; the first VM is created once it lands.
 
+A deployment with a `build` block and no `vm.image` yet boots nothing until its first build finishes. `pool.image_wait` in `GET /metrics` says what a pool is waiting for, including when its host cannot build images.
+
+In a fleet, a deployment can name an image that a deployment in the same namespace built on another host. If that image was never published, the host that has it publishes it to the private global store within about a minute, and the waiting host then pulls it. Both hosts need the store and its key (`APP_LB_ARTIFACT_STORE`). An image that no deployment in the namespace built has no source, and its creates fail with heyvm's error.
+
 A remote pull asks the store for the blob as `application/vnd.art.sparse.v1` and, when the store answers that way, receives only the extents that hold data and writes them into a sparse file (`heyo/alpine:3.24` is 512 MiB logical and ~23 MB of data). The digest is checked against the full logical bytes, holes included, exactly as for a plain body. A store that predates the encoding sends plain bytes, which are read as before.
 
 ### `site`
