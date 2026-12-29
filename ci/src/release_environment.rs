@@ -1838,7 +1838,7 @@ mod tests {
                     } else { None });
                 assert!(resolved.require_verification);
                 assert_eq!(verification_ready(&resolved, &deployment).is_ok(),
-                    environment == "stage" && service == "ci");
+                    environment == "stage" && matches!(service.as_str(), "ci" | "app-obs"));
                 assert_eq!(resolved.mode, if environment == "production" || service == "heyvmd" {
                     Mode::Manual
                 } else {
