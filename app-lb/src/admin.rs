@@ -6812,15 +6812,27 @@ async fn update(
     if let Err(e) = spec.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
+    let Some(old) = state.registry.get(&id) else {
+        return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
+    };
+    // A namespace automation token has no user identity. A rollout by that
+    // token must not erase the existing attribution or accept one from the body.
+    if matches!(caller.as_ref().map(|c| &c.0), Some(Caller::Token(t)) if t.namespace.as_ref() == Some(&old.spec.namespace))
+        && spec.namespace == old.spec.namespace
+    {
+        if spec.account_id.is_none() {
+            spec.account_id.clone_from(&old.spec.account_id);
+        }
+        if spec.account_id == old.spec.account_id {
+            spec.user_id.clone_from(&old.spec.user_id);
+        }
+    }
     let response_etag = match deployment_etag(&spec) {
         Ok(etag) => etag,
         Err(e) => {
             tracing::error!(deployment = %id, error = %e, "failed to serialize deployment ETag");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to serialize deployment ETag").into_response();
         }
-    };
-    let Some(old) = state.registry.get(&id) else {
-        return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     };
     if crate::rollout::reserved(&old) {
         return err(StatusCode::CONFLICT, "candidate rollout reserves this deployment").into_response();
@@ -15861,6 +15873,24 @@ mod tests {
 
             fn static_spec(id: &str, ns: &str, host: &str) -> String {
                 serde_json::json!({"id": id, "namespace": ns, "routes": [{"host": host}], "upstreams": ["127.0.0.1:1"]}).to_string()
+            }
+
+            #[tokio::test]
+            async fn namespace_token_update_preserves_stored_attribution() {
+                let f = gated().await;
+                let mut spec: serde_json::Value = serde_json::from_str(&static_spec("web", "team-a", "web.example.com")).unwrap();
+                spec["account_id"] = "original-account".into();
+                spec["user_id"] = "original-user".into();
+                let (status, body) = send(&f, "POST", "/deployments", &operator(), spec.to_string()).await;
+                assert!(status.is_success(), "{body}");
+                let auth = format!("Bearer {}", token(&f, "team-a"));
+                spec["account_id"] = "different-account".into();
+                spec["user_id"] = "different-user".into();
+                let (status, body) = send(&f, "PUT", "/deployments/web", &auth, spec.to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let stored: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(stored["spec"]["account_id"], "original-account");
+                assert_eq!(stored["spec"]["user_id"], "original-user");
             }
 
             #[tokio::test]
