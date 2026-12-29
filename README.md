@@ -28,15 +28,21 @@ Documentation: **[docs/](docs/README.md)** · [heyo.computer/docs](https://heyo.
 ## Install
 
 HWS runs on hosts that already run [heyvm](https://heyo.computer/docs/quickstart.html).
-Install the services from the public releases, with no credential:
+Install heyvm and its daemon, heyvmd:
 
 ```sh
-curl -fsSL https://get.us2.heyo.work/install-apps.sh | sh -s -- --list
-curl -fsSL https://get.us2.heyo.work/install-apps.sh | sh -s -- heyosecret art app-lb app-obs ci
+curl -fsSL https://heyo.computer/heyvm/install.sh | sh
 ```
 
-See [Installation](docs/installation.md) for the full order, configuration and
-a first deployment.
+Install `heyctl` to deploy and manage apps (Linux x86_64):
+
+```sh
+curl -fsSL https://heyo.computer/heyctl/install.sh | sh
+```
+
+[heyo.computer/install](https://heyo.computer/install) lists the other tools.
+See [Installation](docs/installation.md) for setting up the HWS services,
+configuration and a first deployment.
 
 ## Build from source
 
