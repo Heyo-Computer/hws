@@ -1220,6 +1220,9 @@ CI can report when a fleet job acquires or reuses a VM. Map each execution
 host's exact runner ID to its Services deployment and regional app-obs ingest
 endpoint in `CI_RUNNER_OBS_TARGETS`, for example
 `{"hd-example":["ci-runner-us3","https://admin.us3.heyo.work/staging-obs/ingest"]}`.
+When CI and app-obs share a host, `http://127.0.0.1:9500/ingest` is also accepted.
+CI connects directly to that literal endpoint without using an HTTP proxy. The
+same bearer is required; all remote destinations still require HTTPS.
 Bind the collector bearer to `CI_RUNNER_OBS_TOKEN` through HeyoSecret. Set
 these on the controllers that dispatch work, including controllers in other
 regions. No targets means no reporting.

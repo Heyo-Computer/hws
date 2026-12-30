@@ -455,10 +455,12 @@ pub struct Config {
     pub stream_key: [u8; 32],
 }
 
+pub(crate) const LOCAL_RUNNER_INGEST: &str = "http://127.0.0.1:9500/ingest";
+
 pub(crate) fn valid_runner_obs_target(runner: &str, deployment: &str, url: &str) -> bool {
-    !runner.is_empty() && !deployment.is_empty() && reqwest::Url::parse(url).is_ok_and(|u|
+    !runner.is_empty() && !deployment.is_empty() && (url == LOCAL_RUNNER_INGEST || reqwest::Url::parse(url).is_ok_and(|u|
         u.scheme() == "https" && u.has_host() && u.username().is_empty() && u.password().is_none()
-            && u.query().is_none() && u.fragment().is_none())
+            && u.query().is_none() && u.fragment().is_none()))
 }
 
 impl Config {
@@ -788,10 +790,10 @@ impl Config {
             runner_obs_targets: {
                 let map: std::collections::HashMap<String, (String, String)> = serde_json::from_str(
                     &opt("CI_RUNNER_OBS_TARGETS").unwrap_or_else(|| "{}".into())
-                ).map_err(|_| ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "expected a runner-to-[deployment, HTTPS URL] map".into() })?;
+                ).map_err(|_| ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "expected a runner-to-[deployment, collector URL] map".into() })?;
                 for (runner, (deployment, url)) in &map {
                     if !valid_runner_obs_target(runner, deployment, url) {
-                        return Err(ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "each target requires a runner, deployment and HTTPS collector URL".into() });
+                        return Err(ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: format!("each target requires a runner, deployment and HTTPS collector URL or {LOCAL_RUNNER_INGEST}") });
                     }
                 }
                 if !map.is_empty() && opt("CI_RUNNER_OBS_TOKEN").is_none() {
@@ -1048,6 +1050,18 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_ingest_allows_only_the_literal_local_http_endpoint() {
+        let valid = |url| valid_runner_obs_target("hd-local", "ci-runner-us5", url);
+        assert!(valid("http://127.0.0.1:9500/ingest"));
+        assert!(valid("https://collector.example/ingest"));
+        for url in ["http://collector.example:9500/ingest", "http://localhost:9500/ingest",
+            "http://127.0.0.1:9600/ingest", "http://127.0.0.1:9500/other",
+            "http://127.0.0.1:9500/ingest?forward=1"] {
+            assert!(!valid(url), "{url}");
+        }
+    }
 
     #[test]
     fn nats_replicas_default_to_one_and_must_be_one_to_five() {
