@@ -245,6 +245,7 @@ fn owned_vm_spec() -> DeploymentSpec {
     s.user_id = Some("7a1b2c3d-4e5f-4a6b-8c9d-0e1f2a3b4c5d".into());
     // A fleet deployment: which host runs it is part of what a client shows.
     s.placement = Some(crate::config::Placement::pinned("us5"));
+    s.resource_tags = vec!["customer:acme".into()];
     s
 }
 

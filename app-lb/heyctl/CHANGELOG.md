@@ -4,6 +4,19 @@ All notable changes to the `hws` crate (the Heyo Web Services SDK and the
 `heyctl` CLI). The crate follows [semantic versioning](https://semver.org/);
 while it is `0.x`, a minor bump may break the API.
 
+## 0.8.0 — 2026-12-30
+
+### Added
+
+- `DeploymentSpec::resource_tags` reads the tags a deployment copies to the
+  resources it creates. Edits by older versions already preserved them.
+
+### Compatibility
+
+- Code constructing `DeploymentSpec` with a struct literal must set the new
+  field or use `..Default::default()`. Older servers omit it, which reads as an
+  empty list.
+
 ## 0.7.0 — 2026-12-21
 
 ### Added
