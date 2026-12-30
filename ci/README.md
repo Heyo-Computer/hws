@@ -1214,6 +1214,20 @@ and crashes before handoff are not retroactively declared safe; they still need
 ownership reconciliation. Do not clear their claims or delete VMs based only on
 a `ci-` name or terminal job status.
 
+### Show runner activity in Services
+
+CI can report when a fleet job acquires or reuses a VM. Map each execution
+host's exact runner ID to its Services deployment and regional app-obs ingest
+endpoint in `CI_RUNNER_OBS_TARGETS`, for example
+`{"hd-example":["ci-runner-us3","https://admin.us3.heyo.work/staging-obs/ingest"]}`.
+Bind the collector bearer to `CI_RUNNER_OBS_TOKEN` through HeyoSecret. Set
+these on the controllers that dispatch work, including controllers in other
+regions. No targets means no reporting.
+
+CI reports the run, job, attempt and sandbox after it records the assignment.
+This is best-effort activity reporting, not a copy of guest output or an audit
+trail. Tenant jobs are excluded. An unavailable collector does not block CI.
+
 ### Recover a lost VM creation response
 
 Set `CI_HEYVM_CREATION_TOKEN` through the managed HeyoSecret-backed service

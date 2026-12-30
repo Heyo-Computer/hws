@@ -338,6 +338,9 @@ pub struct Config {
     pub release_environments: Option<String>,
     /// Read-only machine credential for exporting successful verification receipts.
     pub release_receipt_token: Option<String>,
+    /// Exact runner ID -> (deployment ID, regional HTTPS ingest URL).
+    pub runner_obs_targets: std::collections::HashMap<String, (String, String)>,
+    pub runner_obs_token: Option<String>,
     /// Enable only after every original executor sharing the queue is retired.
     pub release_service_environments_enabled: bool,
     /// Operator-owned runner/backend/archive-database mapping; never workflow supplied.
@@ -776,6 +779,21 @@ impl Config {
             release_imports,
             release_environments,
             release_receipt_token: opt("CI_RELEASE_RECEIPT_TOKEN"),
+            runner_obs_targets: {
+                let map: std::collections::HashMap<String, (String, String)> = serde_json::from_str(
+                    &opt("CI_RUNNER_OBS_TARGETS").unwrap_or_else(|| "{}".into())
+                ).map_err(|_| ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "expected a runner-to-[deployment, HTTPS URL] map".into() })?;
+                for (runner, (deployment, url)) in &map {
+                    if runner.is_empty() || deployment.is_empty() || !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.has_host() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()) {
+                        return Err(ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "each target requires a runner, deployment and HTTPS collector URL".into() });
+                    }
+                }
+                if !map.is_empty() && opt("CI_RUNNER_OBS_TOKEN").is_none() {
+                    return Err(ConfigError::Missing { var: "CI_RUNNER_OBS_TOKEN", purpose: "required for runner activity ingest" });
+                }
+                map
+            },
+            runner_obs_token: opt("CI_RUNNER_OBS_TOKEN"),
             release_service_environments_enabled: flag("CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED", false)?,
             host_maintenance_targets: opt("CI_HOST_MAINTENANCE_TARGETS"),
             host_app_lb_targets: opt("CI_HOST_APP_LB_TARGETS"),

@@ -1797,6 +1797,36 @@ impl Dispatcher {
             "running"
         );
 
+        // Only after CI has committed this specific runner/job/sandbox binding.
+        // The observer must neither hold a claim open nor fail the build.
+        if let Some((deployment, url)) = self.config.runner_obs_targets.get(&runner).cloned()
+            && let Some(token) = self.config.runner_obs_token.clone()
+        {
+            let store = self.store.clone();
+            let msg = msg.clone();
+            let ts = chrono::Utc::now().to_rfc3339();
+            let sandbox = vm.id().to_string();
+            let host = runner.clone();
+            tokio::spawn(async move {
+                let result: anyhow::Result<()> = async {
+                    let Some(run) = store.get_run(&msg.run_id).await? else { return Ok(()) };
+                    if !run.namespace.is_empty() { return Ok(()) }
+                    let action = if reused { "reused" } else { "acquired" };
+                    let batch = serde_json::json!({"deployment":deployment,"host":host,"records":[{
+                        "source":"runner","level":"info","ts":ts,
+                        "message":format!("Runner {action} {sandbox} for run {}, job {}", msg.run_id, msg.job_key),
+                        "fields":{"run_id":msg.run_id,"job_id":msg.job_id,"attempt":attempt,"sandbox_id":sandbox}
+                    }]});
+                    let reply: serde_json::Value = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()).build()?
+                        .post(url).bearer_auth(token).json(&batch).send().await?.error_for_status()?.json().await?;
+                    anyhow::ensure!(reply["accepted"].as_u64() == Some(1), "collector did not accept activity");
+                    Ok(())
+                }.await;
+                if let Err(error) = result { tracing::warn!(runner = %host, %error, "runner activity not shipped"); }
+            });
+        }
+
         let boot = vm.ensure_running(BOOT_TIMEOUT).await;
         if !plan.target.is_existing_vm() && boot.as_ref().is_err_and(VmError::is_memory_capacity) {
             let detail = format!("Waiting for host memory capacity: {}", boot.unwrap_err());
