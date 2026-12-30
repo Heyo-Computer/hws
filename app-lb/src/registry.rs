@@ -436,7 +436,7 @@ impl Registry {
     pub fn route_foreign(&self, host: Option<&str>, path: &str) -> Option<Arc<Deployment>> {
         let table = self.foreign_routes.load();
         let id = table.0.resolve(host, path)?;
-        table.1.get(id).filter(|d| !self.deployment_tombstones.excludes(id)
+        table.1.get(id).filter(|d| !self.deployment_tombstones.withdrawn(id)
             && !self.company_deletions.blocks(&d.spec)).cloned()
     }
 
@@ -771,7 +771,14 @@ impl Registry {
         let kinds = [crate::deployment_tombstone::KIND, crate::disk_tombstone::KIND, crate::workspace::tombstone::KIND];
         match &self.lifecycle_pg {
             None => Deletions::Local,
-            Some(pg) => pg.keys(&kinds).map_or(Deletions::Unknown, Deletions::Shared),
+            Some(pg) => match pg.keys(&kinds) {
+                Ok(keys) => {
+                    self.deployment_tombstones.note(keys.iter()
+                        .filter(|(kind, _)| kind == crate::deployment_tombstone::KIND).map(|(_, key)| key.as_str()));
+                    Deletions::Shared(keys)
+                }
+                Err(_) => Deletions::Unknown,
+            },
         }
     }
 
@@ -967,7 +974,7 @@ impl Registry {
             let routes = self.routes.load();
             routes.resolve(host, path)?.to_string()
         };
-        self.get(&id).filter(|d| !self.deployment_tombstones.excludes(&id)
+        self.get(&id).filter(|d| !self.deployment_tombstones.withdrawn(&id)
             && !self.company_deletions.blocks(&d.spec))
     }
 

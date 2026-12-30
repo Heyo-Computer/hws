@@ -5,7 +5,7 @@ use crate::{config::DeploymentSpec, deployment::DeploymentState,
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::{BTreeSet, HashSet}, sync::Arc};
 
 pub(crate) const KIND: &str = "deployment-tombstones";
 pub const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -61,12 +61,19 @@ impl Record {
 }
 
 #[derive(Debug)]
-pub struct Store { records: FileCollection, shared: Option<Arc<crate::fleet_pg::PgStore>>, host: Option<String> }
+pub struct Store {
+    records: FileCollection,
+    shared: Option<Arc<crate::fleet_pg::PgStore>>,
+    host: Option<String>,
+    /// Keys of the records this process has read or written. Records are
+    /// permanent, so this only grows and never says too much.
+    seen: std::sync::RwLock<HashSet<String>>,
+}
 
 impl Store {
     pub fn new(state: &Path) -> Self {
         Self { records: FileCollection::new(state.with_extension("deployment-tombstones"), ".json",
-            FileOptions { private:true, ..FileOptions::SYNCED }), shared:None, host:None }
+            FileOptions { private:true, ..FileOptions::SYNCED }), shared:None, host:None, seen:Default::default() }
     }
 
     pub fn with_host(mut self, host: &str) -> Self { self.host=Some(host.into()); self }
@@ -75,18 +82,46 @@ impl Store {
     pub fn host(&self) -> &str { self.host.as_deref().unwrap_or_else(||self.shared.as_ref().map(|pg|pg.host()).unwrap_or("local")) }
 
     fn read(&self, id: &str) -> Result<Option<(Vec<u8>,u64)>,String> {
-        match &self.shared {
-            Some(pg) => pg.get(KIND, &Self::key(id)).map_err(|e|e.to_string()),
-            None => self.records.get(&Self::key(id)).map_err(|e|e.to_string()),
-        }
+        let key=Self::key(id);
+        let found=match &self.shared {
+            Some(pg) => pg.get(KIND, &key).map_err(|e|e.to_string()),
+            None => self.records.get(&key).map_err(|e|e.to_string()),
+        };
+        if let Ok(Some(_))=&found {self.note([key.as_str()]);}
+        found
+    }
+
+    /// Remember that these keys have a record.
+    pub(crate) fn note<'a>(&self, keys: impl IntoIterator<Item=&'a str>) {
+        let new: Vec<&str>={
+            let seen=self.seen.read().unwrap_or_else(|e|e.into_inner());
+            keys.into_iter().filter(|k|!seen.contains(*k)).collect()
+        };
+        if new.is_empty() {return;}
+        self.seen.write().unwrap_or_else(|e|e.into_inner()).extend(new.into_iter().map(String::from));
+    }
+
+    /// Whether requests for `id` should stop being routed. Unlike
+    /// [`excludes`](Self::excludes), which decides whether something may be
+    /// changed, this runs on every request: it never asks the shared journal,
+    /// so it costs no round trip and an unreachable database stops no traffic.
+    /// It learns of another host's deletion from that host removing the
+    /// deployment's record, and from the journal being read once per pass.
+    pub fn withdrawn(&self, id: &str) -> bool {
+        if self.shared.is_none() {return self.excludes(id);}
+        let seen=self.seen.read().unwrap_or_else(|e|e.into_inner());
+        !seen.is_empty() && seen.contains(&Self::key(id))
     }
 
     fn put(&self, record: &Record, expect: Expect) -> Result<(),String> {
         let bytes=serde_json::to_vec(record).map_err(|e|e.to_string())?;
+        let key=Self::key(&record.deployment);
         match &self.shared {
-            Some(pg) => pg.put(KIND,&Self::key(&record.deployment),&bytes,expect,None).map(|_|()).map_err(|e|e.to_string()),
-            None => self.records.put(&Self::key(&record.deployment),&bytes,expect).map(|_|()).map_err(|e|e.to_string()),
-        }
+            Some(pg) => pg.put(KIND,&key,&bytes,expect,None).map(|_|()).map_err(|e|e.to_string()),
+            None => self.records.put(&key,&bytes,expect).map(|_|()).map_err(|e|e.to_string()),
+        }?;
+        self.note([key.as_str()]);
+        Ok(())
     }
 
     pub fn all(&self) -> Result<Vec<Record>,String> {
@@ -343,5 +378,52 @@ mod tests {
         // No answer means anything may be deleted.
         assert!(registry.frozen_in(&crate::registry::Deletions::Unknown, "live"));
         assert!(registry.disk_excluded_in(&crate::registry::Deletions::Unknown, "sb-live"));
+    }
+
+    #[test]
+    #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
+    fn routing_asks_the_database_nothing_and_still_stops_at_a_deletion() {
+        let pg = crate::fleet_pg::tests::test_store("route", "host-a").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let registry = crate::registry::Registry::new(root.path().join("state.json")).with_company_deletion_store(pg.clone());
+        let peer = Store::new(&root.path().join("peer.json")).with_shared(crate::fleet_pg::tests::peer(&pg, "host-b"));
+        let spec = |id: &str| -> DeploymentSpec { serde_json::from_value(serde_json::json!({"id":id,"account_id":"account",
+            "namespace":"team","routes":[{"host":format!("{id}.test")}],"upstreams":["127.0.0.1:9"]})).unwrap() };
+        for id in ["here", "there", "live"] { registry.upsert(spec(id)); }
+        registry.set_foreign_for_test(vec![spec("away")]);
+        let routed = |id: &str| {
+            let before = pg.calls.load(std::sync::atomic::Ordering::Relaxed);
+            let host = format!("{id}.test");
+            let found = registry.route(Some(&host), "/").is_some() || registry.route_foreign(Some(&host), "/").is_some();
+            assert_eq!(pg.calls.load(std::sync::atomic::Ordering::Relaxed), before, "a request asked the database");
+            found
+        };
+        let request = |id: &str| Request { operation_id: format!("delete-{id}"),
+            expected_spec_sha256: crate::rollout::fingerprint(&spec(id)), immediate: true };
+        for id in ["here", "there", "away", "live"] { assert!(routed(id), "{id}"); }
+
+        // Deleted through this host: at once.
+        registry.deployment_tombstones.begin(&spec("here"), &DeploymentState::default(), request("here"), 1, BTreeSet::new()).unwrap();
+        assert!(!routed("here"));
+
+        // Deleted through another: by this host's next pass at the latest.
+        for id in ["there", "away"] {
+            peer.begin(&spec(id), &DeploymentState::default(), request(id), 1, BTreeSet::new()).unwrap();
+        }
+        registry.deletions();
+        assert!(!routed("there") && !routed("away") && routed("live"));
+    }
+
+    /// Changing anything needs the journal's answer. Serving does not.
+    #[test]
+    fn an_unreachable_database_stops_changes_but_not_traffic() {
+        let root = tempfile::tempdir().unwrap();
+        let pg = crate::fleet_pg::PgStore::open("postgres://nobody@127.0.0.1:1/none?sslmode=disable", "host-a",
+            std::time::Duration::from_millis(300)).unwrap();
+        let store = Store::new(&root.path().join("state.json")).with_shared(pg);
+        assert!(store.excludes("web"));
+        assert!(!store.withdrawn("web"));
+        store.note([Store::key("web").as_str()]);
+        assert!(store.withdrawn("web"));
     }
 }
