@@ -30,6 +30,7 @@
 
 use crate::fleet_store::{Change, Expect, Revision, StoreError, Transactional, Write};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -480,6 +481,9 @@ pub struct PgStore {
     /// refuse mutations up front, and reported by `/whoami`.
     up: AtomicBool,
     last_error: Mutex<Option<String>>,
+    /// Blocking calls so far, for tests of what a caller costs.
+    #[cfg(test)]
+    pub(crate) calls: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -556,6 +560,8 @@ impl PgStore {
             timeout,
             up: AtomicBool::new(false),
             last_error: Mutex::new(None),
+            #[cfg(test)]
+            calls: Default::default(),
         }))
     }
 
@@ -635,6 +641,8 @@ impl PgStore {
         F: FnOnce(Pool) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, PgFailure>> + Send + 'static,
     {
+        #[cfg(test)]
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.submit(f, move |r| {
             let _ = tx.send(r);
@@ -742,6 +750,19 @@ impl PgStore {
                 (&key, tokio_postgres::types::Type::TEXT),
             ]).await.map_err(classify)?;
             Ok(row.map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, i64>(1) as Revision)))
+        })
+    }
+
+    /// Which records of `kinds` exist, as `(kind, key)`. One read, and no
+    /// bodies: for a caller that asks about many keys at once.
+    pub fn keys(&self, kinds: &[&str]) -> Result<HashSet<(String, String)>, PgFailure> {
+        let sql = self.sql("SELECT kind, key FROM {s}.records WHERE kind = ANY($1) AND body IS NOT NULL");
+        let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        self.call_blocking(move |pool| async move {
+            let c = pool.get().await.map_err(pool_failure)?;
+            let rows = c.query_typed(&sql, &[(&kinds, tokio_postgres::types::Type::TEXT_ARRAY)])
+                .await.map_err(classify)?;
+            Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
         })
     }
 

@@ -3,7 +3,7 @@
 use crate::{config::DeploymentSpec, fleet_store::{Collection, Expect, FileCollection, FileOptions}};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::{BTreeSet, HashMap, HashSet}, path::Path, sync::Arc};
 
 const KIND: &str = "generated-resource-tags";
 
@@ -43,6 +43,45 @@ pub struct Record {
 pub struct Store {
     local: FileCollection,
     shared: Option<Arc<crate::fleet_pg::PgStore>>,
+}
+
+type Owner = (String, String);
+
+/// What [`Store::known`] read. It only says which work is already done:
+/// anything else goes through the store, which reads again before writing.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Allocation name to its deployment, and whether it is resolved.
+    allocations: HashMap<Owner, HashMap<String, (String, bool)>>,
+    disks: HashMap<Owner, HashSet<String>>,
+}
+
+impl Known {
+    fn owner(spec: &DeploymentSpec) -> Option<Owner> {
+        Some((spec.account_id.clone()?, spec.namespace.clone()))
+    }
+
+    /// Whether `name` is an allocation of this deployment.
+    pub fn allocated(&self, spec: &DeploymentSpec, name: &str) -> bool {
+        Self::owner(spec).and_then(|o| self.allocations.get(&o)).and_then(|a| a.get(name))
+            .is_some_and(|(deployment, _)| *deployment == spec.id)
+    }
+
+    /// Whether [`Store::settle_allocation`] would change nothing.
+    pub fn settled(&self, spec: &DeploymentSpec, name: &str, sandbox: &str) -> bool {
+        let Some(owner) = Self::owner(spec) else { return true };
+        match self.allocations.get(&owner).and_then(|a| a.get(name)) {
+            Some((deployment, resolved)) => *resolved
+                && self.disks.get(&owner).is_some_and(|d| d.contains(&format!("{deployment}:{sandbox}"))),
+            None => spec.resource_tags.is_empty(),
+        }
+    }
+
+    /// Whether [`Store::cancel_allocation`] would change nothing.
+    pub fn cancelled(&self, spec: &DeploymentSpec, name: &str) -> bool {
+        Self::owner(spec).and_then(|o| self.allocations.get(&o)).and_then(|a| a.get(name))
+            .is_none_or(|(_, resolved)| *resolved)
+    }
 }
 
 impl Store {
@@ -111,6 +150,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Every allocation and disk on record, read once for a pass that asks
+    /// about many of them.
+    pub(crate) fn known(&self) -> Result<Known, String> {
+        let mut known = Known::default();
+        for r in self.records()? {
+            let owner = (r.account_id, r.namespace);
+            match r.resource.resource_type.as_str() {
+                "allocation" => { known.allocations.entry(owner).or_default().insert(r.resource.resource_id, (r.deployment, r.allocation_resolved)); }
+                "disk" => { known.disks.entry(owner).or_default().insert(r.resource.resource_id); }
+                _ => {}
+            }
+        }
+        Ok(known)
     }
 
     fn key(record: &Record) -> Result<String, String> {
@@ -242,5 +296,33 @@ mod tests {
         let retry = restarted.inventory("owner", "team").unwrap().into_iter()
             .find(|r| r.resource.resource_id == "web:sb-retry").unwrap();
         assert_eq!(retry.tags, ["later"]);
+    }
+
+    #[test]
+    fn known_tags_say_only_which_work_is_already_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec: DeploymentSpec = serde_json::from_value(serde_json::json!({
+            "id":"web", "namespace":"team", "account_id":"owner", "routes":[], "resource_tags":["customer:a"]})).unwrap();
+        let mut other = spec.clone();
+        other.account_id = Some("other".into());
+        let store = Store::new(&dir.path().join("state.json"));
+        store.begin_allocation(&spec, "replica-1").unwrap();
+        let known = store.known().unwrap();
+        assert!(known.allocated(&spec, "replica-1") && !known.allocated(&other, "replica-1"));
+        assert!(!known.settled(&spec, "replica-1", "sb-1") && !known.cancelled(&spec, "replica-1"));
+        store.settle_allocation(&spec, "replica-1", "sb-1").unwrap();
+        let known = store.known().unwrap();
+        assert!(known.settled(&spec, "replica-1", "sb-1"));
+        assert!(!known.settled(&spec, "replica-1", "sb-2"), "that VM's disk was never recorded");
+        // Without its snapshot a tagged allocation is an error to report, and
+        // an untagged one is nothing to do: as `settle_allocation` has it.
+        assert!(!known.settled(&spec, "unknown", "sb-1") && store.settle_allocation(&spec, "unknown", "sb-1").is_err());
+        let untagged = DeploymentSpec { resource_tags: Vec::new(), ..spec.clone() };
+        assert!(known.settled(&untagged, "unknown", "sb-1") && store.settle_allocation(&untagged, "unknown", "sb-1").is_ok());
+        // Resolved by cancelling is not resolved by a VM.
+        store.begin_allocation(&spec, "replica-2").unwrap();
+        store.cancel_allocation(&spec, "replica-2").unwrap();
+        let known = store.known().unwrap();
+        assert!(known.cancelled(&spec, "replica-2") && !known.settled(&spec, "replica-2", "sb-3"));
     }
 }

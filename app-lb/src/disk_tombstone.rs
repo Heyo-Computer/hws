@@ -47,8 +47,10 @@ pub struct Record {
     pub request: Request,
 }
 
+pub(crate) const KIND: &str = "disk-tombstones";
+
 fn store(registry: &Registry) -> FileCollection {
-    FileCollection::new(registry.state_dir().join("disk-tombstones"), ".json",
+    FileCollection::new(registry.state_dir().join(KIND), ".json",
         FileOptions { private: true, ..FileOptions::SYNCED })
 }
 
@@ -56,7 +58,7 @@ pub fn get(registry: &Registry, sandbox: &str) -> Result<Option<Record>, String>
     if !crate::disks::valid_sandbox_id(sandbox) { return Err("invalid sandbox identity".into()); }
     let local = store(registry).get(sandbox).map_err(|_| "disk tombstone journal unavailable")?;
     let row = if let Some(pg) = &registry.lifecycle_pg {
-        let shared = pg.get("disk-tombstones", sandbox).map_err(|_| "shared disk tombstone journal unavailable")?;
+        let shared = pg.get(KIND, sandbox).map_err(|_| "shared disk tombstone journal unavailable")?;
         if local.as_ref().is_some_and(|(bytes, _)| shared.as_ref().is_none_or(|(remote, _)| remote != bytes)) {
             return Err("local disk tombstone requires reconciliation with the shared journal".into());
         }
@@ -78,6 +80,12 @@ pub fn excluded(registry: &Registry, sandbox: &str) -> bool {
     !matches!(get(registry, sandbox), Ok(None))
 }
 
+/// [`excluded`] when the shared journal is already known to hold no record:
+/// one that exists only here is unreconciled, and still excludes.
+pub(crate) fn excluded_locally(registry: &Registry, sandbox: &str) -> bool {
+    !crate::disks::valid_sandbox_id(sandbox) || !matches!(store(registry).get(sandbox), Ok(None))
+}
+
 pub fn matches(record: &Record, spec: &DeploymentSpec) -> bool {
     record.deployment == spec.id && record.request.target.namespace == spec.namespace
         && spec.account_id.as_deref() == Some(record.request.target.account_id.as_str())
@@ -94,7 +102,7 @@ pub fn begin(registry: &Registry, spec: &DeploymentSpec, request: Request) -> Re
     if !matches(&record, spec) { return Err("native target ownership does not match persisted deployment".into()); }
     let bytes = serde_json::to_vec(&record).map_err(|_| "cannot encode disk tombstone")?;
     if let Some(pg) = &registry.lifecycle_pg {
-        if pg.put("disk-tombstones", &record.request.target.sandbox_id, &bytes, Expect::Absent, None).is_err() {
+        if pg.put(KIND, &record.request.target.sandbox_id, &bytes, Expect::Absent, None).is_err() {
             // A concurrent controller can admit the identical request. An
             // unavailable authority or a different target remains a blocker.
             return match get(registry, &record.request.target.sandbox_id)? {

@@ -251,6 +251,16 @@ impl Drop for DeletionWaiting<'_> {
     }
 }
 
+/// The deletions recorded at one moment. See [`Registry::deletions`].
+pub(crate) enum Deletions {
+    /// Not in a fleet: the records are files here, cheap to read each time.
+    Local,
+    /// The `(kind, key)` of every record in the shared journals.
+    Shared(HashSet<(String, String)>),
+    /// The shared journals did not answer, so anything may be deleted.
+    Unknown,
+}
+
 #[derive(Debug)]
 pub struct Registry {
     deployments: ArcSwap<HashMap<Arc<str>, Arc<Deployment>>>,
@@ -746,7 +756,51 @@ impl Registry {
 
     pub fn retirement_frozen(&self, id: &str) -> bool {
         self.deployment_tombstones.excludes(id) || crate::workspace::tombstone::excluded(self,id)
-            || self.get(id).is_some_and(|d| d.state().retirement.is_some()
+            || self.locally_frozen(id)
+    }
+
+    /// Read which deletions are recorded, once, for a pass that asks about
+    /// every deployment. Take it immediately before the survey it is for.
+    ///
+    /// Holding `retirement_gate` keeps this host from admitting a deletion
+    /// while the answer is in use. Another host can, and cannot finish it
+    /// without this one, which acknowledges only once the pass is over.
+    /// A step that creates, stops or destroys something still asks
+    /// [`retirement_frozen`](Self::retirement_frozen) itself.
+    pub(crate) fn deletions(&self) -> Deletions {
+        let kinds = [crate::deployment_tombstone::KIND, crate::disk_tombstone::KIND, crate::workspace::tombstone::KIND];
+        match &self.lifecycle_pg {
+            None => Deletions::Local,
+            Some(pg) => pg.keys(&kinds).map_or(Deletions::Unknown, Deletions::Shared),
+        }
+    }
+
+    /// [`retirement_frozen`](Self::retirement_frozen), answered from `known`.
+    pub(crate) fn frozen_in(&self, known: &Deletions, id: &str) -> bool {
+        let Deletions::Shared(keys) = known else {
+            return matches!(known, Deletions::Unknown) || self.retirement_frozen(id);
+        };
+        let has = |kind: &str, key: String| keys.contains(&(kind.to_string(), key));
+        has(crate::deployment_tombstone::KIND, crate::deployment_tombstone::Store::key(id))
+            // A workspace's record exists from its creation on, so only its
+            // contents say whether it was deleted.
+            || if has(crate::workspace::tombstone::KIND, id.to_string()) { crate::workspace::tombstone::excluded(self, id) }
+                else { crate::workspace::tombstone::excluded_locally(self, id) }
+            || self.locally_frozen(id)
+    }
+
+    /// [`disk_tombstone::excluded`](crate::disk_tombstone::excluded), answered from `known`.
+    pub(crate) fn disk_excluded_in(&self, known: &Deletions, sandbox: &str) -> bool {
+        match known {
+            Deletions::Local => crate::disk_tombstone::excluded(self, sandbox),
+            Deletions::Unknown => true,
+            Deletions::Shared(keys) => keys.contains(&(crate::disk_tombstone::KIND.to_string(), sandbox.to_string()))
+                || crate::disk_tombstone::excluded_locally(self, sandbox),
+        }
+    }
+
+    fn locally_frozen(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|d| d.state().retirement.is_some()
             || d.state().company_deleted_at.is_some() || self.company_deletions.blocks(&d.spec))
     }
 

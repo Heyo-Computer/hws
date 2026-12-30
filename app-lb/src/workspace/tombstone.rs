@@ -118,13 +118,20 @@ struct Authority {
     head: Option<(String, String)>,
 }
 
+pub(crate) const KIND: &str = "workspace-lifecycle";
+
+fn journal(registry: &Registry) -> FileCollection {
+    FileCollection::new(registry.state_dir().join("workspace-tombstones"), ".json",
+        FileOptions { private: true, ..FileOptions::SYNCED })
+}
+
 fn host(registry: &Registry) -> &str {
     registry.lifecycle_pg.as_ref().map(|pg| pg.host()).or_else(|| registry.fleet_host()).unwrap_or("local")
 }
 
 fn authority(registry: &Registry, id: &str) -> Result<Option<(Authority, u64)>, String> {
     let pg = registry.lifecycle_pg.as_ref().ok_or("shared workspace authority not configured")?;
-    pg.get("workspace-lifecycle", id).map_err(|e| e.to_string())?.map(|(bytes, revision)| {
+    pg.get(KIND, id).map_err(|e| e.to_string())?.map(|(bytes, revision)| {
         let row: Authority = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if row.owner.resource != id || row.inventories.iter().any(|(host, i)| i.owner != row.owner || i.host != *host) {
             return Err("shared workspace owner/host identity mismatch".into());
@@ -150,7 +157,7 @@ fn update_authority(registry: &Registry, owner: &Owner, change: impl Fn(&mut Aut
         };
         if row.owner != *owner { return Err("shared workspace account/namespace/resource ownership conflict".into()); }
         change(&mut row)?;
-        match pg.put("workspace-lifecycle", &owner.resource, &serde_json::to_vec(&row).map_err(|e| e.to_string())?, expected, None) {
+        match pg.put(KIND, &owner.resource, &serde_json::to_vec(&row).map_err(|e| e.to_string())?, expected, None) {
             Ok(_) => return Ok(row),
             Err(crate::fleet_pg::PgFailure::Store(crate::fleet_store::StoreError::Conflict { .. })) => continue,
             Err(error) => return Err(format!("shared workspace write outcome unresolved: {error}")),
@@ -195,8 +202,7 @@ pub fn get(registry: &Registry, id: &str) -> Result<Option<Receipt>, String> {
     // never be passed to a filesystem or shared-journal lookup. Admission and
     // creation still reject these IDs through Owner::of / ensure_directory.
     if !crate::config::is_valid_namespace(id) { return Ok(None); }
-    let store = FileCollection::new(registry.state_dir().join("workspace-tombstones"), ".json",
-        FileOptions { private: true, ..FileOptions::SYNCED });
+    let store = journal(registry);
     if registry.lifecycle_pg.is_some() {
         let shared = authority(registry, id)?.and_then(|(row, _)| aggregate(&row));
         if let Some((bytes, _)) = store.get(id).map_err(|e| e.to_string())? {
@@ -218,6 +224,11 @@ pub fn get(registry: &Registry, id: &str) -> Result<Option<Receipt>, String> {
 
 pub fn excluded(registry: &Registry, id: &str) -> bool {
     !matches!(get(registry, id), Ok(None))
+}
+
+/// [`excluded`] when the shared journal is already known to hold no record.
+pub(crate) fn excluded_locally(registry: &Registry, id: &str) -> bool {
+    crate::config::is_valid_namespace(id) && !matches!(journal(registry).get(id), Ok(None))
 }
 
 impl Workspaces {

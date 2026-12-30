@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::{collections::BTreeSet, sync::Arc};
 
+pub(crate) const KIND: &str = "deployment-tombstones";
 pub const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +76,7 @@ impl Store {
 
     fn read(&self, id: &str) -> Result<Option<(Vec<u8>,u64)>,String> {
         match &self.shared {
-            Some(pg) => pg.get("deployment-tombstones", &Self::key(id)).map_err(|e|e.to_string()),
+            Some(pg) => pg.get(KIND, &Self::key(id)).map_err(|e|e.to_string()),
             None => self.records.get(&Self::key(id)).map_err(|e|e.to_string()),
         }
     }
@@ -83,20 +84,20 @@ impl Store {
     fn put(&self, record: &Record, expect: Expect) -> Result<(),String> {
         let bytes=serde_json::to_vec(record).map_err(|e|e.to_string())?;
         match &self.shared {
-            Some(pg) => pg.put("deployment-tombstones",&Self::key(&record.deployment),&bytes,expect,None).map(|_|()).map_err(|e|e.to_string()),
+            Some(pg) => pg.put(KIND,&Self::key(&record.deployment),&bytes,expect,None).map(|_|()).map_err(|e|e.to_string()),
             None => self.records.put(&Self::key(&record.deployment),&bytes,expect).map(|_|()).map_err(|e|e.to_string()),
         }
     }
 
     pub fn all(&self) -> Result<Vec<Record>,String> {
         let bytes=match &self.shared {
-            Some(pg) => pg.list("deployment-tombstones").map_err(|e|e.to_string())?.into_iter().map(|(_,b,_)|b).collect(),
+            Some(pg) => pg.list(KIND).map_err(|e|e.to_string())?.into_iter().map(|(_,b,_)|b).collect(),
             None => self.records.list().map_err(|e|e.to_string())?.into_iter().map(|e|e.body).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?,
         };
         bytes.into_iter().map(|b|serde_json::from_slice(&b).map_err(|e|e.to_string())).collect()
     }
 
-    fn key(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
+    pub(crate) fn key(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
 
     pub fn get(&self, id: &str) -> Result<Option<Record>, String> {
         self.read(id)?.map(|(bytes, _)| {
@@ -249,5 +250,98 @@ mod tests {
         assert_eq!(a.get("web").unwrap().unwrap().status()["state"],"erased");
         assert!(a.get("web").unwrap().unwrap().retained.is_none());
         assert!(b.excludes("web"));
+    }
+
+    fn vm_spec(id: &str) -> DeploymentSpec {
+        serde_json::from_value(serde_json::json!({"id":id,"account_id":"account","namespace":"team","routes":[],
+            "vm":{"driver":"firecracker","port":8080},"scaling":{"min_replicas":1,"max_replicas":1}})).unwrap()
+    }
+
+    /// `count` settled deployments, each with a running VM and a past rollout,
+    /// and what one pass of each controller asks of the shared database.
+    async fn shared_reads_of_a_pass(count: usize) -> (usize, usize) {
+        use axum::{Json, Router, routing::get};
+        let pg = crate::fleet_pg::tests::test_store("pass_reads", "host-a").unwrap();
+        let vms: Vec<_> = (0..count).map(|n| serde_json::json!({
+            "id":format!("sb-{n}"),"name":format!("applb-web-{n}-000000000001"),"status":"running","image":"img",
+            "guest_ip":"127.0.0.1","uptime_secs":0,"is_deployed":true,"status_changed_at":"","urls":[]})).collect();
+        let app = Router::new().route("/deployed-sandboxes", get(move || async move { Json(vms) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (scaler, registry) = crate::autoscale::tests::autoscaler_on(&url, vm_spec("web-0"),
+            |r| r.with_company_deletion_store(pg.clone()));
+        for n in 0..count {
+            let d = registry.upsert(vm_spec(&format!("web-{n}")));
+            let (vm, name) = (format!("sb-{n}"), format!("applb-web-{n}-000000000001"));
+            registry.generated_tags.begin_allocation(&d.spec, &name).unwrap();
+            registry.generated_tags.settle_allocation(&d.spec, &name, &vm).unwrap();
+            let backend = crate::deployment::VmBackend::new(vm.clone(), "127.0.0.1:8080".parse().unwrap());
+            backend.set_namespace_verified("team".into());
+            d.set_backends(vec![Arc::new(backend)]);
+            d.mutate_state(|s| {
+                s.suspended.push(format!("sb-suspended-{n}"));
+                s.rollouts.push(crate::rollout::tests::finished(&d.spec, &name, &vm));
+            });
+        }
+        let calls = || pg.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let before = calls();
+        scaler.reconcile().await;
+        let reconcile = calls() - before;
+        assert!(registry.deployments().values().all(|d| d.backends().len() == 1), "the pass kept every VM");
+        let rollouts = crate::rollout::tests::idle(registry.clone());
+        let before = calls();
+        rollouts.tick().await;
+        let tick = calls() - before;
+        daemon.abort();
+        (reconcile, tick)
+    }
+
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
+    async fn a_pass_reads_the_shared_journals_once_however_many_deployments_there_are() {
+        assert_eq!(shared_reads_of_a_pass(2).await, (2, 1));
+        assert_eq!(shared_reads_of_a_pass(9).await, (2, 1));
+    }
+
+    #[test]
+    #[ignore="requires disposable APP_LB_FLEET_TEST_DATABASE_URL"]
+    fn one_read_answers_as_the_separate_reads_do() {
+        let pg = crate::fleet_pg::tests::test_store("deletions", "host-a").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let registry = crate::registry::Registry::new(root.path().join("state.json")).with_company_deletion_store(pg.clone());
+        let peer = Store::new(&root.path().join("peer.json")).with_shared(crate::fleet_pg::tests::peer(&pg, "host-b"));
+        for id in ["live", "deleted", "retired", "bad-workspace", "local-workspace"] { registry.upsert(vm_spec(id)); }
+        let check = |deployments: &[(&str, bool)], disks: &[(&str, bool)]| {
+            let known = registry.deletions();
+            for (id, frozen) in deployments {
+                assert_eq!(registry.frozen_in(&known, id), *frozen, "{id}");
+                assert_eq!(registry.retirement_frozen(id), *frozen, "{id}");
+            }
+            for (id, excluded) in disks {
+                assert_eq!(registry.disk_excluded_in(&known, id), *excluded, "{id}");
+                assert_eq!(crate::disk_tombstone::excluded(&registry, id), *excluded, "{id}");
+            }
+        };
+        check(&[("live", false), ("deleted", false)], &[("sb-live", false), ("sb-deleted", false)]);
+
+        // Another host's deletion, a workspace record that cannot be read, and
+        // records that exist only on this host's disk.
+        let spec = vm_spec("deleted");
+        peer.begin(&spec, &DeploymentState::default(), Request { operation_id: "delete-one".into(),
+            expected_spec_sha256: crate::rollout::fingerprint(&spec), immediate: true }, 1, BTreeSet::new()).unwrap();
+        pg.put(crate::workspace::tombstone::KIND, "bad-workspace", b"{}", Expect::Absent, None).unwrap();
+        pg.put(crate::disk_tombstone::KIND, "sb-deleted", b"{}", Expect::Absent, None).unwrap();
+        for (dir, key) in [("workspace-tombstones", "local-workspace"), ("disk-tombstones", "sb-local")] {
+            FileCollection::new(registry.state_dir().join(dir), ".json", FileOptions { private: true, ..FileOptions::SYNCED })
+                .put(key, b"{}", Expect::Absent).unwrap();
+        }
+        registry.get("retired").unwrap().mutate_state(|s| s.company_deleted_at = Some(1));
+        check(&[("live", false), ("deleted", true), ("retired", true), ("bad-workspace", true), ("local-workspace", true)],
+            &[("sb-live", false), ("sb-deleted", true), ("sb-local", true), ("../bad", true)]);
+
+        // No answer means anything may be deleted.
+        assert!(registry.frozen_in(&crate::registry::Deletions::Unknown, "live"));
+        assert!(registry.disk_excluded_in(&crate::registry::Deletions::Unknown, "sb-live"));
     }
 }

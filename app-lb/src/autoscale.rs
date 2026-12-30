@@ -477,6 +477,14 @@ impl Autoscaler {
             .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.retirement_frozen(&live.spec.id))
     }
 
+    /// [`is_live`](Self::is_live) for a survey of every deployment, answered
+    /// from one read. Whatever then acts on `d` asks `is_live` itself.
+    fn is_live_in(&self, deletions: &crate::registry::Deletions, d: &Arc<Deployment>) -> bool {
+        !d.state().suspended.iter().any(|id| self.registry.disk_excluded_in(deletions, id))
+            && self.registry.get(&d.spec.id)
+                .is_some_and(|live| Arc::ptr_eq(&live, d) && !self.registry.frozen_in(deletions, &live.spec.id))
+    }
+
     /// Which of `ids` no live deployment is tracking any more.
     ///
     /// This is the fix for a leak with no other backstop than the VM's TTL: a
@@ -577,7 +585,6 @@ impl Autoscaler {
         let mut adopted = Vec::new();
         for (id, info) in fleet {
             if vm::owner_of(&info.name) != Some(d.spec.id.as_str())
-                || crate::disk_tombstone::excluded(&self.registry, id)
                 || !crate::rollout::adoptable(d, &info.name, id)
                 || self.workspaces.recovery_pinned(id)
                 || self.workspaces.recovery_active(&d.spec.id)
@@ -586,6 +593,8 @@ impl Autoscaler {
                 || state.suspended.contains(id)
                 || state.suspending.contains(id)
                 || vm::is_terminal(&info.status)
+                // Last: a read of the shared journal, for untracked VMs only.
+                || crate::disk_tombstone::excluded(&self.registry, id)
             {
                 continue;
             }
@@ -749,9 +758,17 @@ impl Autoscaler {
             }
         }
 
+        // Read once here: this loop visits every deployment in turn, so a read
+        // for each makes the pass, and the locks it holds, last for all of them.
+        let deletions = self.registry.deletions();
+        let tags = managed.iter().any(|d| d.spec.account_id.is_some()).then(|| self.registry.generated_tags.known())
+            .transpose().unwrap_or_else(|error| {
+                tracing::warn!(%error, "generated resource inventory unavailable");
+                None
+            });
         let mut busy = Vec::new();
         for d in &managed {
-            if !self.is_live(d) {
+            if !self.is_live_in(&deletions, d) {
                 continue;
             }
             if !outcome.listed(d.spec.driver()) {
@@ -759,6 +776,7 @@ impl Autoscaler {
             }
             self.recover_allocations(d, &fleet).await;
             if listing_complete {
+                if let Some(tags) = &tags { self.settle_tags(d, &fleet, tags); }
                 self.settle_unresolved_creates(d, &fleet);
             }
             if crate::rollout::reserved(d) {
@@ -2183,6 +2201,21 @@ impl Autoscaler {
         CreatingGuard { creating: &self.creating, deployment: deployment.to_string() }
     }
 
+    /// Settle the tags of `d`'s allocations that have a VM running.
+    ///
+    /// Candidate creation also has a durable pre-create snapshot, but does
+    /// not use `create_attempts`. Reconcile its metadata independently of the
+    /// lifecycle state; never adopt or delete anything because of a tag.
+    fn settle_tags(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>, known: &crate::tagging::Known) {
+        if d.spec.account_id.is_none() { return; }
+        for (id, info) in fleet {
+            if !known.allocated(&d.spec, &info.name) || known.settled(&d.spec, &info.name, id) { continue; }
+            if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &info.name, id) {
+                tracing::warn!(%error, deployment=%d.spec.id, "generated resource tagging will retry");
+            }
+        }
+    }
+
     /// Resolve create attempts that never learned their sandbox id.
     ///
     /// A create without a correlated allocation records its attempt before
@@ -2201,21 +2234,6 @@ impl Autoscaler {
     /// attempt is dropped. Only runs while no create is in flight for the
     /// deployment, and the caller passes only complete listings.
     fn settle_unresolved_creates(&self, d: &Arc<Deployment>, fleet: &HashMap<String, SandboxInfo>) {
-        // Candidate creation also has a durable pre-create snapshot, but does
-        // not use create_attempts. Reconcile its metadata independently of the
-        // lifecycle state; never adopt or delete anything because of a tag.
-        if let Some(account) = &d.spec.account_id {
-            match self.registry.generated_tags.list(account, &d.spec.namespace) {
-                Ok(records) => for record in records.iter().filter(|r| r.deployment == d.spec.id && r.resource.resource_type == "allocation") {
-                    if let Some((id, _)) = fleet.iter().find(|(_, info)| info.name == record.resource.resource_id) {
-                        if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &record.resource.resource_id, id) {
-                            tracing::warn!(%error, deployment=%d.spec.id, "generated resource tagging will retry");
-                        }
-                    }
-                },
-                Err(error) => tracing::warn!(%error, deployment=%d.spec.id, "generated resource inventory unavailable"),
-            }
-        }
         let unresolved: Vec<String> = d
             .state()
             .create_attempts
@@ -3897,7 +3915,7 @@ async fn wait_for_any_scale_signal(registry: &Arc<Registry>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{DeploymentSpec, HealthCheck, RouteRule, ScalingPolicy, VmSpec};
     use crate::deployment::VmBackend;
@@ -4009,13 +4027,19 @@ mod tests {
     /// An autoscaler over one registered deployment, talking to the daemon
     /// at `daemon_url`.
     fn autoscaler_against(daemon_url: &str, initial: DeploymentSpec) -> (Autoscaler, Arc<Registry>) {
+        autoscaler_on(daemon_url, initial, |registry| registry)
+    }
+
+    pub(crate) fn autoscaler_on(
+        daemon_url: &str, initial: DeploymentSpec, setup: impl FnOnce(Registry) -> Registry,
+    ) -> (Autoscaler, Arc<Registry>) {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "app-lb-as-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed),
         ));
-        let registry = Arc::new(Registry::new(dir.join("state.json")));
+        let registry = Arc::new(setup(Registry::new(dir.join("state.json"))));
         let api_key = initial.vm.as_ref().is_some_and(|vm| vm.correlated_creates).then(|| "allocation-test-key".to_string());
         registry.upsert(initial);
         let vms = VmManager::new(

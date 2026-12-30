@@ -181,6 +181,15 @@ pub(crate) fn reconcile_tags(registry: &Registry, operation: &Operation) -> Resu
     Ok(())
 }
 
+/// Whether [`reconcile_tags`] would change nothing.
+fn tags_settled(known: &crate::tagging::Known, operation: &Operation) -> bool {
+    let spec = operation.prepared.as_ref().unwrap_or(&operation.spec);
+    operation.allocations.iter().all(|allocation| match &allocation.sandbox_id {
+        Some(id) => known.settled(spec, &allocation.name, id),
+        None => allocation.attempted || known.cancelled(spec, &allocation.name),
+    })
+}
+
 #[async_trait::async_trait]
 impl Runtime for Live {
     async fn prepare(&self, spec: &DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<DeploymentSpec, String> { self.jobs.prepare_candidate(spec, generation, progress).await }
@@ -427,8 +436,14 @@ impl Rollouts {
     pub async fn tick(&self) {
         let _retirement=self.registry.pass_lease().await;
         let mut retiring = self.worker.lock().await;
-        for d in self.registry.deployments().values() {
-            for operation in &d.state().rollouts {
+        let deployments = self.registry.deployments();
+        // Past rollouts are kept, so read the tags once for all of them.
+        let known = deployments.values().any(|d| d.spec.account_id.is_some() && !d.state().rollouts.is_empty())
+            .then(|| self.registry.generated_tags.known()).transpose()
+            .inspect_err(|error| tracing::warn!(%error, "historical rollout tagging will retry")).ok();
+        for d in deployments.values() {
+            for operation in d.state().rollouts.iter().filter(|_| known.is_some()) {
+                if known.as_ref().and_then(Option::as_ref).is_some_and(|known| tags_settled(known, operation)) { continue; }
                 if let Err(error) = reconcile_tags(&self.registry, operation) {
                     tracing::warn!(%error, deployment=%d.spec.id, "historical rollout tagging will retry");
                 }
@@ -662,7 +677,7 @@ impl Rollouts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
@@ -733,6 +748,16 @@ mod tests {
             "routes":[{"host":"svc.test"}],"health":{"path":"/ready","expected_header":{"name":"x-heyo-revision","value":"c".repeat(40)}},"scaling":{"min_replicas":1,"max_replicas":2},
             "artifact":{"store":"https://artifacts.test","ref":"a".repeat(64)}})).unwrap();
         spec.normalize(); spec
+    }
+    /// An engine over a runtime with no VMs.
+    pub(crate) fn idle(registry: Arc<Registry>) -> Rollouts { engine(registry, Arc::new(Fake::default())) }
+    /// A finished rollout of `spec` that made one VM.
+    pub(crate) fn finished(spec: &DeploymentSpec, name: &str, sandbox: &str) -> Operation {
+        serde_json::from_value(serde_json::json!({
+            "operation_id":name,"deployment":spec.id,"source_revision":"","target_spec_sha256":"",
+            "status":"succeeded","phase":"complete","readiness_verified":true,"previous_stopped":true,"error":null,
+            "spec":spec,"prepared":null,"prefix":name,"allocations":[{"name":name,"sandbox_id":sandbox,"attempted":true}],
+            "previous":[],"stopped":[],"deadline":0,"drain_deadline":null})).unwrap()
     }
     fn engine(registry: Arc<Registry>, runtime: Arc<Fake>) -> Rollouts {
         Rollouts { registry, runtime, scaler: None, worker: tokio::sync::Mutex::new(HashMap::new()) }
