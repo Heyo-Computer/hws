@@ -197,6 +197,9 @@ impl VmStatus {
 #[serde(default)]
 pub struct DeploymentSpec {
     pub id: String,
+    /// Tags copied to the resources this deployment creates, to select them by.
+    /// Never proof of ownership.
+    pub resource_tags: Vec<String>,
     /// The namespace wall this deployment sits behind. Omitted on the wire when
     /// it is `default` — a single-tenant app-lb's specs look exactly as they did
     /// before namespaces — so read it through

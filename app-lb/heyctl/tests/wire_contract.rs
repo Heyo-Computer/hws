@@ -367,6 +367,7 @@ fn site_discovery_settings_survive_the_wire() {
 fn placement_survives_the_wire() {
     let d: DeploymentStatus =
         serde_json::from_str(&fixture("deployment-status-vm-owned")).expect("fixture parses");
+    assert_eq!(d.spec.resource_tags, ["customer:acme"]);
     let placement = d.spec.placement.expect("the owned fixture is pinned");
     assert_eq!(placement.mode, "pinned");
     assert_eq!(placement.home.as_deref(), Some("us5"));

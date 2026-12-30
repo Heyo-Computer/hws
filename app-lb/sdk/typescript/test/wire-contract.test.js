@@ -30,7 +30,7 @@ const KNOWN = {
     PreStop: ["command", "timeout_secs"],
     SiteRootStatus: ["root", "status", "index_present", "hint"],
     VmStatus: ["sandbox_id", "addr", "in_flight", "healthy", "draining"],
-    DeploymentSpec: ["id", "namespace", "account_id", "user_id", "routes", "vm", "scaling", "health", "upstreams", "discovery", "build", "artifact", "site", "update", "auth", "feed", "placement", "rollout"],
+    DeploymentSpec: ["id", "resource_tags", "namespace", "account_id", "user_id", "routes", "vm", "scaling", "health", "upstreams", "discovery", "build", "artifact", "site", "update", "auth", "feed", "placement", "rollout"],
     Placement: ["mode", "home", "hosts"],
     ImageInventory: ["generated_at", "complete", "error", "delete_supported", "offload", "disk_used_pct", "pressure_pct", "cache_bytes", "cache_budget_bytes", "cache_hits", "cache_misses", "local_bytes", "images"],
     ImageEntry: ["name", "source", "tier", "digest", "store", "ref", "grow_gb", "bytes", "first_seen", "last_used", "pinned", "offloaded_to", "offloaded_at", "failures", "next_attempt_at", "last_error", "auth", "present", "references", "kept_because"],
