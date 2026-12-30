@@ -336,10 +336,20 @@ async fn runner_maintenance_action(State(state): State<AppState>, Path((runner, 
     }
 }
 
+fn host_retirement_enabled(state: &AppState) -> bool {
+    state.config.managed_deployment.is_none() && state.config.controller_deployment.is_none()
+        && state.config.controller_app_lb_url.is_none()
+        && std::env::var("CI_HOST_RELEASE_ENABLED").as_deref() == Ok("1")
+}
+
 async fn maintenance_status(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
     if let Err(response) = maintenance_admin(&state, &headers).await { return response; }
     match state.dispatcher.executor.status().await {
-        Ok(status) => Json(status).into_response(),
+        Ok(mut status) => {
+            status["hostRetirementEnabled"] = host_retirement_enabled(&state).into();
+            status["runnerObservationCredentialConfigured"] = state.config.runner_obs_token.is_some().into();
+            Json(status).into_response()
+        }
         Err(detail) => {
             tracing::error!(%detail, "could not read operator maintenance");
             error(StatusCode::SERVICE_UNAVAILABLE, "maintenance status unavailable")
@@ -357,6 +367,11 @@ async fn maintenance_action(State(state): State<AppState>, Path((id, action)): P
             "pause" => state.dispatcher.executor.pause(id).await,
             "quiesce" => state.dispatcher.executor.quiesce(id).await,
             "resume" => state.dispatcher.executor.resume(id).await,
+            "retire-host" if host_retirement_enabled(&state) => {
+                let boot = headers.get("x-ci-target-boot").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<uuid::Uuid>().ok()).ok_or("host retirement requires x-ci-target-boot")?;
+                state.dispatcher.executor.retire_for_configuration(id, boot).await
+            }
             "retire" => {
                 if state.config.managed_deployment.is_some() || state.config.controller_deployment.is_none()
                     || state.config.controller_app_lb_url.is_none() {

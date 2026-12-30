@@ -33,6 +33,11 @@ name. Submitting and releasing are separate actions:
   build's or the admission's error. Repeating a `request_id` never starts a
   second build or deployment.
 
+The us2 build catalog also retains **app-obs** and **ci** for standalone
+production hosts. These do not have VM promotion entries. Follow the
+[in-place host release runbook](../../ci/deploy/host-release.md) for enrollment,
+artifact selection, runner settings, guarded drain, retry and rollback.
+
 Every production job is followed by its verification suite. app-lb rolls us4,
 then us5, then us1, and verifies each host before it touches the next one.
 Auth and Cloud share a serialization group because they share the production
@@ -458,6 +463,27 @@ not use the dedicated daemon required by the committed runtime suite. Bind
 that daemon and resolve EU placement before claiming full runtime acceptance.
 The successful Cloud deployment used the existing release path; it did not
 activate #370's verification gates or prove production-CI fleet failover.
+
+## Verify runner reporting after a rollout
+
+Record the rollout start time in UTC. On staging, select
+`.ci/diagnostics/stage-runner-activity.yml` as an explicit diagnostic using
+`CI_WORKFLOW_PATHS` and `--only`. Run it on the fleet CI instance, outside
+any customer namespace. Its `observe-us3` and `observe-eu1` jobs require the
+actual regional runners. A production smoke run must use its own runner IDs;
+do not send production observations to the staging collectors.
+
+After both jobs finish, pass their run ID and the recorded start time to
+`.ci/diagnostics/verify-runner-observations.py`. Set `CI_READ_TOKEN` to a
+credential that can read that run and `OBS_READ_TOKEN` to a Services reader.
+Use `--admin` once for every dashboard ingress and `--region` once per runner
+region. The verifier reads CI and Services without writing any records and
+fails on partial coverage or a missing assignment. Run it within an hour of
+the jobs. Example for staging:
+
+```sh
+python3 .ci/diagnostics/verify-runner-observations.py --environment staging --ci https://ci.us3.heyo.work --admin https://admin.us3.heyo.work --admin https://admin.eu1.heyo.work --region us3 --region eu1 --run "$RUN_ID" --since "$ROLLOUT_STARTED_AT"
+```
 
 ## Offline checks
 

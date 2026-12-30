@@ -455,6 +455,12 @@ pub struct Config {
     pub stream_key: [u8; 32],
 }
 
+pub(crate) fn valid_runner_obs_target(runner: &str, deployment: &str, url: &str) -> bool {
+    !runner.is_empty() && !deployment.is_empty() && reqwest::Url::parse(url).is_ok_and(|u|
+        u.scheme() == "https" && u.has_host() && u.username().is_empty() && u.password().is_none()
+            && u.query().is_none() && u.fragment().is_none())
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let name = opt("CI_NAME").unwrap_or_else(|| "ci".to_string());
@@ -784,7 +790,7 @@ impl Config {
                     &opt("CI_RUNNER_OBS_TARGETS").unwrap_or_else(|| "{}".into())
                 ).map_err(|_| ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "expected a runner-to-[deployment, HTTPS URL] map".into() })?;
                 for (runner, (deployment, url)) in &map {
-                    if runner.is_empty() || deployment.is_empty() || !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.has_host() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()) {
+                    if !valid_runner_obs_target(runner, deployment, url) {
                         return Err(ConfigError::BadValue { var: "CI_RUNNER_OBS_TARGETS", value: "<configuration>".into(), reason: "each target requires a runner, deployment and HTTPS collector URL".into() });
                     }
                 }

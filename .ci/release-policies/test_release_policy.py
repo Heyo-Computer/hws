@@ -21,6 +21,17 @@ class StagingFirstPolicy(unittest.TestCase):
         self.config = load((ROOT / "regional-environments.yml").read_text())
         self.environments = self.config["CI_RELEASE_ENVIRONMENTS"]
 
+    def test_runner_observation_is_owned_only_by_staging_ci(self):
+        configured = {(env, name): service["runner_observation"]
+                      for env, policy in self.environments.items()
+                      for name, service in policy["services"].items()
+                      if "runner_observation" in service}
+        runners = {"us3": "hd-V_3Ast-rz6_CsYvb", "eu1": "hd-g52t-Sb5jFy0YWSt"}
+        self.assertEqual(configured, {("stage", "ci"): {
+            "targets": {runner: [f"ci-runner-{region}", f"https://admin.{region}.heyo.work/staging-obs/ingest"]
+                        for region, runner in runners.items()},
+            "secret": "staging-app-obs", "key": "ingest-token"}})
+
     def test_obs_catalog_covers_managed_staging_service_targets(self):
         catalog = json.loads((ROOT.parent.parent / "app-obs/service-targets.json").read_text())
         mapped = {(t['service.name'], t['region'], t['namespace'], t['deployment'])

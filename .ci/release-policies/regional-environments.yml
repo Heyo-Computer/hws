@@ -529,6 +529,12 @@ CI_RELEASE_ENVIRONMENTS:
         repository: https://github.com/Heyo-Computer/heyo-public.git
         workflow_id: heyo-public
       ci:
+        runner_observation:
+          targets:
+            hd-V_3Ast-rz6_CsYvb: [ci-runner-us3, https://admin.us3.heyo.work/staging-obs/ingest]
+            hd-g52t-Sb5jFy0YWSt: [ci-runner-eu1, https://admin.eu1.heyo.work/staging-obs/ingest]
+          secret: staging-app-obs
+          key: ingest-token
         verification:
           application:
             probes:

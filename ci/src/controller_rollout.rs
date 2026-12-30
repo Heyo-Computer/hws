@@ -8,6 +8,41 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::{io::Read, sync::{Arc, LazyLock}, time::Duration};
 
+/// Operator-owned promotion policy; contains a secret reference, never its value.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerObservation {
+    targets: std::collections::BTreeMap<String, (String, String)>,
+    secret: String,
+    key: String,
+}
+
+impl RunnerObservation {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.targets.is_empty() && self.targets.iter().all(|(runner, (deployment, url))|
+            crate::config::valid_runner_obs_target(runner, deployment, url)), "invalid runner observation targets");
+        anyhow::ensure!([&self.secret, &self.key].iter().all(|name| !name.is_empty() && name.bytes().all(|b|
+            b.is_ascii_alphanumeric() || b"-_.".contains(&b))), "invalid runner observation secret reference");
+        Ok(())
+    }
+
+    fn apply(&self, spec: &mut Value) -> Result<(), String> {
+        let namespace = spec["namespace"].as_str().unwrap_or("default").to_owned();
+        let vm = &mut spec["vm"];
+        let env = vm["env_vars"].as_object_mut().ok_or("invalid controller env_vars")?;
+        env.remove("CI_RUNNER_OBS_TOKEN");
+        env.insert("CI_RUNNER_OBS_TARGETS".into(), json!(serde_json::to_string(&self.targets).unwrap()));
+        let refs = vm.as_object_mut().ok_or("invalid controller VM")?.entry("env_from").or_insert_with(|| json!([]))
+            .as_array_mut().ok_or("invalid controller env_from")?;
+        refs.retain(|r| {
+            let name = r["as"].as_str().map(str::to_owned).unwrap_or_else(|| r["key"].as_str().unwrap_or("token").to_ascii_uppercase());
+            !matches!(name.as_str(), "CI_RUNNER_OBS_TARGETS" | "CI_RUNNER_OBS_TOKEN")
+        });
+        refs.push(json!({"secret": self.secret, "key": self.key, "as": "CI_RUNNER_OBS_TOKEN", "namespace": namespace}));
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct Request {
     deployment: String,
@@ -23,6 +58,8 @@ struct Request {
     // Older intents retain their full-spec check; do not reinterpret approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     desired_configuration_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_observation: Option<RunnerObservation>,
     #[serde(default)]
     source_boot: Option<uuid::Uuid>,
 }
@@ -273,10 +310,19 @@ pub async fn prepare(input: PreparationInputs<'_>) -> Result<PreparedRollout, St
     }
     let vms = current["vms"].as_array().ok_or("missing controller VM inventory")?;
     if vms.len() != 1 || vms[0]["healthy"] != true || vms[0]["draining"] != false { return Err("controller must have exactly one healthy, non-draining VM".into()); }
-    let wanted = desired_spec(spec.clone(), &digest, &sha)?;
+    // Admission persisted the resolved service policy before any regional child
+    // was requested. A policy reload cannot change a later region's intent.
+    let observation: Option<Value> = sqlx::query_scalar("SELECT policy->'runner_observation' FROM ci_release_service_promotion WHERE run_id=$1")
+        .bind(input.run_id).fetch_optional(input.store.pool()).await.map_err(|e| e.to_string())?.flatten();
+    let runner_observation: Option<RunnerObservation> = observation.map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
+    let mut wanted = desired_spec(spec.clone(), &digest, &sha)?;
+    if let Some(obs) = &runner_observation {
+        obs.validate().map_err(|e| e.to_string())?;
+        obs.apply(&mut wanted)?;
+    }
     let request = Request { deployment: target.deployment.into(), base_url: base.into(), public_url: target.public_url.into(),
         artifact: digest, sha: sha.clone(), binary_sha256, previous_vm: vms[0]["sandbox_id"].as_str().ok_or("missing VM identity")?.into(),
-        previous_etag: etag(spec), desired_etag: etag(&wanted),
+        previous_etag: etag(spec), desired_etag: etag(&wanted), runner_observation,
         desired_configuration_etag: Some(configuration_etag(&wanted)), source_boot: Some(target.source_boot) };
     let value = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     let hash = etag(&value);
@@ -600,7 +646,8 @@ async fn reconcile_operation(d: &Dispatcher, id: &str, token: &str) -> Result<()
         // the original spec may change it. Also reject a rolled-back/new VM.
         let original = current["vms"].as_array().is_some_and(|v| v.len() == 1 && v[0]["sandbox_id"] == request.previous_vm && v[0]["healthy"] == true);
         if !original { return Err("original controller identity changed; refusing a blind deployment retry".into()); }
-        let wanted = desired_spec(current["spec"].clone(), &request.artifact, &request.sha)?;
+        let mut wanted = desired_spec(current["spec"].clone(), &request.artifact, &request.sha)?;
+        if let Some(obs) = &request.runner_observation { obs.apply(&mut wanted)?; }
         if etag(&wanted) != request.desired_etag { return Err("controller update no longer matches recorded intent".into()); }
         if !mark_submitting(&d.store, &id, &run).await? {
             return finish(d, &id, &run, false, "Release cancelled before the deployment attempt; controller unchanged.").await;
@@ -705,6 +752,7 @@ mod tests {
             sha: "8f3dc6d".into(), binary_sha256: "b".repeat(64), previous_vm: "old".into(),
             previous_etag: "before".into(), desired_etag: "after".into(),
             desired_configuration_etag: None,
+            runner_observation: None,
             source_boot: None,
         };
         assert_eq!(success_message(&request),
@@ -718,6 +766,31 @@ mod tests {
                 "env_vars":{"OTHER":"unchanged","CI_EXPECTED_SHA":"old","CI_NATS_URL":"nats://broker.internal:4222"},
                 "mounts":[{"path":"/opt/data","ref":"leave-me"},
                     {"path":"/opt/ci-release","ref":"old","digest":"old","read_only":true,"strip_components":1}]}})
+    }
+
+    #[test]
+    fn observation_reconciles_only_owned_environment_and_is_repeatable() {
+        let targets = json!({"host": ["runner", "https://collector.example/ingest"]});
+        let obs: RunnerObservation = serde_json::from_value(json!({"targets": targets, "secret": "collect", "key": "ingest-token"})).unwrap();
+        obs.validate().unwrap();
+        let mut current = spec();
+        current["namespace"] = json!("stage");
+        current["vm"]["env_vars"]["CI_RUNNER_OBS_TOKEN"] = json!("obsolete");
+        current["vm"]["env_vars"]["CI_RUNNER_OBS_TARGETS"] = json!("stale");
+        let other = json!({"secret":"db","key":"database_url"});
+        current["vm"]["env_from"] = json!([other, {"secret":"wrong","key":"ci_runner_obs_token"},
+            {"secret":"wrong","as":"CI_RUNNER_OBS_TARGETS"}, {"secret":"duplicate","as":"CI_RUNNER_OBS_TOKEN"}]);
+        let mut expected = current.clone();
+        expected["vm"]["env_vars"].as_object_mut().unwrap().remove("CI_RUNNER_OBS_TOKEN");
+        expected["vm"]["env_vars"]["CI_RUNNER_OBS_TARGETS"] = json!(targets.to_string());
+        expected["vm"]["env_from"] = json!([other, {"secret":"collect","key":"ingest-token","as":"CI_RUNNER_OBS_TOKEN","namespace":"stage"}]);
+        obs.apply(&mut current).unwrap();
+        assert_eq!(current, expected);
+        obs.apply(&mut current).unwrap();
+        assert_eq!(current, expected);
+        let mut new = spec();
+        obs.apply(&mut new).unwrap();
+        assert_eq!(new["vm"]["env_from"][0]["namespace"], "default");
     }
 
     #[test]
@@ -972,8 +1045,9 @@ mod tests {
                 sqlx::query("INSERT INTO ci_release_bundle(id,repository,name,build_id,manifest,manifest_sha256,created_by)
                     VALUES('bundle','https://github.com/example/ci.git','daily','daily',$1,$2,'test')")
                     .bind(manifest).bind(hash).execute(f.store.pool()).await.unwrap();
-                sqlx::raw_sql("INSERT INTO ci_release_service_promotion(run_id,environment,service,request_id,bundle_id,automatic,policy)
-                    VALUES('run','stage','ci','request','bundle',false,'{}');")
+                sqlx::query("INSERT INTO ci_release_service_promotion(run_id,environment,service,request_id,bundle_id,automatic,policy)
+                    VALUES('run','stage','ci','request','bundle',false,$1)")
+                    .bind(json!({"runner_observation":{"targets":{"runner":["ci-runner","https://collector.test/ingest"]},"secret":"obs","key":"ingest"}}))
                     .execute(f.store.pool()).await.unwrap();
             }
             let workflow = retained.then_some("ci.yml");
@@ -1010,6 +1084,13 @@ mod tests {
                     .fetch_one(f.store.pool()).await.unwrap();
                 assert_eq!(count, 1, "replay must not create a second replacement");
             }
+            let saved: Value = sqlx::query_scalar("SELECT request FROM ci_controller_rollout")
+                .fetch_one(f.store.pool()).await.unwrap();
+            if retained {
+                assert_eq!(saved["runner_observation"], json!({"targets":{"runner":["ci-runner","https://collector.test/ingest"]},"secret":"obs","key":"ingest"}));
+            } else {
+                assert!(saved.get("runner_observation").is_none(), "preserve legacy request encoding");
+            }
             assert_eq!(remote.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
             server.abort();
         }
@@ -1018,7 +1099,7 @@ mod tests {
     async fn seed_request(f: &Fixture, base: &str, source_boot: uuid::Uuid) {
         let request = Request { deployment: "ci-test".into(), base_url: base.into(), public_url: base.into(),
             artifact: "blob".into(), sha: "source".into(), binary_sha256: "verified-binary".into(),
-            previous_vm: "old-vm".into(), previous_etag: etag(&spec()),
+            previous_vm: "old-vm".into(), previous_etag: etag(&spec()), runner_observation: None,
             desired_etag: etag(&desired_spec(spec(), "blob", "source").unwrap()),
             desired_configuration_etag: Some(configuration_etag(&desired_spec(spec(), "blob", "source").unwrap())), source_boot: Some(source_boot) };
         sqlx::query("UPDATE ci_controller_rollout SET request=$1").bind(serde_json::to_value(request).unwrap())

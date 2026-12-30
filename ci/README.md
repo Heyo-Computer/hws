@@ -1224,6 +1224,18 @@ Bind the collector bearer to `CI_RUNNER_OBS_TOKEN` through HeyoSecret. Set
 these on the controllers that dispatch work, including controllers in other
 regions. No targets means no reporting.
 
+For staging, `.ci/release-policies/regional-environments.yml` declares the full
+runner map and HeyoSecret name/key under `stage.services.ci.runner_observation`.
+First deploy controllers that understand this policy field using the existing
+policy. Then install the updated policy on the staging deployment owner(s).
+Installing it does not edit any VM: a newly admitted CI promotion freezes the
+settings, and each regional `ci/deploy-controller` replacement applies them
+after drain using the normal conditional app-lb update. The replacement reads
+the map and resolved bearer at boot. Both regions need the referenced secret
+in their deployment namespace. Existing intents and promotions without this
+field preserve their current observation settings; nothing is applied to
+production by this staging policy.
+
 CI reports the run, job, attempt and sandbox after it records the assignment.
 This is best-effort activity reporting, not a copy of guest output or an audit
 trail. Tenant jobs are excluded. An unavailable collector does not block CI.

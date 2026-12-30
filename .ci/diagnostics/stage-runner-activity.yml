@@ -1,0 +1,20 @@
+name: stage-runner-activity
+on: submit
+jobs:
+  observe-us3:
+    uses: default/hd-V_3Ast-rz6_CsYvb
+    vm: &smoke
+      driver: firecracker
+      build: {dockerfile: .ci/image/ci/Dockerfile, context: .ci/image/ci, size_mb: 6144}
+      size_class: small
+      disk_size_gb: 10
+      ttl_seconds: 600
+    timeout-minutes: 8
+    steps:
+      - run: echo runner-activity-us3
+  observe-eu1:
+    uses: default/hd-g52t-Sb5jFy0YWSt
+    vm: *smoke
+    timeout-minutes: 8
+    steps:
+      - run: echo runner-activity-eu1

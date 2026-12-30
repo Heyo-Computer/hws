@@ -350,6 +350,7 @@ jobs:
           set -eu
           python3 /workspace/ci/test-git-submit.py
           python3 /workspace/ci/deploy/test_start_artifact.py
+          python3 /workspace/ci/deploy/test_host_release.py
           python3 /workspace/ci/tests/test_host_heyvm_bootstrap.py
 
       # `ci` takes no arguments at all — no clap, no `env::args` anywhere in

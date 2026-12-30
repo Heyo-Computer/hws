@@ -57,6 +57,8 @@ pub struct Policy {
     pub workflow: String,
     #[serde(default)]
     pub services: BTreeMap<String, Rollout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_observation: Option<crate::controller_rollout::RunnerObservation>,
     #[serde(default)]
     pub service_targets: BTreeMap<String, crate::service_rollout::Target>,
     #[serde(default)]
@@ -86,6 +88,8 @@ pub struct Rollout {
     #[serde(default)]
     pub secret_namespace: Option<String>,
     pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_observation: Option<crate::controller_rollout::RunnerObservation>,
     #[serde(default)]
     pub verification: BTreeMap<String, crate::release_verification::Suite>,
     #[serde(default)]
@@ -158,6 +162,7 @@ pub(crate) fn select(policy: &Policy, service: Option<&str>) -> Result<(String, 
         resolved.secret_namespace = rollout.secret_namespace.clone();
     }
     resolved.workflow = rollout.workflow.clone();
+    resolved.runner_observation = rollout.runner_observation.clone();
     resolved.verification = rollout.verification.clone();
     resolved.service_targets = rollout.service_targets.clone();
     resolved.pooler_targets = rollout.pooler_targets.clone();
@@ -575,6 +580,7 @@ pub fn policies(raw: Option<&str>) -> Result<BTreeMap<String, Policy>> {
         } else {
             ensure!(
                 policy.workflow.is_empty()
+                    && policy.runner_observation.is_none()
                     && policy.service_targets.is_empty()
                     && policy.pooler_targets.is_empty()
                     && policy.site_targets.is_empty()
@@ -661,6 +667,11 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
     );
     let mut plan = Plan::build(&wf)?;
     ensure!(!plan.jobs.is_empty(), "promotion needs deployment jobs");
+    if let Some(obs) = &policy.runner_observation {
+        ensure!(plan.jobs.iter().flat_map(|job| &job.steps).any(|step| step.uses.as_deref() == Some("ci/deploy-controller")),
+            "runner_observation requires ci/deploy-controller");
+        obs.validate()?;
+    }
     let mut previous = None;
     for job in &plan.jobs {
         ensure!(
@@ -1759,6 +1770,7 @@ mod tests {
             workflow_id: "scope".into(),
             secret_namespace: None,
             workflow: policy().workflow,
+            runner_observation: None,
             verification: BTreeMap::new(),
             service_targets: BTreeMap::new(),
             pooler_targets: BTreeMap::new(),
@@ -1878,7 +1890,13 @@ mod tests {
 
         let builds = crate::release_build::policies(Some(&raw("CI_RELEASE_BUILDS"))).unwrap();
         let components = |repository: &str| builds[repository].components.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(components(public), ["app-lb"]);
+        assert_eq!(components(public), ["app-lb", "app-obs", "ci"]);
+        for name in ["app-obs", "ci"] {
+            let component = &builds[public].components[name];
+            assert_eq!(component.workflow, format!(".ci/workflows/{name}.yml"));
+            assert_eq!(component.job, "release");
+            assert_eq!(component.artifact, name);
+        }
         assert_eq!(components(private), ["auth", "cloud"]);
         assert!(builds.values().all(|b| b.daily_utc_minute.is_none()));
         assert_eq!(builds[public].components["app-lb"].hub.as_ref().map(|h| h.repository.as_str()),
@@ -1995,6 +2013,7 @@ mod tests {
             network: None,
             require_verification: false,
             verification: BTreeMap::new(),
+            runner_observation: None,
             workflow: "on: promotion\njobs:\n  first:\n    steps: [{uses: ci/rollout-service}]\n  second:\n    needs: [first]\n    steps: [{uses: ci/rollout-service}]\n".into(),
             service_targets: BTreeMap::new(),
             pooler_targets: BTreeMap::new(),
