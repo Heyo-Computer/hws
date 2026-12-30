@@ -13439,6 +13439,9 @@ mod tests {
                 assert_eq!(tokio::time::timeout(answer, answered.recv()).await.unwrap(), Some(Some(tombstones::BUSY_AGAIN)));
                 assert_eq!((image_state(&f, "im-fast"), posts.load(Ordering::SeqCst)), (json!("retaining"), 0));
                 drop(capture);
+                // The queue waits longer than this. Until the worker has put the
+                // last try away, a repeat is told that one is still running.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
                 let mut answered = send(2).await;
                 assert_eq!(tokio::time::timeout(answer, answered.recv()).await.unwrap(), Some(None), "done");
@@ -13464,6 +13467,48 @@ mod tests {
                     drop(capture);
                 });
                 assert_eq!(deleted.0, StatusCode::ACCEPTED);
+            }
+
+            #[tokio::test]
+            async fn a_deletion_gets_its_turn_between_passes_that_leave_no_gap() {
+                let (f, _, _, _) = setup_images().await;
+                let registry = f.registry.clone();
+                // Each longer than its interval, so the next starts at once.
+                let passes = tokio::spawn(async move {
+                    loop {
+                        let _lease = registry.pass_lease().await;
+                        tokio::time::sleep(tombstones::LOCK_POLL * 6).await;
+                    }
+                });
+                tokio::time::sleep(tombstones::LOCK_POLL).await;
+                let deleted = tokio::time::timeout(std::time::Duration::from_secs(5), delete_image(&f, "im-fast")).await;
+                passes.abort();
+                assert_eq!(deleted.expect("the deletion must get a turn").0, StatusCode::ACCEPTED);
+            }
+
+            #[tokio::test]
+            async fn periodic_passes_give_way_only_briefly_and_only_to_a_waiting_deletion() {
+                use crate::registry::GIVE_WAY;
+                let (f, _, _, _) = setup_images().await;
+                let started = tokio::time::Instant::now();
+                drop(f.registry.pass_lease().await);
+                assert!(started.elapsed() < GIVE_WAY, "nothing is waiting");
+
+                // It never gets the gate, as when a shell is open.
+                let _waiting = f.registry.deletion_waiting();
+                let scaler = &f.state.autoscaler;
+                for pass in ["reconcile", "promote", "sweep"] {
+                    let started = tokio::time::Instant::now();
+                    let run = async {
+                        match pass {
+                            "reconcile" => scaler.reconcile().await,
+                            "promote" => scaler.promote_booting().await,
+                            _ => scaler.sweep_suspended().await,
+                        }
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(10), run).await.expect("the pass must still run");
+                    assert!(started.elapsed() >= GIVE_WAY, "{pass} must give way");
+                }
             }
 
             #[tokio::test]

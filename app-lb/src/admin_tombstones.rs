@@ -24,8 +24,9 @@ pub(super) const ADMISSION_PATIENCE: Duration = Duration::from_secs(60);
 /// The same for detaching a disk the daemon has confirmed. With the admission
 /// and the daemon's 30 seconds, still below those two minutes.
 pub(super) const FINISH_PATIENCE: Duration = Duration::from_secs(20);
-/// The same for background work, which has another pass coming.
-pub(super) const WORKER_PATIENCE: Duration = Duration::from_secs(5);
+/// The same for background work, which has another pass coming. Longer than an
+/// autoscaler pass on a busy host, since a deletion's turn comes between two.
+pub(super) const WORKER_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 /// How long the gate may be held while waiting for the locks after it.
 const INNER_PATIENCE: Duration = Duration::from_secs(5);
 pub(super) const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -57,12 +58,14 @@ pub(super) struct ControlPlaneLocks<'a> {
 /// Never queues on the retirement gate. A queued writer blocks every later
 /// reader, and a workspace capture or an open shell can hold the gate for as
 /// long as it lasts, so waiting there would stop all admin writes and the
-/// autoscaler until it ended.
+/// autoscaler until it ended. Periodic passes give way instead: see
+/// [`crate::registry::Registry::pass_lease`].
 pub(super) async fn try_control_plane_locks(
     state: &AdminState,
     patience: Duration,
 ) -> Option<ControlPlaneLocks<'_>> {
     let deadline = tokio::time::Instant::now() + patience;
+    let waiting = state.registry.deletion_waiting();
     let retirement = loop {
         if let Ok(guard) = state.registry.retirement_gate.try_write() {
             break guard;
@@ -72,6 +75,7 @@ pub(super) async fn try_control_plane_locks(
         }
         tokio::time::sleep(LOCK_POLL).await;
     };
+    drop(waiting);
     tokio::time::timeout(INNER_PATIENCE, async {
         ControlPlaneLocks {
             _retirement: retirement,

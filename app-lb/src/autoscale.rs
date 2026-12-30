@@ -635,7 +635,7 @@ impl Autoscaler {
     /// [`RECONCILE_CONCURRENCY`] so a large fleet cannot open thousands of
     /// simultaneous connections to the daemon.
     pub(crate) async fn reconcile(&self) {
-        let _retirement = self.registry.retirement_gate.read().await;
+        let _retirement = self.registry.pass_lease().await;
         let _rollout = self.rollout_gate.read().await;
         // Before anything this tick can kill: the daemon boundary refuses to
         // destroy what any deployment here has adopted. The adoption API also
@@ -799,7 +799,7 @@ impl Autoscaler {
     ///
     /// [`promote_pending`]: Self::promote_pending
     pub(crate) async fn promote_booting(&self) {
-        let _retirement = self.registry.retirement_gate.read().await;
+        let _retirement = self.registry.pass_lease().await;
         let _rollout = self.rollout_gate.read().await;
         let booting: Vec<Arc<Deployment>> = self
             .registry
@@ -3006,7 +3006,7 @@ impl Autoscaler {
     /// when their deployment either does not exist or does not list them. A
     /// sandbox somebody else made is never destroyed.
     pub(crate) async fn sweep_suspended(&self) {
-        let _retirement = self.registry.retirement_gate.read().await;
+        let _retirement = self.registry.pass_lease().await;
         let _rollout = self.rollout_gate.read().await;
         // Both listings, because *where* a stopped sandbox turns up depends on
         // the backend. mvm-ctrl re-adds every persisted **KVM** sandbox to

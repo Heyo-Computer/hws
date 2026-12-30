@@ -1115,7 +1115,7 @@ impl Workspaces {
     /// One pass over every deployment's queues. Sequential on purpose: each
     /// item is gigabytes of disk or network I/O.
     async fn pass(&self) {
-        let _retirement=self.registry.retirement_gate.read().await;
+        let _retirement=self.registry.pass_lease().await;
         let _lifecycle = self.lifecycle_guard().await;
         let ids: Vec<String> = {
             let records = self.records.lock().unwrap();

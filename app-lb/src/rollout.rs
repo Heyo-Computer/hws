@@ -425,7 +425,7 @@ impl Rollouts {
     }
 
     pub async fn tick(&self) {
-        let _retirement=self.registry.retirement_gate.read().await;
+        let _retirement=self.registry.pass_lease().await;
         let mut retiring = self.worker.lock().await;
         for d in self.registry.deployments().values() {
             for operation in &d.state().rollouts {

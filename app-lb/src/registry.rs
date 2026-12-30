@@ -238,6 +238,19 @@ impl RouteTable {
 /// Deployments placed on other hosts, routable but holding no backends.
 type ForeignRoutes = (RouteTable, HashMap<Arc<str>, Arc<Deployment>>);
 
+/// How long a pass gives way to a waiting deletion. Several times the interval
+/// at which deletions poll, and short beside a cold start.
+pub(crate) const GIVE_WAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// See [`Registry::deletion_waiting`].
+pub(crate) struct DeletionWaiting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for DeletionWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug)]
 pub struct Registry {
     deployments: ArcSwap<HashMap<Arc<str>, Arc<Deployment>>>,
@@ -278,7 +291,10 @@ pub struct Registry {
     change_lock: tokio::sync::Mutex<()>,
     /// Controller effects/read leases precede existing registry/rollout locks.
     /// Retirement takes the write side through durable freeze and inventory.
+    /// Periodic passes take the read side with [`Registry::pass_lease`].
     pub(crate) retirement_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Deletions polling for the write side of [`Self::retirement_gate`].
+    deletions_waiting: std::sync::atomic::AtomicUsize,
     /// Every deployment uses a deterministic temporary filename. Serialize
     /// writes so concurrent background and admin persistence cannot clobber it.
     persist_lock: std::sync::Mutex<()>,
@@ -342,6 +358,7 @@ impl Registry {
             foreign_write: std::sync::Mutex::new(()),
             change_lock: tokio::sync::Mutex::new(()),
             retirement_gate: Arc::new(tokio::sync::RwLock::new(())),
+            deletions_waiting: std::sync::atomic::AtomicUsize::new(0),
             persist_lock: std::sync::Mutex::new(()),
             retired_discovery: std::sync::Mutex::new(HashMap::new()),
             staged: std::sync::Mutex::new(HashMap::new()),
@@ -571,6 +588,29 @@ impl Registry {
     /// replaceable per-deployment lock.
     pub async fn change_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.change_lock.lock().await
+    }
+
+    /// Counts a deletion as waiting for the retirement gate until dropped.
+    pub(crate) fn deletion_waiting(&self) -> DeletionWaiting<'_> {
+        self.deletions_waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DeletionWaiting(&self.deletions_waiting)
+    }
+
+    /// The retirement lease of one periodic pass.
+    ///
+    /// Deletions poll for the gate rather than queue on it. When a pass takes
+    /// longer than its interval the next starts at once, and a poll would never
+    /// find the gate free. So a pass first gives a waiting deletion a moment.
+    /// The moment is bounded because the deletion may be waiting for something
+    /// longer, such as an open shell, which must not stop the passes.
+    pub(crate) async fn pass_lease(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let until = tokio::time::Instant::now() + GIVE_WAY;
+        while self.deletions_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.retirement_gate.read().await
     }
 
     /// Autoscaling skips a busy registry instead of waiting while holding a
