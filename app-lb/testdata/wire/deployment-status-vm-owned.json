@@ -2,6 +2,9 @@
   "rollout_revision": "persisted-opaque-revision",
   "spec": {
     "id": "sandbox-owned",
+    "resource_tags": [
+      "customer:acme"
+    ],
     "namespace": "team-a",
     "account_id": "3f7c2a1e-9b4d-4c8e-a5f6-1d2e3f4a5b6c",
     "user_id": "7a1b2c3d-4e5f-4a6b-8c9d-0e1f2a3b4c5d",

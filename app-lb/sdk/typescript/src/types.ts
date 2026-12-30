@@ -509,6 +509,11 @@ export interface JwtSpec {
 export interface DeploymentSpec {
   id: string;
   /**
+   * Tags copied to the resources this deployment creates, to select them by.
+   * Never proof of ownership.
+   */
+  resource_tags?: string[];
+  /**
    * The namespace this deployment belongs to. Absent means `"default"`.
    * Namespaces segregate use: a namespace-confined token reaches only the
    * deployments in it, and the event feed is kept per namespace.

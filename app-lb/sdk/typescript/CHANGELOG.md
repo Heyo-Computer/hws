@@ -3,6 +3,17 @@
 Versioned with the [`hws`](https://crates.io/crates/hws) crate; the two
 releases share a wire contract and are checked against the same app-lb fixtures.
 
+## 0.8.0 — 2026-12-30
+
+### Added
+
+- `DeploymentSpec.resource_tags` names the tags a deployment copies to the
+  resources it creates. They could already be sent and read untyped.
+
+### Changed
+
+- The README examples use the shared admin address.
+
 ## 0.7.0 — 2026-12-21
 
 ### Added
