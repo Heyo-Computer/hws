@@ -746,8 +746,13 @@ impl Workspaces {
     /// Why this deployment cannot create a replica right now, if it cannot.
     pub fn blocked(&self, d: &Deployment) -> Option<String> {
         d.spec.vm.as_ref()?.workspace.as_ref()?;
+        if let Err(error) = self.check_workspace_live(&d.spec.id) { return Some(error); }
+        self.held(d)
+    }
+
+    /// [`blocked`](Self::blocked), for a workspace known not to be deleted.
+    fn held(&self, d: &Deployment) -> Option<String> {
         let id = &d.spec.id;
-        if let Err(error) = self.check_workspace_live(id) { return Some(error); }
         let record = self.record(id);
         let (phase, restore_wanted, _) = self.runtime(id);
         if self.recovery_active(id) {
@@ -1079,11 +1084,13 @@ impl Workspaces {
     }
 
     pub fn status(&self, d: &Deployment) -> Option<WorkspaceStatus> {
-        if self.workspace_excluded(&d.spec.id) { return None; }
+        // Asked for every deployment in a list: only one with a workspace is
+        // worth a read of the shared journal, and only one.
         let ws = d.spec.vm.as_ref()?.workspace.as_ref()?;
+        if self.workspace_excluded(&d.spec.id) { return None; }
         let record = self.record(&d.spec.id);
         let (phase, restore_wanted, _) = self.runtime(&d.spec.id);
-        let blocked = self.blocked(d);
+        let blocked = self.held(d);
         Some(WorkspaceStatus {
             path: ws.guest_path().to_string(),
             store: ws.store.trim().to_string(),

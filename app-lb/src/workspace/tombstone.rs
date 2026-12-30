@@ -1126,11 +1126,23 @@ mod fleet_tests {
         ib.seeds.insert("seed-b".into(), true); b.save_inventory(&mut ib).unwrap();
         let mut wrong = spec.clone(); wrong.account_id = Some("other-account".into());
         assert!(b.ensure_resource_owner(&wrong, false).is_err());
+        // What a dashboard's list and an autoscaler pass ask about everything.
+        a.with_record(&spec.id, |r| r.files = 1);
+        let reads = |ask: &dyn Fn()| {
+            let calls = || pg.calls.load(std::sync::atomic::Ordering::Relaxed);
+            let before = calls(); ask(); calls() - before
+        };
+        let mut plain = spec.clone(); plain.id = "plain".into(); plain.vm.as_mut().unwrap().workspace = None;
+        let (plain, demo) = (Deployment::new(plain), Deployment::new(spec.clone()));
+        assert_eq!(reads(&|| assert!(a.status(&plain).is_none())), 0, "no workspace, nothing to read");
+        assert_eq!(reads(&|| assert!(a.status(&demo).is_some())), 1);
+        assert_eq!(reads(&|| assert!(!a.recovery_pinned("sb-unrelated") && a.recovery_pins().is_empty())), 0);
+
         let request = Request { operation_id:"delete-one".into(), owner:Owner::of(&spec).unwrap(), immediate:false };
         let first = a.tombstone_workspace_on_hosts(&spec, request.clone(), &["host-a".into(), "host-b".into()]).unwrap();
         assert!(!first.drained); assert!(first.erased_at.is_none());
         assert_eq!(b.admitted_workspace_tombstone_requests().unwrap(), vec![request.clone()]);
-        assert!(b.workspace_excluded(&spec.id));
+        assert!(b.workspace_excluded(&spec.id) && b.status(&demo).is_none() && b.blocked(&demo).is_some());
         assert!(b.check_workspace_references(&spec).is_err());
         assert!(a.has_retained_state(&spec.id), "peer acknowledgement is required before detaching deployment");
         let mut ar = a.workspace_host_tombstone(&spec.id).unwrap().unwrap();

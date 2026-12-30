@@ -101,9 +101,10 @@ impl Store {
         self.seen.write().unwrap_or_else(|e|e.into_inner()).extend(new.into_iter().map(String::from));
     }
 
-    /// Whether requests for `id` should stop being routed. Unlike
+    /// Whether requests for `id` should stop being routed, and lists should
+    /// leave it out. Unlike
     /// [`excludes`](Self::excludes), which decides whether something may be
-    /// changed, this runs on every request: it never asks the shared journal,
+    /// changed, this runs on every request and for every deployment listed: it never asks the shared journal,
     /// so it costs no round trip and an unreachable database stops no traffic.
     /// It learns of another host's deletion from that host removing the
     /// deployment's record, and from the journal being read once per pass.

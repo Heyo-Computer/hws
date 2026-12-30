@@ -7612,7 +7612,7 @@ async fn list(
     let deployments = state.registry.deployments();
     let mut out: Vec<_> = deployments
         .values()
-        .filter(|d| !state.registry.deployment_tombstones.excludes(&d.spec.id))
+        .filter(|d| !state.registry.deployment_tombstones.withdrawn(&d.spec.id))
         .filter(|d| !state.registry.company_deletions.blocks(&d.spec))
         .filter(|d| {
             scope

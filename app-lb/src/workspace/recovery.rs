@@ -51,12 +51,15 @@ impl Workspaces {
     pub fn has_recovery(&self, id: &str) -> bool { !self.record(id).recoveries.is_empty() }
 
     pub fn recovery_pinned(&self, sandbox_id: &str) -> bool {
-        self.records.lock().unwrap().iter().any(|(id, r)| !self.workspace_disk_history_released(id)
-            && r.recoveries.iter().any(|o| o.request.source_sandbox_id == sandbox_id))
+        // The record first: whether its history was released is a read of the
+        // shared journal, and this runs for every VM a pass looks at.
+        self.records.lock().unwrap().iter().any(|(id, r)|
+            r.recoveries.iter().any(|o| o.request.source_sandbox_id == sandbox_id)
+            && !self.workspace_disk_history_released(id))
     }
 
     pub fn recovery_pins(&self) -> Vec<String> {
-        self.records.lock().unwrap().iter().filter(|(id, _)| !self.workspace_disk_history_released(id))
+        self.records.lock().unwrap().iter().filter(|(id, r)| !r.recoveries.is_empty() && !self.workspace_disk_history_released(id))
             .flat_map(|(_, r)| r.recoveries.iter().map(|o| o.request.source_sandbox_id.clone())).collect()
     }
 

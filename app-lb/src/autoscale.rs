@@ -586,9 +586,9 @@ impl Autoscaler {
         for (id, info) in fleet {
             if vm::owner_of(&info.name) != Some(d.spec.id.as_str())
                 || !crate::rollout::adoptable(d, &info.name, id)
+                || tracked.contains(id.as_str())
                 || self.workspaces.recovery_pinned(id)
                 || self.workspaces.recovery_active(&d.spec.id)
-                || tracked.contains(id.as_str())
                 || self.is_terminating(id)
                 || state.suspended.contains(id)
                 || state.suspending.contains(id)
