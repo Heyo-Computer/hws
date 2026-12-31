@@ -759,6 +759,18 @@ impl RolloutProgress {
 pub fn template_hash(spec: &DeploymentSpec) -> String {
     use sha2::{Digest, Sha256};
     let mut value = serde_json::to_value(&spec.vm).unwrap_or_default();
+    // Hash `policy` under its former names, so that renaming it did not make
+    // every existing replica of a policy deployment look out of date.
+    if let Some(vm) = value.as_object_mut()
+        && let Some(mut policy) = vm.remove("policy")
+    {
+        if let Some(fields) = policy.as_object_mut()
+            && let Some(group) = fields.remove("group")
+        {
+            fields.insert("company".into(), group);
+        }
+        vm.insert("company_policy".into(), policy);
+    }
     value.sort_all_objects();
     let digest = Sha256::digest(serde_json::to_vec(&value).unwrap_or_default());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
@@ -1300,7 +1312,7 @@ mod tests {
             }],
             vm: Some(VmSpec {
                 private_network: None,
-                company_policy: None,
+                policy: None,
                 correlated_creates: false,
                 image_artifact: None,
                 env_from: vec![],

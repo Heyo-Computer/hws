@@ -24,7 +24,7 @@ namespace deletion checks; older gateways cannot answer that inventory check.
 
 Deployments select `vm.private_network: {"network":"backend","groups":["app"]}`.
 This requires plain correlated Firecracker creation (`correlated_creates: true`),
-an account-owned non-default namespace, and no archive, company policy or stateful
+an account-owned non-default namespace, and no archive, policy or stateful
 suspend. Empty security groups deny traffic. Rules are scoped to their own
 network and require explicit ingress and egress allowances. These workloads
 cannot use application ingress on the legacy management NIC: omit routes,
@@ -2589,38 +2589,38 @@ allocation history, matching receipts, runtime observation and its other
 existing reconciliation gates. Do not run older app-lb binaries against this
 state directory: they do not honor these allocation reservations.
 
-### Company network policies (experimental)
+### Network policies (experimental)
 
-`vm.company_policy` restricts direct, same-host guest traffic by company and
+`vm.policy` restricts direct, same-host guest traffic by group and
 explicit TCP/UDP ingress permissions. It requires an account-owned deployment,
 a namespace supplied through the authenticated deployment door, pinned placement,
 Firecracker/KVM, and `vm.correlated_creates: true`. The runtime must advertise
-`companyPolicyV1` and have enforcing nftables guest isolation enabled.
+`policyV1` and have enforcing nftables guest isolation enabled.
 
-This first version is single-host. Pin **every deployment belonging to the
-company** to the same `placement.home`, for example
+This first version is single-host. Pin **every deployment in the
+group** to the same `placement.home`, for example
 `"placement": {"mode": "pinned", "home": "us3"}`. Spread placement is rejected;
 app-lb does not move these replicas to another host when their home is full or
-unavailable. Different deployments are pinned independently: matching company
+unavailable. Different deployments are pinned independently: matching group
 labels do not automatically colocate them or connect different hosts. Choose
-one home before creating the company's deployments and keep it consistent.
+one home before creating the group's deployments and keep it consistent.
 
 For a database VM, add this to its `vm` template:
 
 ```json
-"company_policy": {"company":"alpha","role":"database","ingress":[{"from_role":"api","protocol":"tcp","destination_port":5432}]}
+"policy": {"group":"alpha","role":"database","ingress":[{"from_role":"api","protocol":"tcp","destination_port":5432}]}
 ```
 
 The API VM needs a reverse ingress rule from role `database` with
 `source_port: 5432`. These are stateless permissions, not connection tracking.
 An empty ingress list denies all direct guest-to-guest traffic to that VM.
-Omitting `company_policy` preserves legacy behavior. Rules never cross account,
-namespace or company boundaries, and a destination does not inherit another
+Omitting `policy` preserves legacy behavior. Rules never cross account,
+namespace or group boundaries, and a destination does not inherit another
 deployment's grants merely because both use the same role.
 
 Policy changes change the immutable VM template. The durable autoscaler path
 uses a versioned runtime creation route and never falls back on an old daemon.
-Legacy and rollout-candidate creates reject company policies; those paths do
+Legacy and rollout-candidate creates reject policies; those paths do
 not yet persist correlated allocation receipts. This draft is not a production
 rollout feature and has not been deployed.
 
@@ -2630,6 +2630,11 @@ observer failure does not remove the fence. Packets already dropped by nftables
 may not appear in these logs. This does not provide cross-host private networks,
 AWS VPC connectivity, Internet egress control or protection of public proxy URLs.
 Keep deployment authentication and source allowlists for those public URLs.
+
+`policy` was formerly `company_policy`, and `group` was `company`. Both old
+names are still accepted. Upgrade heyvm before app-lb: app-lb requires the
+`policyV1` capability. Do not downgrade either while policy deployments exist,
+because an older version ignores the new field name and applies no isolation.
 
 ### Seeding `/workspace` from an archive
 

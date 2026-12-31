@@ -117,7 +117,7 @@ impl Store {
 
     pub fn identity(spec: &DeploymentSpec) -> Option<CompanyIdentity> {
         Some(CompanyIdentity { account_id: spec.account_id.clone()?, namespace: spec.namespace.clone(),
-            company: spec.vm.as_ref()?.company_policy.as_ref()?.company.clone() })
+            company: spec.vm.as_ref()?.policy.as_ref()?.group.clone() })
     }
 
     fn read(&self, identity: &CompanyIdentity) -> Result<Option<(Record, u64)>, String> {
@@ -221,7 +221,7 @@ impl Store {
     pub fn reserve(&self, spec: &DeploymentSpec, kind: &str, host: &str, locations: Vec<String>)
         -> Result<Option<Reservation>, String> {
         let Some(identity) = Self::identity(spec) else {
-            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+            if spec.vm.as_ref().is_some_and(|vm| vm.policy.is_some()) {
                 return Err("company resource creation requires account ownership".into());
             }
             return Ok(None); // Ordinary uploads remain outside company ownership.
@@ -285,7 +285,7 @@ impl Store {
     pub fn reserve_directory(&self, spec: &DeploymentSpec, host: &str, root: &Path)
         -> Result<Option<(Reservation, std::path::PathBuf)>, String> {
         if Self::identity(spec).is_none() {
-            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+            if spec.vm.as_ref().is_some_and(|vm| vm.policy.is_some()) {
                 return Err("company copy requires account ownership".into());
             }
             return Ok(None);
@@ -627,7 +627,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id":"web","namespace":"room-a","account_id":"account-a","routes":[],
             "vm":{"driver":"firecracker","port":8080,
-                "company_policy":{"company":"company-a","role":"web","ingress":[]}}
+                "policy":{"group":"company-a","role":"web","ingress":[]}}
         })).unwrap()
     }
 
@@ -655,7 +655,7 @@ mod tests {
         std::fs::create_dir_all(&copy).unwrap();
         assert!(restarted.erase_directory(&reservation, "us1", &root).is_err(), "reappeared bytes need reconciliation");
         assert!(restarted.reserve_directory(&spec, "us1", &root).is_err());
-        other.vm.as_mut().unwrap().company_policy = None;
+        other.vm.as_mut().unwrap().policy = None;
         assert!(restarted.reserve_directory(&other, "us1", &root).unwrap().is_none());
     }
 
@@ -706,7 +706,7 @@ mod tests {
         assert!(resource.writer_finished);
         assert_eq!(resource.locations, ["s3://bucket/object-a", "receipt-a"]);
         assert_eq!(store.get(&identity).unwrap().unwrap().purge_after, op.purge_after);
-        spec.vm.as_mut().unwrap().company_policy = None;
+        spec.vm.as_mut().unwrap().policy = None;
         assert!(store.reserve(&spec, "image", "us1", vec![]).unwrap().is_none(), "ordinary resources stay user-owned");
         spec = company_spec();
         spec.account_id = Some("account-b".into());
@@ -743,7 +743,7 @@ mod tests {
         let shared = store.reserve(&spec, "disk_backup", "us1", vec!["s3://bucket/shared".into()]).unwrap().unwrap();
         let mut consumer = spec.clone();
         consumer.id = "another-company".into();
-        consumer.vm.as_mut().unwrap().company_policy.as_mut().unwrap().company = "company-b".into();
+        consumer.vm.as_mut().unwrap().policy.as_mut().unwrap().group = "company-b".into();
         consumer.vm.as_mut().unwrap().workspace_archive = Some(crate::config::WorkspaceArchive {
             archive_id: None, s3_key: Some("shared".into()), size_bytes: None,
         });

@@ -3242,8 +3242,8 @@ async fn erase_company(
         .spec
         .vm
         .as_ref()
-        .and_then(|vm| vm.company_policy.as_ref())
-        .map(|policy| policy.company.as_str())
+        .and_then(|vm| vm.policy.as_ref())
+        .map(|policy| policy.group.as_str())
         .filter(|s| !s.trim().is_empty())
     else {
         return err(
@@ -3276,8 +3276,8 @@ async fn erase_company(
                 && spec
                     .vm
                     .as_ref()
-                    .and_then(|vm| vm.company_policy.as_ref())
-                    .is_some_and(|policy| policy.company == company)
+                    .and_then(|vm| vm.policy.as_ref())
+                    .is_some_and(|policy| policy.group == company)
         })
         .collect();
     roles.sort_by(|a, b| a.id.cmp(&b.id));
@@ -14077,8 +14077,8 @@ mod tests {
             spec.account_id = Some("account-a".into());
             spec.placement = Some(crate::config::Placement::pinned("us1"));
             spec.vm.as_mut().unwrap().correlated_creates = true;
-            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                company:"alpha".into(),role:"web".into(),ingress:vec![],
+            spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                group:"alpha".into(),role:"web".into(),ingress:vec![],
             });
             spec.validate().unwrap();
             let d = f.registry.upsert(spec.clone());
@@ -14158,8 +14158,8 @@ mod tests {
                 let mut spec = empty().spec.clone();
                 spec.id = "company-empty".into();
                 spec.account_id = Some("account-a".into());
-                spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                    company: "trial".into(), role: "web".into(), ingress: vec![],
+                spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                    group: "trial".into(), role: "web".into(), ingress: vec![],
                 });
                 let identity = crate::company_deletion::Store::identity(&spec).unwrap();
                 let mut server = None;
@@ -14261,8 +14261,8 @@ mod tests {
                 let mut spec = empty().spec.clone();
                 spec.id = id.into(); spec.namespace = ns.into(); spec.scaling.max_replicas = 0;
                 spec.account_id = Some("account-a".into());
-                spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                    company: "trial-company".into(), role: "web".into(), ingress: vec![],
+                spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                    group: "trial-company".into(), role: "web".into(), ingress: vec![],
                 });
                 let d = f.registry.upsert(spec);
                 d.mutate_state(|s| s.suspended.push(sandbox.into()));
@@ -14354,8 +14354,8 @@ mod tests {
             ] {
                 let mut spec = stopped.spec.clone();
                 spec.id = role_id.into(); spec.account_id = Some(account.into());
-                let policy = spec.vm.as_mut().unwrap().company_policy.as_mut().unwrap();
-                policy.company = company.into(); policy.role = "database".into();
+                let policy = spec.vm.as_mut().unwrap().policy.as_mut().unwrap();
+                policy.group = company.into(); policy.role = "database".into();
                 let role = f.registry.upsert(spec);
                 role.mutate_state(|s| s.suspended.push(sandbox.into()));
                 f.registry.persist_one(role_id).unwrap();
@@ -14365,7 +14365,7 @@ mod tests {
             }
             let mut remote = stopped.spec.clone();
             remote.id = "remote-worker".into();
-            remote.vm.as_mut().unwrap().company_policy.as_mut().unwrap().role = "worker".into();
+            remote.vm.as_mut().unwrap().policy.as_mut().unwrap().role = "worker".into();
             f.registry.set_foreign_for_test(vec![remote]);
             let erasure = "/deployments/mine/erasure";
             let confirm = || Body::from(json!({"confirm_company_deletion":"mine"}).to_string());
@@ -14384,7 +14384,7 @@ mod tests {
                 let mut spec = stopped.spec.clone();
                 spec.id = format!("missing-{missing}");
                 if missing == "account" { spec.account_id = None; }
-                else { spec.vm.as_mut().unwrap().company_policy = None; }
+                else { spec.vm.as_mut().unwrap().policy = None; }
                 let id = spec.id.clone();
                 f.registry.upsert(spec);
                 assert_eq!(request_body(&f,"POST",&format!("/deployments/{id}/erasure"),&admin,
@@ -16440,7 +16440,7 @@ mod tests {
                     let spec = json!({"id":"protected", "namespace":"team-a", "account_id":account,
                         "routes":[{"host":"protected.example"}], "placement":{"mode":"pinned","home":"test"},
                         "vm":{"driver":"firecracker","port":80,"correlated_creates":true,
-                            "company_policy":{"company":"alpha","role":"api"}},
+                            "policy":{"group":"alpha","role":"api"}},
                         "scaling":{"min_replicas":0,"max_replicas":1}});
                     for (method, path) in [("POST", "/deployments"), ("PUT", "/deployments/protected")] {
                         let (status, body) = send(&f, method, path, &auth, spec.to_string()).await;
@@ -16448,7 +16448,7 @@ mod tests {
                         let (_, body) = send(&f, "GET", "/deployments/protected", &auth, String::new()).await;
                         let body: Value = serde_json::from_str(&body).unwrap();
                         assert_eq!(body["spec"]["account_id"], "acc-team-a");
-                        assert_eq!(body["spec"]["vm"]["company_policy"]["company"], "alpha");
+                        assert_eq!(body["spec"]["vm"]["policy"]["group"], "alpha");
                     }
                 }
             }
@@ -18647,18 +18647,18 @@ mod tests {
                     let mut anchor = spec("company-web", "us4");
                     anchor.namespace = "team-a".into(); anchor.account_id = Some("account-a".into());
                     anchor.scaling.max_replicas = 0;
-                    anchor.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                        company:"alpha".into(), role:"web".into(), ingress:vec![],
+                    anchor.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                        group:"alpha".into(), role:"web".into(), ingress:vec![],
                     });
                     let mut worker = anchor.clone(); worker.id = "company-worker".into();
                     worker.placement.as_mut().unwrap().home = Some("us5".into());
-                    worker.vm.as_mut().unwrap().company_policy.as_mut().unwrap().role = "worker".into();
+                    worker.vm.as_mut().unwrap().policy.as_mut().unwrap().role = "worker".into();
                     p.a.registry.upsert(anchor.clone()).mutate_state(|s| s.suspended.push("sb-local".into()));
                     p.b.registry.upsert(worker.clone()).mutate_state(|s| s.suspended.extend(["sb-peer".into(),"sb-shared".into()]));
                     p.a.registry.set_foreign_for_test(vec![worker.clone()]);
                     p.b.registry.set_foreign_for_test(vec![anchor.clone()]);
                     let mut other = worker.clone(); other.id = "other-company".into();
-                    other.vm.as_mut().unwrap().company_policy.as_mut().unwrap().company = "beta".into();
+                    other.vm.as_mut().unwrap().policy.as_mut().unwrap().group = "beta".into();
                     p.b.registry.upsert(other).mutate_state(|s| s.suspended.push("sb-shared".into()));
                     for (f, ids) in [(&p.a, vec!["sb-local"]), (&p.b, vec!["sb-peer","sb-shared"])] {
                         for id in ids {

@@ -967,8 +967,8 @@ For an existing operation, `POST /deployments/:id/erasure` accepts
 `{"confirm_company_deletion":"<exact deployment id>"}` from that deployment's
 authenticated namespace admin. This resumes the original destructive request. Ordinary
 deployment deletion, disk purge, expiry, stopping and `retain` do not invoke it.
-The deployment selects the company: the request includes every known role with
-the same `vm.company_policy.company`, `account_id` and namespace. It never expands
+The deployment selects the group: the request includes every known role with
+the same `vm.policy.group`, `account_id` and namespace. It never expands
 across accounts or namespaces, even when the company string matches. Missing
 account or company identity returns `409` before deletion. The caller must have
 admin access to every selected role; a token limited to just one role is refused

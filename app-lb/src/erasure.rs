@@ -408,12 +408,12 @@ print(json.dumps(out))
         let registry = Arc::new(crate::registry::Registry::new(&registry_path));
         let spec: crate::config::DeploymentSpec = serde_json::from_value(serde_json::json!({
             "id":"web","namespace":"n","account_id":"a","routes":[],
-            "vm":{"driver":"firecracker","port":8080,"company_policy":{"company":"alpha","role":"web","ingress":[]}}
+            "vm":{"driver":"firecracker","port":8080,"policy":{"group":"alpha","role":"web","ingress":[]}}
         })).unwrap();
         let identity = crate::company_deletion::Store::identity(&spec).unwrap();
         let owner = &registry.company_deletions;
         let mut consumer = spec.clone(); consumer.id = "consumer".into();
-        consumer.vm.as_mut().unwrap().company_policy.as_mut().unwrap().company = "beta".into();
+        consumer.vm.as_mut().unwrap().policy.as_mut().unwrap().group = "beta".into();
         consumer.vm.as_mut().unwrap().workspace_archive = Some(crate::config::WorkspaceArchive {
             archive_id:None,s3_key:Some("owned.tar.gz.other".into()),size_bytes:None,
         });

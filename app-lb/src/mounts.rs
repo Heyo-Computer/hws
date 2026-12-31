@@ -112,7 +112,7 @@ impl MountStore {
     /// trees stay outside it and are never retroactively adopted.
     pub fn prepare_company(&self, registry: &Registry, spec: &crate::config::DeploymentSpec) -> Result<Self, String> {
         let Some(identity) = crate::company_deletion::Store::identity(spec) else {
-            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+            if spec.vm.as_ref().is_some_and(|vm| vm.policy.is_some()) {
                 return Err("company mount requires account ownership".into());
             }
             return Ok(self.clone());

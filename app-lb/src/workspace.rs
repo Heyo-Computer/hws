@@ -579,7 +579,7 @@ impl Workspaces {
             return self.prepare_resource_seed(spec, seed).await;
         }
         let Some(identity) = crate::company_deletion::Store::identity(spec) else {
-            if spec.vm.as_ref().is_some_and(|vm| vm.company_policy.is_some()) {
+            if spec.vm.as_ref().is_some_and(|vm| vm.policy.is_some()) {
                 return Err("company seed requires account ownership".into());
             }
             return Ok(seed.clone());
@@ -2641,8 +2641,8 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let (ws, registry, dir) = store("legacy-resource-revocation");
         let mut spec = workspace_spec(); spec.account_id = Some("account-a".into());
-        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-            company:"trial".into(), role:"web".into(), ingress:vec![] });
+        spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+            group:"trial".into(), role:"web".into(), ingress:vec![] });
         let config = spec.vm.as_mut().unwrap().workspace.as_mut().unwrap(); config.store = url;
         config.auth = Some(serde_json::from_value(serde_json::json!({"secret":"workspace-store"})).unwrap());
         ws.secrets.put(serde_json::from_value(serde_json::json!({"id":"workspace-store","data":{"token":"workspace-credential"}})).unwrap());
@@ -2684,8 +2684,8 @@ mod tests {
         for account in ["account-a", "account-b"] {
             let mut spec = workspace_spec();
             spec.account_id = Some(account.into());
-            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                company: "trial".into(), role: "web".into(), ingress: vec![],
+            spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                group: "trial".into(), role: "web".into(), ingress: vec![],
             });
             let config = spec.vm.as_mut().unwrap().workspace.as_mut().unwrap();
             config.store = store_root.to_string_lossy().into_owned();
@@ -2723,8 +2723,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut spec = workspace_spec();
         spec.account_id = Some("account-a".into());
-        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-            company: "trial".into(), role: "web".into(), ingress: vec![],
+        spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+            group: "trial".into(), role: "web".into(), ingress: vec![],
         });
         let reservation = registry.company_deletions.reserve(&spec, "workspace_publication_owned", "local", vec![]).unwrap().unwrap();
         let owner = crate::company_deletion::Store::key(&reservation.identity);
@@ -2789,8 +2789,8 @@ mod tests {
         let (ws, registry, dir) = store("company-directory-erasure");
         let mut spec = workspace_spec();
         spec.account_id = Some("account-a".into());
-        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-            company: "trial".into(), role: "web".into(), ingress: vec![],
+        spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+            group: "trial".into(), role: "web".into(), ingress: vec![],
         });
         registry.upsert(spec.clone());
         ws.ensure_directory_for(&spec).unwrap();
@@ -2827,8 +2827,8 @@ mod tests {
             let (ws, registry, dir) = store(&format!("company-directory-{mode}"));
             let mut spec = workspace_spec();
             spec.account_id = Some("account-a".into());
-            spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-                company: "trial".into(), role: "web".into(), ingress: vec![],
+            spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+                group: "trial".into(), role: "web".into(), ingress: vec![],
             });
             registry.upsert(spec.clone());
             let path = ws.dir(&spec.id);
@@ -2885,8 +2885,8 @@ mod tests {
         assert_eq!(ws.prepare_company_seed(&spec, &seed).await.unwrap().tree_id, seed.tree_id);
         assert!(trees.lock().unwrap().is_empty());
         spec.account_id = Some("account-a".into());
-        spec.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-            company: "trial".into(), role: "web".into(), ingress: vec![],
+        spec.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+            group: "trial".into(), role: "web".into(), ingress: vec![],
         });
         let owner = crate::company_deletion::Store::identity(&spec).unwrap();
         let first = ws.prepare_company_seed(&spec, &seed).await.unwrap();

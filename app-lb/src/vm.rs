@@ -374,8 +374,8 @@ fn create_request(
             if let Some(namespace) = &owner.namespace {
                 extra.insert("namespace".into(), serde_json::Value::from(namespace.clone()));
             }
-            if let Some(policy) = &spec.company_policy {
-                extra.insert("company_policy".into(), serde_json::json!(policy));
+            if let Some(policy) = &spec.policy {
+                extra.insert("policy".into(), serde_json::json!(policy));
             }
             if let Some(network) = &spec.private_network {
                 extra.insert("private_network".into(), serde_json::json!(network));
@@ -848,8 +848,8 @@ impl VmManager {
         secret_env: HashMap<String, String>,
         stateful: bool,
     ) -> Result<Sandbox, VmError> {
-        if spec.company_policy.is_some() || spec.private_network.is_some() {
-            return Err(VmError::Runtime("company policy requires the durable autoscaler allocation path; legacy and rollout-candidate creation are not supported".into()));
+        if spec.policy.is_some() || spec.private_network.is_some() {
+            return Err(VmError::Runtime("policy requires the durable autoscaler allocation path; legacy and rollout-candidate creation are not supported".into()));
         }
         let req = self.prepare_create(spec, name, workspace, owner, secret_env, stateful).await?;
         // Readiness is tracked across reconcile ticks, not by this request.
@@ -888,14 +888,14 @@ impl VmManager {
                 return Err(VmError::Runtime("daemon is not configured for customer private networks".into()));
             }
         }
-        if spec.company_policy.is_some() {
+        if spec.policy.is_some() {
             if !spec.correlated_creates {
-                return Err(VmError::Runtime("company policy requires correlated creates".into()));
+                return Err(VmError::Runtime("policy requires correlated creates".into()));
             }
             let capabilities: serde_json::Value = self.client.request(
                 reqwest::Method::GET, "/capabilities", None::<&serde_json::Value>, heyo_sdk::RequestOptions::default()).await?;
-            if capabilities["companyPolicyV1"] != true {
-                return Err(VmError::Runtime("daemon cannot enforce company policy; upgrade the runtime and enable guest isolation before creating replicas".into()));
+            if capabilities["policyV1"] != true {
+                return Err(VmError::Runtime("daemon cannot enforce policy; upgrade the runtime and enable guest isolation before creating replicas".into()));
             }
         }
 
@@ -917,11 +917,11 @@ impl VmManager {
 
         // Resolved before the request, so a deployment whose mounts have not
         // been pulled fails without asking the daemon for anything.
-        let company = spec.company_policy.as_ref().map(|policy| {
+        let company = spec.policy.as_ref().map(|policy| {
             Ok::<_, VmError>(crate::erasure::CompanyIdentity {
                 account_id: owner.account_id.clone().ok_or_else(|| VmError::Runtime("company mount requires account identity".into()))?,
                 namespace: owner.namespace.clone().ok_or_else(|| VmError::Runtime("company mount requires namespace identity".into()))?,
-                company: policy.company.clone(),
+                company: policy.group.clone(),
             })
         }).transpose()?;
         let mut resolved = self.guest_mounts_for(spec, company.as_ref())?;
@@ -1851,7 +1851,7 @@ mod tests {
     fn spec_with(mounts: Vec<MountSpec>) -> VmSpec {
         VmSpec {
             private_network: None,
-            company_policy: None,
+            policy: None,
             correlated_creates: false,
             image_artifact: None,
             env_from: vec![],
@@ -1927,16 +1927,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn company_policy_refuses_legacy_create_before_contacting_daemon() {
+    async fn policy_refuses_legacy_create_before_contacting_daemon() {
         let manager = VmManager::new(Some("http://127.0.0.1:1".into()), None, test_mounts()).unwrap();
         let mut spec = template();
         spec.correlated_creates = true;
-        spec.company_policy = Some(serde_json::from_value(json!({"company":"alpha","role":"api"})).unwrap());
+        spec.policy = Some(serde_json::from_value(json!({"group":"alpha","role":"api"})).unwrap());
         let result = manager.create(&spec, "test".into(), None, &VmOwner::default(), HashMap::new(), false).await;
         assert!(matches!(result, Err(VmError::Runtime(message)) if message.contains("durable autoscaler allocation path")));
         let body = serde_json::to_value(create_request(&spec, "test".into(), vec![], None, vec![], &VmOwner::default())).unwrap();
-        assert_eq!(body["company_policy"]["company"], "alpha");
-        assert_eq!(body["company_policy"]["role"], "api");
+        assert_eq!(body["policy"]["group"], "alpha");
+        assert_eq!(body["policy"]["role"], "api");
     }
 
     /// heyvmd must never evict a replica app-lb is serving, so every create
