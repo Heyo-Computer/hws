@@ -26,6 +26,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # - e2fsprogs: mkfs.ext4 to format the /workspace volume on first boot
 # - util-linux/mount: mount the volume and pseudo-filesystems
 # - gosu: drop privileges to the postgres user without a login shell
+# - chrony: keep the guest clock on the host's (see init.sh)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl gnupg ca-certificates \
     && install -d /usr/share/postgresql-common/pgdg \
@@ -43,6 +44,7 @@ RUN apt-get update \
         mount \
         locales \
         gosu \
+        chrony \
         jq \
         python3 \
     && localedef -i en_US -f UTF-8 en_US.UTF-8 \

@@ -100,6 +100,14 @@ inside a guest is not a durable repair: Firecracker recreates its disposable
 rootfs from the catalog image when it boots again. Preserve the PostgreSQL
 major version and the separate data disk when updating a database's rootfs.
 
+The guest clock follows the host's: `init.sh` runs `chronyd` against the KVM PTP
+device (`/dev/ptp0`), which needs no guest network. It corrects gradually and
+never steps, so database time does not jump. The guest kernel needs
+`CONFIG_PTP_1588_CLOCK_KVM` and the host needs the `tsc` clocksource; without the
+device the VM still boots and logs a warning. `chronyc tracking` inside the guest
+shows the current offset. A running VM picks this up only when it boots from a
+rebuilt image.
+
 ### Build
 
 `build-rootfs.sh` needs Linux (mkfs.ext4 + loopback mount):

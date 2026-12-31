@@ -828,6 +828,31 @@ if [ -b "$DATA_DEV" ] && mountpoint -q "$WORKSPACE" 2>/dev/null; then
     ) &
 fi
 
+# --- guest clock --------------------------------------------------------------
+# The guest reads the host's time once, at boot, and then free-runs on the raw
+# TSC without the host's NTP corrections: a few ppm, or about half a second a
+# day, so a VM that stays up for months ends up most of a minute off. Follow the
+# host clock through the KVM PTP device instead. It needs no network or DNS,
+# neither of which a guest can count on.
+#
+# chronyd slews and never steps (no `makestep`), so now() cannot run backwards
+# under a live database. `port 0`/`cmdport 0` keep it off the network; chronyc
+# still works over its unix socket. State lives on the /run tmpfs because the
+# rootfs may be read-only.
+if [ -c /dev/ptp0 ]; then
+    (
+        set +e
+        while :; do
+            chronyd -d 'refclock PHC /dev/ptp0 poll 3' 'port 0' 'cmdport 0' \
+                >/run/chronyd.log 2>&1
+            echo "[init] WARNING: chronyd exited (rc=$?); restarting in 60s"
+            sleep 60
+        done
+    ) &
+else
+    echo "[init] WARNING: no /dev/ptp0; the guest clock will drift from the host"
+fi
+
 echo "[init] starting postgres"
 # Run Postgres as a background child rather than `exec`-ing it as PID 1. The
 # heyvm daemon drives an exec channel over the serial console (ttyS0): it writes
