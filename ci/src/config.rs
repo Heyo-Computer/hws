@@ -341,6 +341,7 @@ pub struct Config {
     /// Exact runner ID -> (deployment ID, regional HTTPS ingest URL).
     pub runner_obs_targets: std::collections::HashMap<String, (String, String)>,
     pub runner_obs_token: Option<String>,
+    pub runner_obs_namespaces: std::collections::HashSet<String>,
     /// Enable only after every original executor sharing the queue is retired.
     pub release_service_environments_enabled: bool,
     /// Operator-owned runner/backend/archive-database mapping; never workflow supplied.
@@ -456,6 +457,23 @@ pub struct Config {
 }
 
 pub(crate) const LOCAL_RUNNER_INGEST: &str = "http://127.0.0.1:9500/ingest";
+
+fn runner_obs_namespaces(raw: Option<String>) -> Result<std::collections::HashSet<String>, ConfigError> {
+    // The empty namespace is the fleet, which has always reported assignments.
+    let mut names = std::collections::HashSet::from([String::new()]);
+    if let Some(raw) = raw {
+        for name in raw.split(',').map(str::trim) {
+            if !crate::tenancy::valid_namespace(name) {
+                return Err(ConfigError::BadValue {
+                    var: "CI_RUNNER_OBS_NAMESPACES", value: "<configuration>".into(),
+                    reason: "expected comma-separated namespace names without wildcards or empty entries".into(),
+                });
+            }
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
 
 pub(crate) fn valid_runner_obs_target(runner: &str, deployment: &str, url: &str) -> bool {
     !runner.is_empty() && !deployment.is_empty() && (url == LOCAL_RUNNER_INGEST || reqwest::Url::parse(url).is_ok_and(|u|
@@ -802,6 +820,7 @@ impl Config {
                 map
             },
             runner_obs_token: opt("CI_RUNNER_OBS_TOKEN"),
+            runner_obs_namespaces: runner_obs_namespaces(opt("CI_RUNNER_OBS_NAMESPACES"))?,
             release_service_environments_enabled: flag("CI_RELEASE_SERVICE_ENVIRONMENTS_ENABLED", false)?,
             host_maintenance_targets: opt("CI_HOST_MAINTENANCE_TARGETS"),
             host_app_lb_targets: opt("CI_HOST_APP_LB_TARGETS"),
@@ -1050,6 +1069,23 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_observations_are_fleet_only_unless_explicitly_listed() {
+        let default = runner_obs_namespaces(None).unwrap();
+        assert!(default.contains(""));
+        assert!(!default.contains("heyo-ci"));
+        let allowed = runner_obs_namespaces(Some("heyo-ci, heyo-preview-release".into())).unwrap();
+        for name in ["", "heyo-ci", "heyo-preview-release"] {
+            assert!(allowed.contains(name));
+        }
+        for name in ["heyo-ci-other", "heyo", "customer", "HEYO-CI"] {
+            assert!(!allowed.contains(name));
+        }
+        for bad in ["*", "heyo-*", "heyo-ci,", "heyo-ci,,customer", "../customer"] {
+            assert!(runner_obs_namespaces(Some(bad.into())).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn runner_ingest_allows_only_the_literal_local_http_endpoint() {

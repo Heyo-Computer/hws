@@ -1241,7 +1241,15 @@ production by this staging policy.
 
 CI reports the run, job, attempt and sandbox after it records the assignment.
 This is best-effort activity reporting, not a copy of guest output or an audit
-trail. Tenant jobs are excluded. An unavailable collector does not block CI.
+trail. An unavailable collector does not block CI.
+
+By default only fleet jobs report. To include trusted namespaces, set
+`CI_RUNNER_OBS_NAMESPACES=heyo-ci,heyo-preview-release` on the controller.
+Names match the stored run namespace exactly. Wildcards and empty list entries
+are rejected at startup. All readers of the runner deployment can see these
+assignment details, including job names. Only list namespaces whose data may
+be shared with that audience. Unset the variable and restart to return to
+fleet-only reporting. This setting does not change job admission or privileges.
 
 ### Recover a lost VM creation response
 

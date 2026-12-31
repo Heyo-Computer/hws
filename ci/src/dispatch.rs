@@ -1802,6 +1802,7 @@ impl Dispatcher {
         if let Some((deployment, url)) = self.config.runner_obs_targets.get(&runner).cloned()
             && let Some(token) = self.config.runner_obs_token.clone()
         {
+            let config = self.config.clone();
             let store = self.store.clone();
             let msg = msg.clone();
             let ts = chrono::Utc::now().to_rfc3339();
@@ -1810,7 +1811,7 @@ impl Dispatcher {
             tokio::spawn(async move {
                 let result: anyhow::Result<()> = async {
                     let Some(run) = store.get_run(&msg.run_id).await? else { return Ok(()) };
-                    if !run.namespace.is_empty() { return Ok(()) }
+                    if !config.runner_obs_namespaces.contains(&run.namespace) { return Ok(()) }
                     let action = if reused { "reused" } else { "acquired" };
                     let batch = serde_json::json!({"deployment":deployment,"host":host,"records":[{
                         "source":"runner","level":"info","ts":ts,
