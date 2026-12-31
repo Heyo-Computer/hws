@@ -284,6 +284,8 @@ struct AdminState {
     alerts: Option<Arc<crate::siem::AlertRing>>,
     /// Counters for the detection engine, reported beside `obs` on `/metrics`.
     siem: Option<Arc<crate::siem::SiemStats>>,
+    /// Behaviour scoring's counters; `None` when it is off on this host.
+    behaviour: Option<crate::siem::behaviour::Stats>,
     /// The block rules the data plane enforces. Always present, unlike the SIEM:
     /// a rule an operator created must keep working whether or not detection is
     /// switched on.
@@ -472,6 +474,7 @@ impl AdminApi {
                 security: siem.map(|s| s.sink.clone()),
                 alerts: siem.map(|s| s.ring.clone()),
                 siem: siem.map(|s| s.stats.clone()),
+                behaviour: siem.and_then(|s| s.behaviour.as_ref().map(|(_, stats)| stats.clone())),
                 guard,
                 siem_html,
                 ui_cookies: Arc::new(crate::heyo_ui::CookieConfig::from_env("APP_LB")),
@@ -2055,6 +2058,121 @@ struct SecurityResponse {
     /// the operator's published ranges. Absent when `APP_LB_BOTS=0`.
     #[serde(skip_serializing_if = "Option::is_none")]
     bots: Option<crate::siem::BotTrafficView>,
+    /// Behaviour scoring: which deployments the caller sees have opted in.
+    /// Absent when it is off on this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behaviour: Option<BehaviourView>,
+}
+
+#[derive(Serialize)]
+struct BehaviourView {
+    deployments: Vec<BehaviourDeployment>,
+    /// Fleet-wide counters, withheld from a scoped caller like `stats`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<crate::siem::behaviour::Snapshot>,
+}
+
+#[derive(Serialize)]
+struct BehaviourDeployment {
+    id: String,
+    namespace: String,
+    enabled: bool,
+    /// Requests that were never scored because a queue or table was full.
+    missed: u64,
+}
+
+fn behaviour_view(
+    state: &AdminState,
+    scope: Option<&[String]>,
+    namespace: Option<&str>,
+    deployment: Option<&str>,
+) -> Option<BehaviourView> {
+    let stats = state.behaviour.as_ref()?;
+    let mut deployments: Vec<_> = state
+        .registry
+        .deployments()
+        .values()
+        .map(|d| &d.spec)
+        .filter(|s| scope.is_none_or(|ids| ids.contains(&s.id)))
+        .filter(|s| namespace.is_none_or(|ns| s.namespace == ns))
+        .filter(|s| deployment.is_none_or(|d| s.id == d))
+        .map(|s| BehaviourDeployment {
+            id: s.id.clone(),
+            namespace: s.namespace.clone(),
+            enabled: s.behaviour_scoring == Some(true),
+            missed: stats.missed(&s.id),
+        })
+        .collect();
+    deployments.sort_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));
+    Some(BehaviourView {
+        deployments,
+        stats: scope.is_none().then(|| stats.snapshot()),
+    })
+}
+
+/// A spec that omits the setting keeps it, so an ordinary redeploy does not
+/// switch scoring off. Not carried into another namespace: that is a different
+/// owner's deployment under a reused id.
+fn keep_behaviour_scoring(spec: &mut DeploymentSpec, old: Option<&DeploymentSpec>) {
+    if spec.behaviour_scoring.is_none()
+        && let Some(old) = old.filter(|o| o.namespace == spec.namespace)
+    {
+        spec.behaviour_scoring = old.behaviour_scoring;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BehaviourScoringBody {
+    enabled: bool,
+}
+
+/// `PUT /deployments/:id/behaviour-scoring {"enabled": bool}` — opt a
+/// deployment in or out without replacing its spec.
+///
+/// Under `/deployments/:id/`, so the gate has already held the caller to a
+/// deployment it may administer. The pool is not touched.
+async fn set_behaviour_scoring(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<BehaviourScoringBody>,
+) -> Response {
+    let change = state.registry.change_guard().await;
+    let Some(old) = state.registry.get(&id) else {
+        return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
+    };
+    if crate::rollout::reserved(&old) {
+        return err(
+            StatusCode::CONFLICT,
+            "candidate rollout reserves this deployment",
+        )
+        .into_response();
+    }
+    if state.autoscaler.workspaces().recovery_active(&id) {
+        return err(
+            StatusCode::CONFLICT,
+            "workspace recovery reserves this deployment",
+        )
+        .into_response();
+    }
+    let mut spec = old.spec.clone();
+    spec.behaviour_scoring = Some(body.enabled);
+    if let Err(refused) = check_placement(&state, &spec) {
+        return refused;
+    }
+    if state.registry.update(spec).is_none() {
+        return err(
+            StatusCode::CONFLICT,
+            "this deployment can no longer be changed",
+        )
+        .into_response();
+    }
+    if let Err(e) = state.registry.persist_one(&id) {
+        tracing::error!(deployment = %id, error = %e, "failed to persist state");
+    }
+    drop(change);
+    tracing::info!(deployment = %id, enabled = body.enabled, "behaviour scoring changed");
+    Json(serde_json::json!({ "deployment": id, "enabled": body.enabled })).into_response()
 }
 
 /// Query parameters for `GET /security`.
@@ -2552,6 +2670,7 @@ async fn security_snapshot(
             guard: state.guard.stats(now),
             stats: None,
             bots: None,
+            behaviour: None,
         });
     };
     let class = q.class.as_deref().and_then(crate::bots::BotClass::parse);
@@ -2644,6 +2763,12 @@ async fn security_snapshot(
             .then(|| state.siem.as_ref().map(|s| s.snapshot()))
             .flatten(),
         bots,
+        behaviour: behaviour_view(
+            &state,
+            scope,
+            q.namespace.as_deref(),
+            q.deployment.as_deref(),
+        ),
     })
 }
 
@@ -6643,6 +6768,7 @@ async fn register(
     // from booting until teardown's final old-state capture has published.
     let change = state.registry.change_guard().await;
     let old = state.registry.get(&id);
+    keep_behaviour_scoring(&mut spec, old.as_ref().map(|d| &d.spec));
     if let Err(error) = state.autoscaler.workspaces().check_workspace_references(&spec) {
         return err(StatusCode::CONFLICT,error).into_response();
     }
@@ -6824,6 +6950,7 @@ async fn update(
     let Some(old) = state.registry.get(&id) else {
         return err(StatusCode::NOT_FOUND, format!("no deployment {id:?}")).into_response();
     };
+    keep_behaviour_scoring(&mut spec, Some(&old.spec));
     // A namespace automation token has no user identity. A rollout by that
     // token must not erase the existing attribution or accept one from the body.
     if matches!(caller.as_ref().map(|c| &c.0), Some(Caller::Token(t)) if t.namespace.as_ref() == Some(&old.spec.namespace))
@@ -11664,13 +11791,32 @@ fn router(state: AdminState) -> Router {
         .route("/deployments", post(register).get(list))
         .route("/deployments/:id/rollouts", post(start_rollout))
         .route("/deployments/:id/rollouts/:operation", get(get_rollout))
-        .route("/deployments/:id", get(get_one).put(update).delete(deregister))
-        .route("/deployments/:id/tombstone", get(deployment_tombstone_status).post(admit_deployment_tombstone))
-        .route("/deployments/:id/record", axum::routing::delete(deregister_record))
-        .route("/deployments/:id/retired-record", axum::routing::delete(deregister_retired_record))
+        .route(
+            "/deployments/:id",
+            get(get_one).put(update).delete(deregister),
+        )
+        .route(
+            "/deployments/:id/tombstone",
+            get(deployment_tombstone_status).post(admit_deployment_tombstone),
+        )
+        .route(
+            "/deployments/:id/record",
+            axum::routing::delete(deregister_record),
+        )
+        .route(
+            "/deployments/:id/retired-record",
+            axum::routing::delete(deregister_retired_record),
+        )
         .route("/deployments/:id/discovery-status", get(discovery_status))
         .route("/deployments/:id/scaling", patch(scale))
-        .route("/deployments/:id/demand/:key", put(put_demand_lease).delete(delete_demand_lease))
+        .route(
+            "/deployments/:id/behaviour-scoring",
+            put(set_behaviour_scoring),
+        )
+        .route(
+            "/deployments/:id/demand/:key",
+            put(put_demand_lease).delete(delete_demand_lease),
+        )
         .route("/deployments/:id/wake", post(wake_deployment))
         .route("/deployments/:id/stop", post(stop_deployment))
         .route("/deployments/:id/start", post(start_deployment))
@@ -15775,6 +15921,152 @@ mod tests {
                 let f = gated(Some(GlobalStore::new(&url, None).unwrap())).await;
                 let admin = token(&f, "us5", AdminScope::Admin, &[]);
                 assert_eq!(send(&f, "PUT", "/namespaces/us5/artifacts/tags/us5/app:v1", &admin, D.as_bytes()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+
+        /// Opting a deployment into behaviour scoring, through the real router
+        /// and gate.
+        mod behaviour_scoring {
+            use super::*;
+            use crate::tokens::{AdminScope, NewToken};
+
+            fn spec(id: &str, ns: &str) -> serde_json::Value {
+                serde_json::json!({"id": id, "namespace": ns,
+                    "routes": [{"host": format!("{id}.example.com")}],
+                    "upstreams": ["127.0.0.1:1"]})
+            }
+
+            async fn gated() -> Fixture {
+                let mut f = fixture(true).await;
+                f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                f.state.gate_admin = true;
+                f.state.gate_view = true;
+                let siem = crate::siem::from_env(None, "lb".into(), None).unwrap();
+                f.state.alerts = Some(siem.ring.clone());
+                f.state.siem = Some(siem.stats.clone());
+                f.state.behaviour = siem.behaviour.map(|(_, stats)| stats);
+                for (id, ns) in [("web", "us5"), ("other", "team-b")] {
+                    f.state
+                        .registry
+                        .upsert(serde_json::from_value(spec(id, ns)).unwrap());
+                }
+                f
+            }
+
+            fn token(f: &Fixture, ns: &str, admin: AdminScope) -> String {
+                f.state
+                    .tokens
+                    .mint(
+                        NewToken {
+                            tunnel: false,
+                            fleet: false,
+                            name: "behaviour test".into(),
+                            admin,
+                            namespace: Some(ns.into()),
+                            deployments: vec![],
+                            expires_in_secs: None,
+                        },
+                        now_secs(),
+                    )
+                    .unwrap()
+                    .1
+            }
+
+            async fn send(
+                f: &Fixture,
+                method: &str,
+                path: &str,
+                bearer: &str,
+                body: serde_json::Value,
+            ) -> (StatusCode, serde_json::Value) {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let mut app = router(f.state.clone());
+                std::future::poll_fn(|cx| {
+                    <Router as Service<Request<Body>>>::poll_ready(&mut app, cx)
+                })
+                .await
+                .unwrap();
+                let response = app.call(req).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+                )
+            }
+
+            fn setting(f: &Fixture, id: &str) -> Option<bool> {
+                f.state.registry.get(id).unwrap().spec.behaviour_scoring
+            }
+
+            const WEB: &str = "/deployments/web/behaviour-scoring";
+
+            #[tokio::test]
+            async fn only_the_namespaces_administrator_opts_it_in() {
+                let f = gated().await;
+                let on = serde_json::json!({"enabled": true});
+                for who in [
+                    token(&f, "team-b", AdminScope::Admin),
+                    token(&f, "us5", AdminScope::View),
+                ] {
+                    assert_eq!(
+                        send(&f, "PUT", WEB, &who, on.clone()).await.0,
+                        StatusCode::FORBIDDEN
+                    );
+                }
+                assert_eq!(setting(&f, "web"), None, "off until somebody asks");
+
+                let admin = token(&f, "us5", AdminScope::Admin);
+                let (status, body) = send(&f, "PUT", WEB, &admin, on).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(setting(&f, "web"), Some(true));
+                assert_eq!(setting(&f, "other"), None);
+            }
+
+            #[tokio::test]
+            async fn a_redeploy_keeps_the_setting_and_false_clears_it() {
+                let f = gated().await;
+                let admin = token(&f, "us5", AdminScope::Admin);
+                send(&f, "PUT", WEB, &admin, serde_json::json!({"enabled": true})).await;
+
+                let mut replacement = spec("web", "us5");
+                let (status, body) =
+                    send(&f, "PUT", "/deployments/web", &admin, replacement.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(setting(&f, "web"), Some(true));
+
+                replacement["behaviour_scoring"] = false.into();
+                let (status, body) = send(&f, "PUT", "/deployments/web", &admin, replacement).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(setting(&f, "web"), Some(false));
+            }
+
+            #[tokio::test]
+            async fn the_security_view_lists_only_the_callers_own_deployments() {
+                let f = gated().await;
+                let admin = token(&f, "us5", AdminScope::Admin);
+                send(&f, "PUT", WEB, &admin, serde_json::json!({"enabled": true})).await;
+                let (status, body) =
+                    send(&f, "GET", "/security", &admin, serde_json::Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(
+                    body["behaviour"]["deployments"],
+                    serde_json::json!([
+                        {"id": "web", "namespace": "us5", "enabled": true, "missed": 0}
+                    ])
+                );
+                assert!(
+                    body["behaviour"].get("stats").is_none(),
+                    "fleet counters are withheld"
+                );
             }
         }
 

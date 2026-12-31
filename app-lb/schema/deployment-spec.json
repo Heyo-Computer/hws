@@ -32,6 +32,13 @@
         }
       ]
     },
+    "behaviour_scoring": {
+      "description": "Opt in to behaviour scoring: app-lb scores what each caller does across\nrequests and reports findings on `GET /security`. It refuses nothing.\nOmitted on an update keeps the current setting, so replacing a spec\ndoes not silently switch it off; `false` switches it off.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "build": {
       "description": "Where `vm.image` is built from: a git repo and a Dockerfile. Optional —\na deployment can go on naming a prebuilt image — and only valid on a\nmanaged deployment, since a static one has no image to build.\n\nNot part of `VmSpec`, so editing it is not a template change and does not\nrecycle the pool. The pool moves when a build finishes and rewrites\n`vm.image`.",
       "anyOf": [

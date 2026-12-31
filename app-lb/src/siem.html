@@ -259,6 +259,11 @@
   </div>
   <div class="card" id="alerts"><div class="empty">Loading…</div></div>
 
+  <div id="behaviour-section" hidden>
+    <div class="section-title">Behaviour scoring</div>
+    <div class="card" id="behaviour"></div>
+  </div>
+
   <div id="bots-section" hidden>
     <div class="section-title">Automated traffic</div>
     <div class="card" id="bots"></div>
@@ -577,6 +582,37 @@ const CLASS_LABEL = {
   "monitor": "monitor", "scripted": "script", "scanner": "scanner", "other-bot": "bot",
 };
 
+// Which deployments are scored for how their callers behave. The findings
+// themselves are in the list above, under the behaviour.* rules.
+function renderBehaviour(d) {
+  const b = d.behaviour;
+  $("behaviour-section").hidden = !b;
+  if (!b) return;
+  const el = $("behaviour");
+  const rows = (b.deployments || []).map(r => `<tr>
+    <td class="mono">${esc(r.id)}</td>
+    <td>${esc(r.namespace)}</td>
+    <td><span class="fact">${r.enabled ? "on" : "off"}</span></td>
+    <td class="num">${r.enabled || r.missed ? fmt(r.missed) : "—"}</td>
+    <td><button class="act" type="button" data-behaviour="${esc(r.id)}"
+      data-enable="${r.enabled ? "false" : "true"}">${r.enabled ? "Turn off" : "Turn on"}</button></td>
+  </tr>`).join("");
+  const s = b.stats;
+  const counters = s
+    ? ` ${fmt(s.scored)} requests scored, ${fmt(s.tracked_callers)} callers tracked, ${
+        fmt(s.dropped)} dropped by a full queue, ${fmt(s.callers_refused)} refused by a full caller table.`
+    : "";
+  el.innerHTML = (rows
+    ? `<div class="bots-wrap"><table class="rules">
+        <thead><tr><th>Deployment</th><th>Namespace</th><th>Scoring</th>
+          <th>Requests not scored</th><th></th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`
+    : `<div class="empty">No deployments to score.</div>`)
+    + `<div class="note">Scores what each caller does across requests: probing variations,
+      walking object ids, route sweeps and the like. It reports findings and refuses nothing.
+      Scores are kept in memory on this host and start again after a restart.${counters}</div>`;
+}
+
 // Who is crawling what. A User-Agent is self-asserted, so the badge — whether
 // the address is inside the operator's published ranges — is the part to read.
 function renderBots(d) {
@@ -679,6 +715,7 @@ async function load() {
   tiles(d);
   ruleOptions(d.alerts || []);
   renderAlerts(d);
+  renderBehaviour(d);
   renderBots(d);
   renderEnforcement(d);
   renderRules(d);
@@ -754,6 +791,25 @@ document.addEventListener("click", async ev => {
       flash("bad", r.status === 401 || r.status === 403
         ? "Refused: changing a rule needs admin credentials."
         : `Rule not changed (${r.status}). ${(r.data && (r.data.message || r.data.error)) || ""}`);
+    }
+    return;
+  }
+
+  const scoring = ev.target.closest("button[data-behaviour]");
+  if (scoring) {
+    const id = scoring.getAttribute("data-behaviour");
+    const enabled = scoring.getAttribute("data-enable") === "true";
+    scoring.disabled = true;
+    const r = await api("PUT",
+      "/deployments/" + encodeURIComponent(id) + "/behaviour-scoring", { enabled });
+    if (r.ok) {
+      flash("ok", `Behaviour scoring ${enabled ? "on" : "off"} for ${id}.`);
+      await load();
+    } else {
+      scoring.disabled = false;
+      flash("bad", r.status === 401 || r.status === 403
+        ? "Refused: changing this needs admin credentials for the deployment's namespace."
+        : `Not changed (${r.status}). ${(r.data && (r.data.message || r.data.error)) || ""}`);
     }
     return;
   }

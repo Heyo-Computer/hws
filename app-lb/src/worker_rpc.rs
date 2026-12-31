@@ -563,6 +563,12 @@ fn finish(head: &RequestHead, state: &mut RequestState, metrics: &Metrics, acces
         metrics.usage().record(&d.spec.id, &d.spec.namespace, d.spec.account_id.as_deref(), completion.bytes as u64);
     }
     let deployment = state.deployment().map(|d| d.spec.id.clone());
+    // Scored by the host the client reached, like usage: a fleet hop was
+    // already scored there. `Some` holds the gate's session cookie name.
+    let scoring = state
+        .deployment()
+        .filter(|d| !state.arrived_as_hop() && d.spec.behaviour_scoring == Some(true))
+        .map(|d| d.spec.auth.as_ref().map(|a| a.cookie_name.clone()));
     let backend = state.backend().map(|b| b.sandbox_id.clone());
     state.complete(); // Admission is released before any telemetry is emitted.
     let duration = Duration::from_micros(completion.duration_micros);
@@ -573,6 +579,9 @@ fn finish(head: &RequestHead, state: &mut RequestState, metrics: &Metrics, acces
     let access = Access { deployment: deployment.as_deref(), backend, method, path: head.uri.path(), host: host.as_deref(), status: completion.status, duration, bytes: completion.bytes, client: access_client(head, state).map(|ip| ip.to_string()), error: completion.error };
     if let Some(sink) = security {
         sink.observe_access(&access, head.uri.query(), &head.headers, state.arrived_as_hop());
+        if let Some(cookie) = &scoring {
+            sink.observe_behaviour(&access, head.uri.query(), &head.headers, cookie.as_deref());
+        }
     }
     if let Some(sink) = access_log { sink.send_access(access); }
 }

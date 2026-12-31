@@ -772,6 +772,7 @@ mod tests {
             }),
             scaling,
             maintenance: false,
+            behaviour_scoring: None,
             health: HealthCheck::default(),
             upstreams: vec![],
             discovery: None,

@@ -100,6 +100,7 @@ fn vm_spec() -> DeploymentSpec {
             },
         ],
         maintenance: false,
+        behaviour_scoring: None,
         vm: Some(crate::config::VmSpec {
             private_network: None,
             company_policy: None,
@@ -293,6 +294,7 @@ fn site_spec() -> DeploymentSpec {
         vm: None,
         scaling: crate::config::ScalingPolicy::default(),
         maintenance: false,
+        behaviour_scoring: None,
         health: crate::config::HealthCheck::default(),
         upstreams: vec![],
         discovery: None,
@@ -358,6 +360,7 @@ fn static_spec() -> DeploymentSpec {
         vm: None,
         scaling: crate::config::ScalingPolicy::default(),
         maintenance: false,
+        behaviour_scoring: None,
         health: crate::config::HealthCheck::default(),
         upstreams: vec!["10.0.0.4:8080".into(), "10.0.0.5:8080".into()],
         discovery: Some(crate::config::DiscoverySpec {
@@ -1392,6 +1395,7 @@ fn security_response_is_stable() {
         "security-response",
         &SecurityResponse {
             generated_at: 1_722_400_000,
+            behaviour: None,
             enabled: true,
             window_secs: 60,
             alerts: vec![

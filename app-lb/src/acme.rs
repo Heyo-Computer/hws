@@ -1304,6 +1304,7 @@ mod tests {
             vm: None,
             scaling: Default::default(),
             maintenance: false,
+            behaviour_scoring: None,
             health: Default::default(),
             upstreams: vec!["127.0.0.1:8080".into()],
             discovery: None,

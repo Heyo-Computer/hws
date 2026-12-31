@@ -4037,6 +4037,12 @@ pub struct DeploymentSpec {
     /// Persisted as part of the deployment spec and safe to toggle with PUT.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance: bool,
+    /// Opt in to behaviour scoring: app-lb scores what each caller does across
+    /// requests and reports findings on `GET /security`. It refuses nothing.
+    /// Omitted on an update keeps the current setting, so replacing a spec
+    /// does not silently switch it off; `false` switches it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behaviour_scoring: Option<bool>,
     /// The VM template for a *managed* deployment: app-lb boots and autoscales a
     /// pool of microVMs. Mutually exclusive with `upstreams`; exactly one of the
     /// two must be set.
@@ -7325,6 +7331,7 @@ mod tests {
             }),
             scaling: ScalingPolicy::default(),
             maintenance: false,
+            behaviour_scoring: None,
             health: HealthCheck::default(),
             upstreams: vec![],
             discovery: None,
@@ -7426,6 +7433,7 @@ mod tests {
             vm: None,
             scaling: ScalingPolicy::default(),
             maintenance: false,
+            behaviour_scoring: None,
             health: HealthCheck::default(),
             upstreams: upstreams.iter().map(|s| s.to_string()).collect(),
             discovery: None,

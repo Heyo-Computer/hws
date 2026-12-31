@@ -120,6 +120,8 @@ const MAX_USER_AGENT: usize = 512;
 /// the whole window, coarse enough to stay in 48 bytes.
 const BUCKETS: usize = 12;
 
+pub mod behaviour;
+
 // -- configuration ---------------------------------------------------------
 
 /// Thresholds and caps, all environment-only like the rest of app-lb's
@@ -558,6 +560,8 @@ pub struct SecuritySink {
     scan_query: bool,
     /// Networks whose ordinary admin requests were offered recently.
     admin_seen: Arc<Mutex<HashMap<String, i64>>>,
+    /// `None` when `APP_LB_BEHAVIOUR=0`.
+    behaviour: Option<behaviour::Sink>,
 }
 
 /// How long an ordinary admin request from one network is not offered again.
@@ -617,6 +621,20 @@ impl SecuritySink {
             hop,
         };
         self.offer(Observation::Access(Box::new(obs)));
+    }
+
+    /// Queue one request of a deployment that opted into behaviour scoring.
+    /// Its own queue: see [`behaviour`].
+    pub fn observe_behaviour(
+        &self,
+        access: &Access<'_>,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+        session_cookie: Option<&str>,
+    ) {
+        if let Some(b) = &self.behaviour {
+            b.observe(access, query, headers, session_cookie);
+        }
     }
 
     /// Queue one successful admin request, for the audit rules.
@@ -2420,6 +2438,23 @@ pub fn respond(alert: &Alert) -> AlertResponse {
             }
         }
 
+        r if r.starts_with("behaviour.") => {
+            if let (Some(c), Some(d)) = (client, alert.deployment.as_deref()) {
+                actions.push(block_client_on(c, d, CLIENT_BLOCK_SECS, note.clone()));
+            }
+            caveat = Some(
+                "This scores how a caller behaved, not who it is: a QA run, a penetration \
+                 test or a broken integration can look the same. Nothing has been refused.",
+            );
+            vec![
+                "The event fields list the signals that added up and their points.",
+                "Check the application's own logs for this address: did any of the requests \
+                 succeed that should not have?",
+                "If a success follows many refusals on one route, review that route's \
+                 authorization first.",
+            ]
+        }
+
         "agent.mcp-probe" => vec![
             "Something looked for an MCP server or an LLM index here without a \
              credential: an AI client discovering what this deployment offers.",
@@ -2552,6 +2587,8 @@ pub struct AlertRing {
     minute: Mutex<(i64, u32)>,
     /// The same, for informational bot sightings.
     bot_minute: Mutex<(i64, u32)>,
+    /// And for behaviour scoring, so it cannot crowd out the other rules.
+    behaviour_minute: Mutex<(i64, u32)>,
     /// Automated-traffic state, when `APP_LB_BOTS` is on.
     bots: Option<Arc<BotState>>,
     /// This host's name, folded into every finding's `event_id`.
@@ -2571,6 +2608,7 @@ impl AlertRing {
             by_severity: Default::default(),
             minute: Mutex::new((0, 0)),
             bot_minute: Mutex::new((0, 0)),
+            behaviour_minute: Mutex::new((0, 0)),
             bots: None,
             host: String::new(),
         }
@@ -2615,6 +2653,8 @@ impl AlertRing {
             let sighting = alert.severity == Severity::Info;
             let budget = if sighting {
                 &self.bot_minute
+            } else if alert.rule.starts_with("behaviour.") {
+                &self.behaviour_minute
             } else {
                 &self.minute
             };
@@ -3887,6 +3927,9 @@ pub struct Siem {
     pub engine: Engine,
     /// Read by `/metrics`.
     pub stats: Arc<SiemStats>,
+    /// Behaviour scoring's own background service and counters, unless
+    /// `APP_LB_BEHAVIOUR=0`.
+    pub behaviour: Option<(behaviour::Engine, behaviour::Stats)>,
 }
 
 /// Build the pipeline, unless `APP_LB_SIEM=0`.
@@ -3915,12 +3958,30 @@ pub fn from_env(
     let (tx, rx) = mpsc::channel(cfg.queue_capacity.max(1));
     let sources = Arc::new(SourceBook::new(sources, cfg.admin_source_days));
 
+    // Nothing is scored until a deployment opts in; this is the host-wide off
+    // switch.
+    let (behaviour_sink, behaviour) = match obs::env_flag("APP_LB_BEHAVIOUR", true) {
+        true => {
+            let (sink, engine, stats) = behaviour::build(
+                behaviour::Config::from_env(),
+                &cfg,
+                ring.clone(),
+                obs_sink.clone(),
+                lb_deployment.clone(),
+            );
+            (Some(sink), Some((engine, stats)))
+        }
+        false => (None, None),
+    };
+
     Some(Siem {
+        behaviour,
         sink: SecuritySink {
             tx,
             stats: stats.clone(),
             scan_query: cfg.scan_query,
             admin_seen: Default::default(),
+            behaviour: behaviour_sink,
         },
         ring: ring.clone(),
         engine: Engine {
@@ -4025,6 +4086,7 @@ mod tests {
             stats: stats.clone(),
             scan_query: false,
             admin_seen: Default::default(),
+            behaviour: None,
         };
         for _ in 0..2 {
             sink.observe_auth(auth("1.2.3.4", AuthAction::AdminRejected));
@@ -4543,6 +4605,7 @@ mod tests {
             stats,
             scan_query: false,
             admin_seen: Default::default(),
+            behaviour: None,
         };
         sink.observe_access(
             &Access {
@@ -4577,6 +4640,7 @@ mod tests {
             stats,
             scan_query: false,
             admin_seen: Default::default(),
+            behaviour: None,
         };
         sink.observe_access(
             &Access {

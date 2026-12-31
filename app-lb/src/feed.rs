@@ -348,6 +348,7 @@ mod tests {
             }),
             scaling: Default::default(),
             maintenance: false,
+            behaviour_scoring: None,
             health: Default::default(),
             upstreams: vec![],
             discovery: None,

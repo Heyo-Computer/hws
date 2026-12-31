@@ -1734,6 +1734,9 @@ fn main() {
     // to losing findings, never to holding up traffic.
     if let Some(siem) = siem {
         server.add_service(background_service("siem", siem.engine));
+        if let Some((engine, _)) = siem.behaviour {
+            server.add_service(background_service("behaviour", engine));
+        }
     }
     if let Some(acme_svc) = acme_svc {
         server.add_service(acme_svc);

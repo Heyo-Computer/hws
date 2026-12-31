@@ -870,6 +870,13 @@ Configuration is environment-only:
 | `APP_LB_SIEM_MAX_HEADERS` | `100` | `web.oversized-headers`: header count… |
 | `APP_LB_SIEM_MAX_HEADER_BYTES` | `32768` | …or total header bytes |
 | `APP_LB_SIEM_ADMIN_SOURCE_DAYS` | `7` | `admin.new-source`: days a network stays known after its last admin request |
+| `APP_LB_BEHAVIOUR` | `true` | `0` to switch [behaviour scoring](#behaviour-scoring) off on this host. Nothing is scored until a deployment opts in |
+| `APP_LB_BEHAVIOUR_QUEUE_CAPACITY` | `2048` | Its own queue; one deployment may use a quarter |
+| `APP_LB_BEHAVIOUR_MAX_CALLERS` | `8192` | Callers scored at once; one deployment may use a quarter |
+| `APP_LB_BEHAVIOUR_HALF_LIFE_SECS` | `600` | Time for a signal's points to halve |
+| `APP_LB_BEHAVIOUR_THRESHOLDS` | `30,60,85` | Watch, suspicious, likely attack |
+| `APP_LB_BEHAVIOUR_POINTS` | *(unset)* | Override points per signal (`idwalk=4,decoy=40`) |
+| `APP_LB_BEHAVIOUR_SHADOW` | *(unset)* | Signals counted but adding nothing to a score |
 | `APP_LB_BOTS` | `true` | `0` to stop classifying [automated traffic](#automated-traffic) |
 | `APP_LB_BOTS_RANGES` | `true` | `0` to never fetch operators' published crawler ranges; claims then read `claimed` or `unverifiable` |
 | `APP_LB_BOTS_REFRESH_SECS` | `86400` | How often the range lists are refetched (a failed fetch retries after 15 minutes) |
@@ -6064,6 +6071,47 @@ Every new alert also ships to app-obs under `source=security` when
 in-memory ring is the live view and app-obs is the durable one. An alert about
 the LB itself lands under `APP_LB_OBS_DEPLOYMENT`, like every other record that
 names no deployment.
+
+### Behaviour scoring
+
+The rules above judge one request or count one kind of event. Behaviour scoring
+keeps a small score per caller, across requests, for deployments that opt in:
+
+```sh
+curl -X PUT $ADMIN/deployments/shop/behaviour-scoring \
+  -H 'content-type: application/json' -d '{"enabled": true}'
+```
+
+or the switch on `/siem`. It needs admin on the deployment's namespace. The spec
+field is `behaviour_scoring`; an update that omits it keeps the current value.
+**It only reports.** Nothing is refused.
+
+A caller is a source address, split by a keyed hash of the `Authorization` header
+or session cookie (at most eight per address and deployment). Each signal adds
+points up to its own cap:
+
+| Signal | Family | Counts when | Points / cap |
+| --- | --- | --- | --- |
+| `variation` | probing | a third or later different version of a request to one route fails | 6 / 30 |
+| `breakthrough` | probing | a route with four or more failing versions succeeds with a new one | 35 / 35 |
+| `idwalk` | enumeration | a fourth or later object id on one route, with refusals | 6 / 30 |
+| `discovery` | recon | an API description such as `openapi.json` is asked for | 8 / 16 |
+| `routes` | recon | a fourth or later route answers 404 or 405 | 4 / 20 |
+| `decoy` | recon | `/.env`, `/.git/…` and the like | 30 / 30 |
+| `signature` | payload | an injection or traversal signature matches (not `web.secret-probe`, which names paths) | 20 / 40 |
+| `client` | client | claims to be a browser, sends no `Sec-Fetch-Mode` and loads no assets | 10 / 10 |
+
+Findings are `behaviour.watch` (low), `behaviour.suspicious` (medium) and
+`behaviour.attack` (high), on `GET /security` and shipped to app-obs like any
+other. The upper two need two families. Each carries the signals, the score and a
+ruleset version in its event fields.
+
+Scoring runs in its own background service with its own queue, fed by `try_send`
+after the request is finished; a full queue or caller table means that request
+is not scored, and the count is on `/siem`. No path, parameter, header, cookie or
+body is retained. State is in memory on each host. The points are starting
+values, and a slow caller, or one spread over many addresses with no shared
+credential, stays under them.
 
 ### The security console
 
