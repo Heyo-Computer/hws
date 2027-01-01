@@ -361,6 +361,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         for observer in &state.config.discovery_observers {
             client.post(format!("{}/deployments",observer.base_url)).bearer_auth(&token).json(&json!({
                 "id":"smoke","namespace":"default","routes":[{"host":"smoke.example"}],"health":{"path":"/health","timeout_secs":2},
+                "placement":{"mode":"pinned","home":observer.region},
                 "discovery":{"service_id":"smoke","source":{"url":format!("{authority}/snapshot"),
                     "auth":{"secret":"reader","key":"token","namespace":"default"}}}})).send().await?.error_for_status()?;
             let response = client.get(format!("{}/deployments/smoke",observer.base_url)).bearer_auth(&token).send().await?.error_for_status()?;
@@ -371,9 +372,40 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         let mut stale = request.clone();
         stale.gateway_fingerprints.insert("eu1".into(),"stale".into());
         assert!(super::regional_enrollment::accept(&state,&db,"smoke",&stale).await.is_err());
+        // A fleet admin origin can forward to another region's owner. Its
+        // authenticated spec and fingerprint still do not make it two gateways.
+        let mut aliased = state.clone();
+        let config = Arc::make_mut(&mut aliased.config);
+        config.discovery_observers[1].base_url = config.discovery_observers[0].base_url.clone();
+        let mut alias_request = request.clone();
+        alias_request.gateway_fingerprints.insert(config.discovery_observers[1].gateway_id.clone().unwrap(),
+            request.gateway_fingerprints[config.discovery_observers[0].gateway_id.as_ref().unwrap()].clone());
+        let error = super::regional_enrollment::accept(&aliased,&db,"smoke",&alias_request).await.unwrap_err();
+        assert!(error.to_string().contains("owned by another fleet host"),"{error:#}");
         for observer in &state.config.discovery_observers {
             assert_eq!(client.get(format!("{}/deployments/smoke/route-handoff",observer.base_url)).bearer_auth(&token)
                 .send().await?.status(),StatusCode::NOT_FOUND,"rejected preflight must not stage either gateway");
+        }
+        let mut abandoned = request.clone();
+        abandoned.operation_id = "abandoned-enrollment".into();
+        super::regional_enrollment::accept(&state,&db,"smoke",&abandoned).await?;
+        let pending: Value = db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT baseline_state FROM regional_service_rollouts WHERE operation_id='abandoned-enrollment'"))
+            .await?.unwrap().try_get("","baseline_state")?;
+        let registration = &pending["enrollmentRegistrations"][0];
+        client.post(format!("{}/deployments/smoke/route-handoff",registration["observer"]["base_url"].as_str().unwrap()))
+            .bearer_auth(&token).json(&registration["body"]).send().await?.error_for_status()?;
+        super::regional_enrollment::cancel_preparation(&state,&db,"smoke","abandoned-enrollment").await?;
+        super::regional_enrollment::cancel_preparation(&state,&db,"smoke","abandoned-enrollment").await?;
+        regional_rollout::ensure_no_regional_rollout(&db,"smoke").await?;
+        assert_eq!(phase(&db,"abandoned-enrollment").await?,"prepare_routes","cancellation preserves the immutable plan cursor");
+        let cancelled = db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT status FROM regional_service_rollouts WHERE operation_id='abandoned-enrollment'"))
+            .await?.unwrap().try_get::<String>("","status")?;
+        assert_eq!(cancelled,"rolled_back");
+        for observer in &state.config.discovery_observers {
+            assert_eq!(client.get(format!("{}/deployments/smoke/route-handoff",observer.base_url)).bearer_auth(&token)
+                .send().await?.status(),StatusCode::NOT_FOUND);
         }
         let before = client.get(format!("http://127.0.0.1:{}/held",proxy_ports[0])).header("host","smoke.example")
             .bearer_auth("application-value").timeout(Duration::from_secs(120));
@@ -402,6 +434,8 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         assert!(regional_rollout::ensure_no_regional_rollout(&db,"smoke").await.is_err(),"preparation reserves the lifecycle");
         assert!(regional_policy::store(&db,"smoke",&regional_policy::PutPolicy {expected_version:snapshot.version,policy:None}).await?.is_none());
         reach_application_policy(&state,&restarted,"enroll-smoke","probe_anchor").await?;
+        assert!(super::regional_enrollment::cancel_preparation(&state,&restarted,"smoke","enroll-smoke").await.is_err(),
+            "publication must permanently close the preparation cancellation path");
         // Local health and discovery stay green while peer authentication is
         // broken. The other ingress must remain flat until the peer path works.
         let eu = &state.config.discovery_observers[0];

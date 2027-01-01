@@ -303,6 +303,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(handlers::regional_enrollment::resume),
         )
         .route(
+            "/orchestration/services/{service_id}/regional-enrollment/{operation_id}/cancel",
+            post(handlers::regional_enrollment::cancel),
+        )
+        .route(
             "/orchestration/threads/{thread_id}",
             get(handlers::orchestration::get_thread),
         )

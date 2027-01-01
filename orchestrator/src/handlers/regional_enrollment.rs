@@ -71,6 +71,48 @@ pub async fn resume(State(state): State<AppState>, Path((service, operation)): P
         Err(_) => (StatusCode::CONFLICT, Json(json!({"error":"enrollment cannot resume"}))) }
 }
 
+pub async fn cancel(State(state): State<AppState>, Path((service, operation)): Path<(String, String)>, headers: HeaderMap)
+    -> (StatusCode, Json<Value>) {
+    if let Err(code) = auth::require_internal_api_key(&headers, &state.config.internal_api_key) {
+        return (code, Json(json!({"error":"Unauthorized"})));
+    }
+    let result = async { cancel_preparation(&state, db::get_db()?, &service, &operation).await }.await;
+    match result {
+        Ok(()) => (StatusCode::OK, Json(json!({"operationId":operation,"status":"rolled_back"}))),
+        Err(error) => { tracing::warn!(%error,"enrollment cancellation refused");
+            (StatusCode::CONFLICT, Json(json!({"error":"only unpublished enrollment preparation can be cancelled"}))) }
+    }
+}
+
+pub(super) async fn cancel_preparation(state: &AppState, db: &sea_orm::DatabaseConnection, service: &str, operation: &str) -> Result<()> {
+    // Hold the same lifecycle lock as preparation/publication until every
+    // hidden route is cleared. Partial completion is safe to retry.
+    let tx = service_deploy::try_service_lifecycle_lock(db, service).await?.context("service busy")?;
+    let row = tx.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT status,phase,baseline_state FROM regional_service_rollouts
+         WHERE service_id=$1 AND operation_id=$2 AND baseline_state ? 'enrollment'",
+        [service.into(),operation.into()])).await?.context("enrollment missing")?;
+    let status: String = row.try_get("","status")?;
+    if status == "rolled_back" { return Ok(()) }
+    anyhow::ensure!(matches!(status.as_str(),"running"|"blocked") && row.try_get::<String>("","phase")? == "prepare_routes"
+        && tx.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT 1 FROM regional_policy_proposals WHERE operation_id=$1",[operation.into()])).await?.is_none(),
+        "published enrollment cannot be cancelled");
+    let baseline: Value = row.try_get("","baseline_state")?;
+    for registration in baseline["enrollmentRegistrations"].as_array().context("registration inventory missing")? {
+        let observer: DiscoveryObserver = serde_json::from_value(registration["observer"].clone())?;
+        let receipt = gateway(state,&observer,"route-handoff/cancel",Some(&json!({"operationId":operation}))).await?;
+        anyhow::ensure!(receipt["cancelled"] == true && receipt["operationId"] == operation,"cancellation receipt differs");
+    }
+    // End the preparation item in place. Existing immutable enrollment plans
+    // have no rollback step, so cancellation must not invent a new cursor.
+    tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
+        "UPDATE regional_service_rollouts SET status='rolled_back',error_message=NULL,deadline_at=NULL WHERE operation_id=$1",
+        [operation.into()])).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn gateway(state: &AppState, observer: &DiscoveryObserver, suffix: &str, body: Option<&Value>) -> Result<Value> {
     let secrets = HeyoSecretClient::new(HeyoSecretClientOptions {base_url:state.config.heyosecret_url.clone(),
         token:if state.config.heyosecret_internal_api_key.is_empty() {state.config.internal_api_key.clone()}
@@ -166,6 +208,8 @@ pub(super) async fn accept(state: &AppState, db: &sea_orm::DatabaseConnection, s
         let fingerprint = request.gateway_fingerprints.get(id).context("ingress acknowledgement missing")?;
         anyhow::ensure!(actual["intentFingerprint"] == *fingerprint, "ingress intent changed; refresh fingerprint");
         let mut spec = actual["spec"].clone();
+        anyhow::ensure!(spec["placement"]["home"].as_str().is_none_or(|home| home == target.backend_server_id),
+            "ingress is owned by another fleet host; configure a distinct host-pinned deployment per gateway");
         let source = spec["discovery"]["source"]["url"].as_str().context("managed discovery authority missing")?;
         let mut expected = reqwest::Url::parse(source)?;
         anyhow::ensure!(expected.query().is_none() && authority.as_ref().is_none_or(|s| s == source), "divergent discovery authorities");

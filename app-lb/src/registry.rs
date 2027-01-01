@@ -896,6 +896,25 @@ impl Registry {
         self.get(id)?.state().route_handoff.clone()
     }
 
+    /// Abandon only an unpublished hidden route. A prepared or committed
+    /// generation needs its owning controller's policy recovery, not deletion.
+    pub fn cancel_handoff(&self, id: &str, operation_id: &str) -> Result<(), HandoffError> {
+        let current = self.get(id).ok_or(HandoffError::NotFound)?;
+        let Some(record) = current.state().route_handoff.clone() else { return Ok(()) };
+        if record.operation_id != operation_id || record.phase != RouteHandoffPhase::Preparing {
+            return Err(HandoffError::Conflict("only the matching unprepared handoff can be cancelled".into()));
+        }
+        if self.staged(id).is_some_and(|d| d.regional.as_ref().and_then(|r| r.preparation(true)).is_some()) {
+            return Err(HandoffError::Conflict("handoff has observed a policy; recover through its controller".into()));
+        }
+        let mut next = (*current.state()).clone();
+        next.route_handoff = None;
+        self.persist_snapshot(&current, &next).map_err(HandoffError::Io)?;
+        current.set_state(next);
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        Ok(())
+    }
+
     pub fn mark_handoff_prepared(&self, id: &str) -> Result<RouteHandoffRecord, HandoffError> {
         let current = self.get(id).ok_or(HandoffError::NotFound)?;
         let staged = self.staged(id).ok_or_else(|| HandoffError::Conflict("staged runtime unavailable".into()))?;
@@ -2100,14 +2119,26 @@ mod tests {
         assert_eq!(registry.prepare_handoff("handoff-1", &fingerprint, staged_spec.clone()).unwrap(), first);
         let mut conflict = staged_spec.clone(); conflict.maintenance = true;
         assert!(matches!(registry.prepare_handoff("handoff-1", &fingerprint, conflict), Err(HandoffError::Conflict(_))));
+        assert!(registry.cancel_handoff("app", "another-operation").is_err());
+        registry.cancel_handoff("app", "handoff-1").unwrap();
+        registry.cancel_handoff("app", "handoff-1").unwrap();
+        assert!(registry.staged("app").is_none());
+        assert_eq!(flat.backends()[0].in_flight(), 1);
+        let reloaded = Registry::new(&state_file);
+        reloaded.load().unwrap();
+        assert!(reloaded.inspect_handoff("app").is_none());
+        assert!(reloaded.route(Some("app.example"), "/").unwrap().regional.is_none());
+        registry.prepare_handoff("handoff-1", &fingerprint, staged_spec).unwrap();
 
         let staged = registry.staged("app").unwrap();
         let router = staged.regional.as_ref().unwrap();
         let (_, snapshot) = regional_spec(&flat.spec, &router.boot_id);
         router.apply(snapshot, staged.spec.discovery.as_ref().unwrap().regional.as_ref().unwrap(), "svc", "eu1",
             vec![Arc::new(crate::deployment::VmBackend::for_upstream("127.0.0.1:9000".into()))]).unwrap();
+        assert!(registry.cancel_handoff("app", "handoff-1").is_err());
         registry.mark_handoff_prepared("app").unwrap();
         registry.commit_handoff("app", "handoff-1").unwrap();
+        assert!(registry.cancel_handoff("app", "handoff-1").is_err());
         let selected = registry.route(Some("app.example"), "/").unwrap();
         assert!(selected.regional.is_some());
         assert_eq!(flat.backends()[0].in_flight(), 1, "held predecessor keeps its own Arc and counter");
