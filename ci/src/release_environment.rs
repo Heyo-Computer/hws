@@ -749,10 +749,14 @@ fn plan(name: &str, policy: &Policy) -> Result<Plan> {
     Ok(plan)
 }
 
-fn verification_ready(policy: &Policy, plan: &Plan) -> Result<()> {
-    ensure!(!policy.require_verification || plan.jobs.iter()
+fn fully_verified(policy: &Policy, plan: &Plan) -> bool {
+    plan.jobs.iter()
         .filter(|j| j.steps[0].uses.as_deref() != Some("ci/verify-deployment"))
-        .all(|j| policy.verification.contains_key(&j.key)),
+        .all(|j| policy.verification.contains_key(&j.key))
+}
+
+fn verification_ready(policy: &Policy, plan: &Plan) -> Result<()> {
+    ensure!(!policy.require_verification || fully_verified(policy, plan),
         "post-deployment verification must be configured for every deployment job before promotion");
     Ok(())
 }
@@ -1145,8 +1149,9 @@ async fn persist(
             .bind(&request.environment).bind(&service).bind(&request.bundle_id)
             .fetch_optional(&mut *tx).await?;
         if let Some(newer) = eligible {
-            ensure!(newer && policy.require_verification,
-                "failed staging promotion requires a newer revision with verification enabled");
+            ensure!(newer, "failed staging promotion requires a newer revision on the same ref");
+            ensure!(fully_verified(policy, plan),
+                "failed staging promotion requires verification enabled for every deployment job");
         }
     }
     if request.recover {
@@ -1660,7 +1665,7 @@ async fn reconcile(d: &Dispatcher) -> Result<()> {
             )
             .await
             {
-                tracing::warn!(%error,"automatic promotion deferred");
+                tracing::warn!(%environment, bundle = %id, %error,"automatic promotion deferred");
             }
         }
     }
@@ -3416,7 +3421,9 @@ mod tests {
         // skipped. Keep it failed, but allow the next verified main build.
         set_automation(&store, &automatic, toggle(false)).await.unwrap();
         let mut verified = automatic.clone();
-        verified.require_verification = true;
+        // Service suites still generate mandatory jobs on a mixed environment
+        // that does not require verification for every other service.
+        assert!(!verified.require_verification);
         for job in ["first", "second"] {
             verified.verification.insert(job.into(), serde_json::from_value(json!({"probes":[
                 {"name":"revision","url":"https://service.example/health","status":200,"revision_header":"x-heyo-revision"},
@@ -3467,6 +3474,11 @@ mod tests {
         let newer = super::bundle(&store, "new").await.unwrap();
         assert!(persist(&store, &successor, &automatic, &newer, &plan, &source, "policy", true).await
             .unwrap_err().to_string().contains("verification enabled"));
+        let mut partial = verified.clone();
+        partial.verification.remove("second");
+        let incomplete = super::plan("stage", &partial).unwrap();
+        assert!(persist(&store, &successor, &partial, &newer, &incomplete, &source, "policy", true).await
+            .unwrap_err().to_string().contains("every deployment job"));
         set_automation(&store, &automatic, toggle(true)).await.unwrap();
         assert!(persist(&store, &successor, &verified, &newer, &rollout, &source, "policy", true).await
             .unwrap_err().to_string().contains("automation is held"));

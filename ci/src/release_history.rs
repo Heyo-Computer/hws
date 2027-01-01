@@ -517,7 +517,11 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
         let terminal = sqlx::query_scalar::<_, bool>("SELECT EXISTS(
             SELECT 1 FROM ci_release_service_promotion p JOIN ci_release_bundle c ON c.id=p.bundle_id
             WHERE p.run_id=r.id AND p.automatic AND p.bundle_id=$2
-            AND p.policy->>'require_verification'='true' AND r.status='failure' AND r.sha=$3
+            AND r.status='failure' AND r.sha=$3
+            AND NOT EXISTS (SELECT 1 FROM ci_job j WHERE j.run_id=p.run_id
+                AND j.plan->'steps'->0->>'uses' IS DISTINCT FROM 'ci/verify-deployment'
+                AND NOT EXISTS (SELECT 1 FROM ci_job v WHERE v.run_id=j.run_id
+                    AND v.job_key='verify-' || j.job_key AND v.plan->'steps'->0->>'uses'='ci/verify-deployment'))
             AND c.manifest->>'revision'=$3 AND c.manifest->'components'->p.service->>'sha256'=$4
             AND NOT EXISTS (SELECT 1 FROM ci_service_deployment d WHERE d.run_id=p.run_id AND d.status<>'passed'))
             FROM ci_run r WHERE r.id=$1 AND r.status IN ('success','failure','cancelled')")

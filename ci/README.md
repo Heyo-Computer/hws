@@ -2769,7 +2769,9 @@ with required verification can advance past a failed rollout step if all issued
 deployments subsequently passed with the exact expected revision and artifact,
 and no executed verification failed or lacks evidence. Skipped regions still
 make the old release incomplete. Only a newer ready build of a different revision
-on the same ref can automatically replace it, with verification still required.
+on the same ref can automatically replace it. Both plans must include a
+verification job after every deployment, even when the environment-wide
+`require_verification` switch is off for compatibility with other services.
 Unresolved operations keep the active run. Other failures hold automation.
 Older holds do not record who set them. Inspect the deployment evidence and
 explicitly resume the affected service once if appropriate. A failed
