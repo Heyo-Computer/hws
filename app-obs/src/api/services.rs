@@ -2,54 +2,11 @@
 //! match on a deployment name. Even the operator reads each pair separately.
 use super::*;
 use crate::query::LogRow;
-use std::sync::LazyLock;
+use crate::namespaces::{CATALOG, Target};
+#[cfg(test)]
+use crate::namespaces::parse_catalog;
 
 const LOG_LIMIT: usize = 100;
-
-#[derive(Deserialize)]
-struct Target {
-    namespace: String,
-    deployment: String,
-    #[serde(rename = "service.name")]
-    service: String,
-    #[serde(rename = "deployment.environment.name")]
-    environment: String,
-    region: String,
-}
-
-static CATALOG: LazyLock<Vec<Target>> = LazyLock::new(|| {
-    let file = std::env::var_os("APP_OBS_SERVICE_TARGETS_FILE");
-    let contents = file.map(|path| {
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read service catalog {path:?}: {e}"))
-    });
-    parse_catalog(contents.as_deref().unwrap_or(SERVICE_TARGETS)).expect("invalid service catalog")
-});
-
-fn parse_catalog(contents: &str) -> Result<Vec<Target>, String> {
-    let targets: Vec<Target> = serde_json::from_str(contents).map_err(|e| e.to_string())?;
-    let mut keys = BTreeSet::new();
-    for t in &targets {
-        if !is_valid_namespace(&t.namespace)
-            || is_platform_id(&t.deployment)
-            || crate::store::partition::check_deployment(&t.deployment).is_err()
-            || crate::store::partition::check_deployment(&t.service).is_err()
-            || t.environment.trim().is_empty()
-            || t.region.trim().is_empty()
-            || !keys.insert((&t.namespace, &t.deployment))
-        {
-            return Err(format!(
-                "invalid or duplicate mapping for {}/{}",
-                t.namespace, t.deployment
-            ));
-        }
-    }
-    Ok(targets)
-}
-
-pub(super) fn validate_catalog() {
-    LazyLock::force(&CATALOG);
-}
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Service<'a> {
@@ -97,6 +54,8 @@ pub(super) struct PartParams {
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct Part {
     reporting: bool,
+    // Older peers combine log and metric observations in `reporting`.
+    metrics_seen: Option<bool>,
     requests: Option<u64>,
     errors: Option<u64>,
     rows: Vec<LogRow>,
@@ -105,16 +64,18 @@ pub(super) struct Part {
 
 pub(super) async fn local_part(
     state: &ApiState,
-    ns: &str,
-    id: &str,
+    target: &Target,
     window: Window,
 ) -> Result<Part, ApiError> {
+    let ns = target.namespace.as_str();
+    let id = target.deployment.as_str();
     if is_platform_id(id) || !visible_in(state, ns, id) {
         return Err(ApiError::NotFound);
     }
     let mut part = Part::default();
     match state.engine.observed_counts(window, id, ns).await {
         Ok((seen, requests, errors)) => {
+            part.metrics_seen = Some(seen);
             part.reporting = seen;
             part.requests = requests;
             part.errors = errors;
@@ -125,6 +86,7 @@ pub(super) async fn local_part(
         }
     }
     let filter = LogFilter {
+        correlation: Default::default(),
         deployment: id.into(),
         namespace: Some(ns.into()),
         level: None,
@@ -133,7 +95,7 @@ pub(super) async fn local_part(
         limit: LOG_LIMIT,
         before_ms: None,
     };
-    match state.engine.logs(window, &filter).await {
+    match state.engine.logs_for_target(window, &filter, Some(target)).await {
         Ok(rows) => {
             part.reporting |= !rows.is_empty();
             part.rows = rows;
@@ -159,6 +121,9 @@ struct Region {
 
 #[derive(Serialize)]
 struct Log {
+    #[serde(flatten)]
+    correlation: crate::store::schema::Correlation,
+    fields: Option<String>,
     region: String,
     deployment: String,
     ts: i64,
@@ -243,7 +208,7 @@ async fn view(
             ..Default::default()
         });
         let mut parts = Vec::new();
-        if let Ok(part) = local_part(state, &t.namespace, &t.deployment, window).await {
+        if let Ok(part) = local_part(state, t, window).await {
             parts.push(("local".to_string(), part));
         }
         if let Some(shards) = &state.shards {
@@ -258,8 +223,21 @@ async fn view(
             );
         }
         let mut observed = false;
-        for (member, part) in parts {
-            observed |= part.reporting;
+        for (member, mut part) in parts {
+            // On an old peer a counter delta (including zero), or reporting
+            // without any logs, proves a metric was observed independently.
+            observed |= part.metrics_seen.unwrap_or_else(|| {
+                part.requests.is_some() || part.errors.is_some() || (part.reporting && part.rows.is_empty())
+            });
+            // Recheck peers before counting logs: older collectors don't
+            // filter identity and a peer's catalog may still be out of date.
+            part.rows.retain(|r| {
+                r.namespace.as_deref().unwrap_or(crate::store::schema::LEGACY_NAMESPACE) == t.namespace
+                    && r.service.as_ref().is_none_or(|s| s == &t.service)
+                    && r.environment.as_ref().is_none_or(|e| e == &t.environment)
+                    && r.region.as_ref().is_none_or(|region| region == &t.region)
+            });
+            observed |= !part.rows.is_empty();
             if let Some(n) = part.requests {
                 region.requests = Some(region.requests.unwrap_or_default().saturating_add(n));
             }
@@ -272,6 +250,8 @@ async fn view(
                     .map(|why| format!("{}: {} ({member}: {why})", t.region, t.deployment)),
             );
             logs.extend(part.rows.into_iter().map(|r| Log {
+                correlation: r.correlation,
+                fields: r.fields,
                 region: t.region.clone(),
                 deployment: t.deployment.clone(),
                 ts: r.ts,
@@ -307,6 +287,82 @@ mod tests {
     use crate::store::writer::Writer;
     use std::time::Duration;
 
+    async fn test_state(dir: &std::path::Path) -> ApiState {
+        let (sink, _rx) = Sink::new(16);
+        let (_tx, live) = tokio::sync::watch::channel(None);
+        ApiState {
+            engine: Arc::new(Engine::new(dir, 2, Duration::from_secs(30)).await.unwrap()),
+            sink,
+            api_token: None,
+            buffered: Arc::default(),
+            flush_secs: 60,
+            retain_days: 30,
+            live,
+            stale_after_secs: 30,
+            ui_cookies: Arc::default(),
+            alerts: Arc::default(),
+            alerts_file: String::new(),
+            directory: Arc::new(Directory::new(false)),
+            shards: None,
+            fleet_rules: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_mapping_neither_reports_nor_displaces_older_logs() {
+        let dir = std::env::temp_dir().join(format!("app-obs-remap-{}-{}", std::process::id(), new_id()));
+        let mut writer = Writer::new(&dir, 1000, Duration::from_secs(3600));
+        let now = Utc::now().timestamp_millis() - 10_000;
+        let index = crate::namespaces::target_index(Some("default"), "ci-us3").unwrap();
+        for i in 0..=LOG_LIMIT + 1 {
+            writer.push(Record::Log(LogRecord {
+                target: (i != 0).then_some(index),
+                correlation: Default::default(),
+                ts_millis: if i == 0 { now - 5_400_000 } else { now + i as i64 },
+                deployment: "ci-us3".into(),
+                namespace: Some("default".into()),
+                backend: None,
+                source: "stdout".into(),
+                level: None,
+                message: i.to_string(),
+                fields: None,
+                host: None,
+            })).unwrap();
+        }
+        // One sample counts as reporting even though no delta is available.
+        writer.push(Record::Metric(MetricRecord {
+            ts_millis: now - 1_800_000,
+            deployment: "ci-us3".into(),
+            namespace: Some("default".into()),
+            requests_total: Some(1),
+            ..Default::default()
+        })).unwrap();
+        writer.flush_all().unwrap();
+        let state = test_state(&dir).await;
+        for (service, env, region) in [
+            ("other", "staging", "us3"),
+            ("ci", "prod", "us3"),
+            ("ci", "staging", "eu1"),
+        ] {
+            let catalog = [Target {
+                namespace: "default".into(), deployment: "ci-us3".into(),
+                service: service.into(), environment: env.into(), region: region.into(),
+                log_stale_after_secs: None,
+            }];
+            for (window, reporting, logs) in [("15m", false, 0), ("1h", true, 0), ("2h", true, 1)] {
+                let params = Params { environment: None, region: None, window: Some(window.into()) };
+                let result = view(&state, &catalog, Some("default"), service, params).await.ok().unwrap();
+                assert_eq!(result.regions[0].reporting, reporting);
+                assert_eq!(result.partial, !reporting);
+                assert_eq!(result.logs.len(), logs);
+                if logs == 1 {
+                    assert_eq!(result.logs[0].message, "0");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn custom_catalog_rejects_ambiguous_deployments_and_invalid_namespaces() {
         let target = r#"{"namespace":"shop","deployment":"api-1","service.name":"checkout","deployment.environment.name":"prod","region":"west"}"#;
@@ -323,6 +379,7 @@ mod tests {
     #[tokio::test]
     async fn service_observations_follow_the_catalog_not_the_deployment_id_alone() {
         let target = |ns: &str, id: &str, region: &str| Target {
+            log_stale_after_secs: None,
             namespace: ns.into(),
             deployment: id.into(),
             region: region.into(),
@@ -364,6 +421,8 @@ mod tests {
             }
             writer
                 .push(Record::Log(LogRecord {
+                    target: None,
+                    correlation: Default::default(),
                     ts_millis: now + offset,
                     deployment: "app".into(),
                     namespace: Some(ns.into()),
@@ -377,24 +436,7 @@ mod tests {
                 .unwrap();
         }
         writer.flush_all().unwrap();
-        let (sink, _rx) = Sink::new(16);
-        let (_tx, live) = tokio::sync::watch::channel(None);
-        let state = ApiState {
-            engine: Arc::new(Engine::new(&dir, 2, Duration::from_secs(30)).await.unwrap()),
-            sink,
-            api_token: None,
-            buffered: Arc::default(),
-            flush_secs: 60,
-            retain_days: 30,
-            live,
-            stale_after_secs: 30,
-            ui_cookies: Arc::default(),
-            alerts: Arc::default(),
-            alerts_file: String::new(),
-            directory: Arc::new(Directory::new(false)),
-            shards: None,
-            fleet_rules: None,
-        };
+        let state = test_state(&dir).await;
         let params = |region: Option<&str>| Params {
             environment: Some("staging".into()),
             region: region.map(str::to_string),

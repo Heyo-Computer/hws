@@ -79,12 +79,6 @@ async fn run(cfg: Config) {
         retain_days = cfg.retain_days,
         "starting app-obs",
     );
-    if cfg.ingest_token.is_none() {
-        tracing::warn!(
-            "ingest is unauthenticated (set APP_OBS_INGEST_TOKEN); anything that can \
-             reach the ingest port can write records",
-        );
-    }
     if cfg.api_token.is_none() {
         tracing::warn!(
             "dashboard/query API is unauthenticated (set APP_OBS_API_TOKEN before \
@@ -104,17 +98,14 @@ async fn run(cfg: Config) {
 
     // The writer owns everything below the queue and is the only thing that
     // touches the data directory, so it needs no locking.
-    let writer = Writer::new(&cfg.data_dir, cfg.flush_rows, cfg.flush_interval);
+    let writer = Writer::new(&cfg.data_dir, cfg.flush_rows, cfg.flush_interval).with_stats(sink.stats());
     // Taken before the writer moves into the drain task; it is the only window
     // onto how much is buffered but not yet queryable.
     let buffered = writer.buffered_handle();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let drain = tokio::spawn(drain(rx, writer, cfg.flush_interval, shutdown_rx));
 
-    let ingest_state = IngestState {
-        sink: sink.clone(),
-        token: cfg.ingest_token.clone().map(Arc::new),
-    };
+    let ingest_state = IngestState::new(sink.clone(), &cfg);
     let ingest_routes = ingest::http::router(ingest_state);
     let shared_ingest = if cfg.ingest_addr == cfg.api_addr {
         assert!(cfg.ingest_token.as_deref().is_some_and(|v| !v.trim().is_empty())
@@ -141,7 +132,6 @@ async fn run(cfg: Config) {
 
     let syslog_config = ingest::syslog::SyslogConfig {
         addr: cfg.syslog_addr.clone(),
-        default_deployment: "syslog".into(),
     };
     let syslog_sink = sink.clone();
     tokio::spawn(async move {

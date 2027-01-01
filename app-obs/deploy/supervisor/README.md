@@ -64,9 +64,11 @@ curl -s localhost:9600/stats     # accepted / dropped counters
   while everything else keeps running. supervisord will report `RUNNING` with, say,
   a dead ingest port. After changing a listen address, confirm with
   `supervisorctl tail app-obs stderr` that all three logged `listening`, or check
-  `ss -lntup | grep app-obs`. The only startup condition that exits the process is
-  an unusable `APP_OBS_DATA_DIR`.
-- **Unset `APP_OBS_INGEST_TOKEN` leaves ingest open.** The ingest listener binds
+  `ss -lntup | grep app-obs`. Invalid credentials, an invalid service catalog or
+  an unusable `APP_OBS_DATA_DIR` can prevent startup.
+- **HTTP writes require authentication.** Reserve `APP_OBS_INGEST_TOKEN` for
+  trusted fleet shippers and use `APP_OBS_DEPLOYMENT_TOKENS_FILE` for guest
+  credentials. Protect both files. The ingest listener binds
   `0.0.0.0` because guests reach it on their own tap gateways, so "unreachable
   from outside" is a property of your firewall, not of the bind address. If you do
   set a token, the conf file now holds a secret: `sudo chown root:root` and

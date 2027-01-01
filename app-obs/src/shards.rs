@@ -444,6 +444,11 @@ mod tests {
 
     fn row(ts: i64, message: &str) -> LogRow {
         LogRow {
+            namespace: None,
+            service: None,
+            environment: None,
+            region: None,
+            correlation: Default::default(),
             ts,
             level: None,
             source: "stdout".into(),

@@ -52,6 +52,7 @@ pub struct Writer {
     /// alone in the drain task precisely so it never has to synchronise, and a
     /// dashboard poll must not be able to make a parquet flush wait.
     buffered: Arc<AtomicUsize>,
+    stats: Option<Arc<crate::ingest::Stats>>,
 }
 
 #[derive(Debug)]
@@ -107,7 +108,13 @@ impl Writer {
             flush_interval,
             sequence: 0,
             buffered: Arc::new(AtomicUsize::new(0)),
+            stats: None,
         }
+    }
+
+    pub fn with_stats(mut self, stats: Arc<crate::ingest::Stats>) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     /// A handle on the buffered-row count, for whoever reports status.
@@ -121,7 +128,12 @@ impl Writer {
     /// rather than at ingest, so every path into the writer gets the same
     /// validation.
     pub fn push(&mut self, record: Record) -> Result<(), WriteError> {
-        let key = PartitionKey::new(record.table(), record.deployment(), record.ts_millis())?;
+        let key = PartitionKey::new(record.table(), record.deployment(), record.ts_millis())
+            .inspect_err(|_| {
+                if let Some(stats) = &self.stats {
+                    stats.flushed(std::slice::from_ref(&record), false);
+                }
+            })?;
 
         let buffer = self.buffers.entry(key.clone()).or_insert_with(|| Buffer {
             records: Vec::new(),
@@ -201,12 +213,23 @@ impl Writer {
             return Ok(());
         }
 
+        let result = self.write_partition(key, &buffer);
+        if let Some(stats) = &self.stats {
+            stats.flushed(&buffer.records, result.is_ok());
+        }
+        if result.is_err() {
+            self.publish();
+        }
+        result
+    }
+
+    fn write_partition(&mut self, key: &PartitionKey, buffer: &Buffer) -> Result<(), WriteError> {
         let batch = build_batch(key.table, &buffer.records)?;
         let dir = key.dir(&self.data_dir);
         std::fs::create_dir_all(&dir)?;
 
         self.sequence += 1;
-        let stem = format!("{:013x}-{:06x}", key_millis(&buffer), self.sequence);
+        let stem = format!("{:013x}-{:06x}", key_millis(buffer), self.sequence);
         let final_path = dir.join(format!("{stem}.parquet"));
         let tmp_path = dir.join(format!(".{stem}.parquet.tmp"));
 
@@ -344,6 +367,12 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
     let mut fields = StringBuilder::new();
     let mut host = StringBuilder::new();
     let mut namespace = StringBuilder::new();
+    let mut service = StringBuilder::new();
+    let mut environment = StringBuilder::new();
+    let mut region = StringBuilder::new();
+    let mut trace_id = StringBuilder::new();
+    let mut span_id = StringBuilder::new();
+    let mut request_id = StringBuilder::new();
 
     for record in records {
         let Record::Log(r) = record else {
@@ -359,6 +388,15 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         fields.append_option(r.fields.as_deref());
         host.append_option(r.host.as_deref());
         namespace.append_option(r.namespace.as_deref());
+        // The catalog is immutable for this collector's lifetime. Resolve using
+        // the namespace stamped on admission, never today's deployment owner.
+        let target = r.target.map(|i| &crate::namespaces::CATALOG[i]);
+        service.append_option(target.map(|t| t.service.as_str()));
+        environment.append_option(target.map(|t| t.environment.as_str()));
+        region.append_option(target.map(|t| t.region.as_str()));
+        trace_id.append_option(r.correlation.trace_id.as_deref());
+        span_id.append_option(r.correlation.span_id.as_deref());
+        request_id.append_option(r.correlation.request_id.as_deref());
     }
 
     let schema = Table::Logs.schema();
@@ -371,6 +409,12 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         std::sync::Arc::new(fields.finish()),
         std::sync::Arc::new(host.finish()),
         std::sync::Arc::new(namespace.finish()),
+        Arc::new(service.finish()),
+        Arc::new(environment.finish()),
+        Arc::new(region.finish()),
+        Arc::new(trace_id.finish()),
+        Arc::new(span_id.finish()),
+        Arc::new(request_id.finish()),
     ];
     Ok(RecordBatch::try_new(schema, columns)?)
 }
@@ -484,6 +528,8 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, message: &str) -> Record {
         Record::Log(LogRecord {
+            target: None,
+            correlation: Default::default(),
             ts_millis: ts,
             deployment: deployment.into(),
             backend: Some("sb-abc".into()),
