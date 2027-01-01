@@ -173,7 +173,7 @@ fn running_path() -> PathBuf {
     PathBuf::from("/proc/self/exe")
 }
 
-fn running_sha() -> Result<String> { file_sha(&running_path()) }
+pub(crate) fn running_sha() -> Result<String> { file_sha(&running_path()) }
 
 fn compiled_revision() -> String {
     #[cfg(test)]

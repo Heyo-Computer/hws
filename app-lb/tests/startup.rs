@@ -102,6 +102,38 @@ fn starts(extra: &[(&str, &str)]) {
     if std::fs::read_to_string(&log).unwrap().contains("panicked at") {
         report("a part of app-lb panicked while starting");
     }
+    if extra.is_empty() && cfg!(target_os = "linux") {
+        use sha2::{Digest, Sha256};
+        let record = app.1.path().join("state-worker.d/worker.json");
+        let worker = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap()
+        };
+        let old = worker();
+        let mut hash = Sha256::new();
+        let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_app-lb")).unwrap();
+        std::io::copy(&mut binary, &mut hash).unwrap();
+        let sha = format!("{:x}", hash.finalize());
+        for expected in [sha.as_str(), &"0".repeat(64)] {
+            app.0.kill().unwrap();
+            app.0.wait().unwrap();
+            let tag = format!("{}:{}:{expected}", old["pid"], old["start_time"]);
+            app.0 = command.env("APP_LB_KEEP_WORKER", tag).spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if app.0.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                    report("manager restart failed");
+                }
+                if get(admin, "/healthz").is_some_and(|r| r.starts_with("HTTP/1.1 200"))
+                    && get(proxy, "/").is_some_and(|r| r.starts_with("HTTP/1.1 404"))
+                    && (expected == sha || worker() != old)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(worker() == old, expected == sha);
+        }
+    }
 }
 
 #[test]

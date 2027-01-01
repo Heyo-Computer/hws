@@ -9,7 +9,7 @@
 //! - `upgrade`: where a new worker receives the old one's listening sockets;
 //! - `worker.json`: the running worker's pid and start time.
 //!
-//! **A restart drops nothing.** The worker runs in its own session, so the
+//! **Listener handoff.** The worker runs in its own session, so the
 //! manager's stop (supervisor signals the manager's process group) does not
 //! reach it, and it keeps its listeners. Requests that need a decision while no
 //! manager answers wait for the next one, up to `APP_LB_WORKER_WAIT_SECS`;
@@ -18,6 +18,7 @@
 //! once that worker waits on `upgrade` sends the old one `SIGQUIT`: pingora
 //! hands the listening sockets across, and the old worker drains for
 //! `APP_LB_DRAIN_SECS` before it exits. A held stream survives as long as that.
+//! A manager-only change can explicitly retain a compatible worker instead.
 //!
 //! **One manager at a time** is unchanged: the instance lock still keeps a
 //! second app-lb off the daemon (the 2026-09-29 incident). Only the worker
@@ -248,6 +249,17 @@ enum Current {
     Inherited(WorkerRecord),
 }
 
+// Only the operator-designated process and manager binary may skip rotation.
+// A later binary update must not accidentally keep running an old proxy.
+fn keep_worker(old: WorkerRecord) -> bool {
+    let Ok(tag) = std::env::var("APP_LB_KEEP_WORKER") else {
+        return false;
+    };
+    handoff_enabled()
+        && crate::host_update::running_sha()
+            .is_ok_and(|sha| tag == format!("{}:{}:{sha}", old.pid, old.start_time))
+}
+
 impl Supervisor {
     fn prepare(&self) -> Result<(UnixListener, UnixListener), String> {
         std::fs::DirBuilder::new()
@@ -394,6 +406,13 @@ impl Supervisor {
 
     async fn supervise(&self, shutdown: &mut ShutdownWatch) {
         let mut current = match self.inherited() {
+            Some(old) if keep_worker(old) => {
+                tracing::info!(
+                    worker_pid = old.pid,
+                    "retaining the forwarding worker for a manager-only restart"
+                );
+                Current::Inherited(old)
+            }
             Some(old) => {
                 tracing::info!(
                     worker_pid = old.pid,
