@@ -335,10 +335,39 @@ and artifacts. Applications must already support simultaneous old/new replicas;
 HTTP drain does not quiesce their background work. CI can consume this API once
 its application-state and worker-ownership requirements are satisfied.
 
+Candidate and retained-replica readiness checks use Cloud's authenticated
+`GET /internal/orchestration/deployments/{id}/binding?port=...` and pinned
+`POST /internal/orchestration/deployments/{id}/http-request` transport. Deploy
+Cloud's binding endpoint before this orchestrator revision. Placement must include
+the backend, runtime, node, region, environment and pool. Missing placement,
+stopped runtimes, changed identities, redirects and boot placeholders fail readiness;
+the probe never wakes a VM or falls back to its public proxy or mapped host port.
+Configure the Cloud authority and backend transport through the existing HTTPS
+ingress. This changes readiness transport only; it does not activate hierarchical
+ingress or make flat discovery endpoints reachable across hosts.
+
+Regional probes use each target deployment's bound immutable creation recipe for
+its guest port, health path and probe timeout. Survivors and rollback replicas
+therefore keep their own health contract when a new revision changes ports or
+paths. Missing or unbound recipes fail closed; the incoming request and mutable
+service metadata are not substitutes for retained deployment provenance.
+Preflight checks the retiring region's retained rollback replicas as well as
+the surviving regions before permitting withdrawal or lifecycle hooks. An
+incompatible retained binding or recipe blocks the rollout while those replicas
+still serve. This is a point-in-time check; rollback probes them again before
+reactivation and cannot guarantee recovery from a later runtime failure.
+
+Upgrade every Cloud replica serving the orchestrator before upgrading the
+orchestrator. Verify backend transport support and retained placement/mappings
+first. If reverting this controller pair, revert orchestrator before removing
+Cloud's binding endpoint; application rollback still depends on that endpoint.
+
 Run unit tests with `cargo test --locked --manifest-path orchestrator/Cargo.toml --bin orchestrator`.
 The ignored `regional_rollout_postgres_restart_drain_and_rollback` test requires
 `ORCHESTRATOR_TEST_DATABASE_URL` pointing to disposable PostgreSQL. It uses real
 database persistence and HTTP calls, with mock observer/health/secret services;
 candidate publication simulates a previous worker's success, not actual VM creation.
 It covers asymmetric regional completion, stale observers, outstanding requests,
-uncertain creation, failed health checks, observation gaps, and rollback.
+uncertain creation, failed health checks, observation gaps, mixed-port/path
+upgrades and rollback, and preflight refusal of missing/unbound recipes or
+incompatible retained bindings without changing discovery or draining replicas.
