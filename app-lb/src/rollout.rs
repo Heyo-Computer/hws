@@ -159,7 +159,8 @@ pub fn validate(old: &DeploymentSpec, next: &DeploymentSpec) -> Result<(), Strin
 pub trait Runtime: Send + Sync {
     async fn prepare(&self, spec: &DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<DeploymentSpec, String>;
     async fn list(&self) -> Result<Vec<heyo_sdk::SandboxInfo>, String>;
-    async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<String, String>;
+    /// Err proves no VM was created. Ok(None) requires inventory reconciliation.
+    async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<Option<String>, String>;
     async fn healthy(&self, info: &heyo_sdk::SandboxInfo, spec: &DeploymentSpec) -> Option<std::net::SocketAddr>;
     async fn retire(&self, id: &str, deployment: &str, stopped_only: bool) -> Result<(), String>;
     async fn reclaim(&self, id: &str, name: &str) -> Result<bool, String>;
@@ -194,8 +195,9 @@ fn tags_settled(known: &crate::tagging::Known, operation: &Operation) -> bool {
 impl Runtime for Live {
     async fn prepare(&self, spec: &DeploymentSpec, generation: &str, progress: tokio::sync::watch::Sender<String>) -> Result<DeploymentSpec, String> { self.jobs.prepare_candidate(spec, generation, progress).await }
     async fn list(&self) -> Result<Vec<heyo_sdk::SandboxInfo>, String> { self.scaler.vms().list().await.map_err(|e| e.to_string()) }
-    async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<String, String> { self.scaler.create_candidate(spec, name).await }
+    async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<Option<String>, String> { self.scaler.create_candidate(spec, name).await }
     async fn healthy(&self, info: &heyo_sdk::SandboxInfo, spec: &DeploymentSpec) -> Option<std::net::SocketAddr> {
+        if !self.scaler.candidate_identity_confirmed(spec, info) { return None; }
         let addr = crate::vm::routable_addr(info, spec.vm_spec().port).ok()?;
         if spec.scaling.idle_action == crate::config::IdleAction::Suspend
             && self.scaler.vms().require_stateful(&info.id, spec.vm_spec().driver).await.ok()? {
@@ -528,15 +530,24 @@ impl Rollouts {
                 if o.allocations[i].attempted {
                     let fleet = self.runtime.list().await?;
                     let matches: Vec<_> = fleet.iter().filter(|info| info.name == o.allocations[i].name).collect();
-                    if matches.len() == 1 { o.allocations[i].sandbox_id = Some(matches[0].id.clone()); }
+                    if matches.len() == 1 && self.scaler.as_ref().is_none_or(|s| s.candidate_identity_confirmed(&o.spec, matches[0])) {
+                        o.allocations[i].sandbox_id = Some(matches[0].id.clone());
+                    }
                     else { o.status = "reconciliation_required".into(); o.error = Some("allocation outcome unknown; create will not be repeated".into()); }
                     return self.record(&d, index, o).await;
                 }
                 o.allocations[i].attempted = true;
                 self.record(&d, index, o.clone()).await?; // durable BEFORE create
                 match tokio::time::timeout(Duration::from_secs(120), self.runtime.create(o.prepared.as_ref().ok_or("missing prepared spec")?, &o.allocations[i].name)).await {
-                    Ok(Ok(id)) => o.allocations[i].sandbox_id = Some(id),
-                    _ => { /* recover by exact allocation name on the next pass */ }
+                    Ok(Ok(Some(id))) => o.allocations[i].sandbox_id = Some(id),
+                    Ok(Err(_)) => {
+                        // A local failure, e.g. writing the pending credential, has
+                        // no VM to discover or reclaim. Settle any earlier candidates.
+                        o.allocations[i].attempted = false;
+                        o.status = "failed".into();
+                        o.error = Some("candidate creation failed before submission; source retained".into());
+                    }
+                    Ok(Ok(None)) | Err(_) => { /* uncertain: never repeat the create */ }
                 }
                 return self.record(&d, index, o).await;
             }
@@ -639,6 +650,7 @@ impl Rollouts {
             if o.allocations[allocation_index].sandbox_id.is_none() {
                 let matches: Vec<_> = fleet.iter().filter(|info| info.name == o.allocations[allocation_index].name).collect();
                 if matches.len() != 1 || matches!(matches[0].status, heyo_sdk::SandboxStatus::Provisioning | heyo_sdk::SandboxStatus::Unknown) { return Ok(()); }
+                if self.scaler.as_ref().is_some_and(|s| !s.candidate_identity_confirmed(&o.spec, matches[0])) { return Ok(()); }
                 o.allocations[allocation_index].sandbox_id = Some(matches[0].id.clone());
                 let mut state = (*d.state()).clone(); state.rollouts[index] = o.clone(); self.save(d, state)?;
             }
@@ -688,6 +700,7 @@ pub(crate) mod tests {
         sequence: std::sync::atomic::AtomicUsize,
         stopped: Mutex<Vec<String>>,
         healthy: AtomicBool,
+        reject_create: AtomicBool,
         lose_response: AtomicBool,
         hide: AtomicBool,
         stop_failure: AtomicBool,
@@ -719,11 +732,12 @@ pub(crate) mod tests {
                 value
             }).collect())
         }
-        async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<String, String> {
+        async fn create(&self, spec: &DeploymentSpec, name: &str) -> Result<Option<String>, String> {
             assert_eq!(spec.vm_spec().image.as_deref(), Some("verified-rootfs"));
+            if self.reject_create.swap(false, Ordering::SeqCst) { return Err("cannot pin collector credential".into()); }
             let mut created = self.created.lock().unwrap();
             let id = format!("candidate-{}", self.sequence.fetch_add(1, Ordering::SeqCst)); created.push((id.clone(), name.into()));
-            if self.lose_response.swap(false, Ordering::SeqCst) { Err("lost response".into()) } else { Ok(id) }
+            Ok((!self.lose_response.swap(false, Ordering::SeqCst)).then_some(id))
         }
         async fn healthy(&self, _: &heyo_sdk::SandboxInfo, _: &DeploymentSpec) -> Option<std::net::SocketAddr> {
             self.healthy.load(Ordering::SeqCst).then(|| "127.0.0.1:4321".parse().unwrap())
@@ -935,6 +949,27 @@ pub(crate) mod tests {
         assert_eq!(op.status, "succeeded"); assert!(op.readiness_verified && op.previous_stopped);
         assert!(protected_ids(&state).any(|id| id == "old-exact-id"));
         assert_eq!(e.admit(&active, request).unwrap().status, "succeeded", "completed exact replay");
+    }
+
+    #[tokio::test]
+    async fn rejected_create_releases_reservation_after_restart_without_reclaiming_source() {
+        let (dir, _registry, d, runtime, e, mut request) = setup();
+        runtime.reject_create.store(true, Ordering::SeqCst);
+        e.admit(&d, request.clone()).unwrap(); e.tick().await; e.tick().await;
+        assert_eq!(d.state().rollouts[0].status, "failed");
+        assert!(!d.state().rollouts[0].allocations[0].attempted);
+        let restarted = Arc::new(Registry::new(dir.path().join("state.json")));
+        assert_eq!(restarted.load().unwrap(), 1);
+        let current = restarted.get("svc").unwrap();
+        current.set_backends((*d.backends()).clone());
+        let e = engine(restarted, runtime.clone()); e.tick().await;
+        assert!(!reserved(&current));
+        assert!(runtime.created.lock().unwrap().is_empty());
+        assert!(runtime.stopped.lock().unwrap().is_empty());
+        assert_eq!(current.backends()[0].sandbox_id, "old-exact-id");
+        request.operation_id = "retry_after_repair".into();
+        e.admit(&current, request).unwrap(); e.tick().await; e.tick().await;
+        assert_eq!(runtime.created.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

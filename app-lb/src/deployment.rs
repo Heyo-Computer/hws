@@ -35,7 +35,7 @@ pub struct VmBackend {
     pub address: String,
     pub tls: bool,
     pub sni: String,
-    /// Exact allocation identity, never the runtime's mutable environment.
+    /// Lookup hint only. A name alone cannot authorize collector delivery.
     pub allocation_name: Option<String>,
     /// Makes checking admission and reserving an in-flight slot atomic with an
     /// operator drain. Selection itself is intentionally lock-free and may be

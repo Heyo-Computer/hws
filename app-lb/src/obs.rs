@@ -828,7 +828,11 @@ impl Shipper {
                     if backend.tls || !backend.is_available() {
                         return None;
                     }
-                    let token = secrets.collector_token(id, backend.allocation_name.as_deref()?)?;
+                    let token = secrets.collector_token(
+                        id,
+                        backend.allocation_name.as_deref()?,
+                        &backend.sandbox_id,
+                    )?;
                     if token.trim().is_empty() {
                         return None;
                     }
@@ -1059,7 +1063,7 @@ mod tests {
 
     fn collector_info(id: &str, token: Option<&str>) -> heyo_sdk::SandboxInfo {
         serde_json::from_value(serde_json::json!({
-            "id": id, "name": id, "status": "running", "status_changed_at": "",
+            "id": format!("sb-{id}"), "name": id, "status": "running", "status_changed_at": "",
             "env_vars": token.map(|token| serde_json::json!({"APP_OBS_INGEST_TOKEN": token}))
         }))
         .unwrap()
@@ -1077,8 +1081,31 @@ mod tests {
             .env_vars
             .unwrap();
         let other = collector_info("one", Some("other")).env_vars.unwrap();
+        // Force a write failure after loading the empty store. The failed
+        // reservation must not authorize anything or block a repaired retry.
+        assert!(
+            store
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+        let pins_path = dir.path().join("private.collector-pins");
+        std::fs::create_dir(&pins_path).unwrap();
+        assert!(store.pin_collector(&dep.spec, "one", &other).is_err());
+        std::fs::remove_dir(&pins_path).unwrap();
         store.pin_collector(&dep.spec, "one", &env).unwrap();
         assert!(store.pin_collector(&dep.spec, "one", &other).is_err());
+        assert!(
+            store
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+        assert!(store.confirm_collector(&dep.spec, "one", "one").is_err());
+        store.confirm_collector(&dep.spec, "one", "sb-one").unwrap();
+        assert!(
+            store
+                .confirm_collector(&dep.spec, "one", "sb-other")
+                .is_err()
+        );
         assert!(store.list(None).is_empty());
         assert!(
             !std::fs::read_to_string(dir.path().join("private.collector-pins"))
@@ -1087,19 +1114,39 @@ mod tests {
         );
         let restored = SecretStore::new(&path, Some(key));
         assert_eq!(
-            restored.collector_token("collector", "one").as_deref(),
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .as_deref(),
             Some("private-fixture")
         );
-        assert!(restored.collector_token("other", "one").is_none());
+        assert!(restored.collector_token("other", "one", "sb-one").is_none());
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-other")
+                .is_none()
+        );
         let locked = SecretStore::new(&path, None);
-        assert!(locked.collector_token("collector", "one").is_none());
+        assert!(
+            locked
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
         assert!(locked.pin_collector(&dep.spec, "two", &env).is_err());
         let later = crate::deployment::now_secs() + 86401;
-        restored.prune_collector_pins(true, std::iter::empty(), later);
-        restored.prune_collector_pins(false, [collector_info("one", None)].iter(), later);
-        assert!(restored.collector_token("collector", "one").is_some());
-        restored.prune_collector_pins(false, std::iter::empty(), later);
-        assert!(restored.collector_token("collector", "one").is_none());
+        restored.prune_collector_pins([collector_info("one", None)].iter(), later);
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .is_some()
+        );
+        let mut reused = collector_info("one", None);
+        reused.id = "sb-other".into();
+        restored.prune_collector_pins([reused].iter(), later);
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1127,10 +1174,12 @@ mod tests {
             secrets
                 .pin_collector(&dep.spec, id, info.env_vars.as_ref().unwrap())
                 .unwrap();
+            secrets.confirm_collector(&dep.spec, id, &info.id).unwrap();
             let mut vm = Arc::new(crate::deployment::VmBackend::from_sandbox(&info, address));
+            let mut duplicate = collector_info(id, Some(token));
+            duplicate.id = "sb-other".into();
             let unpinned = Arc::new(crate::deployment::VmBackend::from_sandbox(
-                &collector_info("unpinned", Some("misleading")),
-                address,
+                &duplicate, address,
             ));
             dep.set_backends(vec![unpinned.clone(), vm.clone()]);
             let tx = tx.clone();
@@ -1260,6 +1309,9 @@ mod tests {
                     "fixture".into(),
                 )]),
             )
+            .unwrap();
+        secrets
+            .confirm_collector(&dep.spec, "collector", "sb-collector")
             .unwrap();
         let vm = Arc::new(crate::deployment::VmBackend::from_sandbox(
             &collector_info("collector", Some("fixture")),

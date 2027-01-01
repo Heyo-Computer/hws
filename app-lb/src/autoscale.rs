@@ -308,7 +308,8 @@ impl Autoscaler {
         self.rollout_gate.write().await
     }
 
-    pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
+    /// Err means no create reached the runtime. Ok(None) is an uncertain outcome.
+    pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<Option<String>, String> {
         let _permit = self.creates.acquire().await;
         if spec.vm_spec().image.as_deref().is_some_and(|name| self.registry.image_tombstones.excluded(name)) {
             return Err("image is tombstoned or its lifecycle authority is unavailable".into());
@@ -324,16 +325,27 @@ impl Autoscaler {
             Err(error) => {
                 if error.never_reached_the_daemon() {
                     self.registry.generated_tags.cancel_allocation(spec, name)?;
+                    return Err(error.to_string());
                 }
-                return Err(error.to_string());
+                return Ok(None);
             }
         };
+        if let Err(error) = self.secrets.confirm_collector(spec, name, &id) {
+            // Creation succeeded. Preserve the ID even if readiness must fail.
+            tracing::warn!(%error, deployment=%spec.id, "candidate collector credential not confirmed");
+        }
         if let Err(error) = self.registry.generated_tags.settle_allocation(spec, name, &id) {
             // The durable name snapshot is reconciled from fleet inventory.
             // Do not lose the successful runtime ID or trigger another create.
             tracing::warn!(%error, deployment=%spec.id, "candidate tagging will retry from inventory");
         }
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    pub fn candidate_identity_confirmed(&self, spec: &crate::config::DeploymentSpec, info: &SandboxInfo) -> bool {
+        spec.namespace != crate::config::DEFAULT_NAMESPACE
+            || !spec.vm_spec().env_from.iter().any(|r| r.env_name() == "APP_OBS_INGEST_TOKEN")
+            || self.secrets.collector_token(&spec.id, &info.name, &info.id).is_some()
     }
 
     fn secret_env(&self, spec: &crate::config::VmSpec) -> Result<HashMap<String, String>, vm::VmError> {
@@ -719,9 +731,6 @@ impl Autoscaler {
         }
         // Absence from the fleet proves nothing unless every runtime answered.
         let listing_complete = listing.heyvm.is_ok() && !matches!(listing.lxc, Some(Err(_)));
-        if matches!(listing.lxc, Some(Ok(()))) {
-            self.secrets.prune_collector_pins(true, listing.sandboxes.iter(), now_secs());
-        }
         // Kept for the per-deployment loop below, which skips the pools of a
         // runtime that did not answer (see `FleetListing::listed`).
         let outcome = crate::runtime::FleetListing {
@@ -2087,6 +2096,9 @@ impl Autoscaler {
                 tracing::error!(deployment=%d.spec.id, operation=%intent.operation_id, "allocation receipt changed sandbox identity");
                 continue;
             }
+            if let Err(error) = self.secrets.confirm_collector(&d.spec, &attempt.name, &id) {
+                tracing::warn!(%error, deployment=%d.spec.id, "recovered collector credential not confirmed");
+            }
             if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &attempt.name, &id) {
                 tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered allocation");
                 continue;
@@ -2161,6 +2173,9 @@ impl Autoscaler {
         };
         match result {
             Ok((id, receipt)) => {
+                if let Err(error) = self.secrets.confirm_collector(&d.spec, &attempt_name, &id) {
+                    tracing::warn!(%error, deployment=%d.spec.id, "collector credential not confirmed");
+                }
                 self.registry.generated_tags.settle_allocation(&d.spec, &attempt_name, &id).map_err(vm::VmError::Runtime)?;
                 d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=Some(id.clone()); s.create_attempts[attempt].receipt=receipt.clone(); });
                 if self.registry.persist_one(&d.spec.id).is_err() {
@@ -3064,7 +3079,7 @@ impl Autoscaler {
         };
 
         // A suspended Firecracker collector still owns its credential.
-        self.secrets.prune_collector_pins(false, fleet.iter().chain(&inactive), now_secs());
+        self.secrets.prune_collector_pins(fleet.iter().chain(&inactive), now_secs());
         let deployments = self.registry.deployments();
 
         // Everything of ours the daemon does not report as running, from either

@@ -349,7 +349,8 @@ impl SecretStore {
         f(pins.as_ref().unwrap())
     }
 
-    // Allocation names are minted before create and survive lost create replies.
+    // The name locates a pending pin. Only a create reply or correlated receipt
+    // can authorize a sandbox to use it: display names are neither unique nor immutable.
     // Hash the scoped name because rollout names exceed the secret id limit.
     fn pin_id(deployment: &str, name: &str) -> String {
         use sha2::{Digest, Sha256};
@@ -365,13 +366,16 @@ impl SecretStore {
         let Some(token) = env.get("APP_OBS_INGEST_TOKEN") else {
             return Ok(());
         };
-        if spec.namespace != DEFAULT_NAMESPACE {
+        // Incus uses the display name itself as its sandbox ID.
+        if spec.namespace != DEFAULT_NAMESPACE || spec.vm_spec().driver.is_lxc() {
             return Ok(());
         }
         self.with_pins(|pins| {
             let id = Self::pin_id(&spec.id, name);
             if let Some(existing) = pins.get(DEFAULT_NAMESPACE, &id) {
-                if existing.data.get("token") != Some(token) {
+                if existing.data.contains_key("sandbox_id")
+                    || existing.data.get("token") != Some(token)
+                {
                     return Err(StoreError::UnknownFormat(
                         "collector allocation already pinned".into(),
                     ));
@@ -382,10 +386,7 @@ impl SecretStore {
                 id: id.clone(),
                 namespace: DEFAULT_NAMESPACE.into(),
                 description: Some(name.into()),
-                data: BTreeMap::from([
-                    ("token".into(), token.clone()),
-                    ("driver".into(), spec.vm_spec().driver.as_str().into()),
-                ]),
+                data: BTreeMap::from([("token".into(), token.clone())]),
                 updated_at: 0,
             });
             if let Err(error) = pins.persist() {
@@ -397,10 +398,71 @@ impl SecretStore {
         .map_err(|e| format!("cannot pin collector credential: {e}"))
     }
 
-    pub fn collector_token(&self, deployment: &str, name: &str) -> Option<String> {
+    pub fn confirm_collector(
+        &self,
+        spec: &crate::config::DeploymentSpec,
+        name: &str,
+        sandbox_id: &str,
+    ) -> Result<(), String> {
+        if spec.namespace != DEFAULT_NAMESPACE
+            || spec.vm_spec().driver.is_lxc()
+            || !spec
+                .vm_spec()
+                .env_from
+                .iter()
+                .any(|r| r.env_name() == "APP_OBS_INGEST_TOKEN")
+        {
+            return Ok(());
+        }
+        self.with_pins(|pins| {
+            let id = Self::pin_id(&spec.id, name);
+            let pending = pins
+                .get(DEFAULT_NAMESPACE, &id)
+                .ok_or_else(|| StoreError::UnknownFormat("missing collector pin".into()))?;
+            if sandbox_id.is_empty()
+                || sandbox_id == name
+                || pending
+                    .data
+                    .get("sandbox_id")
+                    .is_some_and(|saved| saved != sandbox_id)
+            {
+                return Err(StoreError::UnknownFormat(
+                    "collector sandbox identity mismatch".into(),
+                ));
+            }
+            if pending.data.contains_key("sandbox_id") {
+                return Ok(());
+            }
+            let mut confirmed = (*pending).clone();
+            confirmed
+                .data
+                .insert("sandbox_id".into(), sandbox_id.into());
+            pins.put(confirmed);
+            if let Err(error) = pins.persist() {
+                pins.mutate(|map| {
+                    map.insert(store_key(DEFAULT_NAMESPACE, &id), pending);
+                });
+                return Err(error);
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("cannot confirm collector credential: {e}"))
+    }
+
+    pub fn collector_token(
+        &self,
+        deployment: &str,
+        name: &str,
+        sandbox_id: &str,
+    ) -> Option<String> {
         self.with_pins(|pins| {
             Ok(pins
                 .get(DEFAULT_NAMESPACE, &Self::pin_id(deployment, name))
+                .filter(|pin| {
+                    pin.data
+                        .get("sandbox_id")
+                        .is_some_and(|saved| saved == sandbox_id)
+                })
                 .and_then(|pin| pin.data.get("token").cloned()))
         })
         .ok()
@@ -409,7 +471,6 @@ impl SecretStore {
 
     pub fn prune_collector_pins<'a>(
         &self,
-        lxc: bool,
         fleet: impl Iterator<Item = &'a heyo_sdk::SandboxInfo> + Clone,
         now: u64,
     ) {
@@ -426,10 +487,10 @@ impl SecretStore {
             .values()
             .filter(|pin| {
                 pin.updated_at < cutoff
-                    && (pin.data.get("driver").is_some_and(|d| d == "lxc") == lxc)
-                    && !fleet
-                        .clone()
-                        .any(|vm| Some(&vm.name) == pin.description.as_ref())
+                    && !pin
+                        .data
+                        .get("sandbox_id")
+                        .is_some_and(|id| fleet.clone().any(|vm| &vm.id == id))
             })
             .cloned()
             .collect();
