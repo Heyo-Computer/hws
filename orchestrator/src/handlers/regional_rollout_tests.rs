@@ -10,6 +10,18 @@ async fn listener(app: Router) -> Result<(String, tokio::task::JoinHandle<()>)> 
     Ok((url, handle))
 }
 
+async fn seed_health_recipe(service: &str, deployment: &str, port: u16, path: &str) -> Result<()> {
+    let recipe = super::super::service_recipe::Recipe {
+        request: serde_json::from_value(json!({"serviceId":service,"userId":"test",
+            "archiveId":"immutable-test","ports":[port],"healthPath":path}))?,
+        archive_sha256: "a".repeat(64), guest_port: port,
+    };
+    db::get_db()?.execute(Statement::from_sql_and_values(DbBackend::Postgres,
+        "INSERT INTO service_creation_recipes(deployment_id,service_id,recipe,request_digest) VALUES($1,$2,$3,'test')",
+        vec![deployment.into(),service.into(),serde_json::to_value(recipe)?.into()])).await?;
+    Ok(())
+}
+
 /// Real PostgreSQL and HTTP observer/health requests, but no cloud VM creation.
 /// Published candidates simulate the durable result left by a prior worker.
 #[tokio::test]
@@ -17,13 +29,22 @@ async fn listener(app: Router) -> Result<(String, tokio::task::JoinHandle<()>)> 
 async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     let mode = Arc::new(AtomicU8::new(0)); // 1: US observer stale; 2: EU requests remain
     let probe_failure = Arc::new(AtomicU8::new(0));
+    let retained_unavailable = Arc::new(AtomicU8::new(0));
     let mut servers = Vec::new();
     let mut endpoints = Vec::new();
     for _ in 0..6 {
         let failure = probe_failure.clone();
-        let (url, task) = listener(Router::new().route("/health", get(move || {
+        let (url, task) = listener(Router::new().route("/{*path}", get(move || {
             let failure = failure.clone();
-            async move { if failure.load(Ordering::SeqCst) == 0 { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE } }
+            async move {
+                let mode = failure.load(Ordering::SeqCst);
+                let status = match mode {
+                    1 => StatusCode::SERVICE_UNAVAILABLE,
+                    2 => StatusCode::TEMPORARY_REDIRECT,
+                    _ => StatusCode::OK,
+                };
+                (status, [("x-heyo-boot", if mode == 3 { "starting" } else { "ready" })])
+            }
         }))).await?;
         endpoints.push(url);
         servers.push(task);
@@ -33,7 +54,55 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     let observer_mode = mode.clone();
     let token = uuid::Uuid::new_v4().to_string();
     let secret = base64::engine::general_purpose::STANDARD.encode(&token);
+    let binding_service = service.clone();
+    let runtime_service = service.clone();
+    let binding_token = token.clone();
+    let runtime_token = token.clone();
+    let binding_unavailable = retained_unavailable.clone();
     let (base_url, task) = listener(Router::new()
+        .route("/internal/orchestration/deployments/{id}/binding", get(move |Path(id): Path<String>, headers: HeaderMap,
+            axum::extract::Query(query): axum::extract::Query<HashMap<String,String>>| {
+            let service = binding_service.clone();
+            let token = binding_token.clone();
+            let unavailable = binding_unavailable.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {token}"));
+                let port = if id.starts_with("old-") { 8080 } else { 9090 };
+                assert_eq!(query.get("port"), Some(&port.to_string()));
+                let endpoint = snapshot(&service).await.unwrap().endpoints.into_iter()
+                    .find(|e| e.deployment_id == id).unwrap();
+                let unavailable = if id == "old-eu" { unavailable.load(Ordering::SeqCst) } else { 0 };
+                Json(json!({"deploymentId":id,"archiveId":"immutable-test",
+                    "backendServerId":"fixture-host","backendSandboxId":format!("sb-{id}"),
+                    "nodeId":if unavailable == 1 {""} else {"fixture-node"},
+                    "region":endpoint.region,"deploymentEnvironment":"stage",
+                    "placementPool":"platform","guestPort":port,
+                    "hostLocalUrl":if unavailable == 2 {"http://guest.invalid:8080".to_string()} else {endpoint.url},"observedAt":Utc::now()}))
+            }
+        }))
+        .route("/internal/orchestration/deployments/{id}/http-request", post(move |Path(id): Path<String>, headers: HeaderMap| {
+            let service = runtime_service.clone();
+            let token = runtime_token.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {token}"));
+                let request: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(headers["x-heyo-runtime-request"].as_bytes()).unwrap()).unwrap();
+                assert_eq!(request["expectedBackendServerId"], "fixture-host");
+                assert_eq!(request["expectedBackendSandboxId"], format!("sb-{id}"));
+                assert_eq!(request["port"], if id.starts_with("old-") {8080} else {9090});
+                assert_eq!(request["method"], "GET");
+                assert_eq!(request["path"], if id.starts_with("old-") {"/health-old"} else {"/ready-new?readiness=1"});
+                let endpoint = snapshot(&service).await.unwrap().endpoints.into_iter()
+                    .find(|e| e.deployment_id == id).unwrap();
+                let response = reqwest::get(format!("{}{}", endpoint.url, request["path"].as_str().unwrap())).await.unwrap();
+                let headers: Vec<_> = response.headers().iter()
+                    .map(|(name, value)| (name.as_str(), value.to_str().unwrap())).collect();
+                let envelope = json!({"backendServerId":"fixture-host","backendSandboxId":format!("sb-{id}"),
+                    "status":response.status().as_u16(),"headers":headers});
+                ([("x-heyo-runtime-response",base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&envelope).unwrap()))], "")
+            }
+        }))
         .route("/v1/secrets/read", post(move || {
             let secret = secret.clone();
             async move { Json(json!({"path":"test/observer","version":1,"status":"active",
@@ -82,6 +151,7 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     let req = RegionalRolloutRequest { operation_id: service.clone(),
         deployment: serde_json::from_value(json!({"serviceId":service,"userId":"test",
             "archiveId":"immutable-test","desiredReplicas":2,"replicaRegions":["eu","us"],
+            "ports":[9090],"healthPath":"/ready-new?readiness=1",
             "route":{"host":"test.example","pathPrefix":"/"}}))?,
         minimum_serving_replicas:1,bake_seconds:10,drain_timeout_seconds:60,runtime_by_region:HashMap::new() };
     let slots: Vec<_> = ["eu","us"].iter().enumerate().map(|(index, region)| Slot {
@@ -123,9 +193,29 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     assert_eq!(body["plan"],serde_json::to_value(&plan)?);
     assert_eq!(body["items"],admitted.items);
     for (index, region) in ["eu","us"].iter().enumerate() {
-        service_discovery::publish_healthy_endpoint(&service, &format!("old-{region}"), None,
+        service_discovery::publish_healthy_endpoint(&service, &format!("old-{region}"), Some("fixture-host"),
             Some(region), Some("old"), &endpoints[index], false).await?;
     }
+    // EU intentionally starts without provenance; US remains a compatible survivor.
+    for (id, port, path) in std::iter::once(("old-us",8080,"/health-old"))
+        .chain(slots.iter().map(|s| (s.candidate_id.as_str(),9090,"/ready-new?readiness=1"))) {
+        seed_health_recipe(&service,id,port,path).await?;
+        super::super::service_recipe::bind(db,id,json!({"archiveId":"immutable-test"})).await?;
+    }
+    let endpoint = snapshot(&service).await?.endpoints.into_iter().find(|e| e.deployment_id == "old-us").unwrap();
+    service_deploy::regional_probe(&state, &service, &endpoint).await?;
+    for mode in [1, 2, 3] {
+        probe_failure.store(mode, Ordering::SeqCst);
+        assert!(service_deploy::regional_probe(&state, &service, &endpoint).await.is_err(),
+            "application failures, redirects and boot placeholders must not satisfy readiness");
+    }
+    probe_failure.store(0, Ordering::SeqCst);
+    let mut changed = endpoint.clone();
+    changed.backend_server_id = Some("other-host".into());
+    assert!(service_deploy::regional_probe(&state, &service, &changed).await.is_err());
+    changed = endpoint.clone();
+    changed.region = Some("other-region".into());
+    assert!(service_deploy::regional_probe(&state, &service, &changed).await.is_err());
     assert_eq!(create(headers.clone(), State(state.clone()), Json(req.clone())).await.0, StatusCode::OK);
     let mut different = req.clone(); different.bake_seconds += 1;
     assert_eq!(create(headers.clone(), State(state.clone()), Json(different)).await.0, StatusCode::CONFLICT);
@@ -134,6 +224,27 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     tick(&state,&service).await?;
     assert_eq!(load(Some(db),&service).await?.unwrap().phase,"preflight");
     lock.rollback().await?;
+    let serving_version = snapshot(&service).await?.version;
+    // Missing/unbound recipes and incompatible retained bindings must block
+    // before any region drain, even though the other region probes healthy.
+    for failure in 0..4 {
+        if failure == 1 { seed_health_recipe(&service,"old-eu",8080,"/health-old").await?; }
+        if failure == 2 {
+            super::super::service_recipe::bind(db,"old-eu",json!({"archiveId":"immutable-test"})).await?;
+            retained_unavailable.store(1,Ordering::SeqCst);
+        }
+        if failure == 3 { retained_unavailable.store(2,Ordering::SeqCst); }
+        tick(&state,&service).await?;
+        let blocked = load(Some(db),&service).await?.unwrap();
+        assert_eq!(blocked.status,"blocked");
+        assert_eq!(blocked.phase,"preflight");
+        let serving = snapshot(&service).await?;
+        assert_eq!(serving.version,serving_version,"failed preflight must not change discovery");
+        assert_eq!(serving.endpoints.len(),2);
+        assert!(serving.endpoints.iter().all(|e| !e.draining));
+        assert_eq!(resume(headers.clone(),State(state.clone()),Path(service.clone())).await.0,StatusCode::ACCEPTED);
+    }
+    retained_unavailable.store(0,Ordering::SeqCst);
     tick(&state,&service).await?; // preflight
     tick(&state,&service).await?; // exclude EU
     let excluded = snapshot(&service).await?;
@@ -164,7 +275,7 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     assert_eq!(item["status"], "blocked");
     assert!(item["error"].as_str().unwrap().contains("uncertain candidate"));
     // A published success left by the prior worker is safe to adopt.
-    service_discovery::publish_healthy_endpoint(&service,&slots[0].candidate_id,None,
+    service_discovery::publish_healthy_endpoint(&service,&slots[0].candidate_id,Some("fixture-host"),
         Some("eu"),Some("new"),&endpoints[2],false).await?;
     assert!(snapshot(&service).await?.endpoints.iter().find(|e|e.deployment_id==slots[0].candidate_id).unwrap().draining);
     assert_eq!(resume(headers.clone(),State(state.clone()),Path(service.clone())).await.0,StatusCode::ACCEPTED);
@@ -230,6 +341,10 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
     second_request.deployment.replica_regions = vec!["us".into(),"eu".into(),"eu".into()];
     let second_plan = Plan::compile(&["us".into(),"eu".into()], &second_slots.iter()
         .map(|s| (s.region.clone(),s.candidate_id.clone())).collect::<Vec<_>>());
+    for slot in &second_slots {
+        seed_health_recipe(&service,&slot.candidate_id,9090,"/ready-new?readiness=1").await?;
+        super::super::service_recipe::bind(db,&slot.candidate_id,json!({"archiveId":"immutable-test"})).await?;
+    }
     db.execute(Statement::from_sql_and_values(DbBackend::Postgres,
         "INSERT INTO regional_service_rollouts(operation_id,service_id,request_hash,deployment_request,target_revision,
          observer_topology,regions,slots,baseline_state,plan,minimum_serving_replicas,bake_seconds,drain_timeout_seconds,status,phase)
@@ -244,7 +359,7 @@ async fn regional_rollout_postgres_restart_drain_and_rollback() -> Result<()> {
             let regional: Vec<_> = second_slots.iter().filter(|s|s.region==current.regions[current.region_index]).collect();
             if let Some(slot) = regional.get(current.slot_index) {
                 update(db,&current,"creating",current.slot_index,None,None,None).await?;
-                service_discovery::publish_healthy_endpoint(&service,&slot.candidate_id,None,
+                service_discovery::publish_healthy_endpoint(&service,&slot.candidate_id,Some("fixture-host"),
                     Some(&slot.region),Some("new"),&endpoints[3+slot.index],false).await?;
             }
         }

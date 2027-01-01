@@ -1,0 +1,35 @@
+# Only tests and packages the disposable probe. No deployment or service writes.
+name: regional-acceptance
+on:
+  submit:
+    paths:
+      - 'examples/regional-acceptance/**'
+      - '.ci/workflows/regional-acceptance.yml'
+      - '.ci/diagnostics/regional-rollout-preflight.yml'
+jobs:
+  build:
+    vm:
+      driver: firecracker
+      build:
+        dockerfile: .ci/image/ci/Dockerfile
+        context: .ci/image/ci
+        size_mb: 6144
+      size_class: small
+      disk_size_gb: 10
+      ttl_seconds: 1800
+    timeout-minutes: 20
+    steps:
+      - name: Test disposable probe and package immutable source identity
+        run: |
+          set -eu
+          python3 -m unittest discover -s examples/regional-acceptance -v
+          mkdir -p dist/regional-acceptance
+          cp examples/regional-acceptance/app.py dist/regional-acceptance/app.py
+          git rev-parse HEAD^{tree} > dist/regional-acceptance/revision.txt
+          sha256sum dist/regional-acceptance/app.py
+          cat dist/regional-acceptance/revision.txt
+      - uses: ci/upload-artifact
+        with:
+          name: regional-acceptance
+          path: dist/regional-acceptance
+          description: Disposable regional rollout probe; deployment requires separate approval.

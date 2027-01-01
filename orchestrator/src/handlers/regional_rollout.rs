@@ -621,17 +621,21 @@ async fn step(state: &AppState, db: &impl ConnectionTrait, mut r: Rollout) -> Re
         "preflight" => {
             let snapshot = snapshot(&r.service_id).await?;
             probe_survivors(state, &r, &snapshot, &region).await?;
-            let old: Vec<String> = snapshot
+            let old: Vec<_> = snapshot
                 .endpoints
                 .iter()
                 .filter(|e| {
                     e.region.as_deref() == Some(&region)
                         && !e.draining
                 })
-                .map(|e| e.deployment_id.clone())
                 .collect();
             if old.is_empty() { bail!("region {region} has no serving rollback capacity"); }
-            r.old.insert(region, old);
+            // Verify rollback capability before withdrawal or lifecycle hooks.
+            // A legacy retained replica must fail here, while it still serves.
+            for endpoint in &old {
+                service_deploy::regional_probe(state, &r.service_id, endpoint).await?;
+            }
+            r.old.insert(region, old.into_iter().map(|e| e.deployment_id.clone()).collect());
             update(db, &r, "exclude_region", 0, None, None, None).await?;
         }
         "exclude_region" => {
@@ -823,7 +827,7 @@ async fn probe_survivors(
         );
     }
     for e in endpoints {
-        service_deploy::regional_probe(state, &r.request, e).await?;
+        service_deploy::regional_probe(state, &r.service_id, e).await?;
     }
     Ok(())
 }
@@ -845,7 +849,7 @@ async fn probe_targets(
                     slot.candidate_id
                 )
             })?;
-        service_deploy::regional_probe(state, &r.request, e).await?;
+        service_deploy::regional_probe(state, &r.service_id, e).await?;
     }
     Ok(())
 }
@@ -920,7 +924,7 @@ async fn rollback_step(state: &AppState, db: &impl ConnectionTrait, r: &Rollout)
     for id in old {
         let endpoint = s.endpoints.iter().find(|e| &e.deployment_id == id)
             .context("retained rollback endpoint is missing")?;
-        service_deploy::regional_probe(state, &r.request, endpoint).await?;
+        service_deploy::regional_probe(state, &r.service_id, endpoint).await?;
     }
     let candidates: Vec<_> = r.slots.iter().filter(|slot| &slot.region == region)
         .filter(|slot| s.endpoints.iter().any(|e| e.deployment_id == slot.candidate_id))

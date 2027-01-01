@@ -514,6 +514,27 @@ pub(crate) async fn exact_runtime_http(
     Ok((metadata, response))
 }
 
+/// Readiness travels through Cloud's authenticated exact-runtime transport, not
+/// the VM's advertised host port or an end-user login/proxy page. The returned
+/// binding lets callers reject placement changes and reset stabilization when
+/// the runtime changes. Neither request starts a stopped VM.
+pub(crate) async fn probe_deployment_health(
+    state: &AppState, deployment_id: &str, guest_port: u16, path: &str,
+    timeout: std::time::Duration,
+) -> Result<(RetainedDeploymentBinding, ExactRuntimeHttpResponse)> {
+    tokio::time::timeout(timeout, async {
+        let binding = observe_retained_deployment(state, deployment_id, guest_port).await?;
+        let request = ExactRuntimeHttpRequest {
+            expected_backend_server_id: binding.backend_server_id.clone(),
+            expected_backend_sandbox_id: binding.backend_sandbox_id.clone(),
+            port: guest_port, method: "GET".into(), path: path.into(),
+            headers: vec![("accept".into(), "application/json".into())],
+        };
+        let (metadata, _response) = exact_runtime_http(state, deployment_id, &request, Vec::new().into()).await?;
+        Ok((binding, metadata))
+    }).await.context("exact-runtime health probe timed out")?
+}
+
 pub(crate) async fn observe_retained_deployment(
     state: &AppState, deployment_id: &str, guest_port: u16,
 ) -> Result<RetainedDeploymentBinding> {
@@ -523,8 +544,12 @@ pub(crate) async fn observe_retained_deployment(
     url.path_segments_mut().map_err(|_| anyhow::anyhow!("Invalid Cloud URL"))?
         .pop_if_empty().push(deployment_id).push("binding");
     url.query_pairs_mut().append_pair("port", &guest_port.to_string());
-    let binding: RetainedDeploymentBinding = authorized_request(state, state.http_client.get(url))
-        .send().await?.error_for_status()?.json().await?;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10)).build()?;
+    let response = authorized_request(state, client.get(url)).send().await?.error_for_status()?;
+    anyhow::ensure!(response.status() == reqwest::StatusCode::OK, "retained binding observation must not redirect");
+    let binding: RetainedDeploymentBinding = response
+        .json().await?;
     anyhow::ensure!(binding.deployment_id == deployment_id && binding.guest_port == guest_port
         && [&binding.archive_id, &binding.backend_server_id, &binding.backend_sandbox_id,
             &binding.node_id, &binding.region, &binding.deployment_environment, &binding.placement_pool]
@@ -1066,6 +1091,80 @@ mod tests {
 
     use super::{create_deployment, CreateDeploymentRequest, DeploymentHealthcheckUrls};
     use crate::AppState;
+
+    #[tokio::test]
+    async fn health_probe_uses_exact_runtime_without_connecting_to_vm_port() -> Result<()> {
+        use base64::Engine;
+        use axum::{body::Body, extract::Query, http::HeaderMap, response::IntoResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let mode = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/internal/orchestration/deployments/probe/binding", axum::routing::get({
+                let mode = mode.clone();
+                move |headers: HeaderMap, Query(query): Query<std::collections::HashMap<String,String>>| {
+                    let mode = mode.clone();
+                    async move {
+                    assert_eq!(headers["authorization"], "Bearer test");
+                    if mode.load(Ordering::SeqCst) == 4 && !query.contains_key("redirected") {
+                        return axum::response::Redirect::temporary("/internal/orchestration/deployments/probe/binding?port=8080&redirected=1").into_response();
+                    }
+                    Json(json!({"deploymentId":"probe","archiveId":"archive",
+                        "backendServerId":"eu-host","backendSandboxId":"sb-probe","nodeId":"eu-node",
+                        "region":"EU","deploymentEnvironment":"stage","placementPool":"platform",
+                        "guestPort":8080,"hostLocalUrl":"http://127.0.0.1:1","observedAt":"2026-12-20T00:00:00Z"})).into_response()
+                    }
+                }
+            }))
+            .route("/internal/orchestration/deployments/probe/http-request", post({
+                let mode = mode.clone();
+                move |headers: HeaderMap| {
+                    let mode = mode.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer test");
+                        let request: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(headers["x-heyo-runtime-request"].as_bytes()).unwrap()).unwrap();
+                        assert_eq!(request["expectedBackendServerId"], "eu-host");
+                        assert_eq!(request["expectedBackendSandboxId"], "sb-probe");
+                        assert_eq!(request["port"], 8080);
+                        assert_eq!(request["method"], "GET");
+                        assert_eq!(request["path"], "/health?readiness=1");
+                        let mode = mode.load(Ordering::SeqCst);
+                        if mode == 3 { tokio::time::sleep(Duration::from_secs(1)).await; }
+                        let metadata = json!({"backendServerId":"eu-host",
+                            "backendSandboxId":if mode == 2 {"sb-replaced"} else {"sb-probe"},
+                            "status":if mode == 1 {503} else {200},"headers":[["X-Heyo-Boot","starting"]]});
+                        axum::response::Response::builder().status(200)
+                            .header("x-heyo-runtime-response", base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                .encode(serde_json::to_vec(&metadata).unwrap()))
+                            .body(Body::empty()).unwrap()
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = serde_json::from_value(json!({"server_port":0,"database_url":"postgres://unused",
+            "agent_provider":"test","agent_model":"test","agent_api_key":"","agent_timeout_seconds":1,
+            "agent_max_iterations":1,"jwt_secret":"test","cloud_internal_url":base,"internal_api_key":"test"}))?;
+        let state = AppState { config: Arc::new(config), http_client: reqwest::Client::new(),
+            worker_id: Arc::new("test".into()), ci_workspace_cache: Default::default() };
+        let probe = || super::probe_deployment_health(&state,"probe",8080,"/health?readiness=1",Duration::from_millis(500));
+        let (binding, response) = probe().await?;
+        assert_eq!(binding.backend_sandbox_id, "sb-probe");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers, vec![("X-Heyo-Boot".into(), "starting".into())]);
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(probe().await?.1.status, 503, "transport success must preserve application failure");
+        mode.store(2, Ordering::SeqCst);
+        assert!(probe().await.is_err(), "replacement runtime must not satisfy the pinned request");
+        mode.store(3, Ordering::SeqCst);
+        assert!(probe().await.is_err(), "the whole probe must respect its deadline");
+        mode.store(4, Ordering::SeqCst);
+        assert!(probe().await.is_err(), "binding redirects must not be followed even to a valid binding");
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn exact_runtime_http_streams_and_never_falls_back_or_follows_redirects() -> Result<()> {

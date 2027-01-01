@@ -96,7 +96,8 @@ jobs:
               snapshots.append(snapshot)
               accepting = {peer(e['url']) for e in snapshot['endpoints'] if e['healthStatus'] == 'healthy' and not e['draining']}
               covered = {e.get('region') for e in snapshot['endpoints'] if e['healthStatus'] == 'healthy' and not e['draining']}
-              if not {'us3', 'eu1'}.issubset(covered):
+              # Placement uses US; us3 is the gateway/backend identity.
+              if not {'US', 'eu1'}.issubset(covered):
                   problems.append(f'{region}: healthy baseline replicas do not cover both regions')
               admin = f'https://admin.{region}.heyo.work'
               admin_token = os.environ[region.upper() + '_TOKEN']
