@@ -24,6 +24,7 @@ class ProbeTests(unittest.TestCase):
     def get(self, path, request_id=""):
         request = urllib.request.Request(self.base + path, headers={"X-Acceptance-Request": request_id})
         with urllib.request.urlopen(request, timeout=3) as response:
+            self.assertEqual(response.headers.get_all("X-Heyo-Revision"), ["immutable-revision"])
             return json.load(response)
 
     def test_held_request_records_admission_before_completion(self):
@@ -48,6 +49,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.get("/events")["active"], 0)
 
     def test_invalid_delay_never_admitted_and_unhealthy_is_real_503(self):
+        self.assertEqual(self.get("/health")["revision"], "immutable-revision")
         for value in ["-1", "30001", "NaN", "0&hold_ms=1"]:
             with self.assertRaises(urllib.error.HTTPError) as error:
                 self.get("/?hold_ms=" + value)
