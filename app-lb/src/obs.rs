@@ -184,14 +184,28 @@ pub(crate) fn env_usize(name: &str, default: usize) -> usize {
 /// Anything left over is a real error: a scheme that isn't HTTP, or no host at
 /// all. Reported rather than repaired, since there is no defensible guess.
 fn ingest_endpoint(raw: &str) -> Result<String, String> {
+    if let Some(id) = raw.strip_prefix("deployment://") {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(format!(
+                "{raw:?} needs a managed deployment id: 1–128 letters, digits, '-' or '_'"
+            ));
+        }
+        return Ok(raw.to_owned());
+    }
     let with_scheme = if raw.contains("://") {
         raw.to_string()
     } else {
         format!("http://{raw}")
     };
 
-    let mut url = reqwest::Url::parse(&with_scheme)
-        .map_err(|e| format!("{raw:?} is not a URL ({e}); expected something like http://127.0.0.1:9500"))?;
+    let mut url = reqwest::Url::parse(&with_scheme).map_err(|e| {
+        format!("{raw:?} is not a URL ({e}); expected something like http://127.0.0.1:9500")
+    })?;
 
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
@@ -296,6 +310,7 @@ pub fn from_env() -> Result<Option<Obs>, String> {
         events: env_flag("APP_LB_OBS_EVENTS", true).then(|| sink.clone()),
         shipper: Shipper {
             config,
+            managed: None,
             rx: Mutex::new(Some(rx)),
             stats: stats.clone(),
         },
@@ -478,10 +493,7 @@ impl Access<'_> {
     /// [`LogSink::send_access`], which supplies it.
     pub fn into_record(self, lb_deployment: &str) -> Record {
         // A transfer URL's path is its credential; never log it.
-        let path = truncate(
-            crate::transfers::redact(self.path).into_owned(),
-            MAX_PATH,
-        );
+        let path = truncate(crate::transfers::redact(self.path).into_owned(), MAX_PATH);
         let ms = self.duration.as_secs_f64() * 1000.0;
         let status = self.status;
         let message = match status {
@@ -617,9 +629,7 @@ impl<S: Subscriber> Layer<S> for EventLayer {
         event.record(&mut visitor);
         // The target says which subsystem spoke, which is most of what a bare
         // message leaves out.
-        visitor
-            .fields
-            .insert("target".into(), meta.target().into());
+        visitor.fields.insert("target".into(), meta.target().into());
 
         self.sink.send(Record {
             ts: now_millis(),
@@ -632,9 +642,7 @@ impl<S: Subscriber> Layer<S> for EventLayer {
             source: EVENT_SOURCE,
             level: level_name(meta.level()),
             message: truncate(
-                visitor
-                    .message
-                    .unwrap_or_else(|| meta.target().to_string()),
+                visitor.message.unwrap_or_else(|| meta.target().to_string()),
                 MAX_MESSAGE,
             ),
             fields: Some(serde_json::Value::Object(visitor.fields)),
@@ -728,6 +736,11 @@ struct Batch<'a> {
 /// Drains the queue into app-obs.
 pub struct Shipper {
     config: ObsConfig,
+    /// Resolve the local collector and check its secret binding for every batch.
+    pub managed: Option<(
+        Arc<crate::registry::Registry>,
+        Arc<crate::secrets::SecretStore>,
+    )>,
     /// Taken by `start`. In a `Mutex<Option<_>>` because pingora hands a
     /// background service `&self`, so the receive end cannot simply be owned.
     rx: Mutex<Option<mpsc::Receiver<Record>>>,
@@ -792,10 +805,66 @@ impl Shipper {
             records: batch,
         };
 
-        let mut request = client.post(&self.config.endpoint).json(&body);
-        if let Some(token) = &self.config.token {
-            request = request.bearer_auth(token);
+        let mut backend_slot = None;
+        let request = if let Some(id) = self.config.endpoint.strip_prefix("deployment://") {
+            let target = self.managed.as_ref().and_then(|(registry, secrets)| {
+                let dep = registry.get(id)?;
+                if dep.spec.namespace != crate::config::DEFAULT_NAMESPACE {
+                    return None;
+                }
+                let vm = dep.spec.vm.as_ref()?;
+                let binding = vm
+                    .env_from
+                    .iter()
+                    .rev()
+                    .find(|r| r.env_name() == "APP_OBS_INGEST_TOKEN")?;
+                // A removed or blank binding still revokes shipping, but a
+                // rotated value belongs to the next replica, not this one.
+                secrets
+                    .resolve(&binding.secret_ref())
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())?;
+                dep.backends().iter().find_map(|backend| {
+                    if backend.tls || !backend.is_available() {
+                        return None;
+                    }
+                    let token = secrets.collector_token(
+                        id,
+                        backend.allocation_name.as_deref()?,
+                        &backend.sandbox_id,
+                    )?;
+                    if token.trim().is_empty() {
+                        return None;
+                    }
+                    let mut authorization =
+                        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+                    authorization.set_sensitive(true);
+                    backend_slot = Some(backend.try_hold()?);
+                    Some(
+                        client
+                            .post(format!("http://{}/ingest", backend.address))
+                            .header(reqwest::header::AUTHORIZATION, authorization),
+                    )
+                })
+            });
+            let Some(request) = target else {
+                self.mark(
+                    false,
+                    count,
+                    "managed collector unavailable or missing ingest credential",
+                );
+                batch.clear();
+                return;
+            };
+            request
+        } else {
+            let request = client.post(&self.config.endpoint);
+            match &self.config.token {
+                Some(token) => request.bearer_auth(token),
+                None => request,
+            }
         }
+        .json(&body);
 
         match request.send().await {
             // 202, in app-obs's case: queued, not yet on disk.
@@ -803,6 +872,7 @@ impl Shipper {
             Ok(response) => self.mark(false, count, &format!("HTTP {}", response.status())),
             Err(e) => self.mark(false, count, &error_chain(&e)),
         }
+        drop(backend_slot);
         batch.clear();
     }
 }
@@ -842,6 +912,7 @@ impl BackgroundService for Shipper {
         // `run_forever`, which may fork to daemonize, and a client's connection
         // pool would not survive that.
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
@@ -859,7 +930,7 @@ impl BackgroundService for Shipper {
             endpoint = %self.config.endpoint,
             batch = self.config.batch,
             flush_secs = self.config.flush.as_secs(),
-            authenticated = self.config.token.is_some(),
+            authenticated = self.config.token.is_some() || self.config.endpoint.starts_with("deployment://"),
             // Which app-obs partition app-lb's own lines will appear under. Worth
             // one field at startup: the alternative is looking for a deployment id
             // in app-obs that you have to already know the value of.
@@ -924,7 +995,10 @@ impl BackgroundService for Shipper {
             }
         }
         let last = self.flush(&client, &mut batch);
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, last).await.is_err() {
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, last)
+            .await
+            .is_err()
+        {
             tracing::warn!(
                 records = batch.len(),
                 "app-obs did not answer the final flush in time; abandoning it",
@@ -943,12 +1017,382 @@ mod tests {
         LogSink::new(64, Arc::from(LB_DEPLOYMENT))
     }
 
+    fn managed_shipper(
+        dir: &tempfile::TempDir,
+    ) -> (
+        Shipper,
+        Arc<crate::deployment::Deployment>,
+        Arc<crate::secrets::SecretStore>,
+    ) {
+        let registry = Arc::new(crate::registry::Registry::new(dir.path().join("state")));
+        let secrets = Arc::new(crate::secrets::SecretStore::new(
+            dir.path().join("secrets"),
+            None,
+        ));
+        secrets.put(
+            serde_json::from_value(serde_json::json!({"id":"superseded", "data":{"token":"old"}}))
+                .unwrap(),
+        );
+        let dep = registry.upsert(
+            serde_json::from_value(serde_json::json!({
+                "id":"collector", "routes":[], "vm":{"driver":"firecracker", "port":8080,
+                    "env_from":[
+                        {"secret":"superseded","as":"APP_OBS_INGEST_TOKEN"},
+                        {"secret":"ingest","as":"APP_OBS_INGEST_TOKEN"}
+                    ]}
+            }))
+            .unwrap(),
+        );
+        let (sink, rx) = sink();
+        let shipper = Shipper {
+            config: ObsConfig {
+                endpoint: ingest_endpoint("deployment://collector").unwrap(),
+                token: None,
+                host: None,
+                deployment: "gateway".into(),
+                queue_capacity: 1,
+                batch: 1,
+                flush: Duration::from_secs(1),
+            },
+            managed: Some((registry, secrets.clone())),
+            rx: Mutex::new(Some(rx)),
+            stats: sink.stats,
+        };
+        (shipper, dep, secrets)
+    }
+
+    fn collector_info(id: &str, token: Option<&str>) -> heyo_sdk::SandboxInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("sb-{id}"), "name": id, "status": "running", "status_changed_at": "",
+            "env_vars": token.map(|token| serde_json::json!({"APP_OBS_INGEST_TOKEN": token}))
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn managed_collector_pins_are_private_and_immutable() {
+        use crate::secrets::{SecretStore, derive_key};
+        let dir = tempfile::tempdir().unwrap();
+        let (_, dep, _) = managed_shipper(&dir);
+        let path = dir.path().join("private");
+        let key = derive_key("test-key");
+        let store = SecretStore::new(&path, Some(key.clone()));
+        let env = collector_info("one", Some("private-fixture"))
+            .env_vars
+            .unwrap();
+        let other = collector_info("one", Some("other")).env_vars.unwrap();
+        // Force a write failure after loading the empty store. The failed
+        // reservation must not authorize anything or block a repaired retry.
+        assert!(
+            store
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+        let pins_path = dir.path().join("private.collector-pins");
+        std::fs::create_dir(&pins_path).unwrap();
+        assert!(store.pin_collector(&dep.spec, "one", &other).is_err());
+        std::fs::remove_dir(&pins_path).unwrap();
+        store.pin_collector(&dep.spec, "one", &env).unwrap();
+        assert!(store.pin_collector(&dep.spec, "one", &other).is_err());
+        assert!(
+            store
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+        assert!(store.confirm_collector(&dep.spec, "one", "one").is_err());
+        store.confirm_collector(&dep.spec, "one", "sb-one").unwrap();
+        assert!(
+            store
+                .confirm_collector(&dep.spec, "one", "sb-other")
+                .is_err()
+        );
+        assert!(store.list(None).is_empty());
+        assert!(
+            !std::fs::read_to_string(dir.path().join("private.collector-pins"))
+                .unwrap()
+                .contains("private-fixture")
+        );
+        let restored = SecretStore::new(&path, Some(key));
+        assert_eq!(
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .as_deref(),
+            Some("private-fixture")
+        );
+        assert!(restored.collector_token("other", "one", "sb-one").is_none());
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-other")
+                .is_none()
+        );
+        let locked = SecretStore::new(&path, None);
+        assert!(
+            locked
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+        assert!(locked.pin_collector(&dep.spec, "two", &env).is_err());
+        let later = crate::deployment::now_secs() + 86401;
+        restored.prune_collector_pins([collector_info("one", None)].iter(), later);
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .is_some()
+        );
+        let mut reused = collector_info("one", None);
+        reused.id = "sb-other".into();
+        restored.prune_collector_pins([reused].iter(), later);
+        assert!(
+            restored
+                .collector_token("collector", "one", "sb-one")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_collector_receives_authenticated_access_after_backend_replacement() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut shipper, dep, mut secrets) = managed_shipper(&dir);
+        let client = reqwest::Client::new();
+        let mut servers = Vec::new();
+        let (tx, mut seen) = mpsc::channel(2);
+        for (id, token) in [("first", "fixture"), ("replacement", "rotated")] {
+            secrets.put(
+                serde_json::from_value(serde_json::json!({
+                    "id":"ingest", "data":{"token":token}
+                }))
+                .unwrap(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let info = collector_info(id, Some(token));
+            secrets
+                .pin_collector(&dep.spec, id, info.env_vars.as_ref().unwrap())
+                .unwrap();
+            secrets.confirm_collector(&dep.spec, id, &info.id).unwrap();
+            let mut vm = Arc::new(crate::deployment::VmBackend::from_sandbox(&info, address));
+            let mut duplicate = collector_info(id, Some(token));
+            duplicate.id = "sb-other".into();
+            let unpinned = Arc::new(crate::deployment::VmBackend::from_sandbox(
+                &duplicate, address,
+            ));
+            dep.set_backends(vec![unpinned.clone(), vm.clone()]);
+            let tx = tx.clone();
+            let app = Router::new().route(
+                "/ingest",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        let tx = tx.clone();
+                        async move {
+                            let status =
+                                if headers.get("authorization").and_then(|v| v.to_str().ok())
+                                    == Some(format!("Bearer {token}").as_str())
+                                {
+                                    StatusCode::ACCEPTED
+                                } else {
+                                    StatusCode::UNAUTHORIZED
+                                };
+                            tx.send((id, body, status)).await.unwrap();
+                            status
+                        }
+                    },
+                ),
+            );
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+            shipper
+                .flush(
+                    &client,
+                    &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                )
+                .await;
+            let (receiver, body, status) = seen.try_recv().unwrap();
+            assert_eq!(unpinned.in_flight(), 0);
+            assert_eq!(receiver, id);
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["records"][0]["deployment"], "retail");
+            assert!(!format!("{vm:?}").contains(token));
+            // Rotation precedes cutover. The existing process still expects
+            // its startup token, including after app-lb rebuilds its pool.
+            secrets.put(
+                serde_json::from_value(serde_json::json!({
+                    "id":"ingest", "data":{"token":"next-generation"}
+                }))
+                .unwrap(),
+            );
+            for rebuilt in [false, true] {
+                if rebuilt {
+                    secrets.persist().unwrap();
+                    secrets = Arc::new(crate::secrets::SecretStore::new(secrets.path(), None));
+                    secrets.load().unwrap();
+                    shipper.managed.as_mut().unwrap().1 = secrets.clone();
+                    let info = collector_info(id, Some("next-generation"));
+                    vm = Arc::new(
+                        crate::deployment::VmBackend::from_sandbox(&info, address)
+                            .readdressed(address),
+                    );
+                    dep.set_backends(vec![vm.clone()]);
+                }
+                shipper
+                    .flush(
+                        &client,
+                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                    )
+                    .await;
+                let (receiver, _, status) = seen.try_recv().unwrap();
+                assert_eq!(receiver, id);
+                assert_eq!(
+                    status,
+                    StatusCode::ACCEPTED,
+                    "rotated secret must not reach the old process"
+                );
+            }
+            // None of these states may admit a new batch, even though the
+            // collector is still listening and an earlier binding exists.
+            for unavailable in ["unhealthy", "draining", "missing-pin", "missing-token"] {
+                vm.set_healthy(unavailable != "unhealthy");
+                vm.set_draining(unavailable == "draining");
+                if unavailable == "missing-pin" {
+                    dep.set_backends(vec![unpinned.clone()]);
+                } else {
+                    dep.set_backends(vec![vm.clone()]);
+                }
+                if unavailable == "missing-token" {
+                    secrets.put(
+                        serde_json::from_value(serde_json::json!({
+                            "id":"ingest", "data":{}
+                        }))
+                        .unwrap(),
+                    );
+                }
+                shipper
+                    .flush(
+                        &client,
+                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                    )
+                    .await;
+                assert!(seen.try_recv().is_err(), "delivered while {unavailable}");
+            }
+        }
+        assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 6);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 8);
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_collector_holds_admission_until_delivery_or_cancellation() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let dir = tempfile::tempdir().unwrap();
+        let (shipper, dep, secrets) = managed_shipper(&dir);
+        let shipper = Arc::new(shipper);
+        secrets.put(
+            serde_json::from_value(serde_json::json!({
+                "id":"ingest", "data":{"token":"fixture"}
+            }))
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        secrets
+            .pin_collector(
+                &dep.spec,
+                "collector",
+                &std::collections::HashMap::from([(
+                    "APP_OBS_INGEST_TOKEN".into(),
+                    "fixture".into(),
+                )]),
+            )
+            .unwrap();
+        secrets
+            .confirm_collector(&dep.spec, "collector", "sb-collector")
+            .unwrap();
+        let vm = Arc::new(crate::deployment::VmBackend::from_sandbox(
+            &collector_info("collector", Some("fixture")),
+            listener.local_addr().unwrap(),
+        ));
+        dep.set_backends(vec![vm.clone()]);
+        let (tx, mut seen) = mpsc::channel(2);
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = release.clone();
+        let app = Router::new().route(
+            "/ingest",
+            post(move || {
+                let tx = tx.clone();
+                let gate = gate.clone();
+                async move {
+                    tx.send(()).await.unwrap();
+                    gate.acquire().await.unwrap().forget();
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for cancel in [false, true] {
+            vm.set_draining(false);
+            let sending = shipper.clone();
+            let http = client.clone();
+            let delivery = tokio::spawn(async move {
+                sending
+                    .flush(
+                        &http,
+                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                    )
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vm.in_flight(), 1, "rollout must see the blocked ingest");
+            vm.set_draining(true);
+            shipper
+                .flush(
+                    &client,
+                    &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                )
+                .await;
+            assert!(
+                seen.try_recv().is_err(),
+                "draining backend admitted a new ingest"
+            );
+            assert_eq!(vm.in_flight(), 1);
+            if cancel {
+                delivery.abort();
+                assert!(delivery.await.unwrap_err().is_cancelled());
+                release.add_permits(1);
+            } else {
+                release.add_permits(1);
+                tokio::time::timeout(Duration::from_secs(5), delivery)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(
+                vm.in_flight(),
+                0,
+                "completed or cancelled delivery must release its slot"
+            );
+        }
+        assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 1);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
     /// The value written here is nearly always copied from an *address*, so the
     /// forms people actually type have to work rather than fail at the first
     /// flush with reqwest's `builder error`.
     #[test]
     fn an_address_is_accepted_as_readily_as_a_url() {
         let cases = [
+            ("deployment://app-obs-us3", "deployment://app-obs-us3"),
             // What a URL looks like.
             ("http://127.0.0.1:9500", "http://127.0.0.1:9500/ingest"),
             ("http://127.0.0.1:9500/", "http://127.0.0.1:9500/ingest"),
@@ -965,7 +1409,10 @@ mod tests {
             ("http://0.0.0.0:9500", "http://127.0.0.1:9500/ingest"),
             ("[::]:9500", "http://[::1]:9500/ingest"),
             // app-obs behind a proxy on a path prefix.
-            ("https://obs.example.com/collector", "https://obs.example.com/collector/ingest"),
+            (
+                "https://obs.example.com/collector",
+                "https://obs.example.com/collector/ingest",
+            ),
         ];
         for (raw, expected) in cases {
             assert_eq!(ingest_endpoint(raw).as_deref(), Ok(expected), "for {raw:?}");
@@ -976,7 +1423,17 @@ mod tests {
     fn an_unusable_endpoint_says_what_is_wrong_with_it() {
         // Each message has to name the offending value, because it is read out of
         // a startup log by somebody who just edited a supervisor unit.
-        for raw in ["", "http://", "ftp://obs:9500", "not a url at all"] {
+        for raw in [
+            "",
+            "http://",
+            "ftp://obs:9500",
+            "not a url at all",
+            "deployment://",
+            "deployment://collector/ingest",
+            "deployment:// collector",
+            "deployment://collector?token=x",
+            "deployment://collector.example",
+        ] {
             let err = ingest_endpoint(raw).expect_err("should be rejected: {raw:?}");
             assert!(err.contains(&format!("{raw:?}")), "{raw:?} -> {err}");
         }
@@ -1018,11 +1475,19 @@ mod tests {
     #[test]
     fn request_outcomes_map_onto_the_levels_app_obs_counts() {
         assert_eq!(access_level(Some(200)), "info");
-        assert_eq!(access_level(Some(302)), "info", "a sign-in redirect is not a fault");
+        assert_eq!(
+            access_level(Some(302)),
+            "info",
+            "a sign-in redirect is not a fault"
+        );
         assert_eq!(access_level(Some(404)), "warn");
         assert_eq!(access_level(Some(499)), "warn");
         assert_eq!(access_level(Some(500)), "error");
-        assert_eq!(access_level(Some(999)), "error", "out of range joins the 5xx side");
+        assert_eq!(
+            access_level(Some(999)),
+            "error",
+            "out of range joins the 5xx side"
+        );
         // No response written at all: every upstream failed, or the cold start
         // timed out. The worst outcome there is, so it must not read as a 2xx.
         assert_eq!(access_level(None), "error");
@@ -1134,9 +1599,9 @@ mod tests {
         assert_eq!(&*lb_deployment(Some("_lb.eu1")).unwrap(), "_lb.eu1");
 
         for bad in [
-            "lb/us2",     // a path separator: the id becomes a directory name
-            "..",         // all dots: a relative path component
-            "lb us2",     // a space
+            "lb/us2", // a path separator: the id becomes a directory name
+            "..",     // all dots: a relative path component
+            "lb us2", // a space
             "lb:us2",
             "lb\u{2019}", // non-ASCII
         ] {
@@ -1179,7 +1644,11 @@ mod tests {
         // `docker build` output can contain a single absurd line (a minified
         // bundle, a base64 blob); one must not decide the batch size.
         let long = job_line("artifacts", "job-7", "x".repeat(MAX_MESSAGE * 3));
-        assert!(long.message.len() <= MAX_MESSAGE + 3, "got {}", long.message.len());
+        assert!(
+            long.message.len() <= MAX_MESSAGE + 3,
+            "got {}",
+            long.message.len()
+        );
         assert!(long.message.ends_with('…'));
     }
 

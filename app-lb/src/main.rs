@@ -1721,12 +1721,13 @@ fn main() {
     server.add_service(tombstone_svc);
     server.add_service(background_service(
         "discovery",
-        discovery::DiscoveryWatcher::new(discovery_cfg, registry, secrets),
+        discovery::DiscoveryWatcher::new(discovery_cfg, registry.clone(), secrets.clone()),
     ));
     // Log shipping, when `APP_LB_OBS_URL` is set. Pointedly *not* a dependency of
     // the proxy handle below: whether this service is running, and whether app-obs
     // answers it, must make no difference to serving traffic.
-    if let Some(obs) = obs {
+    if let Some(mut obs) = obs {
+        obs.shipper.managed = Some((registry, secrets));
         server.add_service(background_service("obs", obs.shipper));
     }
     // Detection, on the same terms as log shipping: deliberately not a

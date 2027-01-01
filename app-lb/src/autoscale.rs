@@ -308,7 +308,8 @@ impl Autoscaler {
         self.rollout_gate.write().await
     }
 
-    pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<String, String> {
+    /// Err means no create reached the runtime. Ok(None) is an uncertain outcome.
+    pub async fn create_candidate(&self, spec: &crate::config::DeploymentSpec, name: &str) -> Result<Option<String>, String> {
         let _permit = self.creates.acquire().await;
         if spec.vm_spec().image.as_deref().is_some_and(|name| self.registry.image_tombstones.excluded(name)) {
             return Err("image is tombstoned or its lifecycle authority is unavailable".into());
@@ -316,6 +317,7 @@ impl Autoscaler {
         crate::disks::backups::pin_restore(&self.registry, spec)?;
         self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
+        self.secrets.pin_collector(spec, name, &env)?;
         self.registry.generated_tags.begin_allocation(spec, name)?;
         let id = match self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
             spec.scaling.idle_action == IdleAction::Suspend).await {
@@ -323,16 +325,27 @@ impl Autoscaler {
             Err(error) => {
                 if error.never_reached_the_daemon() {
                     self.registry.generated_tags.cancel_allocation(spec, name)?;
+                    return Err(error.to_string());
                 }
-                return Err(error.to_string());
+                return Ok(None);
             }
         };
+        if let Err(error) = self.secrets.confirm_collector(spec, name, &id) {
+            // Creation succeeded. Preserve the ID even if readiness must fail.
+            tracing::warn!(%error, deployment=%spec.id, "candidate collector credential not confirmed");
+        }
         if let Err(error) = self.registry.generated_tags.settle_allocation(spec, name, &id) {
             // The durable name snapshot is reconciled from fleet inventory.
             // Do not lose the successful runtime ID or trigger another create.
             tracing::warn!(%error, deployment=%spec.id, "candidate tagging will retry from inventory");
         }
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    pub fn candidate_identity_confirmed(&self, spec: &crate::config::DeploymentSpec, info: &SandboxInfo) -> bool {
+        spec.namespace != crate::config::DEFAULT_NAMESPACE
+            || !spec.vm_spec().env_from.iter().any(|r| r.env_name() == "APP_OBS_INGEST_TOKEN")
+            || self.secrets.collector_token(&spec.id, &info.name, &info.id).is_some()
     }
 
     fn secret_env(&self, spec: &crate::config::VmSpec) -> Result<HashMap<String, String>, vm::VmError> {
@@ -1633,7 +1646,7 @@ impl Autoscaler {
             tracing::info!(deployment = %d.spec.id, sandbox = %a.sandbox_id, %addr, "adopted VM joined the pool");
             // Always the current revision: an adopted VM is never rolled.
             joined.push(Arc::new(
-                VmBackend::new(a.sandbox_id.clone(), addr).with_revision(Some(d.current_revision())),
+                VmBackend::from_sandbox(info, addr).with_revision(Some(d.current_revision())),
             ));
         }
         if !joined.is_empty() {
@@ -1864,7 +1877,7 @@ impl Autoscaler {
                     self.forget_suspended(d, &p.sandbox_id);
                 }
                 promoted.push(Arc::new(
-                    VmBackend::new(p.sandbox_id.clone(), addr).with_revision(p.revision.clone()),
+                    VmBackend::from_sandbox(info, addr).with_revision(p.revision.clone()),
                 ));
                 continue;
             }
@@ -2083,6 +2096,9 @@ impl Autoscaler {
                 tracing::error!(deployment=%d.spec.id, operation=%intent.operation_id, "allocation receipt changed sandbox identity");
                 continue;
             }
+            if let Err(error) = self.secrets.confirm_collector(&d.spec, &attempt.name, &id) {
+                tracing::warn!(%error, deployment=%d.spec.id, "recovered collector credential not confirmed");
+            }
             if let Err(error) = self.registry.generated_tags.settle_allocation(&d.spec, &attempt.name, &id) {
                 tracing::warn!(%error, deployment=%d.spec.id, "cannot catalogue recovered allocation");
                 continue;
@@ -2131,6 +2147,7 @@ impl Autoscaler {
             }
         }
         let secret_env = self.secret_env(d.spec.vm_spec())?;
+        self.secrets.pin_collector(&d.spec, &name, &secret_env).map_err(vm::VmError::Runtime)?;
         let stateful = d.spec.scaling.idle_action == IdleAction::Suspend;
         let prepared = if d.spec.vm_spec().correlated_creates {
             let request = self.vms().prepare_create(d.spec.vm_spec(), name.clone(), seed, owner, secret_env.clone(), stateful).await?;
@@ -2156,6 +2173,9 @@ impl Autoscaler {
         };
         match result {
             Ok((id, receipt)) => {
+                if let Err(error) = self.secrets.confirm_collector(&d.spec, &attempt_name, &id) {
+                    tracing::warn!(%error, deployment=%d.spec.id, "collector credential not confirmed");
+                }
                 self.registry.generated_tags.settle_allocation(&d.spec, &attempt_name, &id).map_err(vm::VmError::Runtime)?;
                 d.mutate_state(|s| { s.create_attempts[attempt].sandbox_id=Some(id.clone()); s.create_attempts[attempt].receipt=receipt.clone(); });
                 if self.registry.persist_one(&d.spec.id).is_err() {
@@ -3058,6 +3078,8 @@ impl Autoscaler {
             }
         };
 
+        // A suspended Firecracker collector still owns its credential.
+        self.secrets.prune_collector_pins(fleet.iter().chain(&inactive), now_secs());
         let deployments = self.registry.deployments();
 
         // Everything of ours the daemon does not report as running, from either
@@ -3283,7 +3305,7 @@ impl Autoscaler {
                         .entry(owner.to_string())
                         .or_default()
                         .push(Arc::new(
-                            VmBackend::new(info.id.clone(), addr)
+                            VmBackend::from_sandbox(info, addr)
                                 .with_revision(Some(d.adopted_revision(&info.id))),
                         ));
                 }
@@ -4208,6 +4230,7 @@ pub(crate) mod tests {
             "promoted {took:?} after the daemon said Running; a full tick alone would be ~1.7s"
         );
         assert!(registry.get("demo").unwrap().pending().is_empty());
+        assert_eq!(d.backends()[0].allocation_name.as_deref(), Some("fast-boot-under-test"));
         let _ = stop.send(true);
         let _ = task.await;
     }
@@ -6254,6 +6277,7 @@ pub(crate) mod tests {
             let got = tokio::time::timeout(Duration::from_secs(2), held).await
                 .expect("adoption wakes the held request").unwrap();
             assert!(got.is_some(), "and hands it the adopted VM");
+            assert_eq!(d.backends()[0].allocation_name.as_deref(), Some("applb-demo-000000000001"));
             server.abort();
             vm_server.abort();
             let _ = adopted.borrow_and_update();

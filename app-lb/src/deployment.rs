@@ -35,6 +35,8 @@ pub struct VmBackend {
     pub address: String,
     pub tls: bool,
     pub sni: String,
+    /// Lookup hint only. A name alone cannot authorize collector delivery.
+    pub allocation_name: Option<String>,
     /// Makes checking admission and reserving an in-flight slot atomic with an
     /// operator drain. Selection itself is intentionally lock-free and may be
     /// stale; [`try_acquire`](Self::try_acquire) is the authoritative gate.
@@ -95,6 +97,12 @@ impl VmBackend {
         Self::with_peer(sandbox_id, address.clone(), address, false, String::new())
     }
 
+    pub fn from_sandbox(info: &heyo_sdk::SandboxInfo, addr: SocketAddr) -> Self {
+        let mut backend = Self::new(info.id.clone(), addr);
+        backend.allocation_name = Some(info.name.clone());
+        backend
+    }
+
     /// The same VM at a new address: a libvirt guest whose forwarded host port
     /// moved when the daemon reattached it (see [`crate::vm::routable_addr`]).
     ///
@@ -104,6 +112,7 @@ impl VmBackend {
     /// right: they were dialed at the old address.
     pub fn readdressed(&self, addr: SocketAddr) -> Self {
         let mut moved = Self::new(self.sandbox_id.clone(), addr);
+        moved.allocation_name = self.allocation_name.clone();
         moved.ready_at = self.ready_at;
         moved.draining.store(self.is_draining(), Ordering::Relaxed);
         moved.healthy.store(self.is_healthy(), Ordering::Relaxed);
@@ -151,6 +160,7 @@ impl VmBackend {
             address,
             tls,
             sni,
+            allocation_name: None,
             admission: Mutex::new(()),
             in_flight: AtomicUsize::new(0),
             draining: AtomicBool::new(false),

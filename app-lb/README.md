@@ -837,7 +837,7 @@ Configuration is environment-only:
 | `APP_LB_DISK_ARCHIVE_ON_EXPIRE` | `false` | `1` to archive an expiring disk before reclaiming it |
 | `APP_LB_DISK_ARCHIVE_TIMEOUT_SECS` | `7200` | Ceiling on one archive, after which `tar` and `aws` are killed |
 | `APP_LB_TAR_BIN` | `tar` | The `tar` used to unpack a workspace capture and restore a bundle on this host. The daemon produces disk archives and workspace exports itself |
-| `APP_LB_OBS_URL` | *(unset)* | Where app-obs listens (e.g. `127.0.0.1:9500`); **setting it enables log shipping** |
+| `APP_LB_OBS_URL` | *(unset)* | Enables log shipping. Use `deployment://app-obs-stage-us3` for a trusted default-namespace Heyo VM serving `/ingest` on its [managed service port](../app-obs/examples/app-obs-managed-host.json). Each batch reserves a healthy local HTTP replica until delivery completes. Before creation, app-lb saves `APP_OBS_INGEST_TOKEN` in a private host-local `.collector-pins` file beside the secrets file, using the same encryption setting. Only a create response or correlated receipt can bind it to a sandbox ID. Name-only matches (including Incus) cannot receive logs. Preserve the file across restarts. Replace pre-existing or unconfirmed collectors and rotate by replacement. The final secret binding must still resolve to a nonblank value. HTTP(S) URLs and bare addresses still use `APP_LB_OBS_TOKEN`. |
 | `APP_LB_OBS_TOKEN` | *(unset)* | Bearer token for app-obs's `/ingest` — must match its `APP_OBS_INGEST_TOKEN` |
 | `APP_LB_OBS_HOST` | `/etc/hostname` | Machine name stamped on every batch |
 | `APP_LB_OBS_DEPLOYMENT` | `_lb` | Deployment id in app-obs for app-lb's *own* records — name it per host (`lb-us2`) when several LBs ship to one collector |
