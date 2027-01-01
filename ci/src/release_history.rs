@@ -490,9 +490,49 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
             bundle = matching;
         }
     }
-    let error = (!success && !skipped).then_some(
-        "Not every declared service obligation completed successfully with one verified revision",
-    );
+    // A rollout can time out and subsequently reconcile to a healthy replacement.
+    // Its skipped regions still make this a failed release. Quarantine that
+    // candidate, not the whole automatic staging lane. Never infer success from
+    // a missing effect or verification receipt, or release an operator hold.
+    let reconciled = status == "failure"
+        && promotion && attempt.get::<bool, _>("automatic")
+        && env.get::<&str, _>("name") == "stage"
+        && revision.is_some() && unknown.is_empty() && artifacts.len() == 1
+        && receipts.iter().all(|r| r.get::<&str, _>("status") == "passed")
+        && steps.iter().any(|s| s.get::<Option<&str>, _>("step_status") == Some("failure"))
+        && steps.iter().all(|s| {
+            let step = s.get::<Option<&str>, _>("step_status");
+            if step == Some("skipped") || (step.is_none() && s.get::<&str, _>("job_status") == "skipped") {
+                return true;
+            }
+            if s.get::<Option<&str>, _>("action") == Some("ci/verify-deployment") {
+                return step == Some("success") && s.get::<bool, _>("has_verification");
+            }
+            matches!(step, Some("success" | "failure")) && s.get::<bool, _>("has_receipt")
+                && matches!(s.get::<Option<&str>, _>("action"), Some("ci/rollout-service" | "ci/rollout-stateful-service"))
+        });
+    // Job settlement can race the final run status update. Keep the fence
+    // until the run is terminal rather than recording a permanent hold.
+    let supersedable = if reconciled {
+        let terminal = sqlx::query_scalar::<_, bool>("SELECT EXISTS(
+            SELECT 1 FROM ci_release_service_promotion p JOIN ci_release_bundle c ON c.id=p.bundle_id
+            WHERE p.run_id=r.id AND p.automatic AND p.bundle_id=$2
+            AND p.policy->>'require_verification'='true' AND r.status='failure' AND r.sha=$3
+            AND c.manifest->>'revision'=$3 AND c.manifest->'components'->p.service->>'sha256'=$4
+            AND NOT EXISTS (SELECT 1 FROM ci_service_deployment d WHERE d.run_id=p.run_id AND d.status<>'passed'))
+            FROM ci_run r WHERE r.id=$1 AND r.status IN ('success','failure','cancelled')")
+            .bind(run).bind(&bundle).bind(&revision).bind(artifacts.first())
+            .fetch_optional(&mut *tx).await?;
+        let Some(eligible) = terminal else { return Ok(()) };
+        eligible
+    } else {
+        false
+    };
+    let error = (!success && !skipped).then_some(if supersedable {
+        "Incomplete staging rollout; all issued changes reconciled successfully. Awaiting a newer verified candidate."
+    } else {
+        "Not every declared service obligation completed successfully with one verified revision"
+    });
     // Carried effects retain their original order, even when a retry reruns a
     // verification step later. This is observation time, not remote wall time.
     let effect_completed: Option<chrono::DateTime<chrono::Utc>> =
@@ -533,7 +573,7 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
         active_run=CASE WHEN $3 AND active_run=$4 THEN NULL ELSE active_run END,
         automation_held=automation_held OR $5,updated_at=now() WHERE name=$1 AND service=$2")
         .bind(attempt.get::<&str,_>("environment")).bind(attempt.get::<&str,_>("service"))
-        .bind(promotion).bind(run).bind(status == "failure").execute(&mut *tx).await?;
+        .bind(promotion).bind(run).bind(status == "failure" && !supersedable).execute(&mut *tx).await?;
     if promotion {
         sqlx::query("UPDATE ci_release_service_promotion SET completed_at=now() WHERE run_id=$1")
             .bind(run)

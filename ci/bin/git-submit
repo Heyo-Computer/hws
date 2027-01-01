@@ -444,6 +444,8 @@ try:
             time.sleep(5)
     succeeded = all(status == 'success' for status in outcomes.values())
     emit(f'Pipeline {"succeeded" if succeeded else "did not succeed"}; watched for {int(time.monotonic() - started)}s. See run links above.')
+    if succeeded and response.get('submission'):
+        emit('Separate staging promotions are not verified by this submission. Check the staging release controller for rollout status and holds.')
     sys.exit(0 if succeeded else 1)
 except KeyboardInterrupt:
     emit('Stopped watching. Accepted runs continue on CI; use the run links above. Do not resubmit.')
