@@ -986,10 +986,14 @@ impl Registry {
     /// operator drains are carried for upstream addresses still present in the
     /// replacement: replaying a deployment must not silently put a maintenance
     /// target back into service.
-    pub fn upsert(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
+    pub fn upsert(&self, spec: DeploymentSpec) -> Arc<Deployment> {
         if self.deployment_tombstones.excludes(&spec.id) {
             return self.get(&spec.id).unwrap_or_else(|| Arc::new(Deployment::new(spec)));
         }
+        self.install_spec(spec)
+    }
+
+    fn install_spec(&self, mut spec: DeploymentSpec) -> Arc<Deployment> {
         self.inherit_image_artifact(&mut spec);
         let previous = self.get(&spec.id);
         if let Some(old)=previous.as_ref().filter(|d| self.retirement_frozen(&d.spec.id)) {return old.clone();}
@@ -1621,11 +1625,23 @@ impl Registry {
     pub fn load(&self) -> std::io::Result<usize> {
         self.migrate_legacy_file()?;
 
+        // Startup restores an in-memory snapshot before serving or running
+        // controllers. Survey shared deletion keys once, not three WAN reads
+        // per deployment. A live reload still uses the per-write fences.
+        let entries = self.entries()?;
+        let cold = self.lifecycle_pg.is_some() && self.deployments().is_empty();
+        let _lease = if cold {
+            Some(self.retirement_gate.try_read().map_err(std::io::Error::other)?)
+        } else { None };
+        let deletions = if cold { self.deletions() } else { Deletions::Local };
+        if matches!(deletions, Deletions::Unknown) {
+            return Err(std::io::Error::other("cannot verify deployment deletions during startup"));
+        }
         let mut loaded = 0;
         let mut skipped = false;
         let mut foreign = HashMap::new();
         // A stray `.json.tmp` from an interrupted write is never listed.
-        for entry in self.entries()? {
+        for entry in entries {
             let bytes = match entry.body {
                 Ok(b) => b,
                 Err(e) => {
@@ -1659,8 +1675,8 @@ impl Registry {
                 continue;
             }
             // Reload cannot replace a local freeze with an older disk image.
-            if self.retirement_frozen(&record.spec.id) {loaded += 1; continue;}
-            let d = self.upsert(record.spec);
+            if self.frozen_in(&deletions, &record.spec.id) {loaded += 1; continue;}
+            let d = if cold { self.install_spec(record.spec) } else { self.upsert(record.spec) };
             d.set_state(record.state);
             if let Some(handoff) = d.state().route_handoff.clone()
                 && handoff.phase != RouteHandoffPhase::Committed

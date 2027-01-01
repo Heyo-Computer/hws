@@ -199,19 +199,24 @@ clamped zero would draw a convincing idle patch that never happened.
 
 ## Reading it back
 
-The dashboard lives on the API port, at `/dashboard` (and `/` redirects there). It
-is one self-contained HTML file compiled into the binary — no build step, no CDN,
-so it loads on a host with no route out. A fleet overview lists every deployment
-with a sparkline and its error count; clicking one opens per-deployment charts
-and a filterable view of its logs — filterable by level, backend, message and by
-an explicit time range, with every line stamped to the millisecond and copyable
-on its own.
+Open [hMonitor on staging](https://admin.heyo.work/namespaces/default/plugins/obs/ui)
+or `/dashboard` on a standalone collector. Search for `auth` and choose `staging`.
+The directory lists the namespace's configured services, including those with
+no data. No regional endpoint or server selection is needed. `#/fleet` opens
+infrastructure, and `#/s/auth?environment=staging` opens the service directly.
 
-For a service that spans deployments, select the service and environment rather
-than opening each deployment. For example, `cloud` in `staging` has two expected
-regions: `us3` and `eu1`. The service view combines recent logs and observed
-request/error counts, lets you narrow them to a region, and names regions with
-no data. A missing region is not a zero. Deployment detail remains available.
+The service view starts with all regions. Each collector differences its own
+deployment counters before the dashboard sums them. The error percentage uses
+total errors divided by total requests, never an average of regional rates.
+Missing counts, incomplete coverage or zero requests leave the rate unknown.
+The alert list shows configured namespace rules, not firing state or webhook URLs.
+
+The instance list combines distinct backends from logs and per-VM metrics over
+the whole window with fresh load balancer inventory. An instance may be listed
+now without reporting, or have reported before disappearing. Select an instance
+to open its deployment with logs filtered to that backend. The latest 100 service
+log lines are a separate sample. Valid trace IDs link to the operator Jaeger UI
+on staging's default namespace; other installations show the ID as text.
 
 The bundled [service catalog](service-targets.json) covers staging services.
 To use your fleet's own services, set `APP_OBS_SERVICE_TARGETS_FILE` to a JSON

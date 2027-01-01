@@ -7,7 +7,7 @@
 //! those deployments the access log written here is the only log they will ever
 //! have.
 //!
-//! Two sources feed one queue:
+//! Two sources feed one shipper:
 //!
 //! * the **access log** — one record per request, attributed to the deployment
 //!   that served it (see `proxy::logging`);
@@ -31,7 +31,8 @@
 use async_trait::async_trait;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::services::background::BackgroundService;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -303,7 +304,9 @@ pub fn from_env() -> Result<Option<Obs>, String> {
         flush: Duration::from_secs(env_usize("APP_LB_OBS_FLUSH_SECS", 2) as u64),
     };
 
-    let (sink, rx) = LogSink::new(config.queue_capacity, config.deployment.clone());
+    let (mut sink, rx) = LogSink::new(config.queue_capacity, config.deployment.clone());
+    let (tx, worker_rx) = mpsc::channel(1);
+    sink.worker = Some(tx);
     let stats = sink.stats.clone();
     Ok(Some(Obs {
         access: env_flag("APP_LB_OBS_ACCESS_LOG", true).then(|| sink.clone()),
@@ -312,6 +315,7 @@ pub fn from_env() -> Result<Option<Obs>, String> {
             config,
             managed: None,
             rx: Mutex::new(Some(rx)),
+            worker_rx: Mutex::new(Some(worker_rx)),
             stats: stats.clone(),
         },
         stats,
@@ -330,7 +334,7 @@ pub fn host_name() -> Option<String> {
 
 /// One log line, in app-obs's ingest shape. `host` is set once per batch by the
 /// shipper rather than repeated on every record.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     /// Epoch milliseconds, stamped when the record is *made*. app-obs would
     /// default it to arrival time, but batching would then smear a burst across
@@ -341,8 +345,8 @@ pub struct Record {
     /// `VmBackend::sandbox_id` already carries whichever applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    pub source: &'static str,
-    pub level: &'static str,
+    pub source: Cow<'static, str>,
+    pub level: Cow<'static, str>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<serde_json::Value>,
@@ -400,10 +404,13 @@ pub struct ObsSnapshot {
     pub healthy: bool,
 }
 
+type WorkerBatch = (Vec<Record>, tokio::sync::oneshot::Sender<()>);
+
 /// The write end, cloned to every source.
 #[derive(Clone)]
 pub struct LogSink {
     tx: mpsc::Sender<Record>,
+    worker: Option<mpsc::Sender<WorkerBatch>>,
     stats: Arc<Stats>,
     /// Where records that name no deployment go. Carried on the sink rather than
     /// read from a global, so every source attributes them the same way and the
@@ -417,6 +424,7 @@ impl LogSink {
         (
             Self {
                 tx,
+                worker: None,
                 stats: Arc::new(Stats::default()),
                 deployment,
             },
@@ -440,6 +448,20 @@ impl LogSink {
     /// itself so it never has to know what that id is.
     pub fn send_access(&self, access: Access<'_>) {
         self.send(access.into_record(&self.deployment));
+    }
+
+    /// Only the worker's background sender waits here. A closed receipt means
+    /// the manager stopped before finishing the POST, not a successful flush.
+    pub async fn ship_access(&self, records: Vec<Record>, dropped: u64) -> Result<(), String> {
+        if records.iter().any(|r| r.source != ACCESS_SOURCE) {
+            return Err("non-access record from forwarding worker".into());
+        }
+        let (done, receipt) = tokio::sync::oneshot::channel();
+        let tx = self.worker.as_ref().ok_or("access shipper unavailable")?;
+        self.stats.queued.fetch_add(records.len() as u64, Ordering::Relaxed);
+        self.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
+        tx.send((records, done)).await.map_err(|_| "access shipper stopped")?;
+        receipt.await.map_err(|_| "access flush interrupted".into())
     }
 
     /// The id records that name no deployment are filed under.
@@ -534,8 +556,8 @@ impl Access<'_> {
             ts: now_millis(),
             deployment: self.deployment.unwrap_or(lb_deployment).to_string(),
             backend: self.backend,
-            source: ACCESS_SOURCE,
-            level: access_level(status),
+            source: ACCESS_SOURCE.into(),
+            level: access_level(status).into(),
             message,
             fields: Some(serde_json::Value::Object(fields)),
         }
@@ -563,11 +585,11 @@ pub fn job_line(deployment: &str, job_id: &str, line: String) -> Record {
         deployment: deployment.to_string(),
         // A build runs on the host, not in any VM; there is no backend to name.
         backend: None,
-        source: JOB_SOURCE,
+        source: JOB_SOURCE.into(),
         // Step output is not levelled — a compiler warning and a fatal error
         // arrive on the same stream. The job's *outcome* is a separate event, and
         // that one is an error when it failed.
-        level: "info",
+        level: "info".into(),
         message: truncate(line, MAX_MESSAGE),
         fields: Some(serde_json::json!({ "job": job_id })),
     }
@@ -639,8 +661,8 @@ impl<S: Subscriber> Layer<S> for EventLayer {
             // An event names a deployment, never an individual backend; the
             // sandbox, where one is relevant, stays in `fields`.
             backend: None,
-            source: EVENT_SOURCE,
-            level: level_name(meta.level()),
+            source: EVENT_SOURCE.into(),
+            level: level_name(meta.level()).into(),
             message: truncate(
                 visitor.message.unwrap_or_else(|| meta.target().to_string()),
                 MAX_MESSAGE,
@@ -744,6 +766,7 @@ pub struct Shipper {
     /// Taken by `start`. In a `Mutex<Option<_>>` because pingora hands a
     /// background service `&self`, so the receive end cannot simply be owned.
     rx: Mutex<Option<mpsc::Receiver<Record>>>,
+    worker_rx: Mutex<Option<mpsc::Receiver<WorkerBatch>>>,
     stats: Arc<Stats>,
 }
 
@@ -908,6 +931,8 @@ impl BackgroundService for Shipper {
             return;
         };
 
+        let mut worker_rx = self.worker_rx.lock().expect("worker receiver lock").take().unwrap();
+
         // Built here, not in `from_env`: `main` constructs the pipeline before
         // `run_forever`, which may fork to daemonize, and a client's connection
         // pool would not survive that.
@@ -959,6 +984,15 @@ impl BackgroundService for Shipper {
             let stopping = tokio::select! {
                 _ = shutdown.changed() => true,
                 _ = ticker.tick() => self.flush_or_stop(&client, &mut batch, &mut shutdown).await,
+                Some((mut records, done)) = worker_rx.recv() => {
+                    let stopped = self.flush_or_stop(&client, &mut records, &mut shutdown).await;
+                    if !stopped {
+                        // A definitive collector failure still follows the normal
+                        // discard policy. Only interrupted exchanges are replayed.
+                        let _ = done.send(());
+                    }
+                    stopped
+                }
                 record = rx.recv() => {
                     let Some(record) = record else {
                         // Every sender dropped, which in practice means the
@@ -1056,6 +1090,7 @@ mod tests {
             },
             managed: Some((registry, secrets.clone())),
             rx: Mutex::new(Some(rx)),
+            worker_rx: Mutex::new(Some(mpsc::channel(1).1)),
             stats: sink.stats,
         };
         (shipper, dep, secrets)

@@ -600,6 +600,7 @@ impl Autoscaler {
             if vm::owner_of(&info.name) != Some(d.spec.id.as_str())
                 || !crate::rollout::adoptable(d, &info.name, id)
                 || tracked.contains(id.as_str())
+                || self.workspaces.is_pending(&d.spec.id, id)
                 || self.workspaces.recovery_pinned(id)
                 || self.workspaces.recovery_active(&d.spec.id)
                 || self.is_terminating(id)
@@ -2114,6 +2115,7 @@ impl Autoscaler {
                 d.mutate_state(|s| s.create_attempts[index] = attempt.clone());
                 continue;
             }
+            if self.workspaces.is_pending(&d.spec.id, &id) { continue; }
             if d.spec.vm_spec().workspace.is_some() {
                 self.workspaces.note_seeded(&d.spec.id, &id, attempt.seed_digest.clone(), attempt.seed_mount_index);
             }
@@ -2656,8 +2658,7 @@ impl Autoscaler {
                             deployment = %d.spec.id,
                             sandbox = %b.sandbox_id,
                             error = %e,
-                            "could not stop the unhealthy VM for capture; it is still running and \
-                             will be adopted and drained again next tick",
+                            "workspace stop not confirmed; preserving unhealthy VM for capture",
                         );
                     }
                 } else {
@@ -2689,8 +2690,7 @@ impl Autoscaler {
                         deployment = %d.spec.id,
                         sandbox = %b.sandbox_id,
                         error = %e,
-                        "could not stop the VM for capture; it is still running and will be \
-                         adopted and drained again next tick",
+                        "workspace stop not confirmed; preserving VM for capture",
                     );
                 }
                 continue;
@@ -3268,6 +3268,9 @@ impl Autoscaler {
             if self.registry.company_deletions.blocks(&d.spec) { continue; }
             if self.registry.retirement_protects(&info.id, Some(owner)) || self.workspaces.retirement_protects(&info.id) { continue; }
             if self.workspaces.recovery_pinned(&info.id) { continue; }
+            // A restart may have interrupted the stop before the daemon
+            // answered. Never route or reap a capture worker's source.
+            if self.workspaces.is_pending(owner, &info.id) { continue; }
             if !crate::rollout::adoptable(d, &info.name, &info.id) { continue; }
             if !d.state().create_attempts.iter().any(|a|a.sandbox_id.as_ref()==Some(&info.id)) {
                 d.mutate_state(|s|s.allocation_history_complete=false);
@@ -3313,6 +3316,11 @@ impl Autoscaler {
                     self.remember_suspended(d, vec![info.id.clone()]);
                 }
                 _ if !d.state().rollouts.is_empty() => {}, // uncertain service generation: retain
+                // Older managers could stop before queuing capture. Leave
+                // unknown or dirty disks to workspace recovery, not kill_unknown.
+                _ if Self::has_workspace(d) && self.workspaces.holds(owner, &info.id) => {
+                    tracing::warn!(deployment = %owner, sandbox = %info.id, "preserving uncaptured workspace during adoption");
+                }
                 _ => orphans.push(info.id.clone()),
             }
         }
@@ -5875,6 +5883,36 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn capture_is_durable_while_the_stop_response_is_outstanding() {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let app = Router::new()
+                .route("/sandbox/:id/stop", post(|State(started): State<Arc<tokio::sync::Notify>>| async move {
+                    started.notify_one();
+                    std::future::pending::<()>().await
+                }))
+                .with_state(started.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut s = retained();
+            s.vm.as_mut().unwrap().workspace = Some(serde_json::from_value(
+                serde_json::json!({"store":"/unused"}),
+            ).unwrap());
+            let (scaler, registry) = autoscaler_against(&url, s);
+            let d = registry.get("demo").unwrap();
+            tokio::select! {
+                result = scaler.workspaces.retire(&d, "sb-1", Then::Suspend) => panic!("unexpected stop result: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => result.unwrap(),
+            }
+            let path = registry.state_dir().parent().unwrap().join("workspaces/demo/state.json");
+            let record: crate::workspace::WorkspaceRecord = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(record.pending.len(), 1);
+            assert_eq!(record.pending[0].sandbox_id, "sb-1");
+            assert_eq!(record.pending[0].then, Then::Suspend);
+            server.abort();
+        }
+
+        #[tokio::test]
         async fn unhealthy_workspace_replacement_cannot_boot_before_capture() {
             for stop_fails in [false, true] {
                 let (url, _, server) = daemon(stop_fails).await;
@@ -5910,12 +5948,13 @@ pub(crate) mod tests {
                 assert!(scaler.workspaces.seed_for_create(&d).is_err(), "cannot boot from the stale snapshot before retirement");
                 scaler.replace_unhealthy(&d).await;
                 scaler.reap_drained(&d).await;
-                assert_eq!(scaler.workspaces.is_pending("demo", "sb-1"), !stop_fails);
+                assert!(scaler.workspaces.is_pending("demo", "sb-1"));
                 assert!(scaler.workspaces.seed_for_create(&d).is_err(), "a failed stop or pending capture must still block replacement");
                 assert_eq!(scaler.workspaces.status(&d).unwrap().digest, Some(old_digest));
                 // Reload the durable state, as on controller restart. Neither
-                // an empty backend pool nor an unqueued failed stop clears it.
+                // an empty backend pool nor an ambiguous stop clears it.
                 scaler.workspaces.load();
+                assert!(scaler.workspaces.is_pending("demo", "sb-1"));
                 assert!(scaler.workspaces.seed_for_create(&d).is_err());
                 server.abort();
                 std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap()).unwrap();
@@ -6208,13 +6247,13 @@ pub(crate) mod tests {
             })
         }
 
-        /// A daemon running one sandbox owned by `ghost` — a deployment no
-        /// test registers — and holding one stopped `ghost` sandbox.
+        /// Unowned sandboxes and a stopped local VM visible during adoption.
         async fn daemon() -> (String, Arc<Daemon>, tokio::task::JoinHandle<()>) {
             let d = Arc::new(Daemon::default());
             let app = Router::new()
                 .route("/deployed-sandboxes", get(|| async {
-                    Json(vec![row("sb-running", "applb-ghost-000000000001", "running")])
+                    Json(vec![row("sb-running", "applb-ghost-000000000001", "running"),
+                              row("sb-local", "applb-local-000000000001", "stopped")])
                 }))
                 .route("/sandboxes/inactive", get(|| async {
                     Json(serde_json::json!({
@@ -6281,6 +6320,28 @@ pub(crate) mod tests {
             server.abort();
             vm_server.abort();
             let _ = adopted.borrow_and_update();
+        }
+
+        #[tokio::test]
+        async fn adoption_preserves_interrupted_workspace_stops() {
+            let (url, daemon, server) = daemon().await;
+            let mut s = spec();
+            s.id = "local".into();
+            s.vm.as_mut().unwrap().workspace = Some(serde_json::from_value(
+                serde_json::json!({"store":"/unused"}),
+            ).unwrap());
+            let (scaler, registry) = autoscaler_against(&url, s);
+            let d = registry.get("local").unwrap();
+            scaler.workspaces.note_seeded("local", "sb-local", None, 0);
+            scaler.adopt_existing().await;
+            assert!(daemon.deleted.lock().unwrap().is_empty());
+            scaler.workspaces.retire_stopped(&d, "sb-local", Then::Kill).unwrap();
+            scaler.adopt_existing().await;
+            scaler.sweep_suspended().await;
+            assert!(daemon.deleted.lock().unwrap().is_empty());
+            assert!(scaler.workspaces.is_pending("local", "sb-local"));
+            assert!(d.backends().is_empty());
+            server.abort();
         }
 
         #[tokio::test]

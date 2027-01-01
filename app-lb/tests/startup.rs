@@ -4,7 +4,7 @@
 //! `tokio::spawn` there compiles, passes every unit test and stops app-lb from
 //! starting. Nothing here reaches a real daemon, store or network service.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -72,6 +72,17 @@ fn starts(extra: &[(&str, &str)]) {
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out);
+    let crash_test = extra.is_empty() && cfg!(target_os = "linux");
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
+    if crash_test {
+        let state = serde_json::json!([{"id":"held", "routes":[{"path_prefix":"/held"}],
+            "health":{"path":null}, "upstreams":[upstream.local_addr().unwrap().to_string()]}]);
+        std::fs::write(dir.path().join("state.json"), state.to_string()).unwrap();
+        command.env("APP_LB_OBS_URL", format!("http://{}", collector.local_addr().unwrap()))
+            .env("APP_LB_OBS_EVENTS", "0").env("APP_LB_OBS_TOKEN", "test-only")
+            .env("APP_LB_OBS_FLUSH_SECS", "4");
+    }
     let mut app = AppLb(command.spawn().unwrap(), dir);
     let report = |what: &str| -> ! {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -102,7 +113,7 @@ fn starts(extra: &[(&str, &str)]) {
     if std::fs::read_to_string(&log).unwrap().contains("panicked at") {
         report("a part of app-lb panicked while starting");
     }
-    if extra.is_empty() && cfg!(target_os = "linux") {
+    if crash_test {
         use sha2::{Digest, Sha256};
         let record = app.1.path().join("state-worker.d/worker.json");
         let worker = || -> serde_json::Value {
@@ -113,9 +124,60 @@ fn starts(extra: &[(&str, &str)]) {
         let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_app-lb")).unwrap();
         std::io::copy(&mut binary, &mut hash).unwrap();
         let sha = format!("{:x}", hash.finalize());
+        // Leave one POST unaccepted, six responses queued and one backend
+        // still serving when the manager dies. None may depend on its RAM.
+        collector.set_nonblocking(true).unwrap();
+        let receive = |accept: bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                if let Ok((s, _)) = collector.accept() { break std::io::BufReader::new(s); }
+                if Instant::now() > deadline { report("no access batch"); }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let headers: Vec<_> = stream.by_ref().lines().map(Result::unwrap)
+                .take_while(|s| !s.is_empty()).collect();
+            assert!(headers.iter().any(|s| s.eq_ignore_ascii_case("authorization: Bearer test-only")));
+            let len = headers.iter().find_map(|s| s.to_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap();
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            if accept {
+                stream.get_mut().write_all(b"HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+            let records = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["records"].as_array().unwrap().clone();
+            (stream, records)
+        };
+        let (_unaccepted, interrupted) = receive(false);
+        assert!(interrupted.iter().any(|r| r["fields"]["path"] == "/"));
+        let held = std::thread::spawn(move || get(proxy, "/held?private=secret"));
+        upstream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backend = loop {
+            if Instant::now() > deadline { report("held request never arrived"); }
+            if let Ok((s, _)) = upstream.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut lines = std::io::BufReader::new(&s).lines();
+                // A TCP health probe connects without issuing a request.
+                let Some(line) = lines.next() else { continue };
+                let line = line.unwrap();
+                assert!(line.starts_with("GET /held?private=secret "), "{line}");
+                assert!(lines.any(|line| line.unwrap().is_empty()));
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for i in 0..6 {
+            assert!(get(proxy, &format!("/queued/{i}")).unwrap().starts_with("HTTP/1.1 404"));
+        }
+        let mut held = Some(held);
         for expected in [sha.as_str(), &"0".repeat(64)] {
             app.0.kill().unwrap();
             app.0.wait().unwrap();
+            if let Some(held) = held.take() {
+                backend.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+                let response = held.join().unwrap().unwrap();
+                assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("ok"), "{response:?}");
+            }
             let tag = format!("{}:{}:{expected}", old["pid"], old["start_time"]);
             app.0 = command.env("APP_LB_KEEP_WORKER", tag).spawn().unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -132,6 +194,35 @@ fn starts(extra: &[(&str, &str)]) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert_eq!(worker() == old, expected == sha);
+            if expected == sha {
+                let mut records = vec![];
+                for marker in ["/after", "/barrier"] {
+                    assert!(get(proxy, marker).unwrap().starts_with("HTTP/1.1 404"));
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !records.iter().any(|r: &serde_json::Value| r["fields"]["path"] == marker) {
+                        if Instant::now() > deadline { report("missing access barrier"); }
+                        records.extend(receive(true).1);
+                    }
+                }
+                for original in interrupted.iter() {
+                    assert_eq!(records.iter().filter(|r| *r == original).count(), 1, "lost or repeated interrupted POST");
+                }
+                for path in (0..6).map(|i| format!("/queued/{i}")).chain(["/held".into(), "/after".into()]) {
+                    let found: Vec<_> = records.iter().filter(|r| r["fields"]["path"] == path).collect();
+                    assert_eq!(found.len(), 1, "{path}: {records:?}");
+                    let r = found[0];
+                    assert_eq!(r["source"], "access");
+                    if path == "/held" {
+                        assert_eq!(r["deployment"], "held");
+                        assert_eq!(r["backend"], upstream.local_addr().unwrap().to_string());
+                        assert_eq!(r["fields"]["status"], 200);
+                        assert!(!r.to_string().contains("secret"));
+                    } else {
+                        assert_eq!(r["fields"]["unrouted"], true);
+                        assert_eq!(r["fields"]["status"], 404);
+                    }
+                }
+            }
         }
     }
 }

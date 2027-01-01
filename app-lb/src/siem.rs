@@ -2793,8 +2793,8 @@ fn alert_record(a: &Alert, lb_deployment: &str) -> Record {
             .clone()
             .unwrap_or_else(|| lb_deployment.to_string()),
         backend: None,
-        source: SECURITY_SOURCE,
-        level: a.severity.level(),
+        source: SECURITY_SOURCE.into(),
+        level: a.severity.level().into(),
         message: obs::truncate(a.title.clone(), obs::MAX_MESSAGE),
         fields: Some(serde_json::Value::Object(fields)),
     }

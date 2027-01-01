@@ -5820,12 +5820,21 @@ worth it.
 
 ### It is not a dependency of the data plane
 
-Recording is a `try_send` into a bounded queue and nothing else: no lock, no
-await, no I/O on the request path. Everything past that point is one background
-task, and every way it can fail resolves to *losing telemetry*, never to holding
-up a request:
+The forwarding worker queues access records without waiting for the collector.
+It keeps one outstanding batch across a manager restart, including requests
+that finish while the manager is gone. The manager still resolves the collector,
+authenticates and reports the POST outcome. A broken connection before that
+reply causes the worker to resend **only the access batch**. If the collector
+accepted it just before the manager died, that batch can appear twice.
 
-- A **full queue drops** and counts what it dropped. A collector that has fallen
+This requires both processes to support worker batching and the worker to
+survive. Older peers and manager-local tunnel ingress use the manager queue.
+The worker reads queue capacity, batch size and flush interval at first use;
+replace the worker to change them. Manager events have their own queue. Neither
+queue persists across the loss of its owning process.
+
+- A **full queue drops** and counts what it dropped. Worker drops reach the
+  manager with the next batch. A collector that has fallen
   behind must not turn into latency in somebody's application.
 - A **failed POST discards its batch** instead of retrying. A retry queue is a
   memory leak with extra steps, and the records worth having are the ones still
