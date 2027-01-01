@@ -998,12 +998,9 @@ impl Workspaces {
         });
     }
 
-    /// Take a replica out of service: sync, stop, and queue its capture.
-    ///
-    /// Returns once the VM is stopped and the capture is queued. The VM is not
-    /// destroyed here even for `Then::Kill` — that happens after the capture,
-    /// in the worker. If the VM cannot be stopped the error is returned and
-    /// nothing is queued; the caller decides whether to kill it anyway.
+    /// Persist capture intent before the daemon can stop the VM. A lost stop
+    /// response is ambiguous: keep the create fence and let the capture worker
+    /// check the fleet and retry the stop, including after manager restart.
     pub async fn retire(
         &self,
         d: &Arc<Deployment>,
@@ -1011,31 +1008,22 @@ impl Workspaces {
         then: Then,
     ) -> Result<(), String> {
         let id = d.spec.id.clone();
+        // The worker must not consume this entry while the stop is in flight.
+        let _lifecycle = self.lifecycle_guard().await;
         self.check_workspace_live(&id)?;
         if self.is_pending(&id, sandbox_id) {
-            return Ok(());
+            return Err(format!("capture already queued for {sandbox_id}; stop not confirmed"));
         }
         self.vms.sync_guest(&id, sandbox_id, SYNC_TIMEOUT).await;
+        self.retire_stopped(d, sandbox_id, then)?;
+        if self.persist_failed(&id) {
+            return Err(format!("could not persist capture intent for {sandbox_id}"));
+        }
+        tracing::info!(deployment = %id, sandbox = %sandbox_id, ?then, "workspace capture queued");
         self.vms
             .suspend(sandbox_id)
             .await
-            .map_err(|e| format!("could not stop {sandbox_id} for capture: {e}"))?;
-
-        self.owners
-            .lock()
-            .unwrap()
-            .insert(sandbox_id.to_string(), d.clone());
-        self.with_record(&id, |r| {
-            r.pending.push(PendingCapture {
-                sandbox_id: sandbox_id.to_string(),
-                then,
-                queued_at: now_secs(),
-                attempts: 0,
-            });
-        });
-        tracing::info!(deployment = %id, sandbox = %sandbox_id, ?then, "workspace capture queued");
-        self.wake.notify_one();
-        Ok(())
+            .map_err(|e| format!("could not stop {sandbox_id} for capture: {e}"))
     }
 
     /// [`retire`](Self::retire) for a VM that is already stopped: no sync, no
@@ -1345,10 +1333,6 @@ impl Workspaces {
                     short(record.digest.as_deref())
                 )));
             }
-            Some(seed) if !seed.dirty => {
-                tracing::info!(deployment = %id, sandbox = %sandbox_id, "workspace unchanged since its last capture; nothing to extract");
-                return Ok(());
-            }
             Some(_) => {}
             None => tracing::warn!(
                 deployment = %id, sandbox = %sandbox_id,
@@ -1390,6 +1374,10 @@ impl Workspaces {
             }
         }
 
+        if seed.is_some_and(|s| !s.dirty) {
+            tracing::info!(deployment = %id, sandbox = %sandbox_id, "workspace unchanged since its last capture; nothing to extract");
+            return Ok(());
+        }
         let cfg = self.cfg.clone();
         let dir = self.dir(&id);
         let staging = self.staging_path(&id);
