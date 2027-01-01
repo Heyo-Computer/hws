@@ -398,7 +398,11 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         super::regional_enrollment::cancel_preparation(&state,&db,"smoke","abandoned-enrollment").await?;
         super::regional_enrollment::cancel_preparation(&state,&db,"smoke","abandoned-enrollment").await?;
         regional_rollout::ensure_no_regional_rollout(&db,"smoke").await?;
-        assert_eq!(phase(&db,"abandoned-enrollment").await?,"rolled_back");
+        assert_eq!(phase(&db,"abandoned-enrollment").await?,"prepare_routes","cancellation preserves the immutable plan cursor");
+        let cancelled = db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT status FROM regional_service_rollouts WHERE operation_id='abandoned-enrollment'"))
+            .await?.unwrap().try_get::<String>("","status")?;
+        assert_eq!(cancelled,"rolled_back");
         for observer in &state.config.discovery_observers {
             assert_eq!(client.get(format!("{}/deployments/smoke/route-handoff",observer.base_url)).bearer_auth(&token)
                 .send().await?.status(),StatusCode::NOT_FOUND);

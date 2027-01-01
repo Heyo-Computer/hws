@@ -104,8 +104,10 @@ pub(super) async fn cancel_preparation(state: &AppState, db: &sea_orm::DatabaseC
         let receipt = gateway(state,&observer,"route-handoff/cancel",Some(&json!({"operationId":operation}))).await?;
         anyhow::ensure!(receipt["cancelled"] == true && receipt["operationId"] == operation,"cancellation receipt differs");
     }
+    // End the preparation item in place. Existing immutable enrollment plans
+    // have no rollback step, so cancellation must not invent a new cursor.
     tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
-        "UPDATE regional_service_rollouts SET status='rolled_back',phase='rolled_back',error_message=NULL,deadline_at=NULL WHERE operation_id=$1",
+        "UPDATE regional_service_rollouts SET status='rolled_back',error_message=NULL,deadline_at=NULL WHERE operation_id=$1",
         [operation.into()])).await?;
     tx.commit().await?;
     Ok(())
