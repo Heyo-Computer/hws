@@ -159,6 +159,7 @@ In CICD's environment, point `CICD_ORCHESTRATOR_URL` at this service (e.g. `http
 - `POST /orchestration/resources/deployments/{id}/exec` — run a command inside.
 - `POST /orchestration/services/archives/presign` (and `/finalize`) — authenticated direct upload for large Heyo-managed service archives; pass the finalized `archiveId` to the service deployment request.
 - `POST /orchestration/services/deployments` — deploy a Heyo-managed service using the snake_case app-lb-style service format described below. **Breaking change:** old flat camelCase requests are rejected, not converted or accepted through aliases.
+- `POST /orchestration/services/{service_id}/regional-enrollment/{operation_id}/cancel` — internal-key authenticated cancellation of unpublished enrollment preparation. It clears matching hidden gateway routes under the service lifecycle lock and records `rolled_back`; retries are idempotent. It refuses any enrollment past `prepare_routes` or with a published policy. Deploy compatible gateway cancellation support before using this recovery route.
 - `POST /orchestration/services/adoptions` — internal-key authenticated adoption of an existing application. The request pins `{serviceId,deploymentId,sourceRolloutRevision,artifactDigest,applicationRevision,binarySha256,runtimeSandboxId,runtimePort}`. Registration verifies the app-lb spec ETag, retained workspace, singleton VM, immutable artifact, public health identity and authenticated application lifecycle capability. It creates the shared app identity without replacing the running VM.
 - `POST /orchestration/services/{service_id}/updates` — preserves the singleton `{operationId,intentHash}` contract and accepts a durable regional command `{apiVersion:"regional-v1",operationId,release:{runId,targetRevision,artifactDigest,binarySha256}}`. The caller cannot choose targets or bake time. Acceptance transactionally freezes configured binding order, identities, and adoption evidence before external work. The restartable dispatcher prepares every child before activation, then checks the healthy peer and activates/bakes one region at a time. Regional bake duration is `regional_application_bake_seconds` (default 30).
 - `GET /orchestration/services/{service_id}/updates/{operation_id}` — returns the regional parent and ordered per-target lifecycle observations, bake timestamps, and errors. This uses the same application-scoped lifecycle credential as creation.
@@ -167,6 +168,14 @@ In CICD's environment, point `CICD_ORCHESTRATOR_URL` at this service (e.g. `http
 - `GET  /orchestration/services/{service_id}/discovery` — authenticated, versioned endpoint membership for app-lb, including each endpoint's region when known. Rolling deploys publish and health-gate one candidate, drain one old replica, and repeat. A failed candidate leaves the remaining healthy set serving. `retirePrevious=false` only adds capacity up to `desiredReplicas`.
 - `POST /internal/deployments/lifecycle` — callback from the backend reporting deploy state transitions.
 - `POST /orchestration/approvals/{approval_id}/decide` — gate an in-flight workflow.
+
+### Regional ingress ownership
+
+Managed flat-to-regional enrollment needs a distinct host-pinned ingress
+deployment for each gateway when app-lb uses shared fleet state. Two regional
+admin origins addressing the same pinned deployment both reach its owner;
+they are not independent ingresses. Enrollment rejects a spec whose placement
+home differs from its configured gateway host before reserving the lifecycle.
 
 ### Registering the existing CI controller
 

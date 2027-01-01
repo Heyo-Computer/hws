@@ -7998,6 +7998,16 @@ async fn commit_route_handoff(State(state): State<AdminState>, axum::Extension(c
     handoff_response(state.registry.commit_handoff(&id,&request.operation_id))
 }
 
+async fn cancel_route_handoff(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>, Json(request): Json<CommitRouteHandoff>) -> Response {
+    if !fleet_handoff_authorized(&caller) { return forbidden("authenticated fleet admin required"); }
+    let _change = state.registry.change_guard().await;
+    match state.registry.cancel_handoff(&id,&request.operation_id) {
+        Ok(()) => Json(serde_json::json!({"operationId":request.operation_id,"cancelled":true})).into_response(),
+        Err(error) => handoff_response(Err(error)),
+    }
+}
+
 const MAX_DRAIN_REASON_LEN: usize = 512;
 
 /// Optional operator context for a static-upstream drain.
@@ -12005,6 +12015,7 @@ fn router(state: AdminState) -> Router {
         .route("/deployments/:id/regional-probe",post(regional_probe))
         .route("/deployments/:id/regional-active-probe",post(regional_active_probe))
         .route("/deployments/:id/route-handoff",post(prepare_route_handoff).get(inspect_route_handoff))
+        .route("/deployments/:id/route-handoff/cancel",post(cancel_route_handoff))
         .route("/deployments/:id/route-handoff/commit",post(commit_route_handoff))
         .route_layer(middleware::from_fn_with_state(state.clone(),retirement_admission))
         .route_layer(middleware::from_fn_with_state(state.clone(),require_crud_auth));
