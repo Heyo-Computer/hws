@@ -15,17 +15,18 @@
 
 use crate::config::SiteSpec;
 use crate::metrics::Metrics;
-use crate::obs::{Access, LogSink};
+use crate::obs::{Access, LogSink, Record, env_usize};
 use crate::request_control::{HeaderModification, RequestControl, RequestDecision, RequestHead, RequestState};
 use crate::siem::SecuritySink;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const VERSION: u16 = 1;
 const MAX_FRAME: usize = 1024 * 1024;
@@ -42,6 +43,8 @@ fn check_version(version: u16) -> Result<(), String> {
 #[derive(Clone)]
 pub struct Client {
     path: PathBuf,
+    // Tunnel ingress lives in the manager and keeps the local logging path.
+    access: Option<Arc<OnceLock<AccessQueue>>>,
     /// How long a request waits for a manager to answer.
     wait: Duration,
 }
@@ -61,24 +64,36 @@ impl Client {
         Self::with_wait(path, crate::worker::wait_budget())
     }
 
-    pub fn with_wait(path: PathBuf, wait: Duration) -> Self { Self { path, wait } }
+    pub fn with_wait(path: PathBuf, wait: Duration) -> Self { Self { path, wait, access: None } }
+
+    pub fn for_worker(path: PathBuf) -> Self {
+        Self { access: Some(Arc::new(OnceLock::new())), ..Self::new(path) }
+    }
 
     /// Begin a request with whichever manager answers, waiting up to the
     /// budget for one. A manager that goes away mid-begin took whatever it
     /// started with it, so the next one is simply asked again.
     pub async fn begin(&self, head: RequestHead) -> Result<(RemoteRequest, RemoteDecision), BeginError> {
-        let begin = ClientMessage::Begin(WireHead::from_head(&head)?);
+        let mut wire = WireHead::from_head(&head)?;
+        wire.worker_access = self.access.is_some();
+        let begin = ClientMessage::Begin(wire);
         if serde_json::to_vec(&begin).map_err(|e| e.to_string())?.len() > MAX_FRAME {
             return Err(BeginError::HeadersTooLarge);
         }
         let deadline = tokio::time::Instant::now() + self.wait;
         loop {
             let error = match handshake(&self.path).await {
-                Ok((stream, manager)) => {
-                    let mut request = RemoteRequest { stream: Some(stream), backend_id: None, retry_allowed: false, failure_pending: false, completed: false, manager };
+                Ok((stream, manager, _)) => {
+                    let mut request = RemoteRequest { stream: Some(stream), access: None, backend_id: None, retry_allowed: false, failure_pending: false, completed: false, manager };
                     match request.call(begin.clone()).await {
                         Ok(reply) => {
-                            let (decision, backend_id, retry_allowed) = response(reply)?;
+                            let (decision, backend_id, retry_allowed, context) = response(reply)?;
+                            if let (Some(queue), Some(context)) = (&self.access, context) {
+                                request.access = Some(PendingAccess {
+                                    queue: queue.get_or_init(|| AccessQueue::start(self.path.clone())).clone(),
+                                    context, host: head.host(), method: head.method.to_string(), path: head.uri.path().to_string(),
+                                });
+                            }
                             request.backend_id = backend_id;
                             request.retry_allowed = retry_allowed;
                             return Ok((request, decision));
@@ -104,12 +119,12 @@ enum Handshake {
     Refused(String),
 }
 
-async fn handshake(path: &std::path::Path) -> Result<(UnixStream, Option<u64>), Handshake> {
+async fn handshake(path: &std::path::Path) -> Result<(UnixStream, Option<u64>, bool), Handshake> {
     let absent = |e: String| Handshake::Absent(e);
     let mut stream = UnixStream::connect(path).await.map_err(|e| absent(format!("request control connect failed: {e}")))?;
     write_frame(&mut stream, &ClientMessage::Hello { version: VERSION }).await.map_err(absent)?;
     match read_frame::<ServerMessage>(&mut stream).await.map_err(absent)? {
-        ServerMessage::Hello { version: VERSION, manager } => Ok((stream, manager)),
+        ServerMessage::Hello { version: VERSION, manager, worker_access } => Ok((stream, manager, worker_access)),
         ServerMessage::Hello { version, .. } => Err(Handshake::Refused(format!("request control protocol version mismatch: manager={version}, worker={VERSION}"))),
         ServerMessage::Error { message } => Err(Handshake::Refused(message)),
         _ => Err(Handshake::Refused("request control protocol error: expected handshake".into())),
@@ -120,13 +135,100 @@ async fn handshake(path: &std::path::Path) -> Result<(UnixStream, Option<u64>), 
 /// old to say.
 pub async fn hello(path: &std::path::Path) -> Result<Option<u64>, String> {
     match handshake(path).await {
-        Ok((_, manager)) => Ok(manager),
+        Ok((_, manager, _)) => Ok(manager),
         Err(Handshake::Absent(e) | Handshake::Refused(e)) => Err(e),
+    }
+}
+
+/// Only the manager can vouch for the deployment and client. No headers,
+/// query string or collector credentials enter the retry queue.
+#[derive(Serialize, Deserialize)]
+struct AccessContext {
+    lb: String,
+    deployment: Option<String>,
+    client: Option<String>,
+}
+
+struct PendingAccess {
+    queue: AccessQueue,
+    context: AccessContext,
+    method: String,
+    path: String,
+    host: Option<String>,
+}
+
+#[derive(Clone)]
+struct AccessQueue {
+    tx: mpsc::Sender<Record>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl AccessQueue {
+    fn start(path: PathBuf) -> Self {
+        let (tx, mut rx) = mpsc::channel(env_usize("APP_LB_OBS_QUEUE_CAPACITY", 8192));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let queue = Self { tx, dropped: dropped.clone() };
+        let limit = env_usize("APP_LB_OBS_BATCH", 500);
+        let flush = Duration::from_secs(env_usize("APP_LB_OBS_FLUSH_SECS", 2) as u64);
+        tokio::spawn(async move {
+            let mut records = Vec::new();
+            let mut bytes = 0;
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + flush, flush);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let next = tokio::select! {
+                    _ = ticker.tick() => None,
+                    record = rx.recv() => match record { Some(r) => Some(r), None => break },
+                };
+                if let Some(record) = next {
+                    // Reserve the JSON envelope and one comma per record. A
+                    // single oversized line must not wedge all future batches.
+                    let size = serde_json::to_vec(&record).unwrap().len() + 1;
+                    if size > MAX_FRAME - 128 {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if bytes + size > MAX_FRAME - 128 {
+                        Self::deliver(&path, std::mem::take(&mut records), &dropped).await;
+                        bytes = 0;
+                    }
+                    records.push(record);
+                    bytes += size;
+                    if records.len() < limit { continue; }
+                }
+                if !records.is_empty() {
+                    Self::deliver(&path, std::mem::take(&mut records), &dropped).await;
+                    bytes = 0;
+                }
+            }
+        });
+        queue
+    }
+
+    // Exactly one outstanding batch per worker. Reconnect on a broken
+    // exchange, never on a completed POST. A crash after acceptance but
+    // before Ack can duplicate this batch; the collector has no dedup key.
+    async fn deliver(path: &std::path::Path, records: Vec<Record>, dropped: &AtomicU64) {
+        let batch = ClientMessage::AccessBatch { records, dropped: dropped.swap(0, Ordering::Relaxed) };
+        loop {
+            match handshake(path).await {
+                Ok((mut stream, _, true)) => {
+                    if write_frame(&mut stream, &batch).await.is_ok()
+                        && matches!(read_frame::<ServerMessage>(&mut stream).await, Ok(ServerMessage::Ack))
+                    { return; }
+                }
+                // Logging disabled or rolled back to a legacy manager.
+                Ok((_, _, false)) | Err(Handshake::Refused(_)) => return,
+                Err(Handshake::Absent(_)) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
 pub struct RemoteRequest {
     stream: Option<UnixStream>,
+    access: Option<PendingAccess>,
     backend_id: Option<String>,
     retry_allowed: bool,
     failure_pending: bool,
@@ -147,7 +249,7 @@ impl RemoteRequest {
 
     pub async fn continue_login(&mut self, body: &[u8]) -> Result<RemoteDecision, String> {
         let reply = self.call(ClientMessage::ContinueLogin { body: body.to_vec() }).await?;
-        let (decision, backend, retry) = response(reply)?;
+        let (decision, backend, retry, _) = response(reply)?;
         self.backend_id = backend;
         self.retry_allowed = retry;
         Ok(decision)
@@ -177,6 +279,20 @@ impl RemoteRequest {
 
     pub async fn complete(&mut self, completion: Completion) -> Result<(), String> {
         if self.completed { return Ok(()); }
+        // The original manager may already be gone. Never retry Complete:
+        // usage, security observations and admission belong to that session.
+        if let Some(pending) = self.access.take() {
+            let context = pending.context;
+            let record = Access {
+                deployment: context.deployment.as_deref(), backend: self.backend_id.clone(),
+                method: &pending.method, path: &pending.path, host: pending.host.as_deref(),
+                status: completion.status, duration: Duration::from_micros(completion.duration_micros),
+                bytes: completion.bytes, client: context.client, error: completion.error.clone(),
+            }.into_record(&context.lb);
+            if pending.queue.tx.try_send(record).is_err() {
+                pending.queue.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let reply = self.call(ClientMessage::Complete(completion)).await?;
         match reply {
             ServerMessage::Ack => { self.completed = true; self.stream.take(); Ok(()) }
@@ -296,6 +412,7 @@ pub enum RemoteDecision {
 #[derive(Clone, Serialize, Deserialize)]
 enum ClientMessage {
     Hello { version: u16 },
+    AccessBatch { records: Vec<Record>, dropped: u64 },
     Begin(WireHead),
     ContinueLogin { body: Vec<u8> },
     NextPeer,
@@ -312,8 +429,14 @@ enum ServerMessage {
         /// Which manager answered. Absent from a manager older than takeover.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         manager: Option<u64>,
+        #[serde(default)]
+        worker_access: bool,
     },
-    Decision { decision: WireDecision, backend_id: Option<String>, retry_allowed: bool },
+    Decision {
+        decision: WireDecision, backend_id: Option<String>, retry_allowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<AccessContext>,
+    },
     Peer { peer: WirePeer, sandbox_id: String, retry_allowed: bool },
     FailureRecorded { retry_allowed: bool },
     Modifications(Vec<WireModification>),
@@ -323,6 +446,8 @@ enum ServerMessage {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WireHead {
+    #[serde(default)]
+    worker_access: bool,
     method: String,
     uri: String,
     headers: Vec<(String, Vec<u8>)>,
@@ -333,6 +458,7 @@ struct WireHead {
 impl WireHead {
     fn from_head(head: &RequestHead) -> Result<Self, String> {
         Ok(Self {
+            worker_access: false,
             method: head.method.to_string(), uri: head.uri.to_string(),
             headers: head.headers.iter().map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())).collect(),
             peer: head.peer.map(|p| p.to_string()), tls_terminated: head.tls_terminated,
@@ -431,9 +557,9 @@ impl WireModification {
     }
 }
 
-fn response(message: ServerMessage) -> Result<(RemoteDecision, Option<String>, bool), String> {
+fn response(message: ServerMessage) -> Result<(RemoteDecision, Option<String>, bool, Option<AccessContext>), String> {
     match message {
-        ServerMessage::Decision { decision, backend_id, retry_allowed } => Ok((decision.into_remote(), backend_id, retry_allowed)),
+        ServerMessage::Decision { decision, backend_id, retry_allowed, access } => Ok((decision.into_remote(), backend_id, retry_allowed, access)),
         ServerMessage::Error { message } => Err(message),
         _ => Err("request control protocol error: expected decision".into()),
     }
@@ -449,7 +575,7 @@ pub async fn serve(
     manager: u64,
 ) -> Result<(), String> {
     match read_frame::<ClientMessage>(&mut stream).await? {
-        ClientMessage::Hello { version: VERSION } => write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: Some(manager) }).await?,
+        ClientMessage::Hello { version: VERSION } => write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: Some(manager), worker_access: access_log.is_some() }).await?,
         ClientMessage::Hello { version } => {
             let error = check_version(version).unwrap_err();
             let _ = write_frame(&mut stream, &ServerMessage::Error { message: error.clone() }).await;
@@ -457,15 +583,27 @@ pub async fn serve(
         }
         _ => return Err("request control protocol error: handshake required".into()),
     }
-    let head = match read_frame::<ClientMessage>(&mut stream).await {
-        Ok(ClientMessage::Begin(head)) => head.into_head()?,
+    let (head, worker_access) = match read_frame::<ClientMessage>(&mut stream).await {
+        Ok(ClientMessage::Begin(head)) => {
+            let worker_access = head.worker_access;
+            (head.into_head()?, worker_access)
+        }
+        Ok(ClientMessage::AccessBatch { records, dropped }) => {
+            access_log.as_ref().ok_or("access logging disabled")?.ship_access(records, dropped).await?;
+            return write_frame(&mut stream, &ServerMessage::Ack).await;
+        }
         // A worker asking who the manager is, and nothing else.
         Err(_) => return Ok(()),
         Ok(_) => return Err("request control protocol error: Begin required".into()),
     };
     let mut state = RequestState::default();
     let decision = control.decide(&head, &mut state).await;
-    if let Err(error) = send_decision(&mut stream, decision, &state).await {
+    let access = access_log.as_ref().filter(|_| worker_access).map(|sink| AccessContext {
+        lb: sink.deployment().to_string(), deployment: state.deployment().map(|d| d.spec.id.clone()),
+        client: access_client(&head, &state).map(|ip| ip.to_string()),
+    });
+    let local_access = access_log.as_ref().filter(|_| access.is_none());
+    if let Err(error) = send_decision(&mut stream, decision, &state, access).await {
         hold_until_exit(&mut worker_exited, state).await;
         return Err(error);
     }
@@ -493,7 +631,7 @@ pub async fn serve(
         match message {
             ClientMessage::ContinueLogin { body } => {
                 let decision = control.continue_login(&mut state, &body).await;
-                if let Err(error) = send_decision(&mut stream, decision, &state).await {
+                if let Err(error) = send_decision(&mut stream, decision, &state, None).await {
                     hold_until_exit(&mut worker_exited, state).await;
                     return Err(error);
                 }
@@ -527,14 +665,14 @@ pub async fn serve(
                 }
             }
             ClientMessage::Complete(completion) => {
-                finish(&head, &mut state, &metrics, access_log.as_ref(), security.as_ref(), completion);
+                finish(&head, &mut state, &metrics, local_access, security.as_ref(), completion);
                 return write_frame(&mut stream, &ServerMessage::Ack).await;
             }
             ClientMessage::Cancel => {
                 state.complete();
                 return write_frame(&mut stream, &ServerMessage::Ack).await;
             }
-            ClientMessage::Hello { .. } | ClientMessage::Begin(_) => {
+            ClientMessage::Hello { .. } | ClientMessage::Begin(_) | ClientMessage::AccessBatch { .. } => {
                 let error = protocol_fail(&mut stream, "unexpected request-control message").await.unwrap_err();
                 hold_until_exit(&mut worker_exited, state).await;
                 return Err(error);
@@ -543,12 +681,13 @@ pub async fn serve(
     }
 }
 
-async fn send_decision(stream: &mut UnixStream, decision: RequestDecision, state: &RequestState) -> Result<(), String> {
-    let mut message = ServerMessage::Decision { decision: WireDecision::from_decision(decision), backend_id: state.backend().map(|b| b.sandbox_id.clone()), retry_allowed: state.retry_allowed() };
+async fn send_decision(stream: &mut UnixStream, decision: RequestDecision, state: &RequestState, access: Option<AccessContext>) -> Result<(), String> {
+    let mut message = ServerMessage::Decision { decision: WireDecision::from_decision(decision), backend_id: state.backend().map(|b| b.sandbox_id.clone()), retry_allowed: state.retry_allowed(), access };
     if serde_json::to_vec(&message).map_err(|e| e.to_string())?.len() > MAX_FRAME {
+        let ServerMessage::Decision { access, .. } = message else { unreachable!() };
         message = ServerMessage::Decision {
             decision: WireDecision::Respond { status: 500, body: "control response exceeds transport limit\n".into(), content_type: "text/plain; charset=utf-8".into(), headers: vec![], cache_control: Some("no-store".into()) },
-            backend_id: None, retry_allowed: false,
+            backend_id: None, retry_allowed: false, access,
         };
     }
     write_frame(stream, &message).await
@@ -666,10 +805,10 @@ mod tests {
     async fn answer_one(listener: tokio::net::UnixListener, id: Option<u64>) {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert!(matches!(read_frame::<ClientMessage>(&mut stream).await.unwrap(), ClientMessage::Hello { .. }));
-        write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: id }).await.unwrap();
+        write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: id, worker_access: false }).await.unwrap();
         assert!(matches!(read_frame::<ClientMessage>(&mut stream).await.unwrap(), ClientMessage::Begin(_)));
         let decision = WireDecision::Respond { status: 204, body: String::new(), content_type: "text/plain".into(), headers: vec![], cache_control: None };
-        write_frame(&mut stream, &ServerMessage::Decision { decision, backend_id: None, retry_allowed: false }).await.unwrap();
+        write_frame(&mut stream, &ServerMessage::Decision { decision, backend_id: None, retry_allowed: false, access: None }).await.unwrap();
         let _ = read_frame::<ClientMessage>(&mut stream).await;
         let _ = write_frame(&mut stream, &ServerMessage::Ack).await;
     }
@@ -709,7 +848,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_frame::<ClientMessage>(&mut stream).await.unwrap();
-            write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: Some(42) }).await.unwrap();
+            write_frame(&mut stream, &ServerMessage::Hello { version: VERSION, manager: Some(42), worker_access: false }).await.unwrap();
         });
         assert_eq!(hello(&path).await.unwrap(), Some(42));
         server.await.unwrap();
@@ -717,7 +856,7 @@ mod tests {
         // A worker from before takeover reads a new manager's hello…
         #[derive(Deserialize)]
         enum OldServerMessage { Hello { version: u16 } }
-        let new = serde_json::to_vec(&ServerMessage::Hello { version: VERSION, manager: Some(42) }).unwrap();
+        let new = serde_json::to_vec(&ServerMessage::Hello { version: VERSION, manager: Some(42), worker_access: true }).unwrap();
         assert!(matches!(serde_json::from_slice::<OldServerMessage>(&new).unwrap(), OldServerMessage::Hello { version: VERSION }));
         // …and a new worker reads an old manager's, which names nobody.
         let old = br#"{"Hello":{"version":1}}"#;
@@ -728,7 +867,7 @@ mod tests {
     async fn oversized_local_response_fails_only_that_request() {
         let (mut manager, mut client) = UnixStream::pair().unwrap();
         let response = crate::request_control::ResponseData { status: 200, body: "x".repeat(MAX_FRAME), content_type: "text/plain", headers: vec![], cache_control: None };
-        send_decision(&mut manager, RequestDecision::Respond(response), &RequestState::default()).await.unwrap();
+        send_decision(&mut manager, RequestDecision::Respond(response), &RequestState::default(), None).await.unwrap();
         assert!(matches!(read_frame::<ServerMessage>(&mut client).await.unwrap(),
             ServerMessage::Decision { decision: WireDecision::Respond { status: 500, .. }, .. }));
     }
@@ -736,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn drop_records_pending_connect_failure_before_cancellation() {
         let (client, mut manager) = UnixStream::pair().unwrap();
-        let mut request = RemoteRequest { stream: Some(client), backend_id: None, retry_allowed: true, failure_pending: false, completed: false, manager: None };
+        let mut request = RemoteRequest { stream: Some(client), access: None, backend_id: None, retry_allowed: true, failure_pending: false, completed: false, manager: None };
         assert!(request.connection_failed());
         drop(request);
         assert!(matches!(read_frame::<ClientMessage>(&mut manager).await.unwrap(), ClientMessage::ConnectionFailed));
@@ -790,7 +929,7 @@ mod tests {
             write_frame(&mut manager, &ServerMessage::Ack).await.unwrap();
         });
         let request = tokio::spawn(async move {
-            let mut remote = RemoteRequest { stream: Some(client), backend_id: None, retry_allowed: false, failure_pending: false, completed: false, manager: None };
+            let mut remote = RemoteRequest { stream: Some(client), access: None, backend_id: None, retry_allowed: false, failure_pending: false, completed: false, manager: None };
             remote.next_peer().await
         });
         waiting.await.unwrap();
