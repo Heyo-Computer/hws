@@ -46,7 +46,7 @@ use crate::store::schema::UNATTRIBUTED;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct Target {
     pub namespace: String,
     pub deployment: String,

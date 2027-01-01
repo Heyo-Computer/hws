@@ -104,6 +104,9 @@ pub struct Config {
     /// never blocked. A collector falling behind must not turn into
     /// backpressure on somebody's application.
     pub queue_capacity: usize,
+    pub queue_bytes: u32,
+    pub wal_bytes: u64,
+    pub min_free_bytes: u64,
     /// How often small parquet files are merged into one per partition. The
     /// flush interval trades file count for freshness minute by minute;
     /// compaction pays that debt back, so a day-wide query opens a handful of
@@ -155,6 +158,9 @@ impl Default for Config {
             flush_rows: 10_000,
             flush_interval: Duration::from_secs(60),
             queue_capacity: 65_536,
+            queue_bytes: 64 << 20,
+            wal_bytes: 64 << 20,
+            min_free_bytes: 256 << 20,
             compact_interval: Duration::from_secs(600),
             query_concurrency: 4,
             query_timeout: Duration::from_secs(30),
@@ -227,6 +233,15 @@ impl Config {
         }
         if let Some(v) = parse_env("APP_OBS_QUEUE_CAPACITY") {
             cfg.queue_capacity = v;
+        }
+        if let Some(v) = parse_env("APP_OBS_QUEUE_BYTES") {
+            cfg.queue_bytes = v;
+        }
+        if let Some(v) = parse_env("APP_OBS_WAL_BYTES") {
+            cfg.wal_bytes = v;
+        }
+        if let Some(v) = parse_env("APP_OBS_MIN_FREE_BYTES") {
+            cfg.min_free_bytes = v;
         }
         if let Some(v) = parse_env("APP_OBS_COMPACT_SECS") {
             cfg.compact_interval = Duration::from_secs(v);

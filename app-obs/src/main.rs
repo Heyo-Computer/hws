@@ -33,8 +33,8 @@ use query::Engine;
 use retention::Retention;
 use sources::applb::Poller;
 use std::sync::Arc;
-use store::schema::Record;
-use store::writer::Writer;
+use ingest::Queued;
+use store::writer::{Journal, Writer};
 use tokio::sync::mpsc;
 
 /// How many records to take off the queue per blocking excursion.
@@ -93,7 +93,9 @@ async fn run(cfg: Config) {
     if !cfg.require_install {
         tracing::info!("APP_OBS_REQUIRE_INSTALL=0: collecting every namespace");
     }
-    let (sink, rx) = Sink::new(cfg.queue_capacity);
+    // Refuse a record that cannot fit an empty generation before it can
+    // cause unrelated records in the same drain batch to fail.
+    let (sink, rx) = Sink::bounded(cfg.queue_capacity, cfg.queue_bytes.min(Journal::max_payload(cfg.wal_bytes)));
     let sink = sink.with_directory(directory.clone());
 
     // The writer owns everything below the queue and is the only thing that
@@ -102,6 +104,8 @@ async fn run(cfg: Config) {
     // Taken before the writer moves into the drain task; it is the only window
     // onto how much is buffered but not yet queryable.
     let buffered = writer.buffered_handle();
+    let writer = Journal::open(writer, cfg.wal_bytes, cfg.min_free_bytes, cfg.retain_days)
+        .expect("cannot recover the collector write-ahead log");
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let drain = tokio::spawn(drain(rx, writer, cfg.flush_interval, shutdown_rx));
 
@@ -321,8 +325,8 @@ async fn run(cfg: Config) {
 /// synchronous, so it happens inside `block_in_place` — without that, a parquet
 /// flush would stall an executor thread that is also serving ingest requests.
 async fn drain(
-    mut rx: mpsc::Receiver<Record>,
-    mut writer: Writer,
+    mut rx: mpsc::Receiver<Queued>,
+    mut writer: Journal,
     flush_interval: Duration,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -353,6 +357,7 @@ async fn drain(
 
     // Take whatever is already queued before flushing. `try_recv` rather than
     // `recv`, so a producer still racing to send can't hold shutdown open.
+    rx.close();
     let mut remaining = 0;
     while let Ok(record) = rx.try_recv() {
         batch.push(record);
@@ -377,17 +382,13 @@ async fn drain(
 /// Wrapped in `block_in_place` because everything below here is synchronous file
 /// work; without it a parquet flush would stall an executor thread that is also
 /// serving ingest requests.
-fn write_batch(writer: &mut Writer, batch: &mut Vec<Record>) {
+fn write_batch(writer: &mut Journal, batch: &mut Vec<Queued>) {
     if batch.is_empty() {
         return;
     }
     tokio::task::block_in_place(|| {
-        for record in batch.drain(..) {
-            if let Err(e) = writer.push(record) {
-                // A rejected record is bad input, not a broken writer — log it
-                // and keep going.
-                tracing::warn!(error = %e, "dropping unwritable record");
-            }
+        if let Err(e) = writer.commit(batch) {
+            tracing::error!(error = %e, "ingest batch not confirmed");
         }
     });
 }

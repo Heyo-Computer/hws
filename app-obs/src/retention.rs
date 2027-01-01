@@ -123,7 +123,7 @@ impl Retention {
 /// future-dated partition (clock skew, or a sender with a bad clock) has
 /// negative age and is always kept — deleting data that claims to be from the
 /// future would destroy whatever the skew actually was.
-fn is_expired(date: NaiveDate, today: NaiveDate, retain_days: i64) -> bool {
+pub(crate) fn is_expired(date: NaiveDate, today: NaiveDate, retain_days: i64) -> bool {
     (today - date).num_days() >= retain_days
 }
 
