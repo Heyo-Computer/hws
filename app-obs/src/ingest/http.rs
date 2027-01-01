@@ -121,6 +121,24 @@ async fn ingest(
     headers: HeaderMap,
     Json(batch): Json<Batch>,
 ) -> impl IntoResponse {
+    let mut receipts = Vec::new();
+    let response = admit(&state, headers, batch, &mut receipts);
+    // A closed receipt means a write failed or the drain exited. A timeout
+    // is ambiguous: never claim success, even if a later sync succeeds.
+    let synced = async {
+        for receipt in receipts {
+            receipt.await?;
+        }
+        Ok::<_, tokio::sync::oneshot::error::RecvError>(())
+    };
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), synced).await, Ok(Ok(()))) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "ingest durability not confirmed\n").into_response();
+    }
+    response
+}
+
+fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
+    receipts: &mut Vec<tokio::sync::oneshot::Receiver<()>>) -> axum::response::Response {
     let presented = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let scope = if state.token.as_ref().is_some_and(|t| token_matches(t, presented)) {
         None // trusted fleet shipper, e.g. app-lb
@@ -143,6 +161,12 @@ async fn ingest(
         rejected: 0,
     };
 
+    let mut submit = |record| {
+        let (ack, receipt) = tokio::sync::oneshot::channel();
+        let result = state.sink.submit(record, scope.map(|k| k.namespace.as_str()), Some(ack));
+        if result == Some(true) { receipts.push(receipt); }
+        result
+    };
     for mut incoming in batch.records {
         let Some(deployment) = incoming
             .deployment
@@ -155,6 +179,11 @@ async fn ingest(
         };
 
         let ts_millis = parse_ts(incoming.ts.as_ref()).unwrap_or(now);
+        if crate::store::partition::check_deployment(&deployment).is_err()
+            || chrono::DateTime::from_timestamp_millis(ts_millis).is_none() {
+            response.rejected += 1;
+            continue;
+        }
         let host = if scope.is_none() { incoming.host.take().or_else(|| batch.host.clone()) } else { None };
         incoming.message = super::redact_message(incoming.message);
         if let Some(fields) = &mut incoming.fields {
@@ -166,18 +195,16 @@ async fn ingest(
         // deployment's log view still shows who probed it; the later
         // snapshots — the same finding with a higher count — only update the
         // security table, where readers collapse them.
-        if incoming.source.as_deref() == Some(SECURITY_SOURCE) {
+        let security = incoming.source.as_deref() == Some(SECURITY_SOURCE);
+        if security {
             let finding = security_record(&incoming, &deployment, ts_millis, now, host.clone());
             let first_snapshot = finding.seq <= 1;
-            let sent = state.sink.send(Record::Security(finding));
-            // Counted once per incoming record: when the log line follows,
-            // its outcome is the one reported.
+            if submit(Record::Security(finding)) != Some(true) {
+                response.dropped += 1;
+                continue;
+            }
             if !first_snapshot {
-                if sent {
-                    response.accepted += 1;
-                } else {
-                    response.dropped += 1;
-                }
+                response.accepted += 1;
                 continue;
             }
         }
@@ -199,13 +226,10 @@ async fn ingest(
             namespace: None,
         });
 
-        let sent = match scope {
-            Some(key) => state.sink.send_scoped(record, &key.namespace),
-            None => Some(state.sink.send(record)),
-        };
-        match sent {
+        match submit(record) {
             Some(true) => response.accepted += 1,
             Some(false) => response.dropped += 1,
+            None if security => response.accepted += 1, // gated log copy only
             None => response.rejected += 1,
         }
     }
@@ -217,9 +241,12 @@ async fn ingest(
         );
     }
 
-    // 202, not 200: the records are queued, not yet durable. A sender that
-    // needs delivery confirmation would have to poll, and none do.
-    (StatusCode::ACCEPTED, Json(response)).into_response()
+    let status = if response.dropped > 0 && response.accepted == 0 {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (status, Json(response)).into_response()
 }
 
 /// The `source` app-lb ships its security findings under.
@@ -380,6 +407,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_waits_for_sync_and_refuses_unconfirmed_writes() {
+        use crate::store::writer::{Journal, Writer};
+        let dir = std::env::temp_dir().join(format!("obs-http-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (sink, mut rx) = Sink::bounded(1, 8192);
+        let request = || ingest(State(platform(sink.clone())), auth(), Json(serde_json::from_value(json!({
+            "deployment":"web", "records":[{"message":"hello", "fields":{"token":"never-on-disk"}}]
+        })).unwrap()));
+        for reserve in [u64::MAX, 0] {
+            let mut journal = Journal::open(Writer::new(&dir, 10, std::time::Duration::from_secs(60))
+                .with_stats(sink.stats()), 8192, reserve, 30).unwrap();
+            let pending = request();
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("HTTP returned before journal sync"),
+                _ = std::future::ready(()) => (),
+            }
+            assert_eq!(request().await.into_response().status(), StatusCode::TOO_MANY_REQUESTS);
+            let row = rx.recv().await.unwrap();
+            assert!(!String::from_utf8_lossy(&row.payload).contains("never-on-disk"));
+            assert_eq!(journal.commit(&mut vec![row]).is_ok(), reserve == 0);
+            let expected = if reserve == 0 { StatusCode::ACCEPTED } else { StatusCode::SERVICE_UNAVAILABLE };
+            assert_eq!(pending.await.into_response().status(), expected);
+        }
+        assert_eq!(sink.durability()["synced"], 1);
+        assert_eq!(sink.durability()["disk_pressure"], 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn deployment_tokens_follow_ownership_and_cannot_emit_platform_findings() {
         let directory = Arc::new(crate::namespaces::Directory::new(false));
         directory.set_namespaces([("web".into(), "shop".into())].into());
@@ -402,7 +460,7 @@ mod tests {
             assert_eq!(r.status(), StatusCode::FORBIDDEN);
         }
         assert!(rx.try_recv().is_err());
-        ingest(State(state.clone()), headers.clone(), batch(json!([good]))).await;
+        admit(&state, headers.clone(), batch(json!([good])).0, &mut vec![]);
         let Record::Log(r) = rx.try_recv().unwrap() else { panic!() };
         assert_eq!(r.namespace.as_deref(), Some("shop"));
         assert_eq!(r.deployment, "web");
@@ -522,7 +580,7 @@ mod tests {
             ],
         };
 
-        ingest(State(state), auth(), Json(batch)).await;
+        admit(&state, auth(), batch, &mut vec![]);
         assert_eq!(sink.accepted(), 2);
 
         let Record::Log(first) = rx.recv().await.unwrap() else {
@@ -599,9 +657,7 @@ mod tests {
             host: Some("us5".into()),
             records: vec![finding(1, 1), finding(2, 7)],
         };
-        let response = ingest(State(state), auth(), Json(batch))
-            .await
-            .into_response();
+        let response = admit(&state, auth(), batch, &mut vec![]);
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let body = axum::body::to_bytes(response.into_body(), 1 << 16)
             .await
@@ -695,7 +751,7 @@ mod tests {
             }],
         };
 
-        ingest(State(state), auth(), Json(batch)).await;
+        admit(&state, auth(), batch, &mut vec![]);
         let Record::Log(record) = rx.recv().await.unwrap() else {
             panic!("expected a log record");
         };

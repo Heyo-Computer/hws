@@ -33,7 +33,28 @@ use crate::namespaces::{CATALOG, Directory, target_index};
 use crate::store::schema::Record;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+
+pub struct Queued {
+    pub payload: Box<[u8]>,
+    pub ack: Option<oneshot::Sender<()>>,
+    _budget: OwnedSemaphorePermit,
+}
+
+// Tests for individual producers inspect records without starting a disk writer.
+#[cfg(test)]
+pub struct TestReceiver(mpsc::Receiver<Queued>);
+
+#[cfg(test)]
+impl TestReceiver {
+    pub async fn recv(&mut self) -> Option<Record> {
+        self.0.recv().await.map(|q| serde_json::from_slice(&q.payload).unwrap())
+    }
+
+    pub fn try_recv(&mut self) -> Result<Record, mpsc::error::TryRecvError> {
+        self.0.try_recv().map(|q| serde_json::from_slice(&q.payload).unwrap())
+    }
+}
 
 pub fn redact(value: &mut serde_json::Value) {
     use serde_json::Value;
@@ -69,7 +90,9 @@ pub fn redact_message(message: String) -> String {
 /// The write end of the ingest queue, shared by every source.
 #[derive(Clone)]
 pub struct Sink {
-    tx: mpsc::Sender<Record>,
+    tx: mpsc::Sender<Queued>,
+    budget: Arc<Semaphore>,
+    queue_bytes: u32,
     stats: Arc<Stats>,
     /// Stamps the namespace and applies the install gate. `None` writes every
     /// record unattributed, which only tests want.
@@ -80,6 +103,12 @@ pub struct Sink {
 pub struct Stats {
     pub accepted: AtomicU64,
     pub dropped: AtomicU64,
+    pub wal_bytes: AtomicU64,
+    pub synced: AtomicU64,
+    pub replayed: AtomicU64,
+    pub wal_failed: AtomicU64,
+    pub checkpoint_failed: AtomicU64,
+    pub disk_pressure: AtomicU64,
     /// Records for a namespace that has not installed the obs plugin. Not a
     /// failure — the sender did nothing wrong and must not retry — so counted
     /// apart from `dropped`.
@@ -119,7 +148,8 @@ fn monitored_sources() -> impl Iterator<Item = &'static crate::namespaces::Targe
 }
 
 fn source_index(log: &crate::store::schema::LogRecord) -> Option<usize> {
-    log.target.or_else(|| (log.deployment == "_hmonitor" && log.source == "hmonitor"
+    log.target.as_ref().and_then(|t| target_index(Some(&t.namespace), &t.deployment))
+        .or_else(|| (log.deployment == "_hmonitor" && log.source == "hmonitor"
         && log.namespace.as_deref() == Some(crate::store::schema::UNATTRIBUTED)).then(|| CATALOG.len()))
 }
 
@@ -169,11 +199,19 @@ impl LogStats {
 }
 
 impl Sink {
-    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<Record>) {
+    #[cfg(test)]
+    pub fn new(capacity: usize) -> (Self, TestReceiver) {
+        let (sink, rx) = Self::bounded(capacity, 64 << 20);
+        (sink, TestReceiver(rx))
+    }
+
+    pub fn bounded(capacity: usize, queue_bytes: u32) -> (Self, mpsc::Receiver<Queued>) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         (
             Self {
                 tx,
+                queue_bytes,
+                budget: Arc::new(Semaphore::new(queue_bytes as usize)),
                 stats: Arc::new(Stats {
                     logs: monitored_sources().map(|_| Default::default()).collect(),
                     ..Default::default()
@@ -198,12 +236,20 @@ impl Sink {
     ///
     /// A record the install gate refuses returns `true`: it was handled as
     /// intended, and a sender told otherwise would retry it forever.
-    pub fn send(&self, mut record: Record) -> bool {
-        if record.deployment() == "syslog" {
+    pub fn send(&self, record: Record) -> bool {
+        self.submit(record, None, None).unwrap_or(true)
+    }
+
+    // None is a policy refusal, not a successful write. Internal producers
+    // must not retry it; HTTP can report it separately from overload.
+    fn submit(&self, mut record: Record, scope: Option<&str>, ack: Option<oneshot::Sender<()>>) -> Option<bool> {
+        if let Some(namespace) = scope {
+            let owner = self.directory.as_ref()?.admit(record.deployment())?;
+            if owner != namespace { return None; }
+            record.set_namespace(owner);
+        } else if record.deployment() == "syslog" {
             record.set_namespace(crate::store::schema::UNATTRIBUTED.into());
-            return self.enqueue(record);
-        }
-        if let Some(directory) = &self.directory {
+        } else if let Some(directory) = &self.directory {
             if matches!(record, Record::Security(_)) {
                 let namespace = directory.attribute(record.deployment());
                 record.set_namespace(namespace);
@@ -212,34 +258,31 @@ impl Sink {
                     Some(namespace) => record.set_namespace(namespace),
                     None => {
                         self.stats.gated.fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        return None;
                     }
                 }
             }
         }
-        self.enqueue(record)
-    }
-
-    /// Check ownership and stamp the same directory snapshot. Re-resolving in
-    /// `send` could attribute an old credential's write to a new owner.
-    fn send_scoped(&self, mut record: Record, namespace: &str) -> Option<bool> {
-        let owner = self.directory.as_ref()?.admit(record.deployment())?;
-        if owner != namespace {
+        if crate::store::partition::check_deployment(record.deployment()).is_err()
+            || chrono::DateTime::from_timestamp_millis(record.ts_millis()).is_none() {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        record.set_namespace(owner);
-        Some(self.enqueue(record))
-    }
-
-    fn enqueue(&self, mut record: Record) -> bool {
         let target = match &mut record {
             Record::Log(r) => {
-                r.target = target_index(r.namespace.as_deref(), &r.deployment);
+                r.target = target_index(r.namespace.as_deref(), &r.deployment)
+                    .map(|i| std::borrow::Cow::Borrowed(&CATALOG[i]));
                 source_index(r).map(|i| (i, r.ts_millis))
             }
             _ => None,
         };
-        let accepted = self.tx.try_send(record).is_ok();
+        let accepted = self.tx.try_reserve().ok().is_some_and(|slot| {
+            let payload = serde_json::to_vec(&record).expect("serializable record").into_boxed_slice();
+            let Ok(bytes) = u32::try_from(payload.len()) else { return false };
+            let Ok(permit) = self.budget.clone().try_acquire_many_owned(bytes) else { return false };
+            slot.send(Queued { payload, ack, _budget: permit });
+            true
+        });
         if accepted {
             self.stats.accepted.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -254,7 +297,19 @@ impl Sink {
                 stats.dropped += 1;
             }
         }
-        accepted
+        Some(accepted)
+    }
+
+    pub fn durability(&self) -> serde_json::Value {
+        serde_json::json!({
+            "queue_bytes": self.queue_bytes as usize - self.budget.available_permits(),
+            "wal_bytes": self.stats.wal_bytes.load(Ordering::Relaxed),
+            "synced": self.stats.synced.load(Ordering::Relaxed),
+            "replayed": self.stats.replayed.load(Ordering::Relaxed),
+            "wal_failed": self.stats.wal_failed.load(Ordering::Relaxed),
+            "checkpoint_failed": self.stats.checkpoint_failed.load(Ordering::Relaxed),
+            "disk_pressure": self.stats.disk_pressure.load(Ordering::Relaxed),
+        })
     }
 
     pub fn stats(&self) -> Arc<Stats> {

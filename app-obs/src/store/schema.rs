@@ -49,10 +49,10 @@ impl Correlation {
 }
 
 /// A single log line.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogRecord {
-    /// Index in the immutable process catalog, set only at admission.
-    pub target: Option<usize>,
+    /// Borrow the current identity on admission; own the frozen identity on replay.
+    pub target: Option<std::borrow::Cow<'static, crate::namespaces::Target>>,
     pub correlation: Correlation,
     /// Milliseconds since the Unix epoch, UTC. Milliseconds rather than
     /// nanoseconds because log timestamps rarely carry more precision than
@@ -86,7 +86,7 @@ pub struct LogRecord {
 /// pool gauges exist per deployment but not per VM, and latency percentiles are
 /// deployment-wide. A null means "not reported", which is different from zero
 /// and must stay distinguishable in a chart.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MetricRecord {
     pub ts_millis: i64,
     pub deployment: String,
@@ -130,7 +130,7 @@ pub struct MetricRecord {
 /// and the snapshots double as a change feed: `ingested_ms` orders them in the
 /// order app-obs learned of them, which is what an agent polling for "what's
 /// new" needs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SecurityRecord {
     /// When this snapshot was taken: the finding's latest occurrence.
     pub ts_millis: i64,
@@ -190,7 +190,7 @@ pub const LEGACY_NAMESPACE: &str = "default";
 
 /// Either kind of row. The writer is generic over this so ingest and polling
 /// share one buffering, flushing, and partitioning path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Record {
     Log(LogRecord),
     Metric(MetricRecord),

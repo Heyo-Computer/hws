@@ -247,6 +247,16 @@ impl PendingSwap {
 /// bother. Touches nothing a reader can see.
 fn prepare(dir: &Path, sequence: u64) -> Result<Option<PendingSwap>, CompactError> {
     let mut inputs = parquet_files(dir);
+    // A crash during a multi-partition checkpoint may still replay this
+    // generation to its original names. Do not merge those files away yet.
+    if let Some(root) = dir.ancestors().find(|p| p.file_name().and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("deployment="))).and_then(|p| p.parent()?.parent()) {
+        inputs.retain(|p| {
+            let Some((_, id)) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.split_once("-wal-"))
+                else { return true };
+            matches!(root.join(format!(".hmonitor-{id}.wal")).try_exists(), Ok(false))
+        });
+    }
     if inputs.len() < MIN_FILES {
         return Ok(None);
     }
@@ -555,6 +565,24 @@ mod tests {
                     .sum::<usize>()
             })
             .sum()
+    }
+
+    #[test]
+    fn compaction_leaves_replayable_checkpoint_files_in_place() {
+        let (dir, partition) = seeded("pending-wal", 5);
+        let id = uuid::Uuid::new_v4();
+        let wal = dir.join(format!(".hmonitor-{id}.wal"));
+        let pending = partition.join(format!("{TS:013x}-wal-{id}.parquet"));
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::rename(&parquet_files(&partition)[0], &pending).unwrap();
+        prepare(&partition, 1).unwrap().unwrap().commit().unwrap();
+        assert!(pending.exists());
+        assert_eq!(read_rows(&partition), 5);
+        std::fs::remove_file(wal).unwrap();
+        prepare(&partition, 2).unwrap().unwrap().commit().unwrap();
+        assert!(!pending.exists());
+        assert_eq!(read_rows(&partition), 5);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
