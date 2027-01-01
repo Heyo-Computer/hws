@@ -29,11 +29,42 @@
 pub mod http;
 pub mod syslog;
 
-use crate::namespaces::Directory;
+use crate::namespaces::{CATALOG, Directory, target_index};
 use crate::store::schema::Record;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+
+pub fn redact(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, field) in map {
+                let normalized: String = key.chars().filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase()).collect();
+                if ["password", "passwd", "secret", "token", "cookie", "authorization", "apikey", "privatekey"]
+                    .iter().any(|name| normalized.contains(*name))
+                {
+                    *field = Value::String("[REDACTED]".into());
+                } else {
+                    redact(field);
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(redact),
+        _ => {}
+    }
+}
+
+pub fn redact_message(message: String) -> String {
+    if message.trim_start().starts_with(['{', '[']) {
+        if let Ok(mut value) = serde_json::from_str(&message) {
+            redact(&mut value);
+            return value.to_string();
+        }
+    }
+    message
+}
 
 /// The write end of the ingest queue, shared by every source.
 #[derive(Clone)]
@@ -53,6 +84,88 @@ pub struct Stats {
     /// failure — the sender did nothing wrong and must not retry — so counted
     /// apart from `dropped`.
     pub gated: AtomicU64,
+    logs: Vec<[Mutex<LogStats>; STRIPES]>,
+}
+
+// Bound memory by catalog size, not connections. Keep the receipt/event pair
+// coherent without serializing every producer of a busy deployment.
+const STRIPES: usize = 8;
+thread_local! {
+    static STRIPE: usize = {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES
+    };
+}
+
+#[derive(Default, Clone, Copy)]
+struct LogStats {
+    accepted: u64,
+    dropped: u64,
+    persisted: u64,
+    failed: u64,
+    last_persisted: Option<i64>,
+    last: Option<(i64, i64)>, // collector receipt and sender timestamp
+}
+
+// Only the external canary has a guaranteed cadence. It is not a tenant
+// service, so keep it outside the searchable service catalog.
+fn monitored_sources() -> impl Iterator<Item = &'static crate::namespaces::Target> {
+    static PROBE: std::sync::LazyLock<crate::namespaces::Target> = std::sync::LazyLock::new(|| crate::namespaces::Target {
+        namespace: crate::store::schema::UNATTRIBUTED.into(), deployment: "_hmonitor".into(),
+        service: "hmonitor-probe".into(), environment: "local".into(), region: "local".into(),
+        log_stale_after_secs: std::num::NonZeroU32::new(300),
+    });
+    CATALOG.iter().chain(std::iter::once(&*PROBE))
+}
+
+fn source_index(log: &crate::store::schema::LogRecord) -> Option<usize> {
+    log.target.or_else(|| (log.deployment == "_hmonitor" && log.source == "hmonitor"
+        && log.namespace.as_deref() == Some(crate::store::schema::UNATTRIBUTED)).then(|| CATALOG.len()))
+}
+
+impl Stats {
+    pub fn flushed(&self, records: &[Record], success: bool) {
+        // A deployment can change ownership within one partition.
+        let mut counts = std::collections::HashMap::new();
+        for record in records {
+            if let Record::Log(log) = record {
+                if let Some(i) = source_index(log) {
+                    *counts.entry(i).or_insert(0u64) += 1;
+                }
+            }
+        }
+        for (i, count) in counts {
+            // Persistence has a single writer, once per batch.
+            let mut stats = self.logs[i][0].lock().unwrap();
+            if success {
+                stats.persisted += count;
+                stats.last_persisted = Some(chrono::Utc::now().timestamp_millis());
+            } else {
+                stats.failed += count;
+            }
+        }
+    }
+}
+
+impl LogStats {
+    fn snapshot(self, target: &crate::namespaces::Target, now: i64) -> serde_json::Value {
+        let age = self.last.map(|(received, _)| now.saturating_sub(received).max(0));
+        let status = |age| match (age, target.log_stale_after_secs) {
+            (_, None) => "unmonitored",
+            (None, Some(_)) => "missing",
+            (Some(ms), Some(limit)) if ms >= i64::from(limit.get()) * 1000 => "stale",
+            _ => "fresh",
+        };
+        serde_json::json!({
+            "target": target, "status": status(age), "accepted": self.accepted,
+            "persisted": self.persisted, "persist_failed": self.failed,
+            "last_persisted_ms": self.last_persisted,
+            "persistence_status": status(self.last_persisted.map(|ts| now.saturating_sub(ts).max(0))),
+            "dropped": self.dropped, "age_ms": age,
+            "last_received_ms": self.last.map(|(received, _)| received),
+            "lag_ms": self.last.map(|(received, event)| received.saturating_sub(event)),
+        })
+    }
 }
 
 impl Sink {
@@ -61,7 +174,10 @@ impl Sink {
         (
             Self {
                 tx,
-                stats: Arc::new(Stats::default()),
+                stats: Arc::new(Stats {
+                    logs: monitored_sources().map(|_| Default::default()).collect(),
+                    ..Default::default()
+                }),
                 directory: None,
             },
             rx,
@@ -83,6 +199,10 @@ impl Sink {
     /// A record the install gate refuses returns `true`: it was handled as
     /// intended, and a sender told otherwise would retry it forever.
     pub fn send(&self, mut record: Record) -> bool {
+        if record.deployment() == "syslog" {
+            record.set_namespace(crate::store::schema::UNATTRIBUTED.into());
+            return self.enqueue(record);
+        }
         if let Some(directory) = &self.directory {
             if matches!(record, Record::Security(_)) {
                 let namespace = directory.attribute(record.deployment());
@@ -97,16 +217,64 @@ impl Sink {
                 }
             }
         }
-        match self.tx.try_send(record) {
-            Ok(()) => {
-                self.stats.accepted.fetch_add(1, Ordering::Relaxed);
-                true
+        self.enqueue(record)
+    }
+
+    /// Check ownership and stamp the same directory snapshot. Re-resolving in
+    /// `send` could attribute an old credential's write to a new owner.
+    fn send_scoped(&self, mut record: Record, namespace: &str) -> Option<bool> {
+        let owner = self.directory.as_ref()?.admit(record.deployment())?;
+        if owner != namespace {
+            return None;
+        }
+        record.set_namespace(owner);
+        Some(self.enqueue(record))
+    }
+
+    fn enqueue(&self, mut record: Record) -> bool {
+        let target = match &mut record {
+            Record::Log(r) => {
+                r.target = target_index(r.namespace.as_deref(), &r.deployment);
+                source_index(r).map(|i| (i, r.ts_millis))
             }
-            Err(_) => {
-                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                false
+            _ => None,
+        };
+        let accepted = self.tx.try_send(record).is_ok();
+        if accepted {
+            self.stats.accepted.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((i, event)) = target {
+            let mut stats = self.stats.logs[i][STRIPE.with(|s| *s)].lock().unwrap();
+            if accepted {
+                stats.accepted += 1;
+                stats.last = Some((chrono::Utc::now().timestamp_millis(), event));
+            } else {
+                stats.dropped += 1;
             }
         }
+        accepted
+    }
+
+    pub fn stats(&self) -> Arc<Stats> {
+        self.stats.clone()
+    }
+
+    /// Local to this collector. Only configured targets and the probe allocate slots.
+    pub fn log_sources(&self, now: i64) -> Vec<serde_json::Value> {
+        monitored_sources().zip(&self.stats.logs).map(|(target, stripes)| {
+            let mut stats = *stripes[0].lock().unwrap();
+            for stripe in &stripes[1..] {
+                let other = *stripe.lock().unwrap();
+                stats.accepted += other.accepted;
+                stats.dropped += other.dropped;
+                if other.last.map(|v| v.0) > stats.last.map(|v| v.0) {
+                    stats.last = other.last;
+                }
+            }
+            stats.snapshot(target, now)
+        }).collect()
     }
 
     pub fn accepted(&self) -> u64 {
@@ -144,8 +312,31 @@ mod tests {
     use super::*;
     use crate::store::schema::LogRecord;
 
+    #[test]
+    fn source_totals_include_concurrent_producers_and_overflow() {
+        let (sink, _rx) = Sink::new(7);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        let Record::Log(mut row) = log() else { unreachable!() };
+                        row.namespace = Some(CATALOG[0].namespace.clone());
+                        row.deployment = CATALOG[0].deployment.clone();
+                        sink.send(Record::Log(row));
+                    }
+                });
+            }
+        });
+        let sources = sink.log_sources(chrono::Utc::now().timestamp_millis());
+        assert_eq!(sources[0]["accepted"], 7);
+        assert_eq!(sources[0]["dropped"], 5);
+        assert!(sources[0]["last_received_ms"].is_number());
+    }
+
     fn log() -> Record {
         Record::Log(LogRecord {
+            target: None,
+            correlation: Default::default(),
             ts_millis: 1_785_260_096_000,
             deployment: "demo".into(),
             backend: None,
@@ -156,6 +347,23 @@ mod tests {
             host: None,
             namespace: None,
         })
+    }
+
+    #[tokio::test]
+    async fn freshness_uses_receipt_time_even_when_the_sender_clock_is_ahead() {
+        let mut target = crate::namespaces::parse_catalog(r#"[{
+            "namespace":"team-a", "deployment":"demo", "service.name":"worker",
+            "deployment.environment.name":"test", "region":"west", "log_stale_after_secs":5
+        }]"#).unwrap().pop().unwrap();
+        let mut stats = LogStats::default();
+        assert_eq!(stats.snapshot(&target, 0)["status"], "missing");
+        stats.last = Some((1000, 9000));
+        assert_eq!(stats.snapshot(&target, 5999)["status"], "fresh");
+        let stale = stats.snapshot(&target, 6000);
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["lag_ms"], -8000);
+        target.log_stale_after_secs = None;
+        assert_eq!(stats.snapshot(&target, 6000)["status"], "unmonitored");
     }
 
     #[tokio::test]

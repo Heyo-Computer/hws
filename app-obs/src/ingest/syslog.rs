@@ -7,10 +7,7 @@
 //! and treats the rest as text. Everything beyond that would be parsing effort
 //! spent on fields the dashboard does not surface.
 //!
-//! Syslog carries no notion of a deployment. The tag / APP-NAME is used when it
-//! is a usable deployment id, and otherwise records fall back to a configured
-//! default rather than being discarded — an unattributed log still beats a lost
-//! one when someone is debugging.
+//! Syslog is unauthenticated. Tags are metadata, never deployment identities.
 
 use super::Sink;
 use crate::store::schema::{LogRecord, Record};
@@ -26,8 +23,6 @@ const MAX_DATAGRAM: usize = 8192;
 
 pub struct SyslogConfig {
     pub addr: String,
-    /// Used when a message's tag isn't a usable deployment id.
-    pub default_deployment: String,
 }
 
 /// Serve UDP and TCP on the same address until the process ends.
@@ -36,7 +31,6 @@ pub async fn serve(config: SyslogConfig, sink: Sink) -> std::io::Result<()> {
     let tcp = TcpListener::bind(&config.addr).await?;
     tracing::info!(addr = %config.addr, "syslog listening (udp + tcp)");
 
-    let default_udp = config.default_deployment.clone();
     let sink_udp = sink.clone();
     let udp_task = async move {
         let mut buf = vec![0u8; MAX_DATAGRAM];
@@ -44,7 +38,7 @@ pub async fn serve(config: SyslogConfig, sink: Sink) -> std::io::Result<()> {
             match udp.recv_from(&mut buf).await {
                 Ok((len, peer)) => {
                     let text = String::from_utf8_lossy(&buf[..len]);
-                    ingest_line(&sink_udp, &default_udp, text.trim(), Some(peer));
+                    ingest_line(&sink_udp, text.trim(), Some(peer));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "syslog udp receive failed");
@@ -60,14 +54,13 @@ pub async fn serve(config: SyslogConfig, sink: Sink) -> std::io::Result<()> {
                     // One task per connection: a sender that opens a stream and
                     // trickles must not stall the accept loop.
                     let sink = sink.clone();
-                    let default = config.default_deployment.clone();
                     tokio::spawn(async move {
                         let mut lines = BufReader::new(stream).lines();
                         // `next_line` bounds each line by the reader's buffer
                         // growth, so a sender with no newlines can't make us
                         // allocate without limit.
                         while let Ok(Some(line)) = lines.next_line().await {
-                            ingest_line(&sink, &default, line.trim(), Some(peer));
+                            ingest_line(&sink, line.trim(), Some(peer));
                         }
                     });
                 }
@@ -80,38 +73,25 @@ pub async fn serve(config: SyslogConfig, sink: Sink) -> std::io::Result<()> {
     Ok(())
 }
 
-fn ingest_line(sink: &Sink, default_deployment: &str, line: &str, peer: Option<SocketAddr>) {
+fn ingest_line(sink: &Sink, line: &str, peer: Option<SocketAddr>) {
     if line.is_empty() {
         return;
     }
     let parsed = parse(line);
     let record = Record::Log(LogRecord {
+        target: None,
+        correlation: Default::default(),
         ts_millis: Utc::now().timestamp_millis(),
-        deployment: parsed
-            .tag
-            .filter(|t| usable_deployment(t))
-            .map(str::to_string)
-            .unwrap_or_else(|| default_deployment.to_string()),
+        deployment: "syslog".into(),
         backend: None,
         source: "syslog".into(),
         level: parsed.level.map(str::to_string),
-        message: parsed.message.to_string(),
-        fields: None,
+        message: super::redact_message(parsed.message.to_string()),
+        fields: parsed.tag.map(|tag| serde_json::json!({"syslog.tag": tag}).to_string()),
         host: peer.map(|p| p.ip().to_string()),
         namespace: None,
     });
     sink.send(record);
-}
-
-/// Cheap pre-check mirroring the partition rules, so an unusable tag falls back
-/// to the default instead of being rejected later by the writer and lost.
-fn usable_deployment(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 128
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        && tag.bytes().any(|b| b != b'.')
 }
 
 #[derive(Debug, PartialEq)]
@@ -280,27 +260,21 @@ mod tests {
         assert_eq!(malformed.message, "<notanumber>still here");
     }
 
-    #[test]
-    fn tags_that_are_not_usable_deployment_ids_are_rejected() {
-        // Falls back to the default rather than reaching the writer and being
-        // dropped there.
-        assert!(usable_deployment("myapp"));
-        assert!(usable_deployment("vault-86a37f"));
-        assert!(!usable_deployment("../escape"));
-        assert!(!usable_deployment("has space"));
-        assert!(!usable_deployment(""));
-        assert!(!usable_deployment(".."));
-    }
-
     #[tokio::test]
-    async fn an_unusable_tag_falls_back_to_the_default_deployment() {
+    async fn syslog_tags_never_assign_tenant_identity() {
         let (sink, mut rx) = Sink::new(10);
-        ingest_line(&sink, "syslog", "<134>Jul 28 17:34:56 us2 ../evil: hi", None);
+        let directory = std::sync::Arc::new(crate::namespaces::Directory::new(false));
+        directory.set_namespaces([("ci-us3".into(), "default".into())].into());
+        let sink = sink.with_directory(directory);
+        ingest_line(&sink, "<134>Jul 28 17:34:56 us2 ci-us3: hi", None);
 
         let Record::Log(record) = rx.recv().await.unwrap() else {
             panic!("expected a log record");
         };
         assert_eq!(record.deployment, "syslog");
+        assert_eq!(record.namespace.as_deref(), Some(crate::store::schema::UNATTRIBUTED));
+        assert!(record.target.is_none());
+        assert!(record.fields.unwrap().contains("ci-us3"));
         assert_eq!(record.message, "hi");
         assert_eq!(record.source, "syslog");
     }
@@ -309,7 +283,7 @@ mod tests {
     async fn the_sender_address_is_recorded_as_the_host() {
         let (sink, mut rx) = Sink::new(10);
         let peer: SocketAddr = "172.16.0.2:5140".parse().unwrap();
-        ingest_line(&sink, "syslog", "<134>x myapp: hello", Some(peer));
+        ingest_line(&sink, "<134>x myapp: hello", Some(peer));
 
         let Record::Log(record) = rx.recv().await.unwrap() else {
             panic!("expected a log record");
@@ -322,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn empty_lines_are_ignored() {
         let (sink, _rx) = Sink::new(10);
-        ingest_line(&sink, "syslog", "", None);
+        ingest_line(&sink, "", None);
         assert_eq!(sink.accepted(), 0);
     }
 }

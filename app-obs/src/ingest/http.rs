@@ -19,10 +19,42 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct IngestState {
-    pub sink: Sink,
-    /// `None` leaves ingest unauthenticated, which is only defensible when the
-    /// listener is unreachable from outside the tap networks.
-    pub token: Option<Arc<String>>,
+    sink: Sink,
+    token: Option<Arc<String>>,
+    scoped: Arc<Vec<DeploymentToken>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentToken {
+    token: String,
+    namespace: String,
+    deployment: String,
+}
+
+impl IngestState {
+    pub fn new(sink: Sink, config: &crate::config::Config) -> Self {
+        let scoped: Vec<DeploymentToken> = std::env::var_os("APP_OBS_DEPLOYMENT_TOKENS_FILE")
+            .map(|path| {
+                let bytes = std::fs::read(path).expect("cannot read deployment credentials");
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("invalid deployment credentials"))
+            }).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(api) = config.api_token.as_deref() {
+            seen.insert(api);
+        }
+        if let Some(platform) = config.ingest_token.as_deref() {
+            assert!(!platform.trim().is_empty() && seen.insert(platform), "invalid platform ingest credential");
+        }
+        for key in &scoped {
+            assert!(!key.token.trim().is_empty() && seen.insert(&key.token)
+                && crate::namespaces::is_valid_namespace(&key.namespace)
+                && !crate::namespaces::is_platform_id(&key.deployment)
+                && crate::store::partition::check_deployment(&key.deployment).is_ok(),
+                "invalid or duplicate deployment credential");
+        }
+        Self { sink, token: config.ingest_token.clone().map(Arc::new), scoped: Arc::new(scoped) }
+    }
 }
 
 /// One batch. `deployment`, `backend`, and `host` at the top level apply to
@@ -44,6 +76,8 @@ pub struct Batch {
 
 #[derive(Debug, Deserialize)]
 pub struct IncomingRecord {
+    #[serde(flatten)]
+    pub correlation: crate::store::schema::Correlation,
     /// Epoch milliseconds, or RFC 3339. Absent means "now" — a shipper that
     /// doesn't know the time is better than a dropped line.
     #[serde(default)]
@@ -87,14 +121,20 @@ async fn ingest(
     headers: HeaderMap,
     Json(batch): Json<Batch>,
 ) -> impl IntoResponse {
-    if let Some(expected) = &state.token {
-        let presented = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        if !token_matches(expected, presented) {
-            return (StatusCode::UNAUTHORIZED, "invalid ingest token\n").into_response();
+    let presented = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let scope = if state.token.as_ref().is_some_and(|t| token_matches(t, presented)) {
+        None // trusted fleet shipper, e.g. app-lb
+    } else if let Some(key) = state.scoped.iter().find(|key| token_matches(&key.token, presented)) {
+        if batch.deployment.as_ref().is_some_and(|id| id != &key.deployment)
+            || batch.records.iter().any(|r| r.deployment.as_ref().is_some_and(|id| id != &key.deployment)
+                || r.source.as_deref() == Some(SECURITY_SOURCE))
+        {
+            return (StatusCode::FORBIDDEN, "record outside deployment scope\n").into_response();
         }
-    }
+        Some(key)
+    } else {
+        return (StatusCode::UNAUTHORIZED, "invalid ingest token\n").into_response();
+    };
 
     let now = Utc::now().timestamp_millis();
     let mut response = IngestResponse {
@@ -103,18 +143,23 @@ async fn ingest(
         rejected: 0,
     };
 
-    for incoming in batch.records {
+    for mut incoming in batch.records {
         let Some(deployment) = incoming
             .deployment
-            .clone()
+            .take()
             .or_else(|| batch.deployment.clone())
+            .or_else(|| scope.map(|key| key.deployment.clone()))
         else {
             response.rejected += 1;
             continue;
         };
 
         let ts_millis = parse_ts(incoming.ts.as_ref()).unwrap_or(now);
-        let host = incoming.host.clone().or_else(|| batch.host.clone());
+        let host = if scope.is_none() { incoming.host.take().or_else(|| batch.host.clone()) } else { None };
+        incoming.message = super::redact_message(incoming.message);
+        if let Some(fields) = &mut incoming.fields {
+            super::redact(fields);
+        }
 
         // app-lb's findings go to their own table. The first snapshot of each
         // is also written as a log line below, as it always was, so a
@@ -138,9 +183,11 @@ async fn ingest(
         }
 
         let record = Record::Log(LogRecord {
+            target: None,
+            correlation: incoming.correlation.resolve(incoming.fields.as_ref()),
             ts_millis,
             deployment,
-            backend: incoming.backend.or_else(|| batch.backend.clone()),
+            backend: if scope.is_none() { incoming.backend.or_else(|| batch.backend.clone()) } else { None },
             source: incoming.source.unwrap_or_else(|| "stdout".into()),
             level: incoming.level,
             message: incoming.message,
@@ -152,10 +199,14 @@ async fn ingest(
             namespace: None,
         });
 
-        if state.sink.send(record) {
-            response.accepted += 1;
-        } else {
-            response.dropped += 1;
+        let sent = match scope {
+            Some(key) => state.sink.send_scoped(record, &key.namespace),
+            None => Some(state.sink.send(record)),
+        };
+        match sent {
+            Some(true) => response.accepted += 1,
+            Some(false) => response.dropped += 1,
+            None => response.rejected += 1,
         }
     }
 
@@ -318,6 +369,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn platform(sink: Sink) -> IngestState {
+        IngestState { sink, token: Some(Arc::new("platform".into())), scoped: Arc::default() }
+    }
+
+    fn auth() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer platform".parse().unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn deployment_tokens_follow_ownership_and_cannot_emit_platform_findings() {
+        let directory = Arc::new(crate::namespaces::Directory::new(false));
+        directory.set_namespaces([("web".into(), "shop".into())].into());
+        let (sink, mut rx) = Sink::new(8);
+        let state = IngestState {
+            sink: sink.with_directory(directory.clone()), token: None,
+            scoped: Arc::new(vec![DeploymentToken {
+                token: "scoped".into(), namespace: "shop".into(), deployment: "web".into(),
+            }]),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer scoped".parse().unwrap());
+        let batch = |rows| Json(serde_json::from_value(json!({"records":rows})).unwrap());
+        let good = json!({"message":"ok", "host":"forged", "trace_id":42, "fields":{
+            "nested":[{"Authorization":"private"}], "request_id":"req"}});
+        let no_auth = ingest(State(state.clone()), HeaderMap::new(), batch(json!([good]))).await.into_response();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+        for bad in [json!({"message":"x", "deployment":"other"}), json!({"message":"x", "source":"security"})] {
+            let r = ingest(State(state.clone()), headers.clone(), batch(json!([good, bad]))).await.into_response();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(rx.try_recv().is_err());
+        ingest(State(state.clone()), headers.clone(), batch(json!([good]))).await;
+        let Record::Log(r) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(r.namespace.as_deref(), Some("shop"));
+        assert_eq!(r.deployment, "web");
+        assert!(r.host.is_none() && r.correlation.trace_id.is_none());
+        assert_eq!(r.correlation.request_id.as_deref(), Some("req"));
+        assert!(!r.fields.unwrap().contains("private"));
+        directory.set_namespaces([("web".into(), "new-owner".into())].into());
+        ingest(State(state), headers, batch(json!([good]))).await;
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn timestamps_are_accepted_in_the_shapes_senders_actually_emit() {
         // Epoch millis, the canonical form.
@@ -363,16 +459,14 @@ mod tests {
     #[tokio::test]
     async fn records_without_a_deployment_are_rejected_not_queued() {
         let (sink, _rx) = Sink::new(10);
-        let state = IngestState {
-            sink: sink.clone(),
-            token: None,
-        };
+        let state = platform(sink.clone());
 
         let batch = Batch {
             deployment: None,
             backend: None,
             host: None,
             records: vec![IncomingRecord {
+                correlation: Default::default(),
                 ts: None,
                 deployment: None,
                 backend: None,
@@ -384,7 +478,7 @@ mod tests {
             }],
         };
 
-        let response = ingest(State(state), HeaderMap::new(), Json(batch))
+        let response = ingest(State(state), auth(), Json(batch))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -394,10 +488,7 @@ mod tests {
     #[tokio::test]
     async fn the_batch_supplies_defaults_for_its_records() {
         let (sink, mut rx) = Sink::new(10);
-        let state = IngestState {
-            sink: sink.clone(),
-            token: None,
-        };
+        let state = platform(sink.clone());
 
         let batch = Batch {
             deployment: Some("demo".into()),
@@ -405,6 +496,7 @@ mod tests {
             host: Some("us2".into()),
             records: vec![
                 IncomingRecord {
+                    correlation: Default::default(),
                     ts: Some(json!(1_785_260_096_000i64)),
                     deployment: None,
                     backend: None,
@@ -415,6 +507,7 @@ mod tests {
                     host: None,
                 },
                 IncomingRecord {
+                    correlation: Default::default(),
                     ts: None,
                     // A record may override the batch — one shipper can carry
                     // lines for several deployments.
@@ -429,7 +522,7 @@ mod tests {
             ],
         };
 
-        ingest(State(state), HeaderMap::new(), Json(batch)).await;
+        ingest(State(state), auth(), Json(batch)).await;
         assert_eq!(sink.accepted(), 2);
 
         let Record::Log(first) = rx.recv().await.unwrap() else {
@@ -451,10 +544,7 @@ mod tests {
     #[tokio::test]
     async fn a_bad_token_is_rejected_before_anything_is_queued() {
         let (sink, _rx) = Sink::new(10);
-        let state = IngestState {
-            sink: sink.clone(),
-            token: Some(Arc::new("s3cret".into())),
-        };
+        let state = platform(sink.clone());
 
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
@@ -464,6 +554,7 @@ mod tests {
             backend: None,
             host: None,
             records: vec![IncomingRecord {
+                correlation: Default::default(),
                 ts: None,
                 deployment: None,
                 backend: None,
@@ -485,10 +576,7 @@ mod tests {
     #[tokio::test]
     async fn findings_go_to_the_security_table_and_only_the_first_to_logs() {
         let (sink, mut rx) = Sink::new(10);
-        let state = IngestState {
-            sink: sink.clone(),
-            token: None,
-        };
+        let state = platform(sink.clone());
         let finding = |seq: u64, count: u64| -> IncomingRecord {
             serde_json::from_value(json!({
                 "ts": 1_785_260_096_000i64 + seq as i64,
@@ -511,7 +599,7 @@ mod tests {
             host: Some("us5".into()),
             records: vec![finding(1, 1), finding(2, 7)],
         };
-        let response = ingest(State(state), HeaderMap::new(), Json(batch))
+        let response = ingest(State(state), auth(), Json(batch))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -588,16 +676,14 @@ mod tests {
     #[tokio::test]
     async fn structured_fields_are_stored_as_json() {
         let (sink, mut rx) = Sink::new(10);
-        let state = IngestState {
-            sink: sink.clone(),
-            token: None,
-        };
+        let state = platform(sink.clone());
 
         let batch = Batch {
             deployment: Some("demo".into()),
             backend: None,
             host: None,
             records: vec![IncomingRecord {
+                correlation: Default::default(),
                 ts: None,
                 deployment: None,
                 backend: None,
@@ -609,10 +695,11 @@ mod tests {
             }],
         };
 
-        ingest(State(state), HeaderMap::new(), Json(batch)).await;
+        ingest(State(state), auth(), Json(batch)).await;
         let Record::Log(record) = rx.recv().await.unwrap() else {
             panic!("expected a log record");
         };
+        assert_eq!(record.correlation.request_id.as_deref(), Some("abc"));
         let fields = record.fields.expect("fields preserved");
         let parsed: serde_json::Value = serde_json::from_str(&fields).unwrap();
         assert_eq!(parsed["request_id"], "abc");

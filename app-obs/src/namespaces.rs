@@ -44,7 +44,54 @@
 
 use crate::store::schema::UNATTRIBUTED;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Target {
+    pub namespace: String,
+    pub deployment: String,
+    #[serde(rename = "service.name")]
+    pub service: String,
+    #[serde(rename = "deployment.environment.name")]
+    pub environment: String,
+    pub region: String,
+    pub log_stale_after_secs: Option<std::num::NonZeroU32>,
+}
+
+pub static CATALOG: LazyLock<Vec<Target>> = LazyLock::new(|| {
+    let contents = std::env::var_os("APP_OBS_SERVICE_TARGETS_FILE").map(|path| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read service catalog {path:?}: {e}"))
+    });
+    parse_catalog(contents.as_deref().unwrap_or(include_str!("../service-targets.json")))
+        .expect("invalid service catalog")
+});
+
+pub fn parse_catalog(contents: &str) -> Result<Vec<Target>, String> {
+    let mut targets: Vec<Target> = serde_json::from_str(contents).map_err(|e| e.to_string())?;
+    targets.sort_by(|a, b| (&a.namespace, &a.deployment).cmp(&(&b.namespace, &b.deployment)));
+    let mut previous = None;
+    for t in &targets {
+        let key = (&t.namespace, &t.deployment);
+        if !is_valid_namespace(&t.namespace)
+            || is_platform_id(&t.deployment)
+            || crate::store::partition::check_deployment(&t.deployment).is_err()
+            || crate::store::partition::check_deployment(&t.service).is_err()
+            || t.environment.trim().is_empty()
+            || t.region.trim().is_empty()
+            || previous == Some(key)
+        {
+            return Err(format!("invalid or duplicate mapping for {}/{}", t.namespace, t.deployment));
+        }
+        previous = Some(key);
+    }
+    Ok(targets)
+}
+
+pub fn target_index(namespace: Option<&str>, deployment: &str) -> Option<usize> {
+    let key = (namespace?, deployment);
+    CATALOG.binary_search_by(|t| (t.namespace.as_str(), t.deployment.as_str()).cmp(&key)).ok()
+}
 
 /// Whether the install set applies, as last learned from app-lb.
 #[derive(Debug, Clone, PartialEq, Eq)]

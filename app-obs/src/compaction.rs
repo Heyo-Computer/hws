@@ -512,6 +512,8 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, message: &str) -> Record {
         Record::Log(LogRecord {
+            target: None,
+            correlation: Default::default(),
             ts_millis: ts,
             deployment: deployment.into(),
             backend: Some("sb-abc".into()),
@@ -589,7 +591,7 @@ mod tests {
             crate::store::schema::logs_schema()
                 .fields()
                 .iter()
-                .filter(|f| f.name() != "namespace")
+                .take_while(|f| f.name() != "namespace")
                 .cloned()
                 .collect::<Vec<_>>(),
         ));
