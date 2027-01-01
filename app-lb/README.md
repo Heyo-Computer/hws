@@ -837,7 +837,7 @@ Configuration is environment-only:
 | `APP_LB_DISK_ARCHIVE_ON_EXPIRE` | `false` | `1` to archive an expiring disk before reclaiming it |
 | `APP_LB_DISK_ARCHIVE_TIMEOUT_SECS` | `7200` | Ceiling on one archive, after which `tar` and `aws` are killed |
 | `APP_LB_TAR_BIN` | `tar` | The `tar` used to unpack a workspace capture and restore a bundle on this host. The daemon produces disk archives and workspace exports itself |
-| `APP_LB_OBS_URL` | *(unset)* | Where app-obs listens (e.g. `127.0.0.1:9500`); **setting it enables log shipping** |
+| `APP_LB_OBS_URL` | *(unset)* | Enables log shipping. Use `deployment://app-obs-stage-us3` for a trusted collector VM in the default namespace: each batch goes directly to a healthy, non-draining local replica using the collector's `APP_OBS_INGEST_TOKEN` secret binding. The collector must serve `/ingest` on its managed service port, as in [the managed collector example](../app-obs/examples/app-obs-managed-host.json). No public route or fixed VM IP is needed. HTTP(S) URLs and bare addresses still use `APP_LB_OBS_TOKEN`. |
 | `APP_LB_OBS_TOKEN` | *(unset)* | Bearer token for app-obs's `/ingest` — must match its `APP_OBS_INGEST_TOKEN` |
 | `APP_LB_OBS_HOST` | `/etc/hostname` | Machine name stamped on every batch |
 | `APP_LB_OBS_DEPLOYMENT` | `_lb` | Deployment id in app-obs for app-lb's *own* records — name it per host (`lb-us2`) when several LBs ship to one collector |

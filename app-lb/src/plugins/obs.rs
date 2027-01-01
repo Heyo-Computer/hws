@@ -149,14 +149,15 @@ fn is_loopback(url: &str) -> bool {
 pub fn local_backends(
     registry: Arc<crate::registry::Registry>,
 ) -> super::ns_proxy::BackendResolver {
-    Arc::new(move |id: &str| {
-        let deployment = registry.get(id)?;
-        let backends = deployment.backends();
-        backends
-            .iter()
-            .find(|b| b.is_healthy() && !b.is_draining() && !b.tls)
-            .map(|b| format!("http://{}", b.address))
-    })
+    Arc::new(move |id: &str| local_backend(&*registry.get(id)?))
+}
+
+pub fn local_backend(deployment: &crate::deployment::Deployment) -> Option<String> {
+    deployment
+        .backends()
+        .iter()
+        .find(|b| b.is_healthy() && !b.is_draining() && !b.tls)
+        .map(|b| format!("http://{}", b.address))
 }
 
 // ---- the plugin -----------------------------------------------------------
