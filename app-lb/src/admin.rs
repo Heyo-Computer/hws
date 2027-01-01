@@ -7754,10 +7754,12 @@ async fn get_one(State(state): State<AdminState>, Path(id): Path<String>) -> imp
         }
     }
     match state.registry.get(&id) {
-        Some(d) => match deployment_etag(&d.spec) {
-            Ok(etag) => ([(header::ETAG, etag)], Json(status_of(&state, &d))).into_response(),
-            Err(e) => {
-                tracing::error!(deployment = %id, error = %e, "failed to serialize deployment ETag");
+        Some(d) => match (deployment_etag(&d.spec), crate::registry::spec_fingerprint(&d.spec)) {
+            (Ok(etag), Ok(fingerprint)) => ([(header::ETAG, etag),
+                (header::HeaderName::from_static("x-app-lb-spec-fingerprint"), fingerprint)],
+                Json(status_of(&state, &d))).into_response(),
+            _ => {
+                tracing::error!(deployment = %id, "failed to serialize deployment validators");
                 err(StatusCode::INTERNAL_SERVER_ERROR, "failed to serialize deployment ETag").into_response()
             }
         },
@@ -7769,6 +7771,9 @@ async fn get_one(State(state): State<AdminState>, Path(id): Path<String>) -> imp
 #[serde(rename_all = "camelCase")]
 struct DiscoveryStatusResponse {
     service_id: String,
+    /// Count retired/draining generations before coalescing by peer address.
+    /// A new generation can reuse an address while an old stream still lives.
+    draining_in_flight: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
     version: Option<u64>,
@@ -7811,6 +7816,7 @@ fn discovery_target_status_locked(
     };
     let mut upstreams: BTreeMap<String, (bool, usize)> = BTreeMap::new();
     let backends = if staged { deployment.backends().iter().cloned().collect() } else { registry.discovery_backends(id) };
+    let draining_in_flight = backends.iter().filter(|b| b.is_draining()).map(|b| b.in_flight()).sum();
     for backend in backends {
         let value = upstreams.entry(backend.peer.clone()).or_insert((true, 0));
         value.0 &= backend.is_draining();
@@ -7818,6 +7824,7 @@ fn discovery_target_status_locked(
     }
     Ok(DiscoveryStatusResponse {
         service_id: discovery.service_id.clone(),
+        draining_in_flight,
         source_url: deployment.state().discovery_source_url.clone(),
         version: deployment.state().discovery_version,
         regional: deployment.regional.as_ref().zip(discovery.regional.as_ref())
@@ -7905,8 +7912,8 @@ async fn regional_probe(State(state): State<AdminState>, axum::Extension(caller)
 /// Read-only readiness of currently eligible capacity, independent of a pending
 /// proposal's owner. Namespace admin authorization does not authorize a rollout.
 async fn regional_active_probe(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
-    Path(id): Path<String>, Json(request): Json<crate::regional::ActiveProbeRequest>) -> Response {
-    let Some(deployment) = state.registry.get(&id) else {
+    Path(id): Path<String>, Query(target): Query<DiscoveryTarget>, Json(request): Json<crate::regional::ActiveProbeRequest>) -> Response {
+    let Some(deployment) = (if target.staged {state.registry.staged(&id)} else {state.registry.get(&id)}) else {
         return err(StatusCode::NOT_FOUND,"deployment not found").into_response();
     };
     if !recovery_authorized(&caller,&deployment.spec) {return forbidden("authenticated namespace admin required");}
@@ -13066,6 +13073,7 @@ mod tests {
             serde_json::json!({
                 "serviceId": "cloud-service",
                 "version": 9,
+                "drainingInFlight": 0,
                 "upstreams": [{"peer": "cloud.example:80", "draining": false, "inFlight": 0}]
             })
         );
@@ -13099,12 +13107,14 @@ mod tests {
         let status = discovery_status_locked(&registry,"svc").unwrap();
         assert_eq!(status.upstreams.len(),1);
         assert_eq!(status.upstreams[0].in_flight,1);
+        assert_eq!(status.draining_in_flight,1,"a reused peer must not hide its retired generation");
         assert!(!status.upstreams[0].draining,"one accepting generation prevents a drained claim");
         registry.apply_discovery_upstreams(&replacement,vec![]);
         let withdrawn = discovery_status_locked(&registry,"svc").unwrap();
         assert!(withdrawn.upstreams[0].draining);
         assert_eq!(withdrawn.upstreams[0].in_flight,1);
         old.release();
+        assert_eq!(discovery_status_locked(&registry,"svc").unwrap().draining_in_flight,0);
         assert!(discovery_status_locked(&registry,"svc").unwrap().upstreams.is_empty());
     }
 

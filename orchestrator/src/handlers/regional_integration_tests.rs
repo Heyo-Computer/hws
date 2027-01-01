@@ -114,10 +114,16 @@ async fn publish(state: &crate::AppState, db: &sea_orm::DatabaseConnection, oper
 async fn two_real_gateways_drain_through_authenticated_durable_barriers() -> Result<()> {
     // Keep this whole-path scenario off the test thread's small stack. It owns
     // several HTTP servers and controllers across many injected-failure awaits.
-    Box::pin(two_real_gateways_scenario()).await
+    Box::pin(two_real_gateways_scenario(false)).await
 }
 
-async fn two_real_gateways_scenario() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable PostgreSQL and APP_LB_TEST_BINARY"]
+async fn managed_enrollment_preserves_flat_streams_and_recovers_controller() -> Result<()> {
+    Box::pin(two_real_gateways_scenario(true)).await
+}
+
+async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     let binary = std::env::var("APP_LB_TEST_BINARY").context("build app-lb and set APP_LB_TEST_BINARY")?;
     let db_url = std::env::var("ORCHESTRATOR_TEST_DATABASE_URL")?;
     let root_db = sea_orm::Database::connect(db_url.clone()).await?;
@@ -138,7 +144,8 @@ async fn two_real_gateways_scenario() -> Result<()> {
         include_str!("../../migrations/042_add_external_service_bindings.sql"),
         include_str!("../../migrations/043_application_updates.sql"),
         include_str!("../../migrations/044_regional_lifecycle_barriers.sql"),
-        include_str!("../../migrations/045_service_creation_recipes.sql")] {
+        include_str!("../../migrations/045_service_creation_recipes.sql"),
+        include_str!("../../migrations/048_regional_enrollment_preparation.sql")] {
         db.execute_unprepared(migration).await?;
     }
     db.execute_unprepared("INSERT INTO service_discovery_sets(service_id) VALUES('smoke')").await?;
@@ -169,6 +176,9 @@ async fn two_real_gateways_scenario() -> Result<()> {
         async move {
         if headers.get("authorization").is_none_or(|v| v != "Bearer discovery-test") { return (StatusCode::UNAUTHORIZED, Json(json!({}))); }
         if discovery_failure.load(Ordering::SeqCst) != 0 { return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))); }
+        if query.protocol.is_none() && enrollment {
+            return (StatusCode::OK, Json(serde_json::to_value(service_discovery::read_snapshot_in(&db,"smoke",true).await.unwrap().unwrap()).unwrap()));
+        }
         match service_discovery::read_regional_snapshot(&db, "smoke", query.region.as_deref().unwrap_or(""),
             query.gateway_id.as_deref().unwrap_or(""), query.boot_id.as_deref().unwrap_or("")).await {
             Ok(snapshot) => (StatusCode::OK, Json(snapshot)),
@@ -221,6 +231,23 @@ async fn two_real_gateways_scenario() -> Result<()> {
             assert_eq!(headers["authorization"],"Bearer secret-reader");
             Json(receipt.lock().await.clone())
         }
+    })).route("/internal/orchestration/deployments/{id}/binding", get(|State(db): State<sea_orm::DatabaseConnection>,
+        axum::extract::Path(id): axum::extract::Path<String>, headers: HeaderMap| async move {
+        assert_eq!(headers["authorization"],"Bearer secret-reader");
+        let row = db.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT binding FROM service_creation_recipes WHERE deployment_id=$1",[id.into()])).await.unwrap().unwrap();
+        Json(row.try_get::<Value>("","binding").unwrap())
+    })).route("/internal/orchestration/deployments/{id}/http-request", post(|headers: HeaderMap| async move {
+        use base64::Engine;
+        assert_eq!(headers["authorization"],"Bearer secret-reader");
+        let input: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(headers["x-heyo-runtime-request"].as_bytes()).unwrap()).unwrap();
+        assert_eq!(input["path"],"/health");
+        let metadata = json!({"backendServerId":input["expectedBackendServerId"],
+            "backendSandboxId":input["expectedBackendSandboxId"],"status":200,"headers":[]});
+        axum::response::Response::builder().status(200).header("x-heyo-runtime-response",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&metadata).unwrap()))
+            .body(axum::body::Body::empty()).unwrap()
     })).with_state(db.clone());
     let control_task = tokio::spawn(async move { axum::serve(authority_listener, control).await.unwrap(); });
     let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
@@ -314,6 +341,104 @@ async fn two_real_gateways_scenario() -> Result<()> {
         "heyosecret_url":authority,"discovery_observers":observers,"discovery_routed_services":"smoke"}))?;
     let state = crate::AppState { config:Arc::new(config),http_client:client.clone(),worker_id:Arc::new("fixture".into()),ci_workspace_cache:Default::default() };
     let mut policy = regional_policy::RegionalPolicy {version:1,regions:gateways};
+    if enrollment {
+        for region in &mut policy.regions {region.weight = 1;}
+        let snapshot = service_discovery::read_snapshot_in(&db,"smoke",false).await?.unwrap();
+        for endpoint in &snapshot.endpoints {
+            let recipe = json!({"request":{"serviceId":"smoke","userId":"fixture","region":endpoint.region,
+                "deploymentEnvironment":"test","archiveId":"archive-a","healthPath":"/health"},"archiveSha256":"a".repeat(64),"guestPort":8080});
+            let binding = json!({"deploymentId":endpoint.deployment_id,"archiveId":"archive-a","backendServerId":endpoint.backend_server_id,
+                "backendSandboxId":format!("runtime-{}",endpoint.deployment_id),"nodeId":endpoint.backend_server_id,
+                "region":endpoint.region,"deploymentEnvironment":"test","placementPool":"test","guestPort":8080,
+                "hostLocalUrl":endpoint.url,"observedAt":"2027-01-01T00:00:00Z"});
+            db.execute(Statement::from_sql_and_values(DbBackend::Postgres,
+                "INSERT INTO service_creation_recipes(deployment_id,service_id,recipe,request_digest,binding) VALUES($1,'smoke',$2,'fixture',$3)",
+                vec![endpoint.deployment_id.clone().into(),recipe.into(),binding.into()])).await?;
+        }
+        db.execute_unprepared("UPDATE service_deployment_states SET active_deployment_id='us3',ingress_backend_url='http://fixture',
+            route='{\"host\":\"smoke.example\",\"stripPrefix\":false}' WHERE service_id='smoke'").await?;
+        let mut fingerprints = std::collections::BTreeMap::new();
+        for observer in &state.config.discovery_observers {
+            client.post(format!("{}/deployments",observer.base_url)).bearer_auth(&token).json(&json!({
+                "id":"smoke","namespace":"default","routes":[{"host":"smoke.example"}],"health":{"path":"/health","timeout_secs":2},
+                "discovery":{"service_id":"smoke","source":{"url":format!("{authority}/snapshot"),
+                    "auth":{"secret":"reader","key":"token","namespace":"default"}}}})).send().await?.error_for_status()?;
+            let response = client.get(format!("{}/deployments/smoke",observer.base_url)).bearer_auth(&token).send().await?.error_for_status()?;
+            fingerprints.insert(observer.gateway_id.clone().unwrap(), response.headers()["x-app-lb-spec-fingerprint"].to_str()?.into());
+        }
+        let request = super::regional_enrollment::Enrollment {operation_id:"enroll-smoke".into(),expected_version:snapshot.version,
+            environment:"test".into(),namespace:"default".into(),anchor_region:"us3".into(),policy,gateway_fingerprints:fingerprints};
+        let mut stale = request.clone();
+        stale.gateway_fingerprints.insert("eu1".into(),"stale".into());
+        assert!(super::regional_enrollment::accept(&state,&db,"smoke",&stale).await.is_err());
+        for observer in &state.config.discovery_observers {
+            assert_eq!(client.get(format!("{}/deployments/smoke/route-handoff",observer.base_url)).bearer_auth(&token)
+                .send().await?.status(),StatusCode::NOT_FOUND,"rejected preflight must not stage either gateway");
+        }
+        let before = client.get(format!("http://127.0.0.1:{}/held",proxy_ports[0])).header("host","smoke.example")
+            .bearer_auth("application-value").timeout(Duration::from_secs(120));
+        // Wait for flat discovery readiness before admitting the held request.
+        let mut ready = false;
+        for _ in 0..100 {
+            if client.get(format!("http://127.0.0.1:{}/health",proxy_ports[0])).header("host","smoke.example")
+                .send().await?.status().is_success() {ready=true;break;}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready,"flat route must serve before migration");
+        let held = tokio::spawn(async move {before.send().await?.error_for_status()?.text().await});
+        tokio::time::timeout(Duration::from_secs(5),entered.notified()).await?;
+        super::regional_enrollment::accept(&state,&db,"smoke",&request).await?;
+        // The remote preparation can succeed before its caller loses the reply.
+        // Leave the durable cursor untouched and let a new connection reconcile it.
+        let pending: Value = db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT baseline_state FROM regional_service_rollouts WHERE operation_id='enroll-smoke'"))
+            .await?.unwrap().try_get("","baseline_state")?;
+        let registration = &pending["enrollmentRegistrations"][0];
+        client.post(format!("{}/deployments/smoke/route-handoff",registration["observer"]["base_url"].as_str().unwrap()))
+            .bearer_auth(&token).json(&registration["body"]).send().await?.error_for_status()?;
+        assert_eq!(phase(&db,"enroll-smoke").await?,"prepare_routes");
+        let restarted = sea_orm::Database::connect(options.clone()).await?;
+        super::regional_enrollment::accept(&state,&restarted,"smoke",&request).await?;
+        assert!(regional_rollout::ensure_no_regional_rollout(&db,"smoke").await.is_err(),"preparation reserves the lifecycle");
+        assert!(regional_policy::store(&db,"smoke",&regional_policy::PutPolicy {expected_version:snapshot.version,policy:None}).await?.is_none());
+        reach_application_policy(&state,&restarted,"enroll-smoke","probe_anchor").await?;
+        // Local health and discovery stay green while peer authentication is
+        // broken. The other ingress must remain flat until the peer path works.
+        let eu = &state.config.discovery_observers[0];
+        client.post(format!("{}/secrets",eu.base_url)).bearer_auth(&token)
+            .json(&json!({"id":"peer","data":{"token":"wrong-peer"}})).send().await?.error_for_status()?;
+        assert!(regional_rollout::tick_in(&state,&db,"enroll-smoke").await.is_err());
+        assert_eq!(phase(&db,"enroll-smoke").await?,"probe_anchor");
+        let receipt: Value = client.get(format!("{}/deployments/smoke/route-handoff",eu.base_url)).bearer_auth(&token)
+            .send().await?.error_for_status()?.json().await?;
+        assert_ne!(receipt["phase"],"committed");
+        client.post(format!("{}/secrets",eu.base_url)).bearer_auth(&token)
+            .json(&json!({"id":"peer","data":{"token":"peer-test"}})).send().await?.error_for_status()?;
+        reach_application_policy(&state,&restarted,"enroll-smoke","wait_flat_drained").await?;
+        assert!(regional_rollout::tick_in(&state,&restarted,"enroll-smoke").await.is_err(),"held predecessor must block drain");
+        assert_eq!(phase(&db,"enroll-smoke").await?,"wait_flat_drained");
+        assert!(!held.is_finished(),"handoff must preserve the original response");
+        release.notify_one();
+        assert!(held.await??.ends_with(":fixture-v1"));
+        reach_application_policy(&state,&db,"enroll-smoke","passed").await?;
+        super::regional_enrollment::accept(&state,&restarted,"smoke",&request).await?;
+        let after = service_discovery::read_snapshot_in(&db,"smoke",false).await?.unwrap();
+        assert!(after.regional_policy.is_some());
+        for port in &proxy_ports {
+            let mut regions = std::collections::HashSet::new();
+            for _ in 0..24 {
+                regions.insert(client.get(format!("http://127.0.0.1:{port}/after")).header("host","smoke.example")
+                    .bearer_auth("application-value").send().await?.error_for_status()?.text().await?);
+            }
+            assert_eq!(regions, std::collections::HashSet::from(["eu1:fixture-v1".into(),"us3:fixture-v1".into()]));
+        }
+        drop(proxies);
+        for task in app_tasks {task.abort();}
+        control_task.abort();
+        root_db.execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE")).await?;
+        std::fs::remove_dir_all(root)?;
+        return Ok(());
+    }
     let initial = draft(&db,"initial",&policy,None,None).await?;
     let first_status = format!("{}/deployments/smoke/discovery-status",state.config.discovery_observers[0].base_url);
     let mut incomplete = state.clone();

@@ -72,13 +72,59 @@ deployments. Regional rollout is deliberately stricter: traffic leaves a region
 before its new revision is created, observer and bake gates are mandatory, and
 rollback capacity is retained.
 
-### V3 application execution remains gated
+### Managed HTTPS enrollment and V3 application execution
 
 The hierarchical application program has an internal dispatcher for preflight,
 policy barriers, correlated candidate creation/recovery, membership staging,
-restoration, bake and final verification. Public v3 admission and background
-execution remain closed pending complete lifecycle/failure integration; local
-fixture results do not authorize activation or establish live acceptance.
+restoration, bake and final verification. The internal-key-authenticated
+`POST /orchestration/services/regional-applications` admits this program after
+regional enrollment. Its body contains `rollout` (the regional rollout request),
+`expectedVersion`, `expectedGeneration`, `namespace`, `runtimeRevision` and
+`guestPort`. Read, resume and roll back the resulting operation through the
+existing `/orchestration/services/regional-rollouts/{operation_id}` endpoints.
+The legacy create endpoint retains its flat-routing contract. CI fixture results
+do not establish deployed two-region acceptance.
+
+For an existing flat, discovery-routed service, use
+`POST /orchestration/services/{service_id}/regional-enrollment`. The body contains
+`operationId`, `expectedVersion`, `environment`, `namespace`, `anchorRegion`,
+`policy` (the regional policy below), and `gatewayFingerprints`, keyed by gateway
+ID. Read each fingerprint from the authenticated app-lb deployment GET's
+`x-app-lb-spec-fingerprint` header. It excludes discovery-refreshed membership.
+Every configured ingress must be listed; operators must inventory external
+routes first. The configured observer set cannot discover an unregistered ingress.
+
+Enrollment supports one host-bound gateway per region. Every region must have
+healthy retained capacity, immutable creation recipes and exact Cloud bindings.
+Observer discovery URLs name one authority with their own `?region=...` scope;
+existing flat routes keep the unscoped authority. Distinct discovery-reader and
+peer-secret references must already exist. Handoff uses authenticated app-lb
+fleet-admin credentials; namespace observer credentials alone cannot authorize it.
+
+The controller validates all predecessors and durably reserves service ownership
+before preparing hidden regional routes. Partial preparation leaves flat routing
+selected and retries require the same operation and predecessor intent. It
+publishes an anchor-only policy, waits for authenticated gateway preparation and
+adoption, and commits the anchor first. It proves the HTTPS path to the anchor
+before switching each remaining gateway, then waits for retired flat requests to
+drain. Health-only probes check every retained destination, including zero-weight
+regions, before opening the requested regional weights. These probes do not admit
+ordinary traffic to a zero-weight region. Final verification probes every exact
+retained runtime through every source gateway's authenticated HTTPS path. Host-local
+addresses are exposed only to regional snapshots during migration; flat discovery
+keeps its original addresses until completion. No VM is created, stopped or deleted.
+
+Read progress at `GET .../regional-enrollment/{operation_id}`. A ten-minute deadline
+survives controller restarts; expiry blocks without undoing committed routes or
+releasing service ownership. After correcting the failed dependency, explicitly
+`POST .../regional-enrollment/{operation_id}/resume`. This preserves the cursor.
+Gateway process replacement invalidates boot evidence and is not an enrollment
+retry. There is no automatic reverse handoff to flat routing.
+
+Deploy app-lb's fingerprint and draining-generation status support before the
+orchestrator enrollment API. Cloud's exact binding/HTTP support must already be
+deployed in every region. Do not enable regional routing by rewriting discovery
+rows or replacing an existing flat route through cold registration.
 
 Internal application admission requires the expected active generation and
 discovery version, an explicit placement pool, immutable archive, runtime revision
@@ -93,7 +139,7 @@ lock. Admission rechecks the complete baseline under that lock and requires flee
 observations no older than five seconds before atomically saving the v3 plan.
 An identical operation retry returns its persisted identity even if the archive
 or gateways are unavailable; changed intent and concurrent lifecycle owners are
-rejected. These are internal integration contracts, not a newly exposed endpoint.
+rejected. HTTP admission uses these same checks.
 Requests containing the legacy `revisionGuard` are rejected until its cutover
 freshness check is integrated; it must not be silently treated as satisfied by
 the archive digest or the application's runtime-revision health response.
@@ -137,12 +183,11 @@ the generation. Omitting `policy` is rejected. Regional snapshots return the sam
 complete `regionalPolicy` alongside their scoped VM membership.
 
 This stores desired topology only. It does not attest gateway health, policy
-adoption, capacity, or drain. **Do not configure it on a live service yet:** the
-current flat app-lb consumer refuses policy-bearing snapshots rather than falsely
-acknowledging hierarchical routing, and legacy deployment/rollout executors reject
-services with regional policy before starting deployment effects. The hierarchical
-consumer and staged rollout gates must be integrated before activation. Clearing
-unused intent restores the legacy path without erasing its generation history.
+adoption, capacity, or drain. Do not use this PUT to migrate a flat service:
+flat app-lb consumers refuse policy-bearing snapshots, and legacy executors reject
+services with regional policy. Use managed enrollment, which preserves flat
+discovery until handoff completes. Clearing unused intent restores the legacy
+path without erasing its generation history.
 
 ### Immutable proposal storage (executor integration pending)
 
@@ -226,10 +271,10 @@ cargo test --locked --manifest-path orchestrator/Cargo.toml --bin orchestrator t
 ```
 
 This verifies local integration, not live drain or safe candidate/host replacement.
-Keep public admission/activation APIs and legacy flat-consumer fences closed until
-managed fleet lifecycle, external ingress inventory/fencing, replacement handoff
-and live acceptance gates are explicitly satisfied. The configured observer list
-alone cannot prove that no external legacy ingress still admits work.
+Legacy flat-consumer fences remain enforced. Managed enrollment handles an
+existing fleet's route handoff, not gateway process replacement or external
+ingress fencing. The configured observer list alone cannot prove that no external
+legacy ingress still admits work; complete that inventory before enrollment.
 
 ## Ingress observers
 

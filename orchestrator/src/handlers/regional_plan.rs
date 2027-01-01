@@ -68,6 +68,21 @@ impl Plan {
         plan
     }
 
+    /// Routing-only bootstrap keeps the flat predecessor until the single
+    /// anchor can serve. Enable all regional weights only after every handoff.
+    pub fn enrollment() -> Self {
+        let mut plan = Self { version: 2, steps: Vec::new(), rollback_steps: Vec::new() };
+        push(&mut plan.steps, "prepare_routes", None, 0, 0, None);
+        policy_steps(&mut plan.steps, None, 0, 0);
+        for phase in ["commit_anchor", "probe_anchor", "commit_routes", "wait_flat_drained", "probe_peer_paths"] {
+            push(&mut plan.steps, phase, None, 0, 0, None);
+        }
+        policy_steps(&mut plan.steps, None, 0, 1);
+        push(&mut plan.steps, "verify_enrollment", None, 0, 1, None);
+        push(&mut plan.steps, "passed", None, 0, 1, None);
+        plan
+    }
+
     /// V3 reserves policy slots 0/1 for forward withdrawal/restoration and 2/3
     /// for rollback. Candidate ordinals are independent because their phase is
     /// distinct. Rollback enters the current region's suffix, restoring it
