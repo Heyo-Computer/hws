@@ -1223,10 +1223,11 @@ enum SandboxSizeSchema {
 pub struct VmSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_network: Option<PrivateNetworkSelection>,
-    /// Same-host company isolation and explicit ingress permissions. Requires
-    /// correlated creates and a daemon with company-policy-v1 admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub company_policy: Option<CompanyPolicy>,
+    /// Same-host network isolation between VMs and explicit ingress
+    /// permissions. Requires correlated creates and a daemon with policy-v1
+    /// admission.
+    #[serde(default, alias = "company_policy", skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
     /// `firecracker` or `kvm` (a heyvm microVM), `libvirt` (a heyvm QEMU VM,
     /// reached through forwarded host ports) or `lxc` (an Incus system
     /// container from an OCI image). `firecracker_containerd` is rejected at
@@ -1400,21 +1401,23 @@ impl PrivateNetworkSelection {
 }
 
 /// Account/namespace are supplied by the authenticated deployment door, never
-/// by this policy. Rules cannot cross either boundary or the company boundary.
+/// by this policy. Rules cannot cross either boundary or the group boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CompanyPolicy {
-    pub company: String,
+pub struct Policy {
+    /// VMs can only be allowed to reach each other within one group.
+    #[serde(alias = "company")]
+    pub group: String,
     pub role: String,
     #[serde(default)]
-    pub ingress: Vec<CompanyIngressRule>,
+    pub ingress: Vec<PolicyIngressRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CompanyIngressRule {
+pub struct PolicyIngressRule {
     pub from_role: String,
-    pub protocol: CompanyProtocol,
+    pub protocol: PolicyProtocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_port: Option<u16>,
     /// Explicit stateless reverse permission; this does not track connections.
@@ -1424,17 +1427,17 @@ pub struct CompanyIngressRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum CompanyProtocol { Tcp, Udp }
+pub enum PolicyProtocol { Tcp, Udp }
 
-impl CompanyPolicy {
+impl Policy {
     fn validate(&self) -> Result<(), SpecError> {
         let label = |s: &str| !s.is_empty() && s.len() <= 128
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@/".contains(&b));
-        if !label(&self.company) || !label(&self.role) || self.ingress.len() > 64
+        if !label(&self.group) || !label(&self.role) || self.ingress.len() > 64
             || self.ingress.iter().any(|rule| !label(&rule.from_role)
                 || rule.source_port.is_some() == rule.destination_port.is_some()
                 || rule.source_port == Some(0) || rule.destination_port == Some(0)) {
-            return Err(SpecError::InvalidCompanyPolicy("valid company/role labels and at most 64 TCP/UDP rules with exactly one nonzero port are required".into()));
+            return Err(SpecError::InvalidPolicy("valid group/role labels and at most 64 TCP/UDP rules with exactly one nonzero port are required".into()));
         }
         Ok(())
     }
@@ -4686,7 +4689,7 @@ pub enum SpecError {
     /// A `placement` that names no usable host, or a mode not yet available.
     InvalidPlacement(String),
     InvalidSuspend(String),
-    InvalidCompanyPolicy(String),
+    InvalidPolicy(String),
     InvalidPrivateNetwork(String),
     InvalidSourceAllowlist(String),
     /// A `rollout` block that cannot be honoured, with why.
@@ -5010,7 +5013,7 @@ impl std::fmt::Display for SpecError {
             ),
             Self::InvalidPlacement(why) => write!(f, "{why}"),
             Self::InvalidSuspend(why) => write!(f, "idle_action suspend: {why}"),
-            Self::InvalidCompanyPolicy(why) => write!(f, "vm.company_policy: {why}"),
+            Self::InvalidPolicy(why) => write!(f, "vm.policy: {why}"),
             Self::InvalidPrivateNetwork(why) => write!(f, "vm.private_network: {why}"),
             Self::InvalidSourceAllowlist(why) => write!(f, "source_allowlist: {why}"),
             Self::InvalidRollout(why) => write!(f, "rollout: {why}"),
@@ -6297,20 +6300,20 @@ impl DeploymentSpec {
             if let Some(network) = &vm.private_network {
                 network.validate().map_err(SpecError::InvalidPrivateNetwork)?;
                 if vm.driver != Driver::Firecracker || !vm.correlated_creates
-                    || vm.company_policy.is_some() || vm.workspace_archive.is_some()
+                    || vm.policy.is_some() || vm.workspace_archive.is_some()
                     || self.account_id.as_deref().is_none_or(str::is_empty)
                     || self.namespace == "default" || self.scaling.idle_action == IdleAction::Suspend
                     || !self.routes.is_empty() || self.ingress.is_some() || !vm.open_ports.is_empty()
                 {
-                    return Err(SpecError::InvalidPrivateNetwork("requires an owned namespace, private-only plain Firecracker and correlated creates; public routes/ports, company policy, archive boot and stateful lifecycle are unsupported".into()));
+                    return Err(SpecError::InvalidPrivateNetwork("requires an owned namespace, private-only plain Firecracker and correlated creates; public routes/ports, policy, archive boot and stateful lifecycle are unsupported".into()));
                 }
             }
-            if let Some(policy) = &vm.company_policy {
+            if let Some(policy) = &vm.policy {
                 policy.validate()?;
                 if !vm.correlated_creates || !matches!(vm.driver, Driver::Firecracker | Driver::Kvm)
                     || self.account_id.as_deref().is_none_or(str::is_empty)
                     || !self.placement.as_ref().is_some_and(|p| p.mode == PlacementMode::Pinned) {
-                    return Err(SpecError::InvalidCompanyPolicy("requires an account-owned, pinned Firecracker/KVM deployment with correlated_creates enabled; cross-host policy is not supported".into()));
+                    return Err(SpecError::InvalidPolicy("requires an account-owned, pinned Firecracker/KVM deployment with correlated_creates enabled; cross-host policy is not supported".into()));
                 }
             }
             if let Some(artifact) = &vm.image_artifact {
@@ -7306,7 +7309,7 @@ mod tests {
             }],
             vm: Some(VmSpec {
                 private_network: None,
-                company_policy: None,
+                policy: None,
                 correlated_creates: false,
                 image_artifact: None,
                 env_from: vec![],
@@ -7353,16 +7356,38 @@ mod tests {
     }
 
     #[test]
-    fn company_policy_requires_owned_pinned_versioned_vm_admission() {
+    fn policy_reads_its_former_names_and_keeps_the_replica_revision() {
+        let mut current = spec();
+        current.vm.as_mut().unwrap().policy = Some(serde_json::from_value(serde_json::json!({
+            "group":"alpha", "role":"db"
+        })).unwrap());
+        let mut old = serde_json::to_value(&current).unwrap();
+        let vm = old["vm"].as_object_mut().unwrap();
+        let mut policy = vm.remove("policy").unwrap();
+        let group = policy.as_object_mut().unwrap().remove("group").unwrap();
+        policy["company"] = group;
+        vm.insert("company_policy".into(), policy);
+        // What `template_hash` produced for this spec before the rename.
+        let mut former = old["vm"].clone();
+        former.sort_all_objects();
+        let former = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&former).unwrap());
+        let former: String = former.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let restored: DeploymentSpec = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.vm, current.vm);
+        assert_eq!(crate::deployment::template_hash(&restored), former);
+    }
+
+    #[test]
+    fn policy_requires_owned_pinned_versioned_vm_admission() {
         let mut s = spec();
         let before = s.vm.clone();
-        s.vm.as_mut().unwrap().company_policy = Some(serde_json::from_value(serde_json::json!({
-            "company":"alpha", "role":"db", "ingress":[
+        s.vm.as_mut().unwrap().policy = Some(serde_json::from_value(serde_json::json!({
+            "group":"alpha", "role":"db", "ingress":[
                 {"from_role":"api","protocol":"tcp","destination_port":5432}
             ]
         })).unwrap());
         assert_ne!(s.vm, before, "changing the policy must change the VM template revision");
-        assert!(matches!(s.validate(), Err(SpecError::InvalidCompanyPolicy(_))));
+        assert!(matches!(s.validate(), Err(SpecError::InvalidPolicy(_))));
         s.account_id = Some("acct-one".into());
         s.placement = Some(Placement::pinned("us3"));
         s.vm.as_mut().unwrap().correlated_creates = true;
@@ -7370,14 +7395,14 @@ mod tests {
         s.placement = Some(serde_json::from_value(serde_json::json!({
             "mode":"spread", "hosts":["us3", "eu1"]
         })).unwrap());
-        assert!(s.validate().is_err(), "company policy must not spread replicas across hosts");
+        assert!(s.validate().is_err(), "a policy must not spread replicas across hosts");
         s.placement = Some(Placement::pinned("us3"));
         let wire = serde_json::to_value(&s).unwrap();
-        assert_eq!(wire["vm"]["company_policy"]["ingress"][0]["destination_port"], 5432);
-        s.vm.as_mut().unwrap().company_policy.as_mut().unwrap().ingress[0].source_port = Some(5432);
-        assert!(matches!(s.validate(), Err(SpecError::InvalidCompanyPolicy(_))));
+        assert_eq!(wire["vm"]["policy"]["ingress"][0]["destination_port"], 5432);
+        s.vm.as_mut().unwrap().policy.as_mut().unwrap().ingress[0].source_port = Some(5432);
+        assert!(matches!(s.validate(), Err(SpecError::InvalidPolicy(_))));
         let mut forged = wire;
-        forged["vm"]["company_policy"]["namespace"] = serde_json::json!("other");
+        forged["vm"]["policy"]["namespace"] = serde_json::json!("other");
         assert!(serde_json::from_value::<DeploymentSpec>(forged).is_err());
     }
 
@@ -10675,11 +10700,11 @@ mod tests {
             find_closed(&schema, String::from("#"), &mut closed);
             // Policy inputs intentionally reject unknown keys so a misspelled
             // restriction cannot silently become an unrestricted setting.
-            assert_eq!(closed, ["#/$defs/CompanyIngressRule", "#/$defs/CompanyPolicy", "#/$defs/PrivateNetworkSelection"]);
-            assert!(serde_json::from_value::<CompanyPolicy>(serde_json::json!({
-                "company":"alpha", "role":"api", "namespace":"forged"
+            assert_eq!(closed, ["#/$defs/Policy", "#/$defs/PolicyIngressRule", "#/$defs/PrivateNetworkSelection"]);
+            assert!(serde_json::from_value::<Policy>(serde_json::json!({
+                "group":"alpha", "role":"api", "namespace":"forged"
             })).is_err());
-            assert!(serde_json::from_value::<CompanyIngressRule>(serde_json::json!({
+            assert!(serde_json::from_value::<PolicyIngressRule>(serde_json::json!({
                 "from_role":"api", "protocol":"tcp", "destination_port":80, "unexpected":true
             })).is_err());
         }

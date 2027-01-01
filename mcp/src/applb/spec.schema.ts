@@ -48,6 +48,13 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
         }
       ]
     },
+    "behaviour_scoring": {
+      "description": "Opt in to behaviour scoring: app-lb scores what each caller does across requests and reports findings on `GET /security`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "build": {
       "description": "Where `vm.image` is built from: a git repo and a Dockerfile.",
       "anyOf": [
@@ -696,7 +703,7 @@ export const DEPLOYMENT_SPEC_SCHEMA = {
       "description": "How a *static* (proxy_pass) deployment's backend is updated: a working directory on the app-lb host, and commands to run in it. (Call applb_spec_schema with block \"UpdateSpec\" for the full shape; everything it accepted is still accepted.)"
     },
     "VmSpec": {
-      "description": "The VM template. (13 more fields — company_policy, correlated_creates, env_from, image_artifact, image_download_url, image_sha256, image_size_bytes, mounts, private_network, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
+      "description": "The VM template. (13 more fields — correlated_creates, env_from, image_artifact, image_download_url, image_sha256, image_size_bytes, mounts, policy, private_network, rootfs, setup_hooks, workspace, workspace_archive — omitted here for size. Call applb_spec_schema with block \"VmSpec\" for the full shape; everything it accepted is still accepted.)",
       "type": "object",
       "properties": {
         "disk_size_gb": {
@@ -827,6 +834,13 @@ export const DEPLOYMENT_SPEC_FULL = {
         {
           "type": "null"
         }
+      ]
+    },
+    "behaviour_scoring": {
+      "description": "Opt in to behaviour scoring: app-lb scores what each caller does across\nrequests and reports findings on `GET /security`. It refuses nothing.\nOmitted on an update keeps the current setting, so replacing a spec\ndoes not silently switch it off; `false` switches it off.",
+      "type": [
+        "boolean",
+        "null"
       ]
     },
     "build": {
@@ -1305,72 +1319,6 @@ export const DEPLOYMENT_SPEC_FULL = {
         }
       }
     },
-    "CompanyIngressRule": {
-      "type": "object",
-      "properties": {
-        "destination_port": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
-        },
-        "from_role": {
-          "type": "string"
-        },
-        "protocol": {
-          "$ref": "#/$defs/CompanyProtocol"
-        },
-        "source_port": {
-          "description": "Explicit stateless reverse permission; this does not track connections.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "from_role",
-        "protocol"
-      ]
-    },
-    "CompanyPolicy": {
-      "description": "Account/namespace are supplied by the authenticated deployment door, never\nby this policy. Rules cannot cross either boundary or the company boundary.",
-      "type": "object",
-      "properties": {
-        "company": {
-          "type": "string"
-        },
-        "ingress": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/CompanyIngressRule"
-          }
-        },
-        "role": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "company",
-        "role"
-      ]
-    },
-    "CompanyProtocol": {
-      "type": "string",
-      "enum": [
-        "tcp",
-        "udp"
-      ]
-    },
     "DiscoverySource": {
       "type": "object",
       "properties": {
@@ -1840,6 +1788,73 @@ export const DEPLOYMENT_SPEC_FULL = {
       "enum": [
         "pinned",
         "spread"
+      ]
+    },
+    "Policy": {
+      "description": "Account/namespace are supplied by the authenticated deployment door, never\nby this policy. Rules cannot cross either boundary or the group boundary.",
+      "type": "object",
+      "properties": {
+        "group": {
+          "description": "VMs can only be allowed to reach each other within one group.",
+          "type": "string"
+        },
+        "ingress": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PolicyIngressRule"
+          }
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "role"
+      ]
+    },
+    "PolicyIngressRule": {
+      "type": "object",
+      "properties": {
+        "destination_port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "from_role": {
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/PolicyProtocol"
+        },
+        "source_port": {
+          "description": "Explicit stateless reverse permission; this does not track connections.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_role",
+        "protocol"
+      ]
+    },
+    "PolicyProtocol": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
       ]
     },
     "PreStop": {
@@ -2465,17 +2480,6 @@ export const DEPLOYMENT_SPEC_FULL = {
       "description": "The VM template. Mirrors `SandboxCreateOptions`, minus the fields the LB owns\n(`name` is generated per-replica; `wait_for_ready` is always zero because the\nautoscaler polls readiness itself rather than blocking its reconcile loop).\n\nNote the SDK cannot express vcpu/memory directly — `size_class` is the only\nresource knob, and the daemon resolves it host-side. It cannot express\n`mounts` either, which is why [`crate::vm::VmManager::create`] builds the\ncreate body itself rather than handing the SDK a `SandboxCreateOptions`.\n`PartialEq` is load-bearing: an in-place edit keeps the running pool only\nwhen the VM *template* is unchanged, so the update path compares old and new\n`VmSpec`s to decide whether the VMs must be rebuilt.",
       "type": "object",
       "properties": {
-        "company_policy": {
-          "description": "Same-host company isolation and explicit ingress permissions. Requires\ncorrelated creates and a daemon with company-policy-v1 admission.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/CompanyPolicy"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "correlated_creates": {
           "description": "Require durable heyvmd operation receipts for autoscaler allocations.\nRequires an internal daemon credential and /sandbox-creations support;\nunknown outcomes never fall back to legacy create or name matching.",
           "type": "boolean"
@@ -2565,6 +2569,17 @@ export const DEPLOYMENT_SPEC_FULL = {
             "maximum": 65535,
             "minimum": 0
           }
+        },
+        "policy": {
+          "description": "Same-host network isolation between VMs and explicit ingress\npermissions. Requires correlated creates and a daemon with policy-v1\nadmission.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Policy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "port": {
           "description": "The guest port traffic is proxied to.",

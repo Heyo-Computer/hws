@@ -2604,7 +2604,7 @@ mod tests {
             let mut spec: crate::config::DeploymentSpec = serde_json::from_value(serde_json::json!({
                 "id":"company-web","namespace":"room","account_id":"account-a","routes":[],
                 "vm":{"driver":"firecracker","port":8080,"image":"company-image",
-                    "company_policy":{"company":"trial","role":"web","ingress":[]}}
+                    "policy":{"group":"trial","role":"web","ingress":[]}}
             })).unwrap();
             spec.normalize();
             let ledger = &h.catalog.registry.company_deletions;
@@ -2964,8 +2964,8 @@ mod tests {
         );
         let mut deleted = deployment(Some("img-held00000000000")).spec.clone();
         deleted.account_id = Some("account-a".into());
-        deleted.vm.as_mut().unwrap().company_policy = Some(crate::config::CompanyPolicy {
-            company:"deleted-company".into(),role:"web".into(),ingress:vec![],
+        deleted.vm.as_mut().unwrap().policy = Some(crate::config::Policy {
+            group:"deleted-company".into(),role:"web".into(),ingress:vec![],
         });
         h.catalog.registry.company_deletions.begin(
             crate::company_deletion::Store::identity(&deleted).unwrap(),deleted.id.clone(),now_secs()).unwrap();

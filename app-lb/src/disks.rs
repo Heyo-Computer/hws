@@ -492,7 +492,7 @@ impl ErasureRecord {
         self.deployment == spec.id && self.namespace == spec.namespace
             && self.account_id == spec.account_id
             && self.company.as_deref() == spec.vm.as_ref()
-                .and_then(|vm| vm.company_policy.as_ref()).map(|p| p.company.as_str())
+                .and_then(|vm| vm.policy.as_ref()).map(|p| p.group.as_str())
     }
 }
 
@@ -836,7 +836,7 @@ impl DiskStore {
             records.push(ErasureRecord {
                 deployment: spec.id.clone(), namespace: spec.namespace.clone(),
                 account_id: spec.account_id.clone(),
-                company: spec.vm.as_ref().and_then(|vm| vm.company_policy.as_ref()).map(|p| p.company.clone()),
+                company: spec.vm.as_ref().and_then(|vm| vm.policy.as_ref()).map(|p| p.group.clone()),
                 status: status.into(), reason: reason.map(str::to_owned),
             });
         }
@@ -1722,13 +1722,13 @@ impl DiskStore {
         let source = match claimants.as_slice() {
             [d] if self.registry.require_complete_load().is_ok() && Self::owns_disk(d, &disk.sandbox_id) => {
                 d.spec.account_id.as_ref().filter(|a| !a.trim().is_empty())
-                    .zip(d.spec.vm.as_ref().and_then(|vm| vm.company_policy.as_ref())
-                        .filter(|p| !p.company.trim().is_empty()))
+                    .zip(d.spec.vm.as_ref().and_then(|vm| vm.policy.as_ref())
+                        .filter(|p| !p.group.trim().is_empty()))
                     .filter(|_| !d.spec.namespace.trim().is_empty())
                     .map(|(account, policy)| ArchiveSource {
                         uri: uri.clone(), deployment: d.spec.id.clone(),
                         identity: crate::erasure::CompanyIdentity {
-                            account_id: account.clone(), namespace: d.spec.namespace.clone(), company: policy.company.clone(),
+                            account_id: account.clone(), namespace: d.spec.namespace.clone(), company: policy.group.clone(),
                         },
                     })
             }
@@ -2955,7 +2955,7 @@ mod tests {
             let owner = registry.upsert(serde_json::from_value(serde_json::json!({
                 "id":"mine","namespace":"team-a","account_id":"account-a","routes":[],
                 "vm":{"driver":"firecracker","port":8080,
-                    "company_policy":{"company":"alpha","role":"web","ingress":[]}}
+                    "policy":{"group":"alpha","role":"web","ingress":[]}}
             })).unwrap());
             owner.mutate_state(|state| state.suspended.push("sb-1".into()));
             registry.company_deletions.begin(crate::company_deletion::Store::identity(&owner.spec).unwrap(),
@@ -2983,7 +2983,7 @@ mod tests {
             let owner = s.registry.upsert(serde_json::from_value(serde_json::json!({
                 "id":"mine","namespace":"team-a","account_id":"account-a","routes":[],
                 "vm":{"driver":"firecracker","port":8080,
-                    "company_policy":{"company":"alpha","role":"web","ingress":[]}}
+                    "policy":{"group":"alpha","role":"web","ingress":[]}}
             })).unwrap());
             owner.mutate_state(|state| state.suspended.push("sb-1".into()));
             let identity = crate::erasure::CompanyIdentity {

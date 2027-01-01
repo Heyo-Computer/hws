@@ -171,7 +171,10 @@ test("the listing stays within its size budget", () => {
   //
   // 2026-12-29: 65,688 bytes. +`resource_tags`, one more top-level field in
   // app-lb's generated deployment schema.
-  const BUDGET = 65_800;
+  //
+  // 2026-12-31: 65,848 bytes. +`behaviour_scoring`, one more top-level field
+  // in app-lb's generated deployment schema, and the reworded `policy` field.
+  const BUDGET = 65_900;
   const bytes = JSON.stringify(toolListing(everything())).length;
   assert.ok(
     bytes <= BUDGET,
