@@ -178,6 +178,7 @@ class GitSubmitTest(unittest.TestCase):
         self.assertIn('release / Deploy / Cutover: running', result.stdout)
         self.assertIn('release: success', result.stdout)
         self.assertIn('Pipeline succeeded', result.stdout)
+        self.assertIn('Separate staging promotions are not verified', result.stdout)
         self.assertEqual(len(SubmitHandler.requests), 1)
         self.assertEqual([path for path, _ in SubmitHandler.reads].count('/api/runs/release'), 3)
         self.assertTrue(all(h['Authorization'] == f'Bearer {TOKEN}' for _, h in SubmitHandler.reads))

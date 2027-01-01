@@ -475,7 +475,8 @@ transitions with elapsed times. It waits for the submission's release run as wel
 as validation, so passing a build does not imply a successful merge or deployment.
 The configured release policy determines what runs: candidate-publication policies
 merge and retain artifacts without deploying to production. Pipeline success does
-not establish completion of a separate environment promotion.
+not establish completion of a separate environment promotion. The client reminds
+you to check the deployment controller after a successful release submission.
 Unchanged runs and active steps print a heartbeat every 30 seconds. `--no-wait` returns immediately
 after acceptance. Ctrl-C stops watching without cancelling accepted runs.
 Reattach with `git submit --follow <run-id>` without fetching or submitting again.
@@ -2762,8 +2763,16 @@ Automatic mode selects this service's latest ready build by **build admission ti
 completion time. An older slow build cannot displace a newer completed build.
 Manual promotion does not create an automation hold. The active run prevents
 overlapping promotions; after success, automatic deployment can continue.
-Explicit operator holds and existing failure holds remain in place. Failure
-holds automation and leaves the last successful bundle unchanged. A failed
+Explicit operator holds and existing failure holds remain in place. A failure
+leaves the last successful bundle unchanged. Automatic promotions in `stage`
+with required verification can advance past a failed rollout step if all issued
+deployments subsequently passed with the exact expected revision and artifact,
+and no executed verification failed or lacks evidence. Skipped regions still
+make the old release incomplete. Only a newer ready build of a different revision
+on the same ref can automatically replace it, with verification still required.
+Unresolved operations keep the active run. Other failures hold automation.
+Older holds do not record who set them. Inspect the deployment evidence and
+explicitly resume the affected service once if appropriate. A failed
 partial rollout may leave mixed service revisions: inspect its deployment records;
 the current bundle is the last complete success, not a live inventory claim.
 Existing managed rollout recovery must settle before the active run is cleared.

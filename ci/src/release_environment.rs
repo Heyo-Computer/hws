@@ -1130,6 +1130,25 @@ async fn persist(
     let mode = env.get::<Option<String>, _>("deployment_mode")
         .map(|value| serde_json::from_value::<Mode>(json!(value))).transpose()?.unwrap_or(policy.mode);
     ensure!(!automatic || mode == Mode::Automatic, "environment requires manual promotion");
+    if automatic && request.environment == "stage" {
+        // Recheck under the same lock as settlement. A replacement build of
+        // the failed revision or a stale selection is not a new candidate.
+        let eligible: Option<bool> = sqlx::query_scalar("WITH latest AS (
+            SELECT status,automatic,bundle_id FROM ci_release_service_deployment
+            WHERE environment=$1 AND service=$2 AND completed_at IS NOT NULL AND status<>'skipped'
+            ORDER BY completed_at DESC,effect_key DESC,created_at,id LIMIT 1)
+            SELECT EXISTS(SELECT 1 FROM ci_release_bundle old JOIN ci_release_build prior ON prior.id=old.build_id
+                JOIN ci_release_bundle candidate ON candidate.id=$3 JOIN ci_release_build next ON next.id=candidate.build_id
+                WHERE old.id=latest.bundle_id AND prior.revision<>next.revision
+                AND next.created_at>prior.created_at AND next.git_ref=prior.git_ref AND next.status='ready')
+            FROM latest WHERE status='failure' AND automatic")
+            .bind(&request.environment).bind(&service).bind(&request.bundle_id)
+            .fetch_optional(&mut *tx).await?;
+        if let Some(newer) = eligible {
+            ensure!(newer && policy.require_verification,
+                "failed staging promotion requires a newer revision with verification enabled");
+        }
+    }
     if request.recover {
         ensure!(!automatic, "recovery must be requested manually");
         ensure!(
@@ -3392,6 +3411,67 @@ mod tests {
         finish(&store).await.unwrap();
         let retry = Request { request_id: "after-settlement".into(), ..loser_request };
         persist(&store, &retry, &grouped, &loser_bundle, &plan, &source, "test", false).await.unwrap();
+
+        // A timed-out rollout may reconcile after its dependent jobs were
+        // skipped. Keep it failed, but allow the next verified main build.
+        set_automation(&store, &automatic, toggle(false)).await.unwrap();
+        let mut verified = automatic.clone();
+        verified.require_verification = true;
+        for job in ["first", "second"] {
+            verified.verification.insert(job.into(), serde_json::from_value(json!({"probes":[
+                {"name":"revision","url":"https://service.example/health","status":200,"revision_header":"x-heyo-revision"},
+                {"name":"functional","url":"https://service.example/api","status":200,"json":{"/ready":true}}
+            ]})).unwrap());
+        }
+        let rollout = super::plan("stage", &verified).unwrap();
+        let failed = Request { environment: "stage".into(), service: Some("api".into()),
+            bundle_id: "old".into(), request_id: "timed-out".into(), recover: false };
+        let prior = super::bundle(&store, "old").await.unwrap();
+        let started = persist(&store, &failed, &verified, &prior, &rollout, &source, "policy", true).await.unwrap();
+        let run = started["run_id"].as_str().unwrap();
+        let scope = crate::release_policy::ServiceDeploymentScope {
+            environment: "stage".into(), service: "api".into(),
+            obligations: rollout.jobs.iter().map(|j| crate::release_policy::ServiceDeploymentObligation {
+                job: j.key.clone(), step: 0,
+            }).collect(),
+        };
+        let mut tx = store.pool().begin().await.unwrap();
+        crate::release_history::enroll(&mut tx, run, "repo", &[scope], "promotion", Some("old"), true).await.unwrap();
+        sqlx::query("UPDATE ci_job SET status=CASE WHEN job_key='first' THEN 'failure' ELSE 'skipped' END WHERE run_id=$1")
+            .bind(run).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO ci_step(id,job_id,idx,name,uses,status)
+            SELECT 'late-effect',id,0,'deploy','ci/rollout-service','failure' FROM ci_job WHERE run_id=$1 AND job_key='first'")
+            .bind(run).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO ci_service_deployment(id,step_id,run_id,job_id,service_id,request_hash,status,sha,git_ref)
+            SELECT id,id,$1,job_id,'api-first','request','running',$2,'main' FROM ci_step WHERE id='late-effect'")
+            .bind(run).bind("a".repeat(40)).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO ci_service_rollout(id,intent,deadline) VALUES('late-effect',$1,now())")
+            .bind(json!({"artifact":"d".repeat(64)})).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        finish(&store).await.unwrap();
+        assert_eq!(service_view(&store, "stage", "api").await.unwrap()["state"]["active_run"], run);
+        sqlx::query("UPDATE ci_service_deployment SET status='passed' WHERE id='late-effect'")
+            .execute(store.pool()).await.unwrap();
+        finish(&store).await.unwrap();
+        assert_eq!(service_view(&store, "stage", "api").await.unwrap()["state"]["active_run"], run);
+        sqlx::query("UPDATE ci_run SET status='failure' WHERE id=$1").bind(run).execute(store.pool()).await.unwrap();
+        finish(&store).await.unwrap();
+        let settled = service_view(&store, "stage", "api").await.unwrap();
+        assert_eq!(settled["history"][0]["status"], "failure");
+        assert_eq!(settled["state"]["automation_held"], false);
+        assert!(settled["state"]["active_run"].is_null());
+        let replay = Request {request_id: "replay".into(), ..failed.clone()};
+        assert!(persist(&store, &replay, &verified, &prior, &rollout, &source, "policy", true).await
+            .unwrap_err().to_string().contains("newer revision"));
+        let successor = Request {request_id: "successor".into(), bundle_id: "new".into(), ..failed};
+        let newer = super::bundle(&store, "new").await.unwrap();
+        assert!(persist(&store, &successor, &automatic, &newer, &plan, &source, "policy", true).await
+            .unwrap_err().to_string().contains("verification enabled"));
+        set_automation(&store, &automatic, toggle(true)).await.unwrap();
+        assert!(persist(&store, &successor, &verified, &newer, &rollout, &source, "policy", true).await
+            .unwrap_err().to_string().contains("automation is held"));
+        set_automation(&store, &automatic, toggle(false)).await.unwrap();
+        persist(&store, &successor, &verified, &newer, &rollout, &source, "policy", true).await.unwrap();
         store.pool().close().await;
         let admin = sqlx::PgPool::connect(&base).await.unwrap();
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
