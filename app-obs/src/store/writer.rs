@@ -240,7 +240,9 @@ impl Writer {
 
         self.sequence += 1;
         let stem = match self.generation {
-            Some(id) => format!("{:013x}-wal-{id}", key_millis(buffer)),
+            // An uncertain sync can leave extra complete frames after the
+            // checkpointed prefix. Older timestamps there must not rename it.
+            Some(id) => format!("{:013x}-wal-{id}", buffer.records[0].ts_millis()),
             None => format!("{:013x}-{:06x}", key_millis(buffer), self.sequence),
         };
         let final_path = dir.join(format!("{stem}.parquet"));
@@ -596,16 +598,23 @@ mod tests {
             .with_stats(sink.stats()), 8192, 0, u32::MAX);
         let mut journal = open().unwrap();
         assert!(open().is_err(), "another writer cannot replay an active WAL");
-        for row in [log("web", TS, "one"), metric("db", TS, Some(3.5)), log("web", TS, "two")] {
+        for row in [log("web", TS, "one"), metric("db", TS, Some(3.5))] {
             assert!(sink.send(row));
             journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
         }
         let wal = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let prefix = fs::read(&wal).unwrap();
+        assert!(sink.send(log("web", TS - 1, "two")));
+        journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
         let mut bytes = fs::read(&wal).unwrap();
         let logs = PartitionKey::new(Table::Logs, "web", TS).unwrap().dir(&dir);
         let metrics = PartitionKey::new(Table::Metrics, "db", TS).unwrap().dir(&dir);
         assert_eq!(read_rows(&logs), 0);
         drop(journal); // no shutdown flush
+        // Simulate publishing only the confirmed prefix before a crash.
+        fs::write(&wal, prefix).unwrap();
+        drop(open().unwrap());
+        assert_eq!(read_rows(&logs), 1);
         bytes.extend_from_within(..15); // torn final payload
         fs::write(&wal, &bytes).unwrap();
         drop(open().unwrap());
@@ -637,10 +646,12 @@ mod tests {
         assert!(!sink.send(log("web", TS, "two")));
         journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
         fs::write(dir.join("logs"), b"not a directory").unwrap();
-        assert!(sink.send(log("web", TS, "two")));
-        assert!(journal.commit(&mut vec![rx.try_recv().unwrap()]).is_err());
+        for _ in 0..2 {
+            assert!(sink.send(log("web", TS, "two")));
+            assert!(journal.commit(&mut vec![rx.try_recv().unwrap()]).is_err());
+        }
         assert_eq!(sink.durability()["checkpoint_failed"], 1);
-        assert_eq!(sink.durability()["wal_failed"], 1);
+        assert_eq!(sink.durability()["wal_failed"], 2);
         assert_eq!(sink.durability()["queue_bytes"], 0);
         fs::remove_file(dir.join("logs")).unwrap();
         journal.flush_expired().unwrap();

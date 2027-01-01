@@ -228,8 +228,10 @@ fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
 
         match submit(record) {
             Some(true) => response.accepted += 1,
+            // The finding already has a receipt. A gated or overloaded
+            // secondary log copy must not invite a retry of the finding.
+            _ if security => response.accepted += 1,
             Some(false) => response.dropped += 1,
-            None if security => response.accepted += 1, // gated log copy only
             None => response.rejected += 1,
         }
     }
@@ -651,6 +653,15 @@ mod tests {
             }))
             .unwrap()
         };
+        let (small, mut limited) = Sink::new(1);
+        let single = Batch {
+            deployment: Some("web".into()), backend: None, host: None,
+            records: vec![finding(1, 1)],
+        };
+        let response = admit(&platform(small), auth(), single, &mut vec![]);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(matches!(limited.try_recv(), Ok(Record::Security(_))));
+
         let batch = Batch {
             deployment: Some("web".into()),
             backend: None,

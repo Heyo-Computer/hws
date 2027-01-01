@@ -101,8 +101,12 @@ impl Journal {
     }
 
     fn append(&mut self, mut batch: &mut [Queued]) -> Result<(), WriteError> {
+        // Retry a failed checkpoint on the flush timer, never at producer rate.
+        if self.sealed {
+            return Err(io::Error::other("WAL awaiting checkpoint retry").into());
+        }
         while !batch.is_empty() {
-            if self.sealed || self.writer.buffered.load(Relaxed) >= self.writer.flush_rows
+            if self.writer.buffered.load(Relaxed) >= self.writer.flush_rows
                 || self.bytes + (HEADER + batch[0].payload.len()) as u64 > self.limit {
                 self.flush_all()?;
             }
