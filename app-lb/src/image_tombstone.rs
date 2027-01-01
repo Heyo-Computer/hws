@@ -441,8 +441,8 @@ mod tests {
         let registry=crate::registry::Registry::new(root.path().join("registry.json"));
         let store=&registry.image_tombstones;
         let mut spec=spec();
-        spec.vm.as_mut().unwrap().company_policy=Some(crate::config::CompanyPolicy{
-            company:"old-company".into(),role:"web".into(),ingress:vec![]});
+        spec.vm.as_mut().unwrap().policy=Some(crate::config::Policy{
+            group:"old-company".into(),role:"web".into(),ingress:vec![]});
         for (name,kind,digest) in [("built","build_owned","a".repeat(64)),("pulled","pull_owned","b".repeat(64))] {
             store.reserve_operation(&spec,name,"native-import",false).unwrap();
             store.finish_operation(&spec,name,"native-import").unwrap();
