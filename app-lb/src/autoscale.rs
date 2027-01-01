@@ -316,6 +316,7 @@ impl Autoscaler {
         crate::disks::backups::pin_restore(&self.registry, spec)?;
         self.registry.company_deletions.reference_backups(spec)?;
         let env = self.secret_env(spec.vm_spec()).map_err(|e| e.to_string())?;
+        self.secrets.pin_collector(spec, name, &env)?;
         self.registry.generated_tags.begin_allocation(spec, name)?;
         let id = match self.runtime.create(spec.vm_spec(), name.to_string(), None, &vm::VmOwner::of(spec), env,
             spec.scaling.idle_action == IdleAction::Suspend).await {
@@ -718,6 +719,9 @@ impl Autoscaler {
         }
         // Absence from the fleet proves nothing unless every runtime answered.
         let listing_complete = listing.heyvm.is_ok() && !matches!(listing.lxc, Some(Err(_)));
+        if matches!(listing.lxc, Some(Ok(()))) {
+            self.secrets.prune_collector_pins(true, listing.sandboxes.iter(), now_secs());
+        }
         // Kept for the per-deployment loop below, which skips the pools of a
         // runtime that did not answer (see `FleetListing::listed`).
         let outcome = crate::runtime::FleetListing {
@@ -2131,6 +2135,7 @@ impl Autoscaler {
             }
         }
         let secret_env = self.secret_env(d.spec.vm_spec())?;
+        self.secrets.pin_collector(&d.spec, &name, &secret_env).map_err(vm::VmError::Runtime)?;
         let stateful = d.spec.scaling.idle_action == IdleAction::Suspend;
         let prepared = if d.spec.vm_spec().correlated_creates {
             let request = self.vms().prepare_create(d.spec.vm_spec(), name.clone(), seed, owner, secret_env.clone(), stateful).await?;
@@ -3058,6 +3063,8 @@ impl Autoscaler {
             }
         };
 
+        // A suspended Firecracker collector still owns its credential.
+        self.secrets.prune_collector_pins(false, fleet.iter().chain(&inactive), now_secs());
         let deployments = self.registry.deployments();
 
         // Everything of ours the daemon does not report as running, from either
@@ -4166,7 +4173,6 @@ pub(crate) mod tests {
                         "name": "fast-boot-under-test",
                         "status": if up { "running" } else { "provisioning" },
                         "image": "img",
-                        "env_vars": {"APP_OBS_INGEST_TOKEN": "boot-fixture"},
                         "guest_ip": if up { Some("127.0.0.1") } else { None },
                         "uptime_secs": 0,
                         "is_deployed": true,
@@ -4209,7 +4215,7 @@ pub(crate) mod tests {
             "promoted {took:?} after the daemon said Running; a full tick alone would be ~1.7s"
         );
         assert!(registry.get("demo").unwrap().pending().is_empty());
-        assert_eq!(d.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer boot-fixture");
+        assert_eq!(d.backends()[0].allocation_name.as_deref(), Some("fast-boot-under-test"));
         let _ = stop.send(true);
         let _ = task.await;
     }
@@ -6228,9 +6234,7 @@ pub(crate) mod tests {
             let vm_server = tokio::spawn(async move { axum::serve(vm_listener, vm).await.unwrap() });
             let app = Router::new()
                 .route("/deployed-sandboxes", get(|| async {
-                    let mut sandbox = row("sb-demo", "applb-demo-000000000001", "running");
-                    sandbox["env_vars"] = serde_json::json!({"APP_OBS_INGEST_TOKEN":"adopted-fixture"});
-                    Json(vec![sandbox])
+                    Json(vec![row("sb-demo", "applb-demo-000000000001", "running")])
                 }))
                 .route("/sandboxes/inactive", get(|| async {
                     Json(serde_json::json!({"sandboxes": [], "next_cursor": null}))
@@ -6258,7 +6262,7 @@ pub(crate) mod tests {
             let got = tokio::time::timeout(Duration::from_secs(2), held).await
                 .expect("adoption wakes the held request").unwrap();
             assert!(got.is_some(), "and hands it the adopted VM");
-            assert_eq!(d.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer adopted-fixture");
+            assert_eq!(d.backends()[0].allocation_name.as_deref(), Some("applb-demo-000000000001"));
             server.abort();
             vm_server.abort();
             let _ = adopted.borrow_and_update();

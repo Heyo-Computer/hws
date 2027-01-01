@@ -824,14 +824,24 @@ impl Shipper {
                     .resolve(&binding.secret_ref())
                     .ok()
                     .filter(|v| !v.trim().is_empty())?;
-                let backend = crate::plugins::obs::local_backend(&dep)?;
-                let authorization = backend.ingest_authorization.as_ref()?.clone();
-                backend_slot = Some(backend.try_hold()?);
-                Some(
-                    client
-                        .post(format!("http://{}/ingest", backend.address))
-                        .header(reqwest::header::AUTHORIZATION, authorization),
-                )
+                dep.backends().iter().find_map(|backend| {
+                    if backend.tls || !backend.is_available() {
+                        return None;
+                    }
+                    let token = secrets.collector_token(id, backend.allocation_name.as_deref()?)?;
+                    if token.trim().is_empty() {
+                        return None;
+                    }
+                    let mut authorization =
+                        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+                    authorization.set_sensitive(true);
+                    backend_slot = Some(backend.try_hold()?);
+                    Some(
+                        client
+                            .post(format!("http://{}/ingest", backend.address))
+                            .header(reqwest::header::AUTHORIZATION, authorization),
+                    )
+                })
             });
             let Some(request) = target else {
                 self.mark(
@@ -1049,10 +1059,47 @@ mod tests {
 
     fn collector_info(id: &str, token: Option<&str>) -> heyo_sdk::SandboxInfo {
         serde_json::from_value(serde_json::json!({
-            "id": id, "status": "running", "status_changed_at": "",
+            "id": id, "name": id, "status": "running", "status_changed_at": "",
             "env_vars": token.map(|token| serde_json::json!({"APP_OBS_INGEST_TOKEN": token}))
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn managed_collector_pins_are_private_and_immutable() {
+        use crate::secrets::{SecretStore, derive_key};
+        let dir = tempfile::tempdir().unwrap();
+        let (_, dep, _) = managed_shipper(&dir);
+        let path = dir.path().join("private");
+        let key = derive_key("test-key");
+        let store = SecretStore::new(&path, Some(key.clone()));
+        let env = collector_info("one", Some("private-fixture"))
+            .env_vars
+            .unwrap();
+        let other = collector_info("one", Some("other")).env_vars.unwrap();
+        store.pin_collector(&dep.spec, "one", &env).unwrap();
+        assert!(store.pin_collector(&dep.spec, "one", &other).is_err());
+        assert!(store.list(None).is_empty());
+        assert!(
+            !std::fs::read_to_string(dir.path().join("private.collector-pins"))
+                .unwrap()
+                .contains("private-fixture")
+        );
+        let restored = SecretStore::new(&path, Some(key));
+        assert_eq!(
+            restored.collector_token("collector", "one").as_deref(),
+            Some("private-fixture")
+        );
+        assert!(restored.collector_token("other", "one").is_none());
+        let locked = SecretStore::new(&path, None);
+        assert!(locked.collector_token("collector", "one").is_none());
+        assert!(locked.pin_collector(&dep.spec, "two", &env).is_err());
+        let later = crate::deployment::now_secs() + 86401;
+        restored.prune_collector_pins(true, std::iter::empty(), later);
+        restored.prune_collector_pins(false, [collector_info("one", None)].iter(), later);
+        assert!(restored.collector_token("collector", "one").is_some());
+        restored.prune_collector_pins(false, std::iter::empty(), later);
+        assert!(restored.collector_token("collector", "one").is_none());
     }
 
     #[tokio::test]
@@ -1063,7 +1110,7 @@ mod tests {
             routing::post,
         };
         let dir = tempfile::tempdir().unwrap();
-        let (shipper, dep, secrets) = managed_shipper(&dir);
+        let (mut shipper, dep, mut secrets) = managed_shipper(&dir);
         let client = reqwest::Client::new();
         let mut servers = Vec::new();
         let (tx, mut seen) = mpsc::channel(2);
@@ -1077,8 +1124,15 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let info = collector_info(id, Some(token));
+            secrets
+                .pin_collector(&dep.spec, id, info.env_vars.as_ref().unwrap())
+                .unwrap();
             let mut vm = Arc::new(crate::deployment::VmBackend::from_sandbox(&info, address));
-            dep.set_backends(vec![vm.clone()]);
+            let unpinned = Arc::new(crate::deployment::VmBackend::from_sandbox(
+                &collector_info("unpinned", Some("misleading")),
+                address,
+            ));
+            dep.set_backends(vec![unpinned.clone(), vm.clone()]);
             let tx = tx.clone();
             let app = Router::new().route(
                 "/ingest",
@@ -1110,6 +1164,7 @@ mod tests {
                 )
                 .await;
             let (receiver, body, status) = seen.try_recv().unwrap();
+            assert_eq!(unpinned.in_flight(), 0);
             assert_eq!(receiver, id);
             assert_eq!(status, StatusCode::ACCEPTED);
             assert_eq!(body["records"][0]["deployment"], "retail");
@@ -1124,6 +1179,11 @@ mod tests {
             );
             for rebuilt in [false, true] {
                 if rebuilt {
+                    secrets.persist().unwrap();
+                    secrets = Arc::new(crate::secrets::SecretStore::new(secrets.path(), None));
+                    secrets.load().unwrap();
+                    shipper.managed.as_mut().unwrap().1 = secrets.clone();
+                    let info = collector_info(id, Some("next-generation"));
                     vm = Arc::new(
                         crate::deployment::VmBackend::from_sandbox(&info, address)
                             .readdressed(address),
@@ -1146,19 +1206,11 @@ mod tests {
             }
             // None of these states may admit a new batch, even though the
             // collector is still listening and an earlier binding exists.
-            for unavailable in [
-                "unhealthy",
-                "draining",
-                "missing-runtime-token",
-                "missing-token",
-            ] {
+            for unavailable in ["unhealthy", "draining", "missing-pin", "missing-token"] {
                 vm.set_healthy(unavailable != "unhealthy");
                 vm.set_draining(unavailable == "draining");
-                if unavailable == "missing-runtime-token" {
-                    dep.set_backends(vec![Arc::new(crate::deployment::VmBackend::from_sandbox(
-                        &collector_info(id, None),
-                        address,
-                    ))]);
+                if unavailable == "missing-pin" {
+                    dep.set_backends(vec![unpinned.clone()]);
                 } else {
                     dep.set_backends(vec![vm.clone()]);
                 }
@@ -1199,6 +1251,16 @@ mod tests {
             .unwrap(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        secrets
+            .pin_collector(
+                &dep.spec,
+                "collector",
+                &std::collections::HashMap::from([(
+                    "APP_OBS_INGEST_TOKEN".into(),
+                    "fixture".into(),
+                )]),
+            )
+            .unwrap();
         let vm = Arc::new(crate::deployment::VmBackend::from_sandbox(
             &collector_info("collector", Some("fixture")),
             listener.local_addr().unwrap(),

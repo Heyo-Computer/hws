@@ -852,11 +852,10 @@ fn to_sandbox_info(i: &Instance, nic: Option<&str>) -> SandboxInfo {
         working_directory: None,
         size_class: None,
         disk_size_gb: None,
-        // Only the collector's startup credential is needed for direct ingest.
-        // HostSandboxView does not expose environment values on either driver.
-        env_vars: i.config.get("environment.APP_OBS_INGEST_TOKEN").map(|token| {
-            HashMap::from([("APP_OBS_INGEST_TOKEN".into(), token.clone())])
-        }),
+        // Deliberately not populated. The values are in `config` under
+        // `environment.*`, and `HostSandboxView` has no field for them — app-lb
+        // does not re-expose what the runtime hands it, on either driver.
+        env_vars: None,
         setup_hooks: None,
         uptime_secs: 0,
         ttl_seconds: None,
@@ -1242,10 +1241,7 @@ mod tests {
                 &spec("nginx:1.27"),
                 &name,
                 &VmOwner::default(),
-                HashMap::from([
-                    ("APP_OBS_INGEST_TOKEN".into(), "collector-fixture".into()),
-                    ("OTHER_TOKEN".into(), "unrelated-fixture".into()),
-                ]),
+                HashMap::new(),
             )
             .unwrap();
 
@@ -1277,11 +1273,6 @@ mod tests {
         );
         let info = to_sandbox_info(&created, None);
         assert_eq!(info.status, SandboxStatus::Running);
-        assert_eq!(info.env_vars.as_ref().unwrap().len(), 1);
-        let backend = crate::deployment::VmBackend::from_sandbox(
-            &info, crate::vm::routable_addr(&info, 8080).unwrap());
-        assert_eq!(backend.ingest_authorization.as_ref().unwrap(), "Bearer collector-fixture");
-        assert!(!format!("{backend:?}").contains("collector-fixture"));
         // And the autoscaler can still tell which deployment it belongs to.
         assert_eq!(crate::vm::owner_of(&info.name), Some("web"));
     }
