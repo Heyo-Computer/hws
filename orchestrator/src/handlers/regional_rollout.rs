@@ -200,6 +200,28 @@ pub async fn create(
     }
 }
 
+/// Operator-only application revisions after managed gateway enrollment. The
+/// legacy endpoint keeps its flat-routing contract and cannot bypass admission.
+pub async fn create_application(
+    headers: HeaderMap, State(state): State<AppState>,
+    Json(request): Json<super::regional_admission::ApplicationRequest>,
+) -> ApiResponse {
+    if let Err(status) = auth::require_internal_api_key(&headers, &state.config.internal_api_key) {
+        return response(status, json!({"error":"Unauthorized"}));
+    }
+    let result = async {
+        super::regional_admission::admit_application(&state, db::get_db()?, &request).await
+    }.await;
+    match result {
+        Ok(created) => response(if created {StatusCode::ACCEPTED} else {StatusCode::OK},
+            json!({"operationId":request.rollout.operation_id,"created":created})),
+        Err(error) => {
+            tracing::warn!(%error, "regional application admission refused");
+            response(StatusCode::CONFLICT, json!({"error":"regional application admission refused; inspect controller diagnostics"}))
+        }
+    }
+}
+
 pub async fn get(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -561,10 +583,13 @@ async fn tick(state: &AppState, operation: &str) -> Result<()> {
 
 pub(super) async fn tick_in(state: &AppState, db: &sea_orm::DatabaseConnection, operation: &str) -> Result<()> {
     let Some(header) = db.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT service_id,status,plan FROM regional_service_rollouts WHERE operation_id=$1", [operation.into()])).await? else { return Ok(()); };
+        "SELECT service_id,status,plan,baseline_state ? 'enrollment' AS enrollment FROM regional_service_rollouts WHERE operation_id=$1", [operation.into()])).await? else { return Ok(()); };
     if header.try_get::<String>("", "status")? != "running" { return Ok(()); }
     let plan: Plan = serde_json::from_value(header.try_get("", "plan")?)?;
     if plan.version == 2 {
+        if header.try_get::<bool>("", "enrollment")? {
+            return super::regional_enrollment::tick(state, db, &header.try_get::<String>("", "service_id")?, operation).await;
+        }
         // A routing-only request must never be deserialized as a VM deployment.
         return super::regional_reports::reconcile(state, db, &header.try_get::<String>("", "service_id")?, operation).await;
     }

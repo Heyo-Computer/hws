@@ -15,6 +15,10 @@ const SNAPSHOT_EVIDENCE_TTL: std::time::Duration = std::time::Duration::from_sec
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActiveProbeRequest {
+    /// Enrollment-only health check of a retained zero-weight destination.
+    /// It does not grant ordinary request admission or release drain fences.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preparation: bool,
     pub operation_id: String, pub step_id: String, pub epoch: i64, pub challenge: String,
     pub generation: i64, pub version: u64, pub region: String, pub gateway_id: String,
     pub gateway_boot_id: String, pub backend_server_id: String, pub deployment_id: String, pub revision: String,
@@ -247,7 +251,11 @@ impl Router {
         let policy = &snapshot.policies.iter().find(|p| p.generation == request.generation).ok_or(409u16)?.policy;
         if !policy.regions.iter().any(|r| r.region == snapshot.region && r.gateways.iter().any(|g|
             g.id == spec.gateway_id && g.backend_server_id == spec.backend_server_id)) {return Err(409);}
-        let target = policy.regions.iter().find(|r| r.region == request.region && r.weight > 0).ok_or(409u16)?;
+        let preparation = request.preparation && snapshot.operation_id == request.operation_id
+            && snapshot.phase == "probe_peer_paths" && request.step_id == "0:probe_peer_paths:0"
+            && snapshot.active_generation == Some(snapshot.proposal_generation);
+        if request.preparation && !preparation {return Err(409);}
+        let target = policy.regions.iter().find(|r| r.region == request.region && (r.weight > 0 || preparation)).ok_or(409u16)?;
         let gateway = target.gateways.iter().find(|g| g.id == request.gateway_id && g.backend_server_id == request.backend_server_id).ok_or(409u16)?;
         if !destination {return Ok((Arc::new(VmBackend::for_upstream(gateway.url.clone())),None));}
         if spec.gateway_id != request.gateway_id || self.boot_id != request.gateway_boot_id
@@ -632,7 +640,7 @@ mod tests {
         snapshot.policies.push(pending); snapshot.proposal_generation=2; snapshot.version=2;
         snapshot.endpoints.push(Endpoint {deployment_id:"old-eu".into(),backend_server_id:"host-eu".into(),region:"eu1".into(),
             revision:Some("old-revision".into()),url:"http://127.0.0.1:8888".into(),health_status:"healthy".into(),draining:false});
-        let request = ActiveProbeRequest {operation_id:"different-operation".into(),step_id:"0:rollback_entry:2".into(),epoch:1,
+        let request = ActiveProbeRequest {preparation:false,operation_id:"different-operation".into(),step_id:"0:rollback_entry:2".into(),epoch:1,
             challenge:"ab".repeat(32),generation:1,version:2,region:"eu1".into(),gateway_id:"eu".into(),gateway_boot_id:router.boot_id.clone(),
             backend_server_id:"host-eu".into(),deployment_id:"old-eu".into(),revision:"old-revision".into()};
         (router,spec,secrets,snapshot,local,request)
@@ -661,6 +669,30 @@ mod tests {
         snapshot.closed_through_generation=1;
         router.apply(snapshot,&spec,"svc","eu1",local).unwrap();
         assert!(router.active_probe_assignment(&spec,&request,true).is_err(),"active probes cannot bypass peer closure");
+    }
+
+    #[test]
+    fn enrollment_preparation_probes_zero_weight_capacity_without_opening_traffic() {
+        let (router,spec,secrets,mut snapshot,local,mut request) = active_probe_fixture();
+        snapshot.active_generation = Some(2);
+        snapshot.phase = "probe_peer_paths".into();
+        request.generation = 2;
+        request.operation_id = snapshot.operation_id.clone();
+        request.step_id = "0:probe_peer_paths:0".into();
+        router.apply(snapshot.clone(),&spec,"svc","eu1",local.clone()).unwrap();
+        assert!(router.active_probe_assignment(&spec,&request,true).is_err());
+        request.preparation = true;
+        assert!(router.active_probe_assignment(&spec,&request,true).is_ok());
+        let assignment = router.admit(&spec,"svc","eu1",&http::HeaderMap::new(),&secrets).unwrap();
+        assert_ne!(assignment.region,"eu1","health preparation cannot open zero-weight traffic");
+        drop(assignment);
+        for (field,value) in [("operationId",json!("other")),("stepId",json!("0:verify:0"))] {
+            let mut invalid=serde_json::to_value(&request).unwrap(); invalid[field]=value;
+            assert!(router.active_probe_assignment(&spec,&serde_json::from_value(invalid).unwrap(),true).is_err());
+        }
+        snapshot.phase = "verify_enrollment".into();
+        router.apply(snapshot,&spec,"svc","eu1",local).unwrap();
+        assert!(router.active_probe_assignment(&spec,&request,true).is_err());
     }
 
     #[tokio::test]

@@ -145,7 +145,7 @@ async fn policy(db: &impl ConnectionTrait, request: &Request) -> Result<(Regiona
     Ok((proposed,previous))
 }
 
-fn validate_status(request: &Request, observer: &crate::config::DiscoveryObserver, proposed: &RegionalPolicy,
+pub(super) fn validate_status(request: &Request, observer: &crate::config::DiscoveryObserver, proposed: &RegionalPolicy,
     status: regional_observers::GatewayStatus) -> Result<PinnedGateway> {
     anyhow::ensure!(status.service_id == request.service_id, "gateway attested a different service");
     let runtime = status.regional.context("gateway does not support hierarchical admission")?;
@@ -325,7 +325,7 @@ pub(super) async fn admit(state: &crate::AppState, db: &sea_orm::DatabaseConnect
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ApplicationRequest {
+pub struct ApplicationRequest {
     pub rollout: super::regional_rollout::RegionalRolloutRequest,
     pub expected_version: i64,
     pub expected_generation: i64,

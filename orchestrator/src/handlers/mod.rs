@@ -7,6 +7,7 @@ pub mod orchestration;
 mod regional_admission;
 mod regional_application;
 mod regional_candidates;
+pub mod regional_enrollment;
 mod regional_lifecycle;
 mod regional_observers;
 mod regional_plan;

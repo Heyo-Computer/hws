@@ -422,3 +422,4 @@ jobs:
           export APP_LB_TEST_BINARY="$CARGO_TARGET_DIR/debug/app-lb"
           export ORCHESTRATOR_TEST_DATABASE_URL=postgres://postgres:disposable-test-password@127.0.0.1/postgres
           sh /workspace/.ci/rust-cache.sh cargo test --locked --bin orchestrator handlers::regional_integration_tests::two_real_gateways_drain_through_authenticated_durable_barriers -- --ignored --exact
+          sh /workspace/.ci/rust-cache.sh cargo test --locked --bin orchestrator handlers::regional_integration_tests::managed_enrollment_preserves_flat_streams_and_recovers_controller -- --ignored --exact

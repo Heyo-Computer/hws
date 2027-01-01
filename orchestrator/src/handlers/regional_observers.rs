@@ -167,6 +167,10 @@ pub(super) struct GatewayStatus {
 }
 
 pub(super) async fn poll_gateway(state: &AppState, observer: &DiscoveryObserver) -> Result<(GatewayStatus, u32)> {
+    poll_gateway_target(state, observer, false).await
+}
+
+pub(super) async fn poll_gateway_target(state: &AppState, observer: &DiscoveryObserver, staged: bool) -> Result<(GatewayStatus, u32)> {
     let secrets = HeyoSecretClient::new(HeyoSecretClientOptions {
         base_url: state.config.heyosecret_url.clone(),
         token: if state.config.heyosecret_internal_api_key.is_empty() { state.config.internal_api_key.clone() }
@@ -179,7 +183,9 @@ pub(super) async fn poll_gateway(state: &AppState, observer: &DiscoveryObserver)
     let token = String::from_utf8(credential.value).context("observer credential must be UTF-8")?;
     anyhow::ensure!(!token.trim().is_empty(), "observer credential is empty");
     let started = std::time::Instant::now();
-    let response = client.get(observer_url(observer)?).bearer_auth(token.trim())
+    let mut url = observer_url(observer)?;
+    if staged { url.query_pairs_mut().append_pair("staged", "true"); }
+    let response = client.get(url).bearer_auth(token.trim())
         .header("cache-control", "no-cache").send().await?.error_for_status()?;
     anyhow::ensure!(response.headers().get("age").is_none_or(|v| v == "0"), "cached gateway report is not fresh evidence");
     let status = response.json().await?;
@@ -213,7 +219,10 @@ pub(super) async fn observe_policy(
             "observer binding changed since admission");
     }
     for observer in observers {
-        let (status, age) = poll_gateway(state, observer).await?;
+        let (mut status, mut age) = poll_gateway(state, observer).await?;
+        if baseline.get("enrollment").is_some() && status.regional.is_none() {
+            (status, age) = poll_gateway_target(state, observer, true).await?;
+        }
         anyhow::ensure!(status.service_id == service, "gateway returned a different service");
         let regional = status.regional.context("gateway has no hierarchical runtime")?;
         anyhow::ensure!(Some(&regional.gateway_id) == observer.gateway_id.as_ref(), "gateway identity differs from observer binding");

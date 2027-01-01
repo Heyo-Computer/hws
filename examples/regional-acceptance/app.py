@@ -36,6 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Heyo-Revision", self.server.revision)
         self.end_headers()
         self.wfile.write(body)
 
@@ -89,6 +90,10 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--region", help="Explicit placement identity; absent means unknown, never inferred from hostname")
     parser.add_argument("--unhealthy", action="store_true")
+    parser.add_argument("--archive-sha256", help="Immutable archive identity used by ordinary deployment discovery")
     args = parser.parse_args()
-    revision = pathlib.Path(__file__).with_name("revision.txt").read_text().strip()
+    if args.archive_sha256 is not None and (len(args.archive_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in args.archive_sha256)):
+        parser.error("--archive-sha256 must be a lowercase SHA-256 digest")
+    revision = args.archive_sha256 or pathlib.Path(__file__).with_name("revision.txt").read_text().strip()
     Probe(("0.0.0.0", args.port), revision, args.region, args.unhealthy).serve_forever()

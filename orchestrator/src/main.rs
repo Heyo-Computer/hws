@@ -255,6 +255,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(handlers::regional_rollout::create),
         )
         .route(
+            "/orchestration/services/regional-applications",
+            post(handlers::regional_rollout::create_application),
+        )
+        .route(
             "/orchestration/services/regional-rollouts/{operation_id}",
             get(handlers::regional_rollout::get),
         )
@@ -285,6 +289,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/orchestration/services/{service_id}/regional-policy",
             axum::routing::put(handlers::regional_policy::put),
+        )
+        .route(
+            "/orchestration/services/{service_id}/regional-enrollment",
+            post(handlers::regional_enrollment::create),
+        )
+        .route(
+            "/orchestration/services/{service_id}/regional-enrollment/{operation_id}",
+            get(handlers::regional_enrollment::get),
+        )
+        .route(
+            "/orchestration/services/{service_id}/regional-enrollment/{operation_id}/resume",
+            post(handlers::regional_enrollment::resume),
         )
         .route(
             "/orchestration/threads/{thread_id}",

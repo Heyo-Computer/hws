@@ -7,6 +7,13 @@ CI workflow tests and packages it without merging or deploying anything.
 The artifact retains `dist/regional-acceptance/app.py` and `revision.txt`. Start it
 with `python3 /workspace/dist/regional-acceptance/app.py --port 8080`. `/health`
 returns revision and a per-process instance identity; `--unhealthy` returns 503.
+Every response also carries the exact revision in `X-Heyo-Revision`, as required
+by authenticated regional gateway probes. For an ordinary deployment followed by
+regional enrollment, pass `--archive-sha256` with the uploaded archive's digest in
+the deployment start command. Ordinary discovery uses that digest as its revision;
+embedding the digest inside the archive would change it. Subsequent V3 application
+requests must name the same reported identity in `runtimeRevision`. Omitting the
+flag retains the packaged `revision.txt` identity.
 `/?hold_ms=10000` holds a request while `/events` records its admission and finish.
 Use `X-Acceptance-Request` to correlate a held request across a drain operation.
 `--region` supplies an explicit placement label; without it, region is unknown.

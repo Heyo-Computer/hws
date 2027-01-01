@@ -184,7 +184,7 @@ pub(super) async fn read_regional_snapshot(
     let tx = db.begin_with_config(Some(IsolationLevel::RepeatableRead), Some(AccessMode::ReadOnly)).await?;
     let mut snapshot = read_snapshot_in(&tx, service, true).await?.context("discovery set is missing")?;
     let rows = tx.query_all(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT p.generation,p.policy,p.step_id,r.operation_id,r.phase,r.plan,r.observer_topology,r.deployment_request
+        "SELECT p.generation,p.policy,p.step_id,r.operation_id,r.phase,r.plan,r.observer_topology,r.deployment_request,r.baseline_state
          FROM regional_policy_proposals p JOIN regional_service_rollouts r USING(service_id,operation_id)
          WHERE p.service_id=$1 ORDER BY p.generation", [service.into()])).await?;
     let latest = rows.last().context("no published policy proposal")?;
@@ -209,6 +209,17 @@ pub(super) async fn read_regional_snapshot(
     let policies = rows.iter().map(|r| -> Result<_> {
         Ok(json!({"generation":r.try_get::<i64>("", "generation")?,"policy":r.try_get::<serde_json::Value>("", "policy")?}))
     }).collect::<Result<Vec<_>>>()?;
+    let baseline: Value = latest.try_get("", "baseline_state")?;
+    if let Some(local) = baseline.get("enrollmentEndpoints") {
+        let local: Vec<ServiceDiscoveryEndpoint> = serde_json::from_value(local.clone())?;
+        anyhow::ensure!(local.len() == snapshot.endpoints.len(), "enrollment membership changed");
+        for endpoint in &mut snapshot.endpoints {
+            let mapped = local.iter().find(|e| e.deployment_id == endpoint.deployment_id
+                && e.backend_server_id == endpoint.backend_server_id && e.region == endpoint.region
+                && e.revision == endpoint.revision).context("enrollment identity changed")?;
+            endpoint.url = mapped.url.clone();
+        }
+    }
     snapshot.endpoints.retain(|e| e.region.as_deref() == Some(region));
     let response = json!({"protocolVersion":1,"serviceId":service,"environment":environment,
         "region":region,"gatewayId":gateway,"bootId":boot,"version":snapshot.version,
