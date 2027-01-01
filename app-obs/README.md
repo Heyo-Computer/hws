@@ -205,6 +205,20 @@ The directory lists the namespace's configured services, including those with
 no data. No regional endpoint or server selection is needed. `#/fleet` opens
 infrastructure, and `#/s/auth?environment=staging` opens the service directly.
 
+**Search logs** searches the selected time window across all catalogued services
+and instances, or just the service and region selected on a service dashboard.
+Try `service:cl* AND level:(error OR warn) AND NOT message:"user cancelled"`,
+`fields.account_id:abc?23`, or `trace_id:4bf92f3577b34da6a3ce929d0e0e4736`.
+Unquoted `*` matches any number of characters and `?` matches one. Quote or
+backslash-escape literal wildcards. Matching ignores case. Message terms match
+substrings, metadata terms match whole values, and bare words search across
+fields. Adjacent terms imply OR. Use `_exists_:trace_id` or `_missing_:host`
+to check presence. Queries allow 2048 bytes, 32 terms and 12 nesting levels.
+
+`GET api/fleet?view=search&q=...` accepts `window`, `service`, `environment`
+and `region`. It counts matches before returning the newest 100 and flags
+missing collectors as partial. Deployment log filters still treat `q` literally.
+
 The service view starts with all regions. Each collector differences its own
 deployment counters before the dashboard sums them. The error percentage uses
 total errors divided by total requests, never an average of regional rates.

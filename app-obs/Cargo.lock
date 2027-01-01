@@ -70,6 +70,7 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "futures-util",
+ "regex",
  "reqwest",
  "rustix",
  "serde",

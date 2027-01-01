@@ -531,13 +531,86 @@ struct LogsResponse {
     coverage: Coverage,
 }
 
+#[derive(Deserialize)]
+struct SearchParams {
+    view: Option<String>,
+    q: Option<String>,
+    service: Option<String>,
+    environment: Option<String>,
+    region: Option<String>,
+    to: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SearchResponse {
+    total: u64,
+    hits: Vec<crate::query::search::Hit>,
+    #[serde(flatten)]
+    coverage: Coverage,
+}
+
+async fn search_logs(
+    state: &ApiState,
+    ns: Option<&str>,
+    window: WindowParams,
+    params: SearchParams,
+    raw: Option<&str>,
+) -> Result<Response, ApiError> {
+    use crate::query::search::{Search, LIMIT};
+    let search = Search::parse(params.q.as_deref().unwrap_or_default())
+        .map_err(|e| ApiError::BadRequest(e.into()))?;
+    let targets: Vec<_> = crate::namespaces::CATALOG.iter().filter(|t| {
+        ns.is_none_or(|n| n == t.namespace)
+            && params.service.as_ref().is_none_or(|v| v == &t.service)
+            && params.environment.as_ref().is_none_or(|v| v == &t.environment)
+            && params.region.as_ref().is_none_or(|v| v == &t.region)
+            && visible_in(state, &t.namespace, &t.deployment)
+    }).collect();
+    let (_, window) = resolve_window(window.window.as_deref());
+    let window = resolve_range(window, None, params.to);
+    let (total, hits) = state.engine.search(window, ns, &targets, &search).await?;
+    let mine = SearchResponse { total, hits, coverage: Coverage::default() };
+    let path = ns.map_or_else(|| "/api/fleet".into(), |n| format!("/ns/{n}/api/fleet"));
+    let mut query = raw.unwrap_or_default().to_owned();
+    if params.to.is_none() {
+        query.push_str(&format!("&to={}", window.end_ms()));
+    }
+    let answer = whole(state, &path, Some(&query), Ok(mine), |parts, mut coverage| {
+        let mut hits = Vec::new();
+        let mut total = 0u64;
+        for (member, part) in parts {
+            // Reject the whole contribution, including its count, on catalog drift.
+            if part.hits.iter().any(|hit| !targets.iter().any(|t| {
+                hit.deployment == t.deployment && hit.row.namespace.as_ref() == Some(&t.namespace)
+                    && hit.row.service.as_ref() == Some(&t.service)
+                    && hit.row.environment.as_ref() == Some(&t.environment)
+                    && hit.row.region.as_ref() == Some(&t.region)
+            })) {
+                coverage.partial = true;
+                coverage.missing.push(format!("{member}: inconsistent search scope"));
+                continue;
+            }
+            total = total.saturating_add(part.total);
+            hits.extend(part.hits);
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.row.ts));
+        hits.truncate(LIMIT);
+        SearchResponse { total, hits, coverage }
+    }).await?;
+    Ok(answer.into_response())
+}
+
 async fn fleet(
     State(state): State<ApiState>,
     Query(params): Query<WindowParams>,
+    Query(search): Query<SearchParams>,
     RawQuery(query): RawQuery,
-) -> Result<Json<FleetResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if search.view.as_deref() == Some("search") {
+        return search_logs(&state, None, params, search, query.as_deref()).await;
+    }
     let mine = fleet_view(&state, params, None).await.map(|j| j.0);
-    whole(&state, "/api/fleet", query.as_deref(), mine, merge_fleet).await
+    Ok(whole(&state, "/api/fleet", query.as_deref(), mine, merge_fleet).await?.into_response())
 }
 
 /// `GET /ns/{ns}/api/fleet`
@@ -545,18 +618,22 @@ async fn ns_fleet(
     State(state): State<ApiState>,
     Path(ns): Path<String>,
     Query(params): Query<WindowParams>,
+    Query(search): Query<SearchParams>,
     RawQuery(query): RawQuery,
-) -> Result<Json<FleetResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let ns = namespace_param(&ns)?;
+    if search.view.as_deref() == Some("search") {
+        return search_logs(&state, Some(ns), params, search, query.as_deref()).await;
+    }
     let mine = fleet_view(&state, params, Some(ns)).await.map(|j| j.0);
-    whole(
+    Ok(whole(
         &state,
         &format!("/ns/{ns}/api/fleet"),
         query.as_deref(),
         mine,
         merge_fleet,
     )
-    .await
+    .await?.into_response())
 }
 
 /// This collector's answer, made whole with every other fleet member's part
@@ -2649,7 +2726,22 @@ mod shard_tests {
         let asked = relay.asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 2);
         assert!(asked.iter().all(|p| p.starts_with("eu1 /ns/default/api/deployments/cloud-") && p.contains("shard=local")));
+        let search = "/ns/default/api/fleet?view=search&environment=staging&q=service:cl*+AND+message:(rem?te+OR+local)";
+        let (status, result) = get_json(&us, search).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["hits"][0]["region"], "eu1");
+        assert_eq!(result["hits"][1]["backend"], "sb-us3");
+        for scope in ["region=us3", "service=ci", "environment=production"] {
+            let (_, result) = get_json(&us, &format!("/api/fleet?view=search&q=*&{scope}")).await;
+            assert_eq!(result["total"], if scope == "region=us3" { 1 } else { 0 });
+        }
+        assert_eq!(get_json(&us, "/ns/other/api/fleet?view=search&q=*").await.1["total"], 0);
+        assert_eq!(get_json(&us, "/api/fleet?view=search&q=level:").await.0, 400);
         relay.obs.lock().unwrap().clear();
+        let (_, result) = get_json(&us, search).await;
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["total"], 1);
         let (status, partial) = get_json(&us, "/ns/default/api/services/cloud?environment=staging").await;
         assert_eq!(status, 200);
         assert_eq!(partial["partial"], true);
