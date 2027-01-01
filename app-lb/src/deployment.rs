@@ -35,6 +35,9 @@ pub struct VmBackend {
     pub address: String,
     pub tls: bool,
     pub sni: String,
+    /// The credential this replica booted with, recovered from runtime inventory
+    /// rather than today's secret value. Sensitive headers redact their Debug output.
+    pub ingest_authorization: Option<reqwest::header::HeaderValue>,
     /// Makes checking admission and reserving an in-flight slot atomic with an
     /// operator drain. Selection itself is intentionally lock-free and may be
     /// stale; [`try_acquire`](Self::try_acquire) is the authoritative gate.
@@ -95,6 +98,16 @@ impl VmBackend {
         Self::with_peer(sandbox_id, address.clone(), address, false, String::new())
     }
 
+    pub fn from_sandbox(info: &heyo_sdk::SandboxInfo, addr: SocketAddr) -> Self {
+        let mut backend = Self::new(info.id.clone(), addr);
+        backend.ingest_authorization = info.env_vars.as_ref()
+            .and_then(|env| env.get("APP_OBS_INGEST_TOKEN"))
+            .filter(|token| !token.trim().is_empty())
+            .and_then(|token| reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok())
+            .map(|mut header| { header.set_sensitive(true); header });
+        backend
+    }
+
     /// The same VM at a new address: a libvirt guest whose forwarded host port
     /// moved when the daemon reattached it (see [`crate::vm::routable_addr`]).
     ///
@@ -104,6 +117,7 @@ impl VmBackend {
     /// right: they were dialed at the old address.
     pub fn readdressed(&self, addr: SocketAddr) -> Self {
         let mut moved = Self::new(self.sandbox_id.clone(), addr);
+        moved.ingest_authorization = self.ingest_authorization.clone();
         moved.ready_at = self.ready_at;
         moved.draining.store(self.is_draining(), Ordering::Relaxed);
         moved.healthy.store(self.is_healthy(), Ordering::Relaxed);
@@ -151,6 +165,7 @@ impl VmBackend {
             address,
             tls,
             sni,
+            ingest_authorization: None,
             admission: Mutex::new(()),
             in_flight: AtomicUsize::new(0),
             draining: AtomicBool::new(false),

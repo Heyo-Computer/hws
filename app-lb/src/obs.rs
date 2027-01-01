@@ -736,7 +736,7 @@ struct Batch<'a> {
 /// Drains the queue into app-obs.
 pub struct Shipper {
     config: ObsConfig,
-    /// Resolve the local collector and its credential afresh for every batch.
+    /// Resolve the local collector and check its secret binding for every batch.
     pub managed: Option<(
         Arc<crate::registry::Registry>,
         Arc<crate::secrets::SecretStore>,
@@ -805,6 +805,7 @@ impl Shipper {
             records: batch,
         };
 
+        let mut backend_slot = None;
         let request = if let Some(id) = self.config.endpoint.strip_prefix("deployment://") {
             let target = self.managed.as_ref().and_then(|(registry, secrets)| {
                 let dep = registry.get(id)?;
@@ -817,12 +818,20 @@ impl Shipper {
                     .iter()
                     .rev()
                     .find(|r| r.env_name() == "APP_OBS_INGEST_TOKEN")?;
-                let token = secrets
+                // A removed or blank binding still revokes shipping, but a
+                // rotated value belongs to the next replica, not this one.
+                secrets
                     .resolve(&binding.secret_ref())
                     .ok()
                     .filter(|v| !v.trim().is_empty())?;
-                let base = crate::plugins::obs::local_backend(&dep)?;
-                Some(client.post(format!("{base}/ingest")).bearer_auth(token))
+                let backend = crate::plugins::obs::local_backend(&dep)?;
+                let authorization = backend.ingest_authorization.as_ref()?.clone();
+                backend_slot = Some(backend.try_hold()?);
+                Some(
+                    client
+                        .post(format!("http://{}/ingest", backend.address))
+                        .header(reqwest::header::AUTHORIZATION, authorization),
+                )
             });
             let Some(request) = target else {
                 self.mark(
@@ -849,6 +858,7 @@ impl Shipper {
             Ok(response) => self.mark(false, count, &format!("HTTP {}", response.status())),
             Err(e) => self.mark(false, count, &error_chain(&e)),
         }
+        drop(backend_slot);
         batch.clear();
     }
 }
@@ -993,14 +1003,13 @@ mod tests {
         LogSink::new(64, Arc::from(LB_DEPLOYMENT))
     }
 
-    #[tokio::test]
-    async fn managed_collector_receives_authenticated_access_after_backend_replacement() {
-        use axum::{
-            Json, Router,
-            http::{HeaderMap, StatusCode},
-            routing::post,
-        };
-        let dir = tempfile::tempdir().unwrap();
+    fn managed_shipper(
+        dir: &tempfile::TempDir,
+    ) -> (
+        Shipper,
+        Arc<crate::deployment::Deployment>,
+        Arc<crate::secrets::SecretStore>,
+    ) {
         let registry = Arc::new(crate::registry::Registry::new(dir.path().join("state")));
         let secrets = Arc::new(crate::secrets::SecretStore::new(
             dir.path().join("secrets"),
@@ -1035,6 +1044,26 @@ mod tests {
             rx: Mutex::new(Some(rx)),
             stats: sink.stats,
         };
+        (shipper, dep, secrets)
+    }
+
+    fn collector_info(id: &str, token: Option<&str>) -> heyo_sdk::SandboxInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "status": "running", "status_changed_at": "",
+            "env_vars": token.map(|token| serde_json::json!({"APP_OBS_INGEST_TOKEN": token}))
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_collector_receives_authenticated_access_after_backend_replacement() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (shipper, dep, secrets) = managed_shipper(&dir);
         let client = reqwest::Client::new();
         let mut servers = Vec::new();
         let (tx, mut seen) = mpsc::channel(2);
@@ -1046,10 +1075,9 @@ mod tests {
                 .unwrap(),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let vm = Arc::new(crate::deployment::VmBackend::new(
-                id.into(),
-                listener.local_addr().unwrap(),
-            ));
+            let address = listener.local_addr().unwrap();
+            let info = collector_info(id, Some(token));
+            let mut vm = Arc::new(crate::deployment::VmBackend::from_sandbox(&info, address));
             dep.set_backends(vec![vm.clone()]);
             let tx = tx.clone();
             let app = Router::new().route(
@@ -1085,11 +1113,55 @@ mod tests {
             assert_eq!(receiver, id);
             assert_eq!(status, StatusCode::ACCEPTED);
             assert_eq!(body["records"][0]["deployment"], "retail");
+            assert!(!format!("{vm:?}").contains(token));
+            // Rotation precedes cutover. The existing process still expects
+            // its startup token, including after app-lb rebuilds its pool.
+            secrets.put(
+                serde_json::from_value(serde_json::json!({
+                    "id":"ingest", "data":{"token":"next-generation"}
+                }))
+                .unwrap(),
+            );
+            for rebuilt in [false, true] {
+                if rebuilt {
+                    vm = Arc::new(
+                        crate::deployment::VmBackend::from_sandbox(&info, address)
+                            .readdressed(address),
+                    );
+                    dep.set_backends(vec![vm.clone()]);
+                }
+                shipper
+                    .flush(
+                        &client,
+                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                    )
+                    .await;
+                let (receiver, _, status) = seen.try_recv().unwrap();
+                assert_eq!(receiver, id);
+                assert_eq!(
+                    status,
+                    StatusCode::ACCEPTED,
+                    "rotated secret must not reach the old process"
+                );
+            }
             // None of these states may admit a new batch, even though the
             // collector is still listening and an earlier binding exists.
-            for unavailable in ["unhealthy", "draining", "missing-token"] {
+            for unavailable in [
+                "unhealthy",
+                "draining",
+                "missing-runtime-token",
+                "missing-token",
+            ] {
                 vm.set_healthy(unavailable != "unhealthy");
                 vm.set_draining(unavailable == "draining");
+                if unavailable == "missing-runtime-token" {
+                    dep.set_backends(vec![Arc::new(crate::deployment::VmBackend::from_sandbox(
+                        &collector_info(id, None),
+                        address,
+                    ))]);
+                } else {
+                    dep.set_backends(vec![vm.clone()]);
+                }
                 if unavailable == "missing-token" {
                     secrets.put(
                         serde_json::from_value(serde_json::json!({
@@ -1107,11 +1179,97 @@ mod tests {
                 assert!(seen.try_recv().is_err(), "delivered while {unavailable}");
             }
         }
-        assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 2);
-        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 6);
+        assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 6);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 8);
         for server in servers {
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn managed_collector_holds_admission_until_delivery_or_cancellation() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let dir = tempfile::tempdir().unwrap();
+        let (shipper, dep, secrets) = managed_shipper(&dir);
+        let shipper = Arc::new(shipper);
+        secrets.put(
+            serde_json::from_value(serde_json::json!({
+                "id":"ingest", "data":{"token":"fixture"}
+            }))
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vm = Arc::new(crate::deployment::VmBackend::from_sandbox(
+            &collector_info("collector", Some("fixture")),
+            listener.local_addr().unwrap(),
+        ));
+        dep.set_backends(vec![vm.clone()]);
+        let (tx, mut seen) = mpsc::channel(2);
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = release.clone();
+        let app = Router::new().route(
+            "/ingest",
+            post(move || {
+                let tx = tx.clone();
+                let gate = gate.clone();
+                async move {
+                    tx.send(()).await.unwrap();
+                    gate.acquire().await.unwrap().forget();
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for cancel in [false, true] {
+            vm.set_draining(false);
+            let sending = shipper.clone();
+            let http = client.clone();
+            let delivery = tokio::spawn(async move {
+                sending
+                    .flush(
+                        &http,
+                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                    )
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vm.in_flight(), 1, "rollout must see the blocked ingest");
+            vm.set_draining(true);
+            shipper
+                .flush(
+                    &client,
+                    &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                )
+                .await;
+            assert!(
+                seen.try_recv().is_err(),
+                "draining backend admitted a new ingest"
+            );
+            assert_eq!(vm.in_flight(), 1);
+            if cancel {
+                delivery.abort();
+                assert!(delivery.await.unwrap_err().is_cancelled());
+                release.add_permits(1);
+            } else {
+                release.add_permits(1);
+                tokio::time::timeout(Duration::from_secs(5), delivery)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(
+                vm.in_flight(),
+                0,
+                "completed or cancelled delivery must release its slot"
+            );
+        }
+        assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 1);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 
     /// The value written here is nearly always copied from an *address*, so the

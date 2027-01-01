@@ -553,7 +553,7 @@ impl Rollouts {
                     return self.record(&d, index, o).await;
                 }
                 let Some(addr) = self.runtime.healthy(info, &o.spec).await else { return Ok(()); };
-                ready.push(Arc::new(VmBackend::new(info.id.clone(), addr)));
+                ready.push(Arc::new(VmBackend::from_sandbox(info, addr)));
             }
             let _lifecycle = match &self.scaler { Some(s) => Some(s.rollout_guard().await), None => None };
             let _guard = self.registry.change_guard().await;
@@ -598,7 +598,7 @@ impl Rollouts {
                 if Some(&info.image) != d.spec.vm_spec().image.as_ref() { return Err("active generation image identity mismatch".into()); }
                 let Some(addr) = self.runtime.healthy(info, &d.spec).await else { return Ok(()); };
                 let backend = d.backends().iter().find(|b| b.sandbox_id == info.id).cloned()
-                    .unwrap_or_else(|| Arc::new(VmBackend::new(info.id.clone(), addr)));
+                    .unwrap_or_else(|| Arc::new(VmBackend::from_sandbox(info, addr)));
                 active.push(backend);
             }
             {
@@ -697,6 +697,7 @@ pub(crate) mod tests {
     }
     fn info(id: &str, name: &str) -> heyo_sdk::SandboxInfo {
         serde_json::from_value(serde_json::json!({"id":id,"name":name,"status":"running","image":"verified-rootfs",
+            "env_vars":{"APP_OBS_INGEST_TOKEN":"candidate-fixture"},
             "uptime_secs":1,"is_deployed":true,"status_changed_at":"","urls":[],"guest_ip":"127.0.0.1"})).unwrap()
     }
     #[async_trait::async_trait]
@@ -925,6 +926,7 @@ pub(crate) mod tests {
         let active = registry.get("svc").unwrap();
         assert!(!Arc::ptr_eq(&active, &d)); assert!(!backend.try_acquire());
         assert_eq!(backend.in_flight(), 1); assert_eq!(active.select(&[]).unwrap().sandbox_id, "candidate-0");
+        assert_eq!(active.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer candidate-fixture");
         assert_eq!(active.state().rollouts[0].target_spec_sha256, requested_hash);
         assert_ne!(fingerprint(&active.spec), requested_hash, "materialized image is separate from requested hash");
         e.tick().await; assert!(runtime.stopped.lock().unwrap().is_empty());
@@ -991,6 +993,7 @@ pub(crate) mod tests {
         runtime.healthy.store(true, Ordering::SeqCst); e.tick().await;
         assert_eq!(*runtime.stopped.lock().unwrap(), vec!["old-exact-id"]);
         assert_eq!(active.state().rollouts[0].status, "succeeded");
+        assert_eq!(active.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer candidate-fixture");
         assert_eq!(runtime.created.lock().unwrap().len(), 1);
     }
 

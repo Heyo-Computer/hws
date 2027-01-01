@@ -1633,7 +1633,7 @@ impl Autoscaler {
             tracing::info!(deployment = %d.spec.id, sandbox = %a.sandbox_id, %addr, "adopted VM joined the pool");
             // Always the current revision: an adopted VM is never rolled.
             joined.push(Arc::new(
-                VmBackend::new(a.sandbox_id.clone(), addr).with_revision(Some(d.current_revision())),
+                VmBackend::from_sandbox(info, addr).with_revision(Some(d.current_revision())),
             ));
         }
         if !joined.is_empty() {
@@ -1864,7 +1864,7 @@ impl Autoscaler {
                     self.forget_suspended(d, &p.sandbox_id);
                 }
                 promoted.push(Arc::new(
-                    VmBackend::new(p.sandbox_id.clone(), addr).with_revision(p.revision.clone()),
+                    VmBackend::from_sandbox(info, addr).with_revision(p.revision.clone()),
                 ));
                 continue;
             }
@@ -3283,7 +3283,7 @@ impl Autoscaler {
                         .entry(owner.to_string())
                         .or_default()
                         .push(Arc::new(
-                            VmBackend::new(info.id.clone(), addr)
+                            VmBackend::from_sandbox(info, addr)
                                 .with_revision(Some(d.adopted_revision(&info.id))),
                         ));
                 }
@@ -4166,6 +4166,7 @@ pub(crate) mod tests {
                         "name": "fast-boot-under-test",
                         "status": if up { "running" } else { "provisioning" },
                         "image": "img",
+                        "env_vars": {"APP_OBS_INGEST_TOKEN": "boot-fixture"},
                         "guest_ip": if up { Some("127.0.0.1") } else { None },
                         "uptime_secs": 0,
                         "is_deployed": true,
@@ -4208,6 +4209,7 @@ pub(crate) mod tests {
             "promoted {took:?} after the daemon said Running; a full tick alone would be ~1.7s"
         );
         assert!(registry.get("demo").unwrap().pending().is_empty());
+        assert_eq!(d.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer boot-fixture");
         let _ = stop.send(true);
         let _ = task.await;
     }
@@ -6226,7 +6228,9 @@ pub(crate) mod tests {
             let vm_server = tokio::spawn(async move { axum::serve(vm_listener, vm).await.unwrap() });
             let app = Router::new()
                 .route("/deployed-sandboxes", get(|| async {
-                    Json(vec![row("sb-demo", "applb-demo-000000000001", "running")])
+                    let mut sandbox = row("sb-demo", "applb-demo-000000000001", "running");
+                    sandbox["env_vars"] = serde_json::json!({"APP_OBS_INGEST_TOKEN":"adopted-fixture"});
+                    Json(vec![sandbox])
                 }))
                 .route("/sandboxes/inactive", get(|| async {
                     Json(serde_json::json!({"sandboxes": [], "next_cursor": null}))
@@ -6254,6 +6258,7 @@ pub(crate) mod tests {
             let got = tokio::time::timeout(Duration::from_secs(2), held).await
                 .expect("adoption wakes the held request").unwrap();
             assert!(got.is_some(), "and hands it the adopted VM");
+            assert_eq!(d.backends()[0].ingest_authorization.as_ref().unwrap(), "Bearer adopted-fixture");
             server.abort();
             vm_server.abort();
             let _ = adopted.borrow_and_update();
