@@ -70,15 +70,20 @@ failure releases only the attempt and never permits regional replay. A lost
 request-control connection is not proof of drain: the manager retains its
 reservations until explicit completion/cancellation or confirmed worker exit.
 Cancelled HTTP tasks finish any pending control exchange before acknowledging
-cancellation. A worker that loses management authority exits; the manager reaps
-it before starting a replacement. On Linux, manager death also kills its worker.
-New requests depend on the manager being available.
+cancellation. By default a forwarding worker survives a manager restart. New
+requests wait up to `APP_LB_WORKER_WAIT_SECS` (60) for decisions. The returning
+manager normally hands the listeners to a new worker; streams still on the old
+worker after `APP_LB_DRAIN_SECS` (300) can be interrupted.
 
-This is **not hot takeover**. A crashed worker interrupts its streams, and a
-replacement starts only after it exits. Candidate readiness, listener handoff,
-and zero-interruption regional ingress maintenance remain separate work. The
-host updater still restarts the service; do not use this split as evidence that
-updating a region's ingress is safe without traffic evacuation.
+For a manager-only change with long-lived streams, set `APP_LB_KEEP_WORKER`
+to `pid:start_time:sha256` using the live worker's `worker.json` fields and the
+incoming **manager executable** SHA-256 in lowercase. Check worker protocol,
+listener addresses, TLS mode and worker settings are compatible first. The
+supervisor must leave the worker alive and `APP_LB_WORKER_ORPHAN_SECS` must
+be nonzero. Only an exact match retains that worker without starting its drain.
+Remove the setting afterwards. A mismatch uses normal rotation. This does not
+preserve manager-owned admin requests or in-memory reservations, or evacuate
+regional traffic. Move those callers away before maintenance.
 
 This directory was imported from the standalone
 [`Heyo-Computer/app-lb`](https://github.com/Heyo-Computer/app-lb) repository
