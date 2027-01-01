@@ -3546,15 +3546,15 @@ pub(super) async fn regional_create_candidate(
 }
 
 pub(super) async fn regional_probe(
-    state: &AppState, request: &ServiceDeployRequest,
+    state: &AppState, service_id: &str,
     endpoint: &service_discovery::ServiceDiscoveryEndpoint,
 ) -> Result<()> {
-    let port = super::instance_http::Contract::from_metadata(request.metadata.as_ref().unwrap_or(&serde_json::Value::Null))?
-        .map(|contract| contract.port).or_else(|| request.ports.first().copied())
-        .or_else(|| request.port_mappings.first().map(|p| p.container)).unwrap_or(8080);
+    // Survivors and retained rollback replicas can run a different revision
+    // with a different health contract from the incoming deployment request.
+    let recipe = super::service_recipe::load(db::get_db()?, service_id, &endpoint.deployment_id).await?;
     let (binding, response) = cloud_client::probe_deployment_health(state,
-        &endpoint.deployment_id, port, &request.health_path,
-        Duration::from_secs(request.health_probe_timeout_seconds.clamp(1, 30))).await?;
+        &endpoint.deployment_id, recipe.guest_port, &recipe.request.health_path,
+        Duration::from_secs(recipe.request.health_probe_timeout_seconds.clamp(1, 30))).await?;
     anyhow::ensure!(endpoint.backend_server_id.as_deref() == Some(&binding.backend_server_id)
         && endpoint.region.as_deref() == Some(&binding.region), "regional health probe placement changed");
     anyhow::ensure!((200..300).contains(&response.status)
