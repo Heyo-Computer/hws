@@ -99,7 +99,10 @@ async fn request(client: &HeyoClient, transport: &str, intent: &Intent, body: Op
     // read of the same durable receipt and cannot allocate a VM.
     let prefix = if body.is_some_and(|b| !b["request"]["private_network"].is_null()) {
         "/private-network-v1"
+    } else if body.is_some_and(|b| !b["request"]["policy"].is_null()) {
+        "/policy-v1"
     } else if body.is_some_and(|b| !b["request"]["company_policy"].is_null()) {
+        // An intent persisted before the rename is replayed as it was written.
         "/company-policy-v1"
     } else { "" };
     let url = format!("{}{prefix}/sandbox-creations/{}", client.base_url().trim_end_matches('/'), intent.operation_id);

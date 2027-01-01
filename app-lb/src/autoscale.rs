@@ -3965,7 +3965,7 @@ pub(crate) mod tests {
             }],
             vm: Some(VmSpec {
                 private_network: None,
-                company_policy: None,
+                policy: None,
                 correlated_creates: false,
                 image_artifact: None,
                 env_from: vec![],

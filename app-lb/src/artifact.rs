@@ -2567,7 +2567,7 @@ mod tests {
         let registry = std::sync::Arc::new(crate::registry::Registry::new(dir.path().join("state.json")));
         let mut spec: crate::config::DeploymentSpec = serde_json::from_value(serde_json::json!({
             "id":"web","namespace":"room","account_id":"account-a","routes":[],
-            "vm":{"driver":"firecracker","port":8080,"company_policy":{"company":"trial","role":"web","ingress":[]}}
+            "vm":{"driver":"firecracker","port":8080,"policy":{"group":"trial","role":"web","ingress":[]}}
         })).unwrap();
         let mount: crate::config::MountSpec = serde_json::from_value(serde_json::json!({
             "path":"/data","store":base,"ref":digest,"digest":digest
