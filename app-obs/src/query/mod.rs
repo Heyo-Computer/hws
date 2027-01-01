@@ -234,6 +234,12 @@ pub struct LogBucket {
 /// A single stored log line.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct LogRow {
+    pub namespace: Option<String>,
+    pub service: Option<String>,
+    pub environment: Option<String>,
+    pub region: Option<String>,
+    #[serde(flatten)]
+    pub correlation: crate::store::schema::Correlation,
     /// Epoch milliseconds UTC.
     pub ts: i64,
     pub level: Option<String>,
@@ -257,6 +263,7 @@ pub struct LogFilter {
     pub backend: Option<String>,
     /// Case-insensitive substring of the message.
     pub search: Option<String>,
+    pub correlation: crate::store::schema::Correlation,
     pub limit: usize,
     /// Page boundary: only lines at or before this instant, epoch millis.
     ///
@@ -580,6 +587,15 @@ impl Engine {
         window: Window,
         filter: &LogFilter,
     ) -> Result<Vec<LogRow>, QueryError> {
+        self.logs_for_target(window, filter, None).await
+    }
+
+    pub(crate) async fn logs_for_target(
+        &self,
+        window: Window,
+        filter: &LogFilter,
+        target: Option<&crate::namespaces::Target>,
+    ) -> Result<Vec<LogRow>, QueryError> {
         check_deployment(&filter.deployment)
             .map_err(|_| QueryError::BadDeployment(filter.deployment.clone()))?;
         let limit = filter.limit.clamp(1, MAX_LOG_LIMIT);
@@ -608,6 +624,17 @@ impl Engine {
                 if let Some(ns) = &filter.namespace {
                     df = df.filter(namespace_filter(ns))?;
                 }
+                // Legacy files lack these columns. Keep their nulls, but never
+                // let a previous mapping fill the newest-N page.
+                if let Some(t) = target {
+                    for (name, value) in [
+                        ("service", &t.service),
+                        ("environment", &t.environment),
+                        ("region", &t.region),
+                    ] {
+                        df = df.filter(col(name).is_null().or(col(name).eq(lit(value.clone()))))?;
+                    }
+                }
 
                 // Everything below is caller-supplied text. It goes in as an
                 // `Expr` literal, so it is compared as a value and never parsed.
@@ -616,6 +643,15 @@ impl Engine {
                 }
                 if let Some(backend) = &filter.backend {
                     df = df.filter(col("backend").eq(lit(backend.clone())))?;
+                }
+                for (column, value) in [
+                    ("trace_id", &filter.correlation.trace_id),
+                    ("span_id", &filter.correlation.span_id),
+                    ("request_id", &filter.correlation.request_id),
+                ] {
+                    if let Some(id) = value {
+                        df = df.filter(col(column).eq(lit(id.clone())))?;
+                    }
                 }
                 if let Some(search) = &filter.search {
                     // `strpos` on lowered operands rather than `LIKE '%q%'`: no
@@ -644,6 +680,15 @@ impl Engine {
                     continue;
                 };
                 rows.push(LogRow {
+                    namespace: string_at(batch, "namespace", row).map(str::to_owned),
+                    service: string_at(batch, "service", row).map(str::to_owned),
+                    environment: string_at(batch, "environment", row).map(str::to_owned),
+                    region: string_at(batch, "region", row).map(str::to_owned),
+                    correlation: crate::store::schema::Correlation {
+                        trace_id: string_at(batch, "trace_id", row).map(str::to_owned),
+                        span_id: string_at(batch, "span_id", row).map(str::to_owned),
+                        request_id: string_at(batch, "request_id", row).map(str::to_owned),
+                    },
                     ts,
                     level: string_at(batch, "level", row).map(str::to_string),
                     source: string_at(batch, "source", row)
@@ -1106,6 +1151,8 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, level: &str, message: &str) -> Record {
         Record::Log(LogRecord {
+            target: None,
+            correlation: Default::default(),
             ts_millis: ts,
             deployment: deployment.into(),
             backend: Some("sb-abc".into()),
@@ -1175,7 +1222,7 @@ mod tests {
             logs_schema()
                 .fields()
                 .iter()
-                .filter(|f| f.name() != "namespace")
+                .take_while(|f| f.name() != "namespace")
                 .cloned()
                 .collect::<Vec<_>>(),
         ));
@@ -1205,6 +1252,7 @@ mod tests {
 
     fn log_filter(deployment: &str, namespace: Option<&str>) -> LogFilter {
         LogFilter {
+            correlation: Default::default(),
             deployment: deployment.into(),
             namespace: namespace.map(str::to_string),
             level: None,
@@ -1213,6 +1261,57 @@ mod tests {
             limit: 100,
             before_ms: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn log_identity_and_freshness_follow_admission_not_the_sender() {
+        use crate::ingest::Sink;
+        use crate::namespaces::Directory;
+        let dir = tmpdir("log-identity");
+        let directory = Arc::new(Directory::new(false));
+        let (sink, mut rx) = Sink::new(1);
+        let sink = sink.with_directory(directory.clone());
+        let mut writer = Writer::new(&dir, 100, Duration::from_secs(60)).with_stats(sink.stats());
+        let id = "ci-us3";
+        let index = crate::namespaces::target_index(Some("default"), id).unwrap();
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        for ns in ["default", "other"] {
+            directory.set_namespaces([(id.into(), ns.into())].into());
+            let Record::Log(mut r) = stamped(id, Some("spoof"), ns) else { unreachable!() };
+            r.fields = Some(r#"{"service":"spoof"}"#.into());
+            r.correlation.trace_id = Some(trace.into());
+            assert!(sink.send(Record::Log(r)));
+            assert!(!sink.send(stamped(id, None, "overflow")));
+            writer.push(rx.recv().await.unwrap()).unwrap();
+        }
+        assert_eq!(sink.log_sources(TS)[index]["persisted"], 0);
+        writer.flush_all().unwrap();
+        let blocked = dir.join("not-a-directory");
+        std::fs::write(&blocked, b"blocked").unwrap();
+        let mut failing = Writer::new(blocked, 1, Duration::from_secs(60)).with_stats(sink.stats());
+        directory.set_namespaces([(id.into(), "default".into())].into());
+        assert!(sink.send(stamped(id, None, "lost")));
+        assert!(failing.push(rx.recv().await.unwrap()).is_err());
+        let sources = sink.log_sources(chrono::Utc::now().timestamp_millis());
+        assert_eq!(sources[index]["accepted"], 2);
+        assert_eq!(sources[index]["persisted"], 1);
+        assert_eq!(sources[index]["persist_failed"], 1);
+        assert_eq!(sources[index]["dropped"], 1);
+        let engine = engine(&dir).await;
+        let window = Window::trailing(at(TS + 60_000), 3600);
+        let mut filter = log_filter(id, Some("default"));
+        filter.correlation.trace_id = Some(trace.into());
+        let rows = engine.logs(window, &filter).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "default");
+        assert_eq!(rows[0].service.as_deref(), Some("ci"));
+        assert_eq!(rows[0].environment.as_deref(), Some("staging"));
+        assert_eq!(rows[0].region.as_deref(), Some("us3"));
+        filter.namespace = Some("other".into());
+        assert!(engine.logs(window, &filter).await.unwrap()[0].service.is_none());
+        filter.correlation.request_id = Some("missing".into());
+        assert!(engine.logs(window, &filter).await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1323,6 +1422,7 @@ mod tests {
             .logs(
                 window,
                 &LogFilter {
+                    correlation: Default::default(),
                     deployment: "demo".into(),
                     namespace: None,
                     level: None,
@@ -1352,6 +1452,7 @@ mod tests {
         };
         async fn matches(engine: &Engine, window: Window, search: &str) -> usize {
             let filter = LogFilter {
+                correlation: Default::default(),
                 deployment: "demo".into(),
                 namespace: None,
                 level: None,
@@ -1503,6 +1604,7 @@ mod tests {
         };
         async fn count(engine: &Engine, window: Window) -> usize {
             let filter = LogFilter {
+                correlation: Default::default(),
                 deployment: "demo".into(),
                 namespace: None,
                 level: None,

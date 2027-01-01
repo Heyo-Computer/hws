@@ -92,13 +92,27 @@ struct WireEntry {
 
 impl WireEntry {
     fn into_record(self, deployment: &str, backend: &str) -> Record {
+        let mut payload = if self.message.trim_start().starts_with(['{', '[']) {
+            serde_json::from_str::<serde_json::Value>(&self.message).ok()
+        } else {
+            None
+        };
+        if let Some(value) = &mut payload {
+            crate::ingest::redact(value);
+        }
+        let correlation = crate::store::schema::Correlation::default()
+            .resolve(payload.as_ref())
+            .resolve(payload.as_ref().and_then(|v| v.get("fields")));
         Record::Log(LogRecord {
+            target: None,
+            correlation,
             ts_millis: (self.timestamp as i64).saturating_mul(1000),
             deployment: deployment.to_string(),
             backend: Some(backend.to_string()),
             source: self.source,
             level: self.level,
-            message: self.message,
+            // Keep the full searchable line once, including structured fields.
+            message: payload.map(|v| v.to_string()).unwrap_or(self.message),
             fields: None,
             host: None,
             namespace: None,
@@ -434,12 +448,12 @@ mod tests {
 
     #[test]
     fn records_carry_the_deployment_and_backend_the_poller_knew() {
-        // The guest never states these; attribution is entirely the mapping
-        // app-lb reported.
-        let entry: WireEntry = serde_json::from_str(
-            r#"{"timestamp":1785260096,"source":"stdout","message":"started"}"#,
-        )
-        .unwrap();
+        let entry = WireEntry {
+            timestamp: 1785260096,
+            source: "stdout".into(),
+            level: None,
+            message: r#"{"deployment":"spoof","backend":"wrong","trace_id":"4BF92F3577B34DA6A3CE929D0E0E4736","fields":{"span_id":"0000000000000000","request_id":"Req-A","x-api-key":"private"}}"#.into(),
+        };
         let Record::Log(record) = entry.into_record("demo", "sb-abc") else {
             panic!("expected a log record");
         };
@@ -447,6 +461,11 @@ mod tests {
         assert_eq!(record.backend.as_deref(), Some("sb-abc"));
         assert_eq!(record.ts_millis, 1_785_260_096_000, "seconds became millis");
         assert_eq!(record.source, "stdout");
+        assert_eq!(record.correlation.trace_id.as_deref(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
+        assert!(record.correlation.span_id.is_none());
+        assert_eq!(record.correlation.request_id.as_deref(), Some("Req-A"));
+        assert!(record.fields.is_none());
+        assert!(record.message.contains("Req-A") && !record.message.contains("private"));
     }
 
     #[test]

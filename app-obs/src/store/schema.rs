@@ -13,9 +13,47 @@
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct Correlation {
+    #[serde(default, deserialize_with = "optional_id")]
+    pub trace_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_id")]
+    pub span_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_id")]
+    pub request_id: Option<String>,
+}
+
+// Correlation is optional enrichment. A malformed ID must not lose a batch.
+fn optional_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match <serde_json::Value as serde::Deserialize>::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+impl Correlation {
+    /// Top-level identifiers take precedence over the structured payload.
+    /// Keep arbitrary application data intact, but don't link malformed trace IDs.
+    pub fn resolve(mut self, fields: Option<&serde_json::Value>) -> Self {
+        let field = |name: &str| fields?.get(name)?.as_str().map(str::to_owned);
+        let hex = |id: String, width: usize| {
+            (id.len() == width && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && id.bytes().any(|b| b != b'0')).then(|| id.to_ascii_lowercase())
+        };
+        self.trace_id = self.trace_id.or_else(|| field("trace_id")).and_then(|s| hex(s, 32));
+        self.span_id = self.span_id.or_else(|| field("span_id")).and_then(|s| hex(s, 16));
+        self.request_id = self.request_id.or_else(|| field("request_id"))
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control));
+        self
+    }
+}
+
 /// A single log line.
 #[derive(Debug, Clone)]
 pub struct LogRecord {
+    /// Index in the immutable process catalog, set only at admission.
+    pub target: Option<usize>,
+    pub correlation: Correlation,
     /// Milliseconds since the Unix epoch, UTC. Milliseconds rather than
     /// nanoseconds because log timestamps rarely carry more precision than
     /// that, and it keeps the column half the width.
@@ -262,6 +300,12 @@ pub fn logs_schema() -> Arc<Schema> {
         // before namespaces still reads, with a null the query layer takes as
         // [`LEGACY_NAMESPACE`].
         Field::new("namespace", DataType::Utf8, true),
+        Field::new("service", DataType::Utf8, true),
+        Field::new("environment", DataType::Utf8, true),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("trace_id", DataType::Utf8, true),
+        Field::new("span_id", DataType::Utf8, true),
+        Field::new("request_id", DataType::Utf8, true),
     ]))
 }
 

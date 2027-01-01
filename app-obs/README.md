@@ -78,10 +78,9 @@ it is reachable on all of them.
 GW=$(ip route | awk '/^default/ {print $3}')
 curl -XPOST "http://$GW:9500/ingest" \
   -H 'content-type: application/json' \
-  -H "authorization: Bearer $APP_OBS_INGEST_TOKEN" \
+  -H "authorization: Bearer $DEPLOYMENT_TOKEN" \
   -d '{
     "deployment": "demo",
-    "backend": "sb-abc123",
     "records": [
       {"ts": 1785260096000, "level": "info", "message": "started"},
       {"level": "error", "message": "boom", "fields": {"request_id": "r1"}}
@@ -89,7 +88,14 @@ curl -XPOST "http://$GW:9500/ingest" \
   }'
 ```
 
-`deployment`, `backend`, and `host` set at the batch level apply to every
+Configure `APP_OBS_DEPLOYMENT_TOKENS_FILE` with a protected JSON array of
+objects containing `token`, `namespace` and `deployment`. Restart after rotation.
+Use a separate token per deployment. The collector checks current ownership and
+installation at admission, rejects conflicting deployments and security findings,
+and discards guest-supplied backend and host. A scoped token supplies the default
+deployment. Do not share the fleet write credential with guests.
+
+For trusted fleet shippers, `deployment`, `backend`, and `host` set at the batch level apply to every
 record that doesn't state its own. `backend` identifies which instance produced
 the line — a sandbox id for a VM deployment, a `host:port` for a static upstream;
 `sandbox_id` is accepted as an alias since a guest knows itself by that name.
@@ -104,8 +110,14 @@ Syslog works too, for senders that can't be taught JSON:
 logger -n "$GW" -P 9514 -t demo "hello from syslog"
 ```
 
-The syslog tag becomes the deployment when it is a usable id; otherwise records
-land under `syslog`.
+Syslog is unauthenticated. Records stay in the unattributed `syslog` partition;
+the tag is metadata only. Restrict network access to this listener.
+
+Before storage, the collector masks nested JSON fields whose normalized keys
+contain password, passwd, secret, token, cookie, authorization, API key or private
+key. This covers structured HTTP fields and valid JSON object/array messages,
+including guest console lines. Remove secrets from free text, URLs, correlation
+IDs and malformed JSON at the source. Existing data is unchanged.
 
 ### Dropping is deliberate
 
@@ -191,6 +203,42 @@ Services running directly on a host need attributed deployment telemetry
 before they can appear with meaningful counts. A namespace view uses only that namespace's
 targets and telemetry. These identity fields do not enable OTLP ingestion or
 export, and this view does not change alert evaluation.
+
+### hMonitor log identity and pipeline health
+
+Each new log records the collector's service, environment and region for the
+admitted namespace/deployment pair. Unmapped and legacy rows have null identity
+columns. The service view uses the current catalog for legacy rows and excludes
+conflicting historical stamps. Deployment history retains the original stamps.
+Keep ingest restricted to trusted shippers: the shared write token does **not**
+authenticate individual deployments. Never give that token to tenant workloads.
+
+HTTP records can carry `trace_id`, `span_id` and `request_id` at the top level or
+inside `fields` (top level wins). Guest console JSON also supports these fields.
+Trace and span IDs are nonzero 32- and 16-digit hex, stored lowercase; request
+IDs are case-sensitive, up to 256 bytes without control characters. Use the
+same names as exact-match query parameters on deployment logs. They combine
+with `q` and namespace restrictions. Correlation IDs grant no trace access.
+
+The operator's `/stats` includes local `log_sources` per catalog target: accepted
+and dropped logs, last receipt, age and signed sender lag in milliseconds. Set
+`log_stale_after_secs` to a positive integer only for sources expected to emit
+regularly on this collector. Status is `missing` until first receipt, `fresh`
+until the threshold, then `stale`; omitted thresholds mean `unmonitored`.
+`persisted`, `last_persisted_ms` and `persistence_status` track successful Parquet
+renames independently. `persist_failed` counts rows lost to partition or write
+errors. Counters reset on restart. Neither stage proves searchability.
+
+From an independent checker, run `python3 app-obs/deploy/log-probe.py https://collector.example.org`
+with separate `APP_OBS_INGEST_TOKEN` and `APP_OBS_API_TOKEN` credentials. Supply
+`--ingest https://ingest.example.org` for a separate listener. The probe writes
+one synthetic `_hmonitor` record and checks its IDs through the log API. It emits
+JSON latency on success and exits nonzero on errors or timeout (default 120s;
+allow for the flush interval). It retries transient searches only, with exponential
+backoff (`--initial-backoff 1 --max-backoff 8`, seconds). Schedule it externally
+once per minute per collector. The built-in `_hmonitor` source is missing until
+first receipt and stale after five minutes. Alert externally on failed or missing
+checks. It does not test guest forwarding or send alerts.
 
 The JSON behind it:
 
@@ -292,7 +340,8 @@ Configuration is environment-only:
 | `APP_OBS_SYSLOG_ADDR` | `0.0.0.0:9514` | Syslog, UDP and TCP |
 | `APP_OBS_API_ADDR` | `127.0.0.1:9600` | Query API and dashboard |
 | `APP_OBS_API_TOKEN` | *(unset)* | Bearer token for dashboard/query routes; `/healthz` stays open |
-| `APP_OBS_INGEST_TOKEN` | *(unset)* | Bearer token for `/ingest`; **unset leaves ingest open** |
+| `APP_OBS_INGEST_TOKEN` | *(unset)* | Privileged fleet bearer for `/ingest`, distinct from API and deployment tokens. Anonymous writes are denied. |
+| `APP_OBS_DEPLOYMENT_TOKENS_FILE` | *(unset)* | Protected JSON file of deployment credentials. With neither credential type configured, all HTTP writes are denied. |
 | `APP_LB_URL` | `http://127.0.0.1:9090` | app-lb admin API to poll |
 | `APP_LB_USER` | `admin` | Only used when a password is set |
 | `APP_LB_PASSWORD` | *(unset)* | Set when app-lb has `APP_LB_ADMIN_AUTH=1` |

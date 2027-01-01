@@ -72,9 +72,7 @@ pub struct Config {
     /// Shared secret required on the dashboard/query API when set. The health
     /// endpoint remains open for service readiness checks.
     pub api_token: Option<String>,
-    /// Shared secret required on `POST /ingest`. Unset leaves ingest open,
-    /// which is only reasonable when the listener is unreachable from outside
-    /// the tap networks.
+    /// Trusted platform shippers only. Unset disables platform HTTP writes.
     pub ingest_token: Option<String>,
     /// app-lb's admin API, polled for metrics.
     pub applb_url: String,

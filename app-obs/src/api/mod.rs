@@ -51,8 +51,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod security;
 mod services;
 
-const SERVICE_TARGETS: &str = include_str!("../../service-targets.json");
-
 /// The dashboard page. Self-contained — no external fetches — so it works on a
 /// host with no route to the internet, which is most of them.
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -117,7 +115,6 @@ pub struct ApiState {
 }
 
 pub fn router(state: ApiState) -> Router {
-    services::validate_catalog();
     let protected = Router::new()
         // The bare hostname should land somewhere useful; app-lb routes a whole
         // host here, so `/` is what someone actually types.
@@ -279,6 +276,7 @@ async fn stats(State(state): State<ApiState>) -> impl IntoResponse {
         "accepted": state.sink.accepted(),
         "dropped": state.sink.dropped(),
         "gated": state.sink.gated(),
+        "log_sources": state.sink.log_sources(Utc::now().timestamp_millis()),
         // Which namespaces are being collected: "open" (all of them),
         // "unknown" (app-lb has not answered yet), or the installed list.
         "collecting": match state.directory.gate() {
@@ -397,6 +395,9 @@ struct WindowParams {
 
 #[derive(Debug, Deserialize)]
 struct LogParams {
+    trace_id: Option<String>,
+    span_id: Option<String>,
+    request_id: Option<String>,
     window: Option<String>,
     level: Option<String>,
     backend: Option<String>,
@@ -407,6 +408,13 @@ struct LogParams {
     /// `resolve_range`.
     from: Option<i64>,
     to: Option<i64>,
+}
+
+impl LogParams {
+    fn correlated(&self) -> bool {
+        [&self.trace_id, &self.span_id, &self.request_id]
+            .into_iter().any(|v| v.as_ref().is_some_and(|s| !s.trim().is_empty()))
+    }
 }
 
 /// What is on disk right now, and how stale it might be.
@@ -505,6 +513,8 @@ struct DetailResponse {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LogsResponse {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    correlation_filtered: bool,
     id: String,
     from_ms: i64,
     to_ms: i64,
@@ -560,7 +570,7 @@ async fn whole<T: DeserializeOwned>(
     path: &str,
     query: Option<&str>,
     mine: Result<T, ApiError>,
-    merge: fn(Vec<(String, T)>, Coverage) -> T,
+    merge: impl FnOnce(Vec<(String, T)>, Coverage) -> T,
 ) -> Result<Json<T>, ApiError> {
     let shards = match &state.shards {
         Some(shards) if !shards::is_local_only(query) => shards,
@@ -666,15 +676,23 @@ fn merge_detail(parts: Vec<(String, DetailResponse)>, coverage: Coverage) -> Det
 }
 
 /// Several members' pages of one deployment's logs as one page.
-fn merge_logs(parts: Vec<(String, LogsResponse)>, coverage: Coverage) -> LogsResponse {
+fn merge_logs(parts: Vec<(String, LogsResponse)>, mut coverage: Coverage, correlated: bool) -> LogsResponse {
     let limit = parts.iter().map(|(_, p)| p.limit).max().unwrap_or(1);
     let mut rows = Vec::with_capacity(parts.len());
     let mut first: Option<LogsResponse> = None;
     for (member, mut part) in parts {
-        rows.push((member, std::mem::take(&mut part.rows)));
+        // Older peers silently ignore unknown parameters. Do not let their
+        // unfiltered pages displace a match from an upgraded collector.
+        if correlated && !part.correlation_filtered {
+            coverage.partial = true;
+            coverage.missing.push(format!("{member} (correlation filter unavailable)"));
+        } else {
+            rows.push((member, std::mem::take(&mut part.rows)));
+        }
         first.get_or_insert(part);
     }
     let mut out = first.expect("whole() never merges nothing");
+    out.correlation_filtered = correlated;
     out.rows = shards::merge_log_rows(rows, limit);
     out.next_before_ms = shards::next_before(&out.rows, limit);
     out.limit = limit;
@@ -822,7 +840,9 @@ async fn ns_detail(
     if part.view.as_deref() == Some("service") && shards::is_local_only(query.as_deref()) {
         let (_, window) = resolve_window(params.window.as_deref());
         let window = resolve_range(window, None, part.to);
-        return Ok(Json(services::local_part(&state, ns, &id, window).await?).into_response());
+        let index = crate::namespaces::target_index(Some(ns), &id).ok_or(ApiError::NotFound)?;
+        let target = &crate::namespaces::CATALOG[index];
+        return Ok(Json(services::local_part(&state, target, window).await?).into_response());
     }
     let path = format!("/ns/{ns}/api/deployments/{id}");
     let mine = detail_view(&state, id, params, Some(ns)).await.map(|j| j.0);
@@ -889,8 +909,11 @@ async fn logs(
     RawQuery(query): RawQuery,
 ) -> Result<Json<LogsResponse>, ApiError> {
     let path = format!("/api/deployments/{id}/logs");
+    let correlated = params.correlated();
     let mine = logs_view(&state, id, params, None).await.map(|j| j.0);
-    whole(&state, &path, query.as_deref(), mine, merge_logs).await
+    whole(&state, &path, query.as_deref(), mine, |parts, coverage| {
+        merge_logs(parts, coverage, correlated)
+    }).await
 }
 
 /// `GET /ns/{ns}/api/deployments/{id}/logs`
@@ -905,6 +928,7 @@ async fn ns_logs(
         return Err(ApiError::NotFound);
     }
     let path = format!("/ns/{ns}/api/deployments/{id}/logs");
+    let correlated = params.correlated();
     let gone = state.directory.namespace_of(&id).is_none();
     let mine = logs_view(&state, id, params, Some(ns)).await.map(|j| j.0);
     // As for the detail view: a deleted deployment with nothing under this
@@ -913,7 +937,9 @@ async fn ns_logs(
         Ok(r) if gone && r.rows.is_empty() && r.next_before_ms.is_none() => Err(ApiError::NotFound),
         other => other,
     };
-    whole(&state, &path, query.as_deref(), mine, merge_logs).await
+    whole(&state, &path, query.as_deref(), mine, |parts, coverage| {
+        merge_logs(parts, coverage, correlated)
+    }).await
 }
 
 async fn logs_view(
@@ -925,6 +951,7 @@ async fn logs_view(
     let (_, window) = resolve_window(params.window.as_deref());
     let window = resolve_range(window, params.from, params.to);
     let limit = params.limit.unwrap_or(200).clamp(1, MAX_LOG_LIMIT);
+    let correlation_filtered = params.correlated();
 
     let filter = LogFilter {
         deployment: id.clone(),
@@ -935,6 +962,11 @@ async fn logs_view(
         level: non_empty(params.level),
         backend: non_empty(params.backend),
         search: non_empty(params.q),
+        correlation: crate::store::schema::Correlation {
+            trace_id: non_empty(params.trace_id).map(|s| s.to_ascii_lowercase()),
+            span_id: non_empty(params.span_id).map(|s| s.to_ascii_lowercase()),
+            request_id: non_empty(params.request_id),
+        },
         limit,
         before_ms: params.before,
     };
@@ -947,6 +979,7 @@ async fn logs_view(
         .flatten();
 
     Ok(Json(LogsResponse {
+        correlation_filtered,
         id,
         from_ms: window.start_ms(),
         to_ms: window.end_ms(),
@@ -1978,6 +2011,8 @@ mod ns_tests {
         for (dep, ns) in [("web", "team-a"), ("api", "team-b"), ("_lb", "_")] {
             writer
                 .push(Record::Log(LogRecord {
+                    target: None,
+                    correlation: Default::default(),
                     ts_millis: now - 1_000,
                     deployment: dep.into(),
                     backend: None,
@@ -2238,6 +2273,8 @@ mod shard_tests {
             deployments.insert(dep.to_string(), namespace.to_string());
             writer
                 .push(Record::Log(LogRecord {
+                    target: crate::namespaces::target_index(Some(namespace), dep),
+                    correlation: Default::default(),
                     ts_millis: now - age,
                     deployment: (*dep).into(),
                     backend: Some(format!("sb-{name}")),
@@ -2411,6 +2448,22 @@ mod shard_tests {
     }
 
     #[tokio::test]
+    async fn legacy_members_cannot_supply_unfiltered_rows_for_a_trace() {
+        let (us5, lb) = pair(&["us5", "us4"]).await;
+        let old = Router::new().route("/api/deployments/web/logs", get(|| async {
+            Json(serde_json::json!({"id":"web", "from_ms":1, "to_ms":3, "limit":1,
+                "rows":[{"ts":2,"message":"unrelated","source":"stdout"}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        lb.obs.lock().unwrap().insert("us4".into(), format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, old).await.unwrap() });
+        let (_, body) = get_json(&us5, "/api/deployments/web/logs?trace_id=4bf92f3577b34da6a3ce929d0e0e4736").await;
+        assert!(messages(&body).is_empty());
+        assert_eq!(body["partial"], true);
+        assert_eq!(body["missing"][0], "us4 (correlation filter unavailable)");
+    }
+
+    #[tokio::test]
     async fn a_logs_page_spans_every_members_store() {
         let (us5, lb) = pair(&["us5", "us4"]).await;
         let (status, body) = get_json(&us5, "/api/deployments/web/logs?window=1h&limit=3").await;
@@ -2549,6 +2602,31 @@ mod shard_tests {
         let (_, body) = get_json(&us5, "/api/deployments/web/logs?window=1h").await;
         assert_eq!(messages(&body), [("alone".to_string(), String::new())]);
         assert!(body.get("partial").is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_service_reporting_requires_matching_logs_or_metric_evidence() {
+        let relay = lb("us3", &["us3", "eu1"]).await;
+        let us = member("us3", "default", &[], Some(shards_via(&relay).await)).await;
+        let old = Router::new().route("/ns/default/api/deployments/{id}", get(|Path(id): Path<String>| async move {
+            Json(serde_json::json!({
+                "reporting": true, "requests": (id == "cloud-eu1").then_some(0), "missing": [],
+                "rows": [{"ts": 2, "namespace": "default", "service": "previous",
+                    "source": "stdout", "message": "old mapping"}]
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relay.obs.lock().unwrap().insert("eu1".into(), format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, old).await.unwrap() });
+        let (status, body) = get_json(&us, "/ns/default/api/services/cloud?environment=staging").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["logs"], serde_json::json!([]));
+        assert_eq!(body["regions"][0]["region"], "eu1");
+        assert_eq!(body["regions"][0]["reporting"], true);
+        assert_eq!(body["regions"][0]["requests"], 0);
+        assert_eq!(body["regions"][1]["region"], "us3");
+        assert_eq!(body["regions"][1]["reporting"], false);
+        assert_eq!(body["missing"], serde_json::json!(["us3: cloud-us3 (no observations)"]));
     }
 
     #[tokio::test]
