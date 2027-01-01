@@ -403,8 +403,11 @@ registration.
 
 Preparation uses the remaining persisted `scaling.boot_timeout_secs` rollout
 budget (30–1800 seconds), not a separate two-minute limit. Restart does not reset
-that deadline. The latest preparation stage is persisted while work runs and on
-failure: for example `rootfs_manifest_timeout`, `rootfs_manifest_http_403`,
+that deadline. The latest preparation stage is visible in memory while work runs
+and persisted when preparation succeeds or fails. Diagnostic updates do not wait
+for state storage, so they cannot consume an active artifact request's timeout.
+A restart can lose intermediate diagnostics, but retains the rollout deadline
+and durable allocation state. Stages include `rootfs_manifest_timeout`, `rootfs_manifest_http_403`,
 `rootfs_manifest_digest_mismatch`, `rootfs_scratch_directory`,
 `rootfs_blob_metadata_http_503`, `blob_download`, `blob_http_403`,
 `blob_digest_mismatch`, `daemon_image_import`, or `mount_unpack`. Deadline expiry
