@@ -101,6 +101,7 @@ pub struct Sink {
 
 #[derive(Default)]
 pub struct Stats {
+    pub log_streams: crate::sources::heyvm::StreamStats,
     pub accepted: AtomicU64,
     pub dropped: AtomicU64,
     pub wal_bytes: AtomicU64,
@@ -390,6 +391,7 @@ mod tests {
 
     fn log() -> Record {
         Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation: Default::default(),
             ts_millis: 1_785_260_096_000,

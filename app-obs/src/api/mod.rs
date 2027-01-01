@@ -277,6 +277,7 @@ async fn stats(State(state): State<ApiState>) -> impl IntoResponse {
         "dropped": state.sink.dropped(),
         "gated": state.sink.gated(),
         "durability": state.sink.durability(),
+        "log_streams": &state.sink.stats().log_streams,
         "log_sources": state.sink.log_sources(Utc::now().timestamp_millis()),
         // Which namespaces are being collected: "open" (all of them),
         // "unknown" (app-lb has not answered yet), or the installed list.
@@ -2089,6 +2090,7 @@ mod ns_tests {
         for (dep, ns) in [("web", "team-a"), ("api", "team-b"), ("_lb", "_")] {
             writer
                 .push(Record::Log(LogRecord {
+                    level_resolved: true,
                     target: None,
                     correlation: Default::default(),
                     ts_millis: now - 1_000,
@@ -2351,6 +2353,7 @@ mod shard_tests {
             deployments.insert(dep.to_string(), namespace.to_string());
             writer
                 .push(Record::Log(LogRecord {
+                    level_resolved: true,
                     target: crate::namespaces::target_index(Some(namespace), dep)
                         .map(|i| std::borrow::Cow::Borrowed(&crate::namespaces::CATALOG[i])),
                     correlation: Default::default(),

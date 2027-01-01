@@ -222,7 +222,7 @@ impl Engine {
             if let Some(ns) = ns {
                 df = df.filter(namespace_filter(ns))?;
             }
-            let mut stream = df.execute_stream().await?;
+            let mut stream = df.with_column("level", effective_level())?.execute_stream().await?;
             let mut best = BTreeMap::new();
             let mut total = 0u64;
             while let Some(batch) = stream.next().await {

@@ -65,6 +65,10 @@ pub struct LogRecord {
     /// the syslog listener; whatever the sender said on the push path.
     pub source: String,
     pub level: Option<String>,
+    /// False only on replay of older WAL records, before native levels were
+    /// resolved at capture. Push sources already supply their own severity.
+    #[serde(default)]
+    pub level_resolved: bool,
     pub message: String,
     /// Structured payload, as a JSON object string. A string rather than an
     /// Arrow map so that one application emitting unusual keys can't widen the
@@ -306,6 +310,7 @@ pub fn logs_schema() -> Arc<Schema> {
         Field::new("trace_id", DataType::Utf8, true),
         Field::new("span_id", DataType::Utf8, true),
         Field::new("request_id", DataType::Utf8, true),
+        Field::new("level_resolved", DataType::Boolean, true),
     ]))
 }
 

@@ -25,6 +25,14 @@ an ingest token, or any code inside the guest. Which sandboxes to tail, and
 which deployment each belongs to, comes from the app-lb poll: app-lb is the
 authority on that mapping, the daemon only knows sandbox ids.
 
+The native tail prefers a leading logger level (including ANSI-colored tracing
+output) or a JSON `level` or `severity` over the daemon's inferred level.
+Queries also correct older console records before matching, paging and counting
+errors, without rewriting stored files. Old records lack an ingestion marker:
+this correction applies to `stdout`, `stderr` or `console` with an `sb-` backend
+and no host or fields. An old HTTP push with exactly that shape is indistinguishable
+from a console line. New pushes keep the sender's own level.
+
 This used to be impossible — the daemon's log store held nothing but
 `execute_command` output, which is why this collector was built push-only.
 That constraint is gone; the push paths remain because they carry things the
@@ -268,6 +276,14 @@ until the threshold, then `stale`; omitted thresholds mean `unmonitored`.
 `persisted`, `last_persisted_ms` and `persistence_status` track successful Parquet
 renames independently. `persist_failed` counts rows in failed partition or write
 attempts, including retries. Counters reset on restart. Neither stage proves searchability.
+
+Use `log_streams` on that same protected endpoint to compare `connected` with
+`targets` on this collector. The client sends a WebSocket ping every 20 seconds
+even on a busy stream, and reconnects if the pong misses the next heartbeat.
+`connections_total`, `pongs_total`, `retries_total`, `failures_total` and
+`heartbeat_timeouts_total` reset on restart. Clean closes cause retries too.
+These counters replace per-retry debug messages. A pong confirms the WebSocket
+peer is responsive, not that the application is emitting logs.
 
 From an independent checker, run `python3 app-obs/deploy/log-probe.py https://collector.example.org`
 with separate `APP_OBS_INGEST_TOKEN` and `APP_OBS_API_TOKEN` credentials. Supply

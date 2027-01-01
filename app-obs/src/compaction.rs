@@ -522,6 +522,7 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, message: &str) -> Record {
         Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation: Default::default(),
             ts_millis: ts,

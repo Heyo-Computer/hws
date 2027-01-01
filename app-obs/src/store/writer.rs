@@ -14,7 +14,7 @@
 use super::partition::{PartitionError, PartitionKey};
 use super::schema::{Record, Table};
 use datafusion::arrow::array::{
-    ArrayRef, Float64Builder, StringBuilder, TimestampMillisecondBuilder, UInt32Builder,
+    ArrayRef, BooleanBuilder, Float64Builder, StringBuilder, TimestampMillisecondBuilder, UInt32Builder,
     UInt64Builder,
 };
 use datafusion::arrow::datatypes::DataType;
@@ -394,6 +394,7 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
     let mut trace_id = StringBuilder::new();
     let mut span_id = StringBuilder::new();
     let mut request_id = StringBuilder::new();
+    let mut level_resolved = BooleanBuilder::with_capacity(n);
 
     for record in records {
         let Record::Log(r) = record else {
@@ -416,6 +417,7 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         trace_id.append_option(r.correlation.trace_id.as_deref());
         span_id.append_option(r.correlation.span_id.as_deref());
         request_id.append_option(r.correlation.request_id.as_deref());
+        level_resolved.append_value(r.level_resolved);
     }
 
     let schema = Table::Logs.schema();
@@ -434,6 +436,7 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         Arc::new(trace_id.finish()),
         Arc::new(span_id.finish()),
         Arc::new(request_id.finish()),
+        Arc::new(level_resolved.finish()),
     ];
     Ok(RecordBatch::try_new(schema, columns)?)
 }
@@ -547,6 +550,7 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, message: &str) -> Record {
         Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation: Default::default(),
             ts_millis: ts,

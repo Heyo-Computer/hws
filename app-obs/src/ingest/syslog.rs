@@ -79,6 +79,7 @@ fn ingest_line(sink: &Sink, line: &str, peer: Option<SocketAddr>) {
     }
     let parsed = parse(line);
     let record = Record::Log(LogRecord {
+        level_resolved: true,
         target: None,
         correlation: Default::default(),
         ts_millis: Utc::now().timestamp_millis(),

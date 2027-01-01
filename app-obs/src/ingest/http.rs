@@ -210,6 +210,7 @@ fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
         }
 
         let record = Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation: incoming.correlation.resolve(incoming.fields.as_ref()),
             ts_millis,

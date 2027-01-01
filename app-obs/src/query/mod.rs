@@ -37,6 +37,8 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
+use datafusion::common::cast::as_string_array;
+use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::ListingOptions;
 use datafusion::error::DataFusionError;
@@ -549,7 +551,7 @@ impl Engine {
                 if let Some(ns) = namespace {
                     df = df.filter(namespace_filter(ns))?;
                 }
-                df.aggregate(
+                df.with_column("level", effective_level())?.aggregate(
                     vec![col("deployment"), bucket_expr(step_secs)],
                     vec![
                         count(lit(1i64)).alias("lines"),
@@ -634,6 +636,7 @@ impl Engine {
                     df = df.filter(target_filter(t))?;
                 }
 
+                df = df.with_column("level", effective_level())?;
                 // Everything below is caller-supplied text. It goes in as an
                 // `Expr` literal, so it is compared as a value and never parsed.
                 if let Some(level) = &filter.level {
@@ -809,6 +812,41 @@ fn namespace_filter(ns: &str) -> Expr {
     } else {
         exact
     }
+}
+
+/// Repair historical native console levels before filtering, aggregating or
+/// paging. Parquet predates explicit provenance, so require a sandbox backend
+/// and console source and exclude rows with push-only metadata.
+fn effective_level() -> Expr {
+    let normalize = create_udf(
+        "native_log_level",
+        vec![DataType::Utf8; 3],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(|args| {
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let levels = as_string_array(arrays[0].as_ref())?;
+            let sources = as_string_array(arrays[1].as_ref())?;
+            let messages = as_string_array(arrays[2].as_ref())?;
+            let corrected = StringArray::from_iter(levels.iter().enumerate().map(|(i, level)| {
+                if sources.is_null(i) || !matches!(sources.value(i), "stdout" | "stderr" | "console") || messages.is_null(i) {
+                    return level;
+                }
+                let message = messages.value(i);
+                let json = if message.trim_start().starts_with('{') {
+                    serde_json::from_str(message).ok()
+                } else { None };
+                crate::sources::heyvm::declared_level(message, json.as_ref()).or(level)
+            }));
+            Ok(ColumnarValue::Array(Arc::new(corrected)))
+        }),
+    );
+    when(
+        col("level_resolved").is_not_true()
+            .and(col("backend").like(lit("sb-%")))
+            .and(col("fields").is_null()).and(col("host").is_null()),
+        normalize.call(vec![col("level"), col("source"), col("message")]),
+    ).otherwise(col("level")).expect("level branches are strings")
 }
 
 /// True when `level` names an error, however the sender spells it.
@@ -1162,6 +1200,7 @@ mod tests {
 
     fn log(deployment: &str, ts: i64, level: &str, message: &str) -> Record {
         Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation: Default::default(),
             ts_millis: ts,
@@ -1375,7 +1414,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn parquet_from_before_namespaces_reads_as_default() {
         let dir = tmpdir("ns-legacy");
-        write_legacy_log(&dir, "old", "from before namespaces");
+        write_legacy_log(&dir, "old", "DEBUG from before namespaces");
         let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
         writer
             .push(stamped("old", Some("default"), "after"))
@@ -1390,7 +1429,8 @@ mod tests {
             .unwrap();
         let mut messages: Vec<_> = rows.iter().map(|r| r.message.as_str()).collect();
         messages.sort();
-        assert_eq!(messages, vec!["after", "from before namespaces"]);
+        assert_eq!(messages, vec!["DEBUG from before namespaces", "after"]);
+        assert_eq!(rows.iter().find(|r| r.message.starts_with("DEBUG")).unwrap().level.as_deref(), Some("debug"));
 
         assert!(
             engine
@@ -1526,6 +1566,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn historical_native_severity_agrees_across_search_pages_and_counts() {
+        let dir = tmpdir("legacy-levels");
+        let mut writer = Writer::new(&dir, 100, Duration::from_secs(60));
+        for (delta, source, message) in [
+            (0, "stdout", "ERROR upstream unavailable"),
+            (1, "access", "DEBUG request error"),
+            (2, "console", r#"{"level":"info","message":"error count"}"#),
+            (3, "stdout", "\x1b[2m2027-01-01T22:55:49.064683Z\x1b[0m \x1b[34mDEBUG\x1b[0m app_obs: error=IO error"),
+            (4, "stdout", "DEBUG from a push with an explicit error level"),
+        ] {
+            let Record::Log(mut row) = log("web", TS + delta, "error", message) else { unreachable!() };
+            row.level_resolved = delta == 4;
+            row.source = source.into();
+            row.namespace = Some("default".into());
+            writer.push(Record::Log(row)).unwrap();
+        }
+        writer.flush_all().unwrap();
+        let engine = engine(&dir).await;
+        let window = Window::trailing(at(TS + 60_000), 3600);
+        let volume = engine.log_volume(window, 3600, Some("web"), None).await.unwrap();
+        assert_eq!(volume["web"][0].errors, 3);
+        let mut filter = log_filter("web", Some("default"));
+        filter.level = Some("error".into());
+        filter.before_ms = Some(TS + 3);
+        filter.limit = 1;
+        assert_eq!(engine.logs(window, &filter).await.unwrap()[0].ts, TS + 1);
+        let catalog = crate::namespaces::parse_catalog(r#"[{"namespace":"default","deployment":"web","service.name":"web","deployment.environment.name":"staging","region":"eu1"}]"#).unwrap();
+        let query = search::Search::parse("level:debug").unwrap();
+        let (count, hits) = engine.search(window, Some("default"), &[&catalog[0]], &query).await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(hits[0].row.level.as_deref(), Some("debug"));
+        assert_eq!(hits[0].row.ts, TS + 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

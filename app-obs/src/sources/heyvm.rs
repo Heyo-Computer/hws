@@ -42,11 +42,12 @@
 use crate::ingest::Sink;
 use crate::sources::VmTarget;
 use crate::store::schema::{LogRecord, Record};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -71,6 +72,37 @@ const SEEN_CAP: usize = 1024;
 const BACKOFF_FLOOR: Duration = Duration::from_secs(2);
 const BACKOFF_CEIL: Duration = Duration::from_secs(30);
 
+// The ingress can time out the client-to-server direction after 60s even
+// while the server is sending log lines. Ping independently of incoming data.
+const HEARTBEAT: Duration = Duration::from_secs(20);
+
+#[derive(Default, serde::Serialize)]
+pub struct StreamStats {
+    targets: AtomicU64,
+    connected: AtomicU64,
+    connections_total: AtomicU64,
+    retries_total: AtomicU64,
+    failures_total: AtomicU64,
+    heartbeat_timeouts_total: AtomicU64,
+    pongs_total: AtomicU64,
+}
+
+// Reconciliation aborts tasks, so ordinary exit-path decrements would leak.
+struct Gauge<'a>(&'a AtomicU64);
+
+impl<'a> Gauge<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Gauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// How often the manager wakes without a snapshot change, to respawn a tailer
 /// task that died (a panic — disconnects are handled inside the task).
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -90,6 +122,32 @@ struct WireEntry {
     message: String,
 }
 
+/// Old daemons prioritize the word `error` anywhere over the logger's
+/// declared level. Restrict the override to recognizable log headers.
+pub(crate) fn declared_level(message: &str, payload: Option<&serde_json::Value>) -> Option<&'static str> {
+    fn canonical(token: &str) -> Option<&'static str> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "trace" | "debug" => Some("debug"),
+            "info" => Some("info"),
+            "warn" | "warning" => Some("warning"),
+            "err" | "error" | "fatal" | "panic" | "critical" => Some("error"),
+            _ => None,
+        }
+    }
+    if let Some(json) = payload {
+        return ["level", "severity"].iter().find_map(|k| canonical(json.get(*k)?.as_str()?));
+    }
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:\x1b\[[0-9;]*m\s*)*",
+            r"(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)(?:\x1b\[[0-9;]*m)*\s+)?",
+            r#"(?:\x1b\[[0-9;]*m\s*)*(?:(?:level|severity)=)?[\["]?"#,
+            r#"(trace|debug|info|warn(?:ing)?|err(?:or)?|fatal|panic|critical)[\]"]?(?:\s|:|\x1b|$)"#,
+        )).unwrap()
+    });
+    canonical(&HEADER.captures(message)?[1])
+}
+
 impl WireEntry {
     fn into_record(self, deployment: &str, backend: &str) -> Record {
         let mut payload = if self.message.trim_start().starts_with(['{', '[']) {
@@ -104,13 +162,14 @@ impl WireEntry {
             .resolve(payload.as_ref())
             .resolve(payload.as_ref().and_then(|v| v.get("fields")));
         Record::Log(LogRecord {
+            level_resolved: true,
             target: None,
             correlation,
             ts_millis: (self.timestamp as i64).saturating_mul(1000),
             deployment: deployment.to_string(),
             backend: Some(backend.to_string()),
             source: self.source,
-            level: self.level,
+            level: declared_level(&self.message, payload.as_ref()).map(str::to_owned).or(self.level),
             // Keep the full searchable line once, including structured fields.
             message: payload.map(|v| v.to_string()).unwrap_or(self.message),
             fields: None,
@@ -170,6 +229,7 @@ impl SeenRing {
 pub struct Upstream {
     /// `ws://` or `wss://`, no trailing slash.
     base: String,
+    ping_interval: Duration,
     /// The whole `Authorization` header value, when one is needed.
     authorization: Option<Arc<String>>,
 }
@@ -180,6 +240,7 @@ impl Upstream {
     pub fn daemon(base_url: &str, token: Option<String>) -> Self {
         Self {
             base: http_to_ws(base_url.trim_end_matches('/')),
+            ping_interval: HEARTBEAT,
             authorization: token.map(|t| Arc::new(format!("Bearer {t}"))),
         }
     }
@@ -191,7 +252,7 @@ impl Upstream {
             let user = user.unwrap_or_else(|| "admin".into());
             Arc::new(format!("Basic {}", base64(format!("{user}:{password}").as_bytes())))
         }));
-        Self { base: http_to_ws(base_url.trim_end_matches('/')), authorization }
+        Self { base: http_to_ws(base_url.trim_end_matches('/')), ping_interval: HEARTBEAT, authorization }
     }
 }
 
@@ -309,24 +370,25 @@ async fn tail(
     let mut backlog = FIRST_BACKLOG;
     let mut seen = SeenRing::new(SEEN_CAP);
     let mut delay = BACKOFF_FLOOR;
+    let stats = sink.stats();
+    let _target = Gauge::enter(&stats.log_streams.targets);
 
     loop {
-        match stream_once(&upstream, &path, &deployment, &backend, backlog, &mut seen, &sink).await {
-            // A connection that carried frames was healthy; start the next
-            // attempt from the floor rather than compounding old failures.
-            Ok(frames) if frames > 0 => delay = BACKOFF_FLOOR,
-            Ok(_) => {}
-            Err(e) => {
-                // Debug, not warn: a sandbox that is booting, stopping, or on
-                // a pre-stream daemon fails here on every attempt, and the
-                // condition is visible in the dashboard as absent logs.
-                tracing::debug!(sandbox = %backend, error = %e, "daemon log stream disconnected");
-            }
+        let started = tokio::time::Instant::now();
+        let result = stream_once(&upstream, &path, &deployment, &backend, backlog, &mut seen, &sink).await;
+        if result.is_err() {
+            // The collector tails itself. Per-attempt logs would feed its own
+            // failures back into application search on every retry.
+            stats.log_streams.failures_total.fetch_add(1, Relaxed);
+        }
+        if matches!(result, Ok(n) if n > 0) || started.elapsed() >= HEARTBEAT * 2 {
+            delay = BACKOFF_FLOOR;
         }
         // Whatever the daemon replays next time overlaps what we stored; the
         // seen-ring drops the overlap.
         backlog = RECONNECT_BACKLOG;
         tokio::time::sleep(delay).await;
+        stats.log_streams.retries_total.fetch_add(1, Relaxed);
         delay = (delay * 2).min(BACKOFF_CEIL);
     }
 }
@@ -354,7 +416,14 @@ async fn stream_once(
         );
     }
 
-    let (mut socket, _) = connect_async(request).await?;
+    let (mut socket, _) = tokio::time::timeout(HEARTBEAT, connect_async(request)).await??;
+    let stats = sink.stats();
+    let _connected = Gauge::enter(&stats.log_streams.connected);
+    stats.log_streams.connections_total.fetch_add(1, Relaxed);
+    let mut heartbeat = tokio::time::interval(upstream.ping_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut awaiting_pong = false;
 
     let mut frames = 0u64;
     // The server sends the backlog replay first, then live frames, with no
@@ -364,7 +433,22 @@ async fn stream_once(
     // (second, source, message) — the documented trade.
     let mut replay_left = backlog;
 
-    while let Some(message) = socket.next().await {
+    loop {
+        let message = tokio::select! {
+            _ = heartbeat.tick() => {
+                if awaiting_pong {
+                    stats.log_streams.heartbeat_timeouts_total.fetch_add(1, Relaxed);
+                    return Err("log stream heartbeat expired".into());
+                }
+                tokio::time::timeout(HEARTBEAT, socket.send(Message::Ping(Vec::new()))).await??;
+                awaiting_pong = true;
+                continue;
+            }
+            frame = socket.next() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
         match message? {
             Message::Text(text) => {
                 frames += 1;
@@ -384,6 +468,10 @@ async fn stream_once(
                 sink.send(entry.into_record(deployment, backend));
             }
             Message::Close(_) => break,
+            Message::Pong(payload) if awaiting_pong && payload.is_empty() => {
+                awaiting_pong = false;
+                stats.log_streams.pongs_total.fetch_add(1, Relaxed);
+            }
             // Pings are answered by tungstenite itself; binary frames are not
             // part of this protocol.
             _ => {}
@@ -426,7 +514,6 @@ fn http_to_ws(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::SinkExt;
 
     #[test]
     fn wire_entries_parse_the_daemon_frame_shape() {
@@ -439,6 +526,17 @@ mod tests {
         assert_eq!(entry.timestamp, 1_785_260_096);
         assert_eq!(entry.source, "stderr");
         assert_eq!(entry.level.as_deref(), Some("error"));
+
+        for (message, expected) in [
+            ("\x1b[2m2027-01-01T22:55:49.064683Z\x1b[0m \x1b[34mDEBUG\x1b[0m app_obs: error=IO error", "debug"),
+            (r#"{"level":"info","message":"error count"}"#, "info"),
+            ("[WARN] upstream returned an error", "warning"),
+            ("request failed: DEBUG response", "error"),
+        ] {
+            let entry = WireEntry { timestamp: 1, source: "stdout".into(), level: Some("error".into()), message: message.into() };
+            let Record::Log(record) = entry.into_record("demo", "sb-abc") else { unreachable!() };
+            assert_eq!(record.level.as_deref(), Some(expected));
+        }
 
         let bare: WireEntry =
             serde_json::from_str(r#"{"timestamp":1,"source":"console","message":"[    0.0] Linux"}"#)
@@ -584,6 +682,50 @@ mod tests {
             let Ok(Record::Log(log)) = rx.try_recv() else { panic!("expected the relayed line") };
             assert_eq!((log.deployment.as_str(), log.backend.as_deref()), ("web", Some("sb-1")));
         }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_a_one_way_stream_alive_and_detects_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sink, _rx) = Sink::new(8);
+        let stats = sink.stats();
+        let streams = &stats.log_streams;
+        let mut upstream = Upstream::daemon(&url, None);
+        upstream.ping_interval = Duration::from_millis(250);
+        let task = tokio::spawn(tail(upstream, "/logs".into(), "web".into(), "sb-1".into(), sink));
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Simulate an ingress with a client-read deadline, even as the
+        // application continues sending data in the opposite direction.
+        for n in 1..=5 {
+            let ping = tokio::time::timeout(Duration::from_millis(750), async {
+                loop {
+                    tokio::select! {
+                        msg = server.next() => return msg,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            server.send(Message::Text(r#"{"timestamp":1,"source":"stdout","message":"line"}"#.into())).await.unwrap();
+                        }
+                    }
+                }
+            }).await.unwrap();
+            assert!(matches!(ping, Some(Ok(Message::Ping(_)))));
+            if n == 5 { break; } // Withhold the last automatic pong.
+            server.flush().await.unwrap();
+        }
+        assert_eq!(streams.connections_total.load(Relaxed), 1);
+        assert_eq!(streams.connected.load(Relaxed), 1);
+        assert_eq!(streams.pongs_total.load(Relaxed), 4);
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read(server.get_mut(), &mut byte)).await.unwrap();
+        assert_eq!(closed.unwrap(), 0);
+        assert_eq!(streams.failures_total.load(Relaxed), 1);
+        assert_eq!(streams.heartbeat_timeouts_total.load(Relaxed), 1);
+        assert_eq!(streams.connected.load(Relaxed), 0);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(streams.targets.load(Relaxed), 0);
     }
 
     /// A stand-in daemon: accepts one WebSocket, sends the given frames, then

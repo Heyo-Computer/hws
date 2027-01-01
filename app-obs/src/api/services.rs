@@ -409,6 +409,7 @@ mod tests {
         let index = crate::namespaces::target_index(Some("default"), "ci-us3").unwrap();
         for i in 0..=LOG_LIMIT + 1 {
             writer.push(Record::Log(LogRecord {
+                level_resolved: true,
                 target: (i != 0).then_some(std::borrow::Cow::Borrowed(&crate::namespaces::CATALOG[index])),
                 correlation: Default::default(),
                 ts_millis: if i == 0 { now - 5_400_000 } else { now + i as i64 },
@@ -560,6 +561,7 @@ mod tests {
             })).unwrap();
             writer
                 .push(Record::Log(LogRecord {
+                    level_resolved: true,
                     target: None,
                     correlation: Default::default(),
                     ts_millis: now + offset,
