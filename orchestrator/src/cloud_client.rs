@@ -1130,7 +1130,7 @@ mod tests {
                         assert_eq!(request["method"], "GET");
                         assert_eq!(request["path"], "/health?readiness=1");
                         let mode = mode.load(Ordering::SeqCst);
-                        if mode == 3 { tokio::time::sleep(Duration::from_secs(1)).await; }
+                        if mode == 3 { std::future::pending::<()>().await; }
                         let metadata = json!({"backendServerId":"eu-host",
                             "backendSandboxId":if mode == 2 {"sb-replaced"} else {"sb-probe"},
                             "status":if mode == 1 {503} else {200},"headers":[["X-Heyo-Boot","starting"]]});
@@ -1149,19 +1149,22 @@ mod tests {
             "agent_max_iterations":1,"jwt_secret":"test","cloud_internal_url":base,"internal_api_key":"test"}))?;
         let state = AppState { config: Arc::new(config), http_client: reqwest::Client::new(),
             worker_id: Arc::new("test".into()), ci_workspace_cache: Default::default() };
-        let probe = || super::probe_deployment_health(&state,"probe",8080,"/health?readiness=1",Duration::from_millis(500));
-        let (binding, response) = probe().await?;
+        // Successful HTTP exchanges are not a latency benchmark. Exercise the
+        // deadline separately against a server that never sends a response.
+        let probe = |timeout| super::probe_deployment_health(&state,"probe",8080,"/health?readiness=1",timeout);
+        let (binding, response) = probe(Duration::from_secs(30)).await?;
         assert_eq!(binding.backend_sandbox_id, "sb-probe");
         assert_eq!(response.status, 200);
         assert_eq!(response.headers, vec![("X-Heyo-Boot".into(), "starting".into())]);
         mode.store(1, Ordering::SeqCst);
-        assert_eq!(probe().await?.1.status, 503, "transport success must preserve application failure");
+        assert_eq!(probe(Duration::from_secs(30)).await?.1.status, 503, "transport success must preserve application failure");
         mode.store(2, Ordering::SeqCst);
-        assert!(probe().await.is_err(), "replacement runtime must not satisfy the pinned request");
+        assert!(probe(Duration::from_secs(30)).await.is_err(), "replacement runtime must not satisfy the pinned request");
         mode.store(3, Ordering::SeqCst);
-        assert!(probe().await.is_err(), "the whole probe must respect its deadline");
+        let error = probe(Duration::from_millis(500)).await.err().expect("the whole probe must respect its deadline");
+        assert_eq!(error.to_string(), "exact-runtime health probe timed out");
         mode.store(4, Ordering::SeqCst);
-        assert!(probe().await.is_err(), "binding redirects must not be followed even to a valid binding");
+        assert!(probe(Duration::from_secs(30)).await.is_err(), "binding redirects must not be followed even to a valid binding");
         server.abort();
         Ok(())
     }
