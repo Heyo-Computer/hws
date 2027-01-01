@@ -1733,6 +1733,7 @@ async fn deploy_service_candidate(
             &service_id,
             &deployment_id,
             &request.health_path,
+            recipe.guest_port,
             request.health_probe_timeout_seconds,
             health_deadline,
         )
@@ -3545,23 +3546,20 @@ pub(super) async fn regional_create_candidate(
 }
 
 pub(super) async fn regional_probe(
-    _state: &AppState, request: &ServiceDeployRequest,
+    state: &AppState, request: &ServiceDeployRequest,
     endpoint: &service_discovery::ServiceDiscoveryEndpoint,
 ) -> Result<()> {
-    service_discovery::validate_endpoint_url(&endpoint.url)?;
-    if !request.health_path.starts_with('/') || request.health_path.starts_with("//") {
-        anyhow::bail!("healthPath must be an absolute path, not an authority");
-    }
-    let mut url = reqwest::Url::parse(&endpoint.url)?;
-    url.set_path(&request.health_path);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(request.health_probe_timeout_seconds.clamp(1, 30)))
-        .build()?;
-    let response = client.get(url).send().await?;
-    if !response.status().is_success() {
-        anyhow::bail!("regional health probe for {} returned {}", endpoint.deployment_id, response.status());
-    }
+    let port = super::instance_http::Contract::from_metadata(request.metadata.as_ref().unwrap_or(&serde_json::Value::Null))?
+        .map(|contract| contract.port).or_else(|| request.ports.first().copied())
+        .or_else(|| request.port_mappings.first().map(|p| p.container)).unwrap_or(8080);
+    let (binding, response) = cloud_client::probe_deployment_health(state,
+        &endpoint.deployment_id, port, &request.health_path,
+        Duration::from_secs(request.health_probe_timeout_seconds.clamp(1, 30))).await?;
+    anyhow::ensure!(endpoint.backend_server_id.as_deref() == Some(&binding.backend_server_id)
+        && endpoint.region.as_deref() == Some(&binding.region), "regional health probe placement changed");
+    anyhow::ensure!((200..300).contains(&response.status)
+        && !response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-heyo-boot") && value == "starting"),
+        "regional health probe for {} returned {} or a boot placeholder", endpoint.deployment_id, response.status);
     Ok(())
 }
 
@@ -3582,6 +3580,7 @@ async fn wait_for_candidate_health(
     service_id: &str,
     deployment_id: &str,
     health_path: &str,
+    guest_port: u16,
     probe_timeout_seconds: u64,
     deadline: tokio::time::Instant,
 ) -> Result<(String, String, String)> {
@@ -3650,20 +3649,14 @@ async fn wait_for_candidate_health(
         let mut probe_succeeded = false;
         for backend_url in &backend_urls {
             let health_url = join_url_path(backend_url, health_path);
-            let request = state
-                .http_client
-                .get(&health_url)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .timeout(Duration::from_secs(probe_timeout_seconds));
-
-            match request.send().await {
-                Ok(response) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match cloud_client::probe_deployment_health(state, deployment_id, guest_port,
+                health_path, Duration::from_secs(probe_timeout_seconds.max(1)).min(remaining)).await {
+                Ok((binding, response)) => {
                     let booting = response
-                        .headers()
-                        .get("x-heyo-boot")
-                        .and_then(|value| value.to_str().ok())
-                        == Some("starting");
-                    if response.status().is_success() && !booting {
+                        .headers
+                        .iter().any(|(name, value)| name.eq_ignore_ascii_case("x-heyo-boot") && value == "starting");
+                    if (200..300).contains(&response.status) && !booting {
                         let Some(discovery_backend_url) = discovery_backend_url.as_deref() else {
                             healthy_since = None;
                             last_error =
@@ -3675,7 +3668,7 @@ async fn wait_for_candidate_health(
                         probe_succeeded = true;
                         if !health_observation_is_stable(
                             &mut healthy_since,
-                            &health_url,
+                            &format!("{health_url}#{}:{}", binding.backend_server_id, binding.backend_sandbox_id),
                             now,
                         ) {
                             last_error = format!(
@@ -3694,9 +3687,9 @@ async fn wait_for_candidate_health(
                         last_error =
                             format!("{health_url} reported that the sandbox is still starting");
                     } else {
-                        last_error = format!("{} returned HTTP {}", health_url, response.status());
+                        last_error = format!("{} returned HTTP {}", health_url, response.status);
                     }
-                    warn!(health_url, status = %response.status(), booting, "candidate health check returned non-success");
+                    warn!(health_url, status = %response.status, booting, "candidate health check returned non-success");
                 }
                 Err(error) => {
                     healthy_since = None;
