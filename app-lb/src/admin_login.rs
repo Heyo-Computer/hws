@@ -29,12 +29,43 @@ pub(super) fn session(headers: &HeaderMap, method: &Method) -> Result<Option<Str
     Ok(Some(format!("Bearer {token}")))
 }
 
-pub(super) async fn page(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+// Never forward query credentials or accept arbitrary URLs from a login link.
+fn plugin_dashboard(path: &str) -> bool {
+    matches!(path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "namespaces", ns, "plugins", plugin, "ui"]
+            if crate::config::is_valid_namespace(ns) && crate::config::is_valid_namespace(plugin))
+}
+
+pub(super) fn challenge(state: &AdminState, req: &Request) -> Response {
+    if !state.gate_admin || state.federated.is_none() {
+        return unauthorized();
+    }
+    let headers = req.headers();
+    // An expired session must not open a native password dialog over the UI.
+    if headers.get("sec-fetch-dest").is_some_and(|v| v == "empty") {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized\n").into_response();
+    }
+    if req.method() == Method::GET && !headers.contains_key(header::AUTHORIZATION)
+        && headers.get(header::ACCEPT).and_then(|h| h.to_str().ok()).is_some_and(|h| h.contains("text/html"))
+    {
+        let path = req.uri().path();
+        let login = if plugin_dashboard(path) { format!("/login?next={path}") } else { "/login".to_owned() };
+        return axum::response::Redirect::to(&login).into_response();
+    }
+    unauthorized()
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoginQuery { next: Option<String> }
+
+pub(super) async fn page(State(state): State<AdminState>, headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<LoginQuery>) -> Response {
     if !state.gate_admin || state.auth.is_none() || state.federated.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let next = query.next.as_deref().filter(|path| plugin_dashboard(path)).unwrap_or("/dashboard");
+    let html = render_page(&state, include_str!("admin_login.html"), &headers);
     ([(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")],
-        Html(render_page(&state, include_str!("admin_login.html"), &headers))).into_response()
+        Html(html.replace("{{NEXT}}", &html_escape(next)))).into_response()
 }
 
 #[derive(Deserialize)]

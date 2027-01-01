@@ -143,7 +143,7 @@ A namespace-scoped `heyo_api_…` key (minted per namespace in the Heyo dashboar
 
 ### Browser sign-in to the dashboard
 
-With federation and the admin gate on, a browser navigating to the dashboard without credentials is sent to `/login`:
+With federation and the admin gate on, a browser navigating to the dashboard without credentials is sent to `/login`. This also applies before fleet forwarding. After sign-in, namespace plugin links return to `/namespaces/<namespace>/plugins/<plugin>/ui` without copying the original query string. Other destinations fall back to `/dashboard`. Browser fetches with expired sessions receive a Bearer-only `401` so the browser does not prompt for operator credentials.
 
 | Route | Does |
 | --- | --- |

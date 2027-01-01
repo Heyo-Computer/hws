@@ -1227,14 +1227,6 @@ async fn authorize(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let browser_navigation = req.method() == axum::http::Method::GET
-        && !req.headers().contains_key(header::AUTHORIZATION)
-        && req.headers().get(header::ACCEPT).and_then(|h| h.to_str().ok()).is_some_and(|h| h.contains("text/html"));
-    // A page's own `fetch` (Fetch Metadata says `dest: empty`). With browser
-    // sessions on, its 401 must not advertise Basic: Chrome would answer with
-    // a native password prompt over the page, where the page itself should be
-    // saying the session ran out.
-    let script_fetch = req.headers().get("sec-fetch-dest").and_then(|h| h.to_str().ok()) == Some("empty");
     let header = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -1359,14 +1351,7 @@ async fn authorize(
                 "admin API request rejected: no usable credential",
             );
             observe_auth_failure(&state, peer, &path, AuthAction::AdminRejected, scheme);
-            if browser_navigation && state.gate_admin && state.federated.is_some() {
-                return axum::response::Redirect::to("/login").into_response();
-            }
-            if script_fetch && state.gate_admin && state.federated.is_some() {
-                return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized\n")
-                    .into_response();
-            }
-            unauthorized()
+            browser_login::challenge(&state, &req)
         }
         Verdict::Forbidden(detail) => {
             tracing::warn!(
@@ -1454,21 +1439,9 @@ async fn federated_grant(state: &AdminState, header: Option<&str>, now: u64) -> 
 /// usable credential" is refused here; tier and scope are the home host's to
 /// judge, and it does. Ungated tiers stay open, as they are locally: reads
 /// follow `gate_view`, everything else `gate_admin`.
-fn fleet_credential_check(state: &AdminState, req: &Request) -> impl std::future::Future<Output = Result<(), Response>> + Send + 'static {
-    let state = state.clone();
-    let prepared = fleet_credential_inputs(&state, req);
-    async move {
-        match prepared {
-            Ok(None) => Ok(()),
-            Ok(Some((header, path, query, peer))) => credential_verdict(&state, header, path, query, peer).await,
-            Err(refused) => Err(refused),
-        }
-    }
-}
-
 type CredentialInputs = (Option<String>, String, Option<String>, Option<std::net::IpAddr>);
 
-/// What [`fleet_credential_check`] decides on; `None` when the tier is ungated.
+/// `None` when the tier is ungated.
 #[allow(clippy::result_large_err)]
 fn fleet_credential_inputs(state: &AdminState, req: &Request) -> Result<Option<CredentialInputs>, Response> {
     let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
@@ -1489,13 +1462,13 @@ fn fleet_credential_inputs(state: &AdminState, req: &Request) -> Result<Option<C
     Ok(Some((header, path, query, peer)))
 }
 
-async fn credential_verdict(
+async fn fleet_credential_valid(
     state: &AdminState,
     header: Option<String>,
     path: String,
     query: Option<String>,
     peer: Option<std::net::IpAddr>,
-) -> Result<(), Response> {
+) -> bool {
     let path = path.as_str();
     let now = now_secs();
     let federated = federated_grant(state, header.as_deref(), now).await;
@@ -1511,9 +1484,9 @@ async fn credential_verdict(
         tracing::warn!(path = %path, scheme = scheme.as_str(), client = ?peer,
             "admin API request rejected before it left this host: no usable credential");
         observe_auth_failure(state, peer, path, AuthAction::AdminRejected, scheme);
-        return Err(unauthorized());
+        return false;
     }
-    Ok(())
+    true
 }
 
 async fn require_view_auth(State(state): State<AdminState>, req: Request, next: Next) -> Response {
@@ -12139,10 +12112,16 @@ async fn fleet_forward(
 ) -> Response {
     match state.fleet_admin.clone() {
         Some(admin) => {
-            if admin.may_leave(&req)
-                && let Err(refused) = fleet_credential_check(&state, &req).await
-            {
-                return refused;
+            if admin.may_leave(&req) {
+                let inputs = match fleet_credential_inputs(&state, &req) {
+                    Ok(inputs) => inputs,
+                    Err(refused) => return refused,
+                };
+                if let Some((header, path, query, peer)) = inputs
+                    && !fleet_credential_valid(&state, header, path, query, peer).await
+                {
+                    return browser_login::challenge(&state, &req);
+                }
             }
             admin.handle(req, next).await
         }
@@ -18604,6 +18583,60 @@ mod tests {
 
             fn served_by(h: &reqwest::header::HeaderMap) -> Option<&str> {
                 h.get(SERVED_BY).and_then(|v| v.to_str().ok())
+            }
+
+            #[tokio::test]
+            async fn plugin_navigation_uses_heyo_login_before_fleet_forwarding() {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let auth = Arc::new(crate::federated::FederatedAuth::new(
+                    format!("http://{}", listener.local_addr().unwrap()), 60, 5,
+                ));
+                let issuer = axum::Router::new()
+                    .route("/api/auth/login", axum::routing::post(|| async {
+                        Json(json!({"success":true,"data":{"tokens":{"accessToken":"session.jwt"}}}))
+                    }))
+                    .route("/api/auth/scopes", axum::routing::get(|| async {
+                        Json(json!({"success":true,"data":{"subject":{"userId":"u1"},"scopes":["fleet:admin"],"expiresIn":120}}))
+                    }));
+                tokio::spawn(async move { axum::serve(listener, issuer).await.unwrap() });
+                let gate = |f: &mut Fixture| {
+                    f.state.auth = Some(Arc::new(DashboardAuth::new("operator", "password")));
+                    f.state.gate_admin = true;
+                    f.state.gate_view = true;
+                    f.state.federated = Some(auth.clone());
+                };
+                let p = pair_with(true, gate, gate).await;
+                obs_on(&p.a, &fake_obs("us4").await).await;
+                p.a.state.plugins.install("obs", "team-a", json!({}), None).await.unwrap();
+                let path = "/namespaces/team-a/plugins/obs/ui";
+                let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+                let get = |path: &str| client.get(format!("{}{path}", p.a_url)).header("accept", "text/html");
+                let response = get(&format!("{path}?app_token=invalid")).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert!(!response.headers().contains_key("www-authenticate"));
+                let login = response.headers()["location"].to_str().unwrap();
+                assert_eq!(login, format!("/login?next={path}"));
+                let page = get(login).send().await.unwrap().text().await.unwrap();
+                assert!(page.contains(&format!("data-next=\"{path}\"")));
+                for target in ["//other.example", "/namespaces/../plugins/obs/ui", "/logout"] {
+                    let page = get(&format!("/login?next={target}")).send().await.unwrap().text().await.unwrap();
+                    assert!(page.contains("data-next=\"/dashboard\""));
+                }
+                let fetch = get(path).header("sec-fetch-dest", "empty").send().await.unwrap();
+                assert_eq!(fetch.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(fetch.headers()["www-authenticate"], "Bearer");
+                let api = client.get(format!("{}{path}", p.a_url)).send().await.unwrap();
+                assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+                assert!(api.headers()["www-authenticate"].to_str().unwrap().starts_with("Basic "));
+
+                let session = client.post(format!("{}/login", p.a_url))
+                    .header("host", "admin.example").header("origin", "https://admin.example")
+                    .json(&json!({"email":"admin@example.com","password":"fixture"})).send().await.unwrap();
+                assert_eq!(session.status(), StatusCode::OK);
+                let cookie = session.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+                let dashboard = get(path).header("cookie", cookie).send().await.unwrap();
+                assert_eq!(dashboard.status(), StatusCode::OK);
+                assert_eq!(dashboard.json::<Value>().await.unwrap()["path"], "/ns/team-a/");
             }
 
             /// One member's own app-obs: answers every allowlisted read with
