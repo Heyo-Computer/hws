@@ -119,12 +119,20 @@ key. This covers structured HTTP fields and valid JSON object/array messages,
 including guest console lines. Remove secrets from free text, URLs, correlation
 IDs and malformed JSON at the source. Existing data is unchanged.
 
-### Dropping is deliberate
+### Ingestion receipts and overload
 
-Everything funnels through one bounded queue. When it is full, records are
-dropped and counted — never blocked. A customer's application must not stall
-because the collector fell behind. `GET /stats` on the API port reports
-`accepted` and `dropped`.
+No producer waits for queue space. HTTP `202` confirms a local write-ahead log
+(WAL) sync for the `accepted` records only. Check `dropped` and `rejected` even
+on success. `429` means overload with no accepted records. `503` means a write
+failed or the 10-second sync wait expired. Some rows may already be durable;
+retrying can duplicate them. Syslog and internal producers remain best effort
+until sync. A receipt covers process restarts on the same disk, not disk loss,
+replication or immediate searchability.
+
+`GET /stats` counts queue admissions as `accepted`. Under `durability`, watch
+`queue_bytes` and `wal_bytes` for backlog, `synced` and `replayed` for progress,
+`wal_failed` for unconfirmed records, `disk_pressure` for reserve refusals and
+`checkpoint_failed` for failed attempts to publish Parquet and retire the WAL.
 
 ## Storage
 
@@ -132,10 +140,23 @@ Hive-partitioned parquet, so a query filtered by deployment and day reads only
 those directories:
 
 ```
-data/logs/deployment=<id>/date=YYYY-MM-DD/hour=HH/<ts>-<seq>.parquet
-data/metrics/deployment=<id>/date=YYYY-MM-DD/<ts>-<seq>.parquet
-data/security/deployment=<id>/date=YYYY-MM-DD/<ts>-<seq>.parquet
+data/logs/deployment=<id>/date=YYYY-MM-DD/hour=HH/<ts>-wal-<uuid>.parquet
+data/metrics/deployment=<id>/date=YYYY-MM-DD/<ts>-wal-<uuid>.parquet
+data/security/deployment=<id>/date=YYYY-MM-DD/<ts>-wal-<uuid>.parquet
 ```
+
+One collector locks the data directory. It journals attributed records in a
+private `.hmonitor-<uuid>.wal` and checkpoints the whole generation when a row,
+byte or age threshold fires. Security rows use a shorter timer. Failed checkpoints
+keep the journal and retry before accepting more writes. Leave space for Parquet
+and compaction: the disk floor applies to new WAL appends only.
+
+Before serving, the collector replays complete frames within UTC retention to
+the same filenames, so a crash midway through publishing cannot add a second
+copy. It ignores an incomplete final frame. Checksum errors stop startup;
+preserve the file for investigation. If a lower byte limit prevents recovery,
+restore the previous limit. Before rolling back to a pre-WAL binary, drain and
+stop the collector and verify that no `.hmonitor-*.wal` remains.
 
 Logs partition hourly because their volume is unbounded and bursty; metrics
 partition daily because they arrive at a fixed poll rate and hourly directories
@@ -226,8 +247,8 @@ and dropped logs, last receipt, age and signed sender lag in milliseconds. Set
 regularly on this collector. Status is `missing` until first receipt, `fresh`
 until the threshold, then `stale`; omitted thresholds mean `unmonitored`.
 `persisted`, `last_persisted_ms` and `persistence_status` track successful Parquet
-renames independently. `persist_failed` counts rows lost to partition or write
-errors. Counters reset on restart. Neither stage proves searchability.
+renames independently. `persist_failed` counts rows in failed partition or write
+attempts, including retries. Counters reset on restart. Neither stage proves searchability.
 
 From an independent checker, run `python3 app-obs/deploy/log-probe.py https://collector.example.org`
 with separate `APP_OBS_INGEST_TOKEN` and `APP_OBS_API_TOKEN` credentials. Supply
@@ -351,10 +372,13 @@ Configuration is environment-only:
 | `HEYVM_TOKEN` | *(unset)* | Bearer token for the daemon, needed when it runs with `JWT_SECRET` |
 | `APP_OBS_POLL_SECS` | `10` | Metrics poll interval |
 | `APP_OBS_RETAIN_DAYS` | `30` | Partitions older than this are deleted |
-| `APP_OBS_FLUSH_ROWS` | `10000` | Flush a partition at this many buffered rows... |
-| `APP_OBS_FLUSH_SECS` | `60` | ...or this long after its first row |
+| `APP_OBS_FLUSH_ROWS` | `10000` | Global checkpoint row threshold |
+| `APP_OBS_FLUSH_SECS` | `60` | Checkpoint age threshold (10 s maximum for security) |
 | `APP_OBS_COMPACT_SECS` | `600` | Merge each partition's small parquet files into one this often; `0` disables |
 | `APP_OBS_QUEUE_CAPACITY` | `65536` | Ingest queue depth before records are dropped |
+| `APP_OBS_QUEUE_BYTES` | `67108864` | Serialized payload budget, capped at WAL capacity minus a 12-byte frame header |
+| `APP_OBS_WAL_BYTES` | `67108864` | Maximum journal generation size including frame headers |
+| `APP_OBS_MIN_FREE_BYTES` | `268435456` | Free space to reserve when admitting journal writes |
 | `APP_OBS_QUERY_CONCURRENCY` | `4` | Dashboard queries in flight before a `503` |
 | `APP_OBS_QUERY_TIMEOUT_SECS` | `30` | Ceiling on one query |
 | `APP_OBS_ALERTS_FILE` | `<APP_OBS_DATA_DIR>/alerts.json` | Where alert rules are persisted |

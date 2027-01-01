@@ -28,6 +28,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod wal;
+pub use wal::Journal;
+
 /// The longest a security partition sits unflushed. See [`Writer::interval_for`].
 pub const SECURITY_FLUSH: Duration = Duration::from_secs(10);
 
@@ -46,6 +49,9 @@ pub struct Writer {
     /// Monotonically increasing suffix, so two files flushed inside the same
     /// millisecond cannot collide.
     sequence: u64,
+    // A journal generation writes at most one file per partition. Replaying
+    // a partially published checkpoint replaces those same files.
+    generation: Option<uuid::Uuid>,
     /// Published for the API to read.
     ///
     /// An atomic rather than sharing the writer behind a lock: the writer runs
@@ -107,6 +113,7 @@ impl Writer {
             flush_rows: flush_rows.max(1),
             flush_interval,
             sequence: 0,
+            generation: None,
             buffered: Arc::new(AtomicUsize::new(0)),
             stats: None,
         }
@@ -141,15 +148,17 @@ impl Writer {
         });
         buffer.records.push(record);
 
-        if buffer.records.len() >= self.flush_rows {
+        self.buffered.fetch_add(1, Ordering::Relaxed);
+        if self.generation.is_none() && buffer.records.len() >= self.flush_rows {
             self.flush_partition(&key)?;
+            self.publish();
         }
-        self.publish();
         Ok(())
     }
 
     /// Flush partitions whose buffer has been open longer than the interval.
     /// Called on a timer so a low-volume deployment doesn't sit unqueryable.
+    #[cfg(test)]
     pub fn flush_expired(&mut self) -> Result<usize, WriteError> {
         let now = Instant::now();
         let expired: Vec<PartitionKey> = self
@@ -218,6 +227,7 @@ impl Writer {
             stats.flushed(&buffer.records, result.is_ok());
         }
         if result.is_err() {
+            self.buffers.insert(key.clone(), buffer);
             self.publish();
         }
         result
@@ -229,7 +239,12 @@ impl Writer {
         std::fs::create_dir_all(&dir)?;
 
         self.sequence += 1;
-        let stem = format!("{:013x}-{:06x}", key_millis(buffer), self.sequence);
+        let stem = match self.generation {
+            // An uncertain sync can leave extra complete frames after the
+            // checkpointed prefix. Older timestamps there must not rename it.
+            Some(id) => format!("{:013x}-wal-{id}", buffer.records[0].ts_millis()),
+            None => format!("{:013x}-{:06x}", key_millis(buffer), self.sequence),
+        };
         let final_path = dir.join(format!("{stem}.parquet"));
         let tmp_path = dir.join(format!(".{stem}.parquet.tmp"));
 
@@ -243,14 +258,20 @@ impl Writer {
 
         {
             let file = std::fs::File::create(&tmp_path)?;
-            let mut writer = ArrowWriter::try_new(file, key.table.schema(), Some(props))?;
+            let mut writer = ArrowWriter::try_new(&file, key.table.schema(), Some(props))?;
             writer.write(&batch)?;
             // Explicit close so the footer is written and any error surfaces
             // here, while the file is still under its temporary name.
             writer.close()?;
+            file.sync_all()?;
         }
 
         std::fs::rename(&tmp_path, &final_path)?;
+        // Persist the rename and any newly created Hive directories before
+        // retiring the WAL. The data root is synced by the checkpoint.
+        for parent in dir.ancestors().take_while(|p| *p != self.data_dir) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         tracing::debug!(
             path = %final_path.display(),
             rows = batch.num_rows(),
@@ -388,9 +409,7 @@ fn build_logs_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         fields.append_option(r.fields.as_deref());
         host.append_option(r.host.as_deref());
         namespace.append_option(r.namespace.as_deref());
-        // The catalog is immutable for this collector's lifetime. Resolve using
-        // the namespace stamped on admission, never today's deployment owner.
-        let target = r.target.map(|i| &crate::namespaces::CATALOG[i]);
+        let target = r.target.as_deref();
         service.append_option(target.map(|t| t.service.as_str()));
         environment.append_option(target.map(|t| t.environment.as_str()));
         region.append_option(target.map(|t| t.region.as_str()));
@@ -567,6 +586,78 @@ mod tests {
                     .sum::<usize>()
             })
             .sum()
+    }
+
+    #[test]
+    fn restart_replays_only_complete_frames_and_reuses_published_files() {
+        use std::fs;
+        let dir = tmpdir("replay");
+        fs::create_dir_all(&dir).unwrap();
+        let (sink, mut rx) = crate::ingest::Sink::bounded(8, 8192);
+        let open = || Journal::open(Writer::new(&dir, 8, Duration::from_secs(60))
+            .with_stats(sink.stats()), 8192, 0, u32::MAX);
+        let mut journal = open().unwrap();
+        assert!(open().is_err(), "another writer cannot replay an active WAL");
+        for row in [log("web", TS, "one"), metric("db", TS, Some(3.5))] {
+            assert!(sink.send(row));
+            journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
+        }
+        let wal = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let prefix = fs::read(&wal).unwrap();
+        assert!(sink.send(log("web", TS - 1, "two")));
+        journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
+        let mut bytes = fs::read(&wal).unwrap();
+        let logs = PartitionKey::new(Table::Logs, "web", TS).unwrap().dir(&dir);
+        let metrics = PartitionKey::new(Table::Metrics, "db", TS).unwrap().dir(&dir);
+        assert_eq!(read_rows(&logs), 0);
+        drop(journal); // no shutdown flush
+        // Simulate publishing only the confirmed prefix before a crash.
+        fs::write(&wal, prefix).unwrap();
+        drop(open().unwrap());
+        assert_eq!(read_rows(&logs), 1);
+        bytes.extend_from_within(..15); // torn final payload
+        fs::write(&wal, &bytes).unwrap();
+        drop(open().unwrap());
+        assert_eq!(read_rows(&logs), 2);
+        assert_eq!(read_rows(&metrics), 1);
+        assert!(!wal.exists());
+        // Crash after rename but before retiring the WAL.
+        fs::write(&wal, &bytes).unwrap();
+        drop(open().unwrap());
+        assert_eq!(read_rows(&logs), 2);
+        assert_eq!(read_rows(&metrics), 1);
+        bytes[14] ^= 1;
+        fs::write(&wal, &bytes).unwrap();
+        assert!(open().is_err());
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_checkpoint_keeps_acknowledged_rows_and_bounds_the_queue() {
+        use std::fs;
+        let dir = tmpdir("blocked");
+        fs::create_dir_all(&dir).unwrap();
+        let size = serde_json::to_vec(&log("web", TS, "one")).unwrap().len();
+        let (sink, mut rx) = crate::ingest::Sink::bounded(8, size as u32);
+        let mut journal = Journal::open(Writer::new(&dir, 8, Duration::from_secs(60))
+            .with_stats(sink.stats()), (size + 12) as u64, 0, u32::MAX).unwrap();
+        assert!(sink.send(log("web", TS, "one")));
+        assert!(!sink.send(log("web", TS, "two")));
+        journal.commit(&mut vec![rx.try_recv().unwrap()]).unwrap();
+        fs::write(dir.join("logs"), b"not a directory").unwrap();
+        for _ in 0..2 {
+            assert!(sink.send(log("web", TS, "two")));
+            assert!(journal.commit(&mut vec![rx.try_recv().unwrap()]).is_err());
+        }
+        assert_eq!(sink.durability()["checkpoint_failed"], 1);
+        assert_eq!(sink.durability()["wal_failed"], 2);
+        assert_eq!(sink.durability()["queue_bytes"], 0);
+        fs::remove_file(dir.join("logs")).unwrap();
+        journal.flush_expired().unwrap();
+        assert_eq!(read_rows(&PartitionKey::new(Table::Logs, "web", TS).unwrap().dir(&dir)), 1);
+        assert_eq!(sink.durability()["wal_bytes"], 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
