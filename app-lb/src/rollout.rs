@@ -500,9 +500,13 @@ impl Rollouts {
                         result = &mut preparation => break result,
                         changed = stages.changed(), if progress_open => {
                             if changed.is_err() { progress_open = false; continue; }
-                            let mut snapshot = o.clone();
-                            snapshot.preparation_stage = Some(stages.borrow_and_update().clone());
-                            self.record(&d, index, snapshot).await?;
+                            // Diagnostics must not suspend polling preparation's
+                            // HTTP futures while waiting for a durable write.
+                            // The phase transition below persists the final stage.
+                            let stage = stages.borrow_and_update().clone();
+                            d.mutate_state(|state| {
+                                state.rollouts[index].preparation_stage = Some(stage);
+                            });
                         }
                     }
                 }
@@ -707,6 +711,7 @@ pub(crate) mod tests {
         reclaim_lose_response: AtomicBool,
         prepare_delay: Mutex<Duration>,
         prepare_failure: AtomicBool,
+        prepare_http: Mutex<Option<String>>,
     }
     fn info(id: &str, name: &str) -> heyo_sdk::SandboxInfo {
         serde_json::from_value(serde_json::json!({"id":id,"name":name,"status":"running","image":"verified-rootfs",
@@ -716,6 +721,11 @@ pub(crate) mod tests {
     impl Runtime for Fake {
         async fn prepare(&self, spec: &DeploymentSpec, _: &str, progress: tokio::sync::watch::Sender<String>) -> Result<DeploymentSpec, String> {
             progress.send_replace("blob_download".into());
+            let url = self.prepare_http.lock().unwrap().clone();
+            if let Some(url) = url {
+                reqwest::Client::new().get(url).timeout(Duration::from_secs(1)).send().await
+                    .map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+            }
             let delay = *self.prepare_delay.lock().unwrap();
             tokio::time::sleep(delay).await;
             if self.prepare_failure.load(Ordering::SeqCst) {
@@ -847,6 +857,32 @@ pub(crate) mod tests {
         assert!(d.select(&[]).is_some());
         assert!(runtime.stopped.lock().unwrap().is_empty());
         assert_eq!(runtime.created.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn progress_recording_does_not_starve_preparation_http() {
+        let (dir, registry, d, runtime, e, request) = setup();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *runtime.prepare_http.lock().unwrap() = Some(format!("http://{}/", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().route("/", axum::routing::get(|| async { "ready" }))).await.unwrap();
+        });
+        e.admit(&d, request).unwrap();
+        // An unrelated administrative writer must not consume a healthy
+        // artifact request's timeout while the rollout saves diagnostic progress.
+        let writer = registry.change_guard().await;
+        tokio::join!(e.tick(), async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(writer);
+        });
+        server.abort();
+        let reloaded = Registry::new(dir.path().join("state.json"));
+        reloaded.load().unwrap();
+        let state = reloaded.get("svc").unwrap().state();
+        assert_eq!(state.rollouts[0].phase, "creating", "{:?}", state.rollouts[0].error);
+        assert_eq!(state.rollouts[0].status, "running");
+        assert!(d.select(&[]).is_some());
+        assert!(runtime.created.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
