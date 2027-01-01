@@ -335,12 +335,26 @@ impl Puller {
         // This entry point is safe even when invoked on a legacy puller.
         let safe;
         let puller = if self.candidate { self } else { safe = self.for_candidate()?; &safe };
-        let response = puller.get(&format!("{base}/manifests/{}", spec.artifact_ref), key).await.map_err(|e| e.to_string())?;
+        puller.preparation_stage("rootfs_manifest_request");
+        let response = puller.get(&format!("{base}/manifests/{}", spec.artifact_ref), key).await.map_err(|e| {
+            puller.preparation_stage(if e.is_timeout() { "rootfs_manifest_timeout" }
+                else if e.is_connect() { "rootfs_manifest_connect_failed" } else { "rootfs_manifest_request_failed" });
+            e.to_string()
+        })?;
         if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(spec.artifact_ref.clone()); }
-        if !response.status().is_success() { return Err("pinned rootfs manifest unavailable".into()); }
+        if !response.status().is_success() {
+            puller.preparation_stage(&format!("rootfs_manifest_http_{}", response.status().as_u16()));
+            return Err("pinned rootfs manifest unavailable".into());
+        }
+        puller.preparation_stage("rootfs_manifest_read");
         let bytes = candidate_manifest_bytes(response).await?;
-        if format!("{:x}", Sha256::digest(&bytes)) != spec.artifact_ref { return Err("rootfs manifest digest mismatch".into()); }
+        if format!("{:x}", Sha256::digest(&bytes)) != spec.artifact_ref {
+            puller.preparation_stage("rootfs_manifest_digest_mismatch");
+            return Err("rootfs manifest digest mismatch".into());
+        }
+        puller.preparation_stage("rootfs_manifest_parse");
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        puller.preparation_stage("rootfs_manifest_entry");
         blob_entry(&manifest, &spec.artifact_ref, Some(ROOTFS_FILENAME)).map(|(digest, _)| digest)
     }
 
@@ -361,8 +375,10 @@ impl Puller {
         force: bool,
         log: &mut (dyn FnMut(String) + Send),
     ) -> Result<Pulled, String> {
+        self.preparation_stage("rootfs_scratch_reservation");
         let copy = self.reserve_scratch()?;
         let dir = copy.as_ref().map(|(_, path)| path.as_path()).unwrap_or(&self.scratch);
+        self.preparation_stage("rootfs_scratch_directory");
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -1213,6 +1229,7 @@ impl Puller {
         };
 
         let image = name.map(str::to_string).unwrap_or_else(|| spec.image_for(deployment_id, &digest));
+        self.preparation_stage("rootfs_image_lock");
         let _held = hold_image(&image, log).await;
 
         if !force
@@ -1266,8 +1283,10 @@ impl Puller {
         expected: Option<&str>,
     ) -> Result<(String, u64), String> {
         let url = format!("{base}/manifests/{reference}");
+        self.preparation_stage("rootfs_resolve_manifest");
         let manifest_err = match self.get(&url, api_key).await {
             Ok(resp) if resp.status().is_success() => {
+                self.preparation_stage("rootfs_resolve_manifest_read");
                 let m: Manifest = if self.candidate {
                     serde_json::from_slice(&candidate_manifest_bytes(resp).await?)
                         .map_err(|e| format!("the manifest at {url} was not readable: {e}"))?
@@ -1308,12 +1327,18 @@ impl Puller {
         };
 
         let url = format!("{base}/blobs/{digest}");
+        self.preparation_stage("rootfs_blob_metadata_request");
         let resp = self
             .head(&url, api_key)
             .await
-            .map_err(|e| format!("HEAD {url} failed: {e}"))?;
+            .map_err(|e| {
+                self.preparation_stage(if e.is_timeout() { "rootfs_blob_metadata_timeout" }
+                    else if e.is_connect() { "rootfs_blob_metadata_connect_failed" } else { "rootfs_blob_metadata_request_failed" });
+                format!("HEAD {url} failed: {e}")
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
+            self.preparation_stage(&format!("rootfs_blob_metadata_http_{}", status.as_u16()));
             return Err(format!(
                 "{manifest_err}, and HEAD {url} answered {status} — the store has neither a \
                  manifest nor a blob for {reference:?}"
@@ -1322,6 +1347,7 @@ impl Puller {
         // The header, not `content_length()`: on a HEAD that reads the (empty)
         // body's size hint and answers 0, which would then pass every size
         // check as "smaller than the blob".
+        self.preparation_stage("rootfs_blob_metadata_length");
         let size = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
@@ -2877,6 +2903,10 @@ mod tests {
     async fn preparation_progress_distinguishes_http_failure_and_corrupt_blob_without_response_secrets() {
         use axum::{Router, routing::get, http::StatusCode};
         let app = Router::new()
+            .route("/denied/manifests/:digest", get(|| async { (StatusCode::FORBIDDEN, "credential-super-secret") }))
+            .route("/corrupt/manifests/:digest", get(|| async { "credential-super-secret" }))
+            .route("/stalled/manifests/:digest", get(|| async { std::future::pending::<StatusCode>().await }))
+            .route("/metadata/blobs/:digest", get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "credential-super-secret") }))
             .route("/denied/blobs/:digest", get(|| async { (StatusCode::FORBIDDEN, "credential-super-secret") }))
             .route("/corrupt/blobs/:digest", get(|| async { "changed" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2893,6 +2923,22 @@ mod tests {
             assert_eq!(&*stages.borrow(), stage);
             assert!(!error.contains("credential-super-secret"));
         }
+        for (mode, stage) in [("denied", "rootfs_manifest_http_403"), ("corrupt", "rootfs_manifest_digest_mismatch")] {
+            let artifact: ArtifactSpec = serde_json::from_value(serde_json::json!({"store":format!("{base}/{mode}"),"ref":"a".repeat(64)})).unwrap();
+            let error = candidate.pinned_rootfs(&artifact, Some("credential-super-secret")).await.unwrap_err();
+            assert_eq!(&*stages.borrow(), stage);
+            assert!(!error.contains("credential-super-secret"));
+        }
+        let mut artifact: ArtifactSpec = serde_json::from_value(serde_json::json!({"store":format!("{base}/metadata"),"ref":"a".repeat(64)})).unwrap();
+        assert_eq!(candidate.pinned_rootfs(&artifact, None).await.unwrap(), "a".repeat(64));
+        let error = candidate.pull("probe", &artifact, None, true, &mut |_| {}).await.unwrap_err();
+        assert_eq!(&*stages.borrow(), "rootfs_blob_metadata_http_503");
+        assert!(!error.contains("credential-super-secret"));
+        // Only the deliberately nonresponding request gets a short deadline.
+        candidate.http = reqwest::Client::builder().timeout(Duration::from_millis(100)).build().unwrap();
+        artifact.store = format!("{base}/stalled");
+        assert!(candidate.pinned_rootfs(&artifact, None).await.is_err());
+        assert_eq!(&*stages.borrow(), "rootfs_manifest_timeout");
         server.abort();
     }
 
