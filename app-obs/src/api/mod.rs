@@ -867,7 +867,7 @@ async fn detail_view(
         .engine
         .log_volume(window, step, Some(&id), namespace)
         .await?;
-    let backends = state.engine.backends(window, &id, namespace).await?;
+    let backends = state.engine.backends(window, &id, namespace, None).await?;
 
     let buckets = metrics.get(&id).cloned().unwrap_or_default();
     let log_buckets = volume.get(&id).cloned().unwrap_or_default();
@@ -2628,6 +2628,7 @@ mod shard_tests {
         assert_eq!(body["regions"][0]["requests"], 0);
         assert_eq!(body["regions"][1]["region"], "us3");
         assert_eq!(body["regions"][1]["reporting"], false);
+        assert_eq!(body["inventory_partial"], true);
         assert_eq!(body["missing"], serde_json::json!(["us3: cloud-us3 (no observations)"]));
     }
 
@@ -2643,6 +2644,8 @@ mod shard_tests {
         assert_eq!(body["logs"][0]["region"], "eu1");
         assert_eq!(body["logs"][0]["message"], "remote");
         assert_eq!(body["logs"][1]["message"], "local");
+        assert_eq!(body["inventory_partial"], false);
+        assert_eq!(body["instances"].as_array().unwrap().len(), 2);
         let asked = relay.asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 2);
         assert!(asked.iter().all(|p| p.starts_with("eu1 /ns/default/api/deployments/cloud-") && p.contains("shard=local")));

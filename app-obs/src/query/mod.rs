@@ -43,7 +43,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::functions::expr_fn::{date_bin, lower};
-use datafusion::functions_aggregate::expr_fn::{avg, count, last_value, max, sum};
+use datafusion::functions_aggregate::expr_fn::{avg, count, last_value, sum};
 use datafusion::prelude::{Expr, SessionConfig, SessionContext, col, lit, when};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -88,6 +88,9 @@ const STEP_LADDER: &[u32] = &[10, 30, 60, 300, 900, 3600, 21600, 86400];
 
 /// Most log rows one request will return.
 pub const MAX_LOG_LIMIT: usize = 1000;
+
+/// Per deployment and collector. Read one extra identity to detect overflow.
+pub const MAX_SERVICE_BACKENDS: usize = 4096;
 
 #[derive(Debug)]
 pub enum QueryError {
@@ -627,13 +630,7 @@ impl Engine {
                 // Legacy files lack these columns. Keep their nulls, but never
                 // let a previous mapping fill the newest-N page.
                 if let Some(t) = target {
-                    for (name, value) in [
-                        ("service", &t.service),
-                        ("environment", &t.environment),
-                        ("region", &t.region),
-                    ] {
-                        df = df.filter(col(name).is_null().or(col(name).eq(lit(value.clone()))))?;
-                    }
+                    df = df.filter(target_filter(t))?;
                 }
 
                 // Everything below is caller-supplied text. It goes in as an
@@ -704,13 +701,14 @@ impl Engine {
         Ok(rows)
     }
 
-    /// Distinct backends that logged for a deployment in the window, for the
-    /// log filter's dropdown.
+    /// The log dropdown uses log sources only. Service inventory also includes
+    /// quiet instances with per-VM metrics, independent of the log page limit.
     pub async fn backends(
         &self,
         window: Window,
         deployment: &str,
         namespace: Option<&str>,
+        target: Option<&crate::namespaces::Target>,
     ) -> Result<Vec<String>, QueryError> {
         check_deployment(deployment)
             .map_err(|_| QueryError::BadDeployment(deployment.to_string()))?;
@@ -726,11 +724,20 @@ impl Engine {
                 if let Some(ns) = namespace {
                     df = df.filter(namespace_filter(ns))?;
                 }
-                df.filter(col("backend").is_not_null())?
-                    .aggregate(vec![col("backend")], vec![max(col("ts")).alias("last_ts")])?
-                    .sort(vec![col("backend").sort(true, true)])?
-                    .collect()
-                    .await
+                if let Some(t) = target {
+                    let metrics = self.ctx.table(Table::Metrics.name()).await?
+                        .filter(scan_filter(window, Some(deployment), false).and(namespace_filter(&t.namespace)))?;
+                    df = df.filter(target_filter(t))?.select_columns(&["backend"])?
+                        .union(metrics.select_columns(&["backend"])?)?;
+                }
+                let ids = df.filter(col("backend").is_not_null())?
+                    .select_columns(&["backend"])?.distinct()?
+                    .sort(vec![col("backend").sort(true, true)])?;
+                if target.is_some() {
+                    ids.limit(0, Some(MAX_SERVICE_BACKENDS + 1))?.collect().await
+                } else {
+                    ids.collect().await
+                }
             })
             .await?;
 
@@ -807,12 +814,12 @@ fn scan_filter(window: Window, deployment: Option<&str>, hourly: bool) -> Expr {
     filter
 }
 
-/// Rows attributed to `ns`.
-///
-/// A null `namespace` is a row written before the column existed, and every
-/// deployment then lived in [`LEGACY_NAMESPACE`] — so it belongs there and
-/// nowhere else. The value is a literal, compared and never parsed, like every
-/// other caller-supplied filter here.
+fn target_filter(t: &crate::namespaces::Target) -> Expr {
+    let matches = |name: &str, value: &str| col(name).is_null().or(col(name).eq(lit(value.to_owned())));
+    matches("service", &t.service).and(matches("environment", &t.environment)).and(matches("region", &t.region))
+}
+
+/// A null namespace predates the column and belongs only to LEGACY_NAMESPACE.
 fn namespace_filter(ns: &str) -> Expr {
     let exact = col("namespace").eq(lit(ns.to_string()));
     if ns == LEGACY_NAMESPACE {
