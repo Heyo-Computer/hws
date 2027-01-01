@@ -158,8 +158,21 @@
   #services span { color: var(--text-2); font-size: 13px; }
   .service-heading { font-size: 24px; margin: 24px 0 8px; overflow-wrap: anywhere; }
   .service-heading + p { color: var(--text-2); margin: 0 0 20px; }
+  #log-search { margin: 16px 0 24px; overflow-wrap: anywhere; }
+  #log-search label { color: var(--text); font-size: 18px; font-weight: 600; }
+  #log-search .note, #log-query::placeholder { color: var(--text-2); font-size: 13px; }
+  #log-search .controls { margin: 10px 0 0; }
+  #log-query { min-width: 0; font: 14px monospace; padding: 9px; }
+  #log-search button { min-height: 36px; }
+  #log-search-submit { background: var(--accent); color: var(--bg-dark); }
+  #log-search-status:not(:empty) { margin: 14px 0 0; }
+  #log-search-results { max-height: 55vh; overflow: auto; }
+  .log-hit { border-top: 1px solid var(--border); margin-top: 12px; font-size: 13px; }
+  .log-hit pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+  .log-hit summary { cursor: pointer; color: var(--text-2); }
   .controls[hidden], #tables[hidden] { display: none; }
   @media (max-width: 740px) {
+    #log-query { flex-basis: 100%; font-size: 16px; }
     .wrap .topbar { flex-wrap: wrap; height: auto; padding: 10px 0; }
     .wrap .topbar-right { flex-wrap: wrap; }
     .wrap .topbar-user { display: none; }
@@ -298,7 +311,7 @@
 <div class="banner" id="banner" hidden></div>
 
 <!-- One control row, scoping every chart and table below it. -->
-<div class="controls" id="time-controls" hidden>
+<div class="controls" id="time-controls">
   <div class="segmented" id="windows" role="group" aria-label="Time range"></div>
   <!-- The presets are rungs, not the vocabulary: any relative span works. -->
   <input class="text" id="w-custom" type="text" placeholder="custom · 1d"
@@ -313,6 +326,21 @@
     <input class="text" type="search" id="service-search" placeholder="Find a service" aria-label="Find a service">
     <select class="text" id="service-environment" aria-label="Environment"><option value="">All environments</option></select>
   </div>
+  <form class="card" id="log-search" role="search" aria-label="Search logs">
+    <label for="log-query">Search logs</label>
+    <div class="note" id="log-search-scope"></div>
+    <div class="controls">
+      <input class="text" type="search" id="log-query" aria-describedby="log-search-scope log-search-help"
+        placeholder='message:"phrase" AND level:(error OR warn)' autocomplete="off" spellcheck="false" required>
+      <button class="ghost" id="log-search-submit" type="submit">Search logs</button>
+      <button class="ghost" id="log-search-clear" type="button">Clear</button>
+    </div>
+    <div class="note" id="log-search-help">Lucene examples: <code>message:"phrase" AND level:(error OR warn)</code> ·
+      <code>service:foo* AND NOT level:debug</code> · <code>fields.account_id:12?</code> · <code>trace_id:abc*</code>.
+      Use <code>*</code> for any number of characters and <code>?</code> for one.</div>
+    <div role="status" id="log-search-status"></div>
+    <div id="log-search-results"></div>
+  </form>
   <nav id="services" aria-label="Services">Loading services…</nav>
   <p class="section-title"><a href="#/fleet">Browse infrastructure →</a></p>
 </section>
@@ -1024,6 +1052,81 @@ function filterServices() {
 $("service-search").addEventListener("input", filterServices);
 $("service-environment").addEventListener("change", filterServices);
 
+/* One search form moves between the directory and service, outside the
+   containers replaced by polling. Only submitted queries follow scope changes. */
+let searchRequest = 0, submittedQuery = "";
+
+function resetSearch() {
+  ++searchRequest;
+  submittedQuery = "";
+  $("log-search-status").replaceChildren();
+  $("log-search-results").replaceChildren();
+}
+
+function searchScope() {
+  const service = state.route.view === "service";
+  return {
+    environment: service ? state.route.environment : $("service-environment").value,
+    service: service ? state.route.id : "",
+    region: service ? $("service-region").value : "",
+  };
+}
+
+function updateSearchScope() {
+  const {environment, service, region} = searchScope();
+  $("log-search-scope").textContent = [NS || "All namespaces", environment || "All environments",
+    service || "All services", region || "All regions", `Last ${state.window}`].join(" · ");
+  if (submittedQuery) searchLogs(submittedQuery);
+}
+
+function renderSearchHit(hit) {
+  const source = [hit.namespace, hit.environment, hit.service, hit.region, hit.deployment, hit.backend]
+    .filter(Boolean).join(" · ");
+  const fields = hit.fields ? pretty(hit.fields) : "";
+  return `<article class="log-hit">
+    <div class="note"><span class="lvl ${levelClass(hit.level)}">${esc(hit.level)}</span>
+      ${esc(fmtLogStamp(hit.ts))} · ${esc(source)}</div>
+    <pre>${esc(hit.message)}</pre>
+    ${hit.trace_id ? `<div>Trace: ${traceLink(hit.trace_id)}</div>` : ""}
+    ${fields ? `<details><summary>Fields</summary><pre>${esc(fields)}</pre></details>` : ""}
+  </article>`;
+}
+
+async function searchLogs(q) {
+  resetSearch();
+  const status = $("log-search-status");
+  if (!q) { status.textContent = "Enter a log query."; return; }
+  submittedQuery = q;
+  const request = searchRequest;
+  const params = new URLSearchParams({view: "search", q, window: state.window});
+  for (const [key, value] of Object.entries(searchScope())) {
+    if (value) params.set(key, value);
+  }
+  status.textContent = "Searching logs…";
+  try {
+    const {total, hits, partial, missing} = await api(`api/fleet?${params}`);
+    if (request !== searchRequest) return;
+    if (!Array.isArray(hits)) throw new Error("This collector does not support log search");
+    const warning = partial ? `<div class="banner">Partial results${missing?.length ? ` · Missing: ${esc(missing.join(", "))}` : ""}</div>` : "";
+    status.innerHTML = warning + (total ? `Showing ${fmt(hits.length)} of ${fmt(total)} matching logs` : "No matching logs.");
+    $("log-search-results").innerHTML = hits.map(renderSearchHit).join("");
+  } catch (e) {
+    if (request === searchRequest) status.textContent = `Log search failed: ${e.message}`;
+  }
+}
+
+$("log-search").addEventListener("submit", e => {
+  e.preventDefault();
+  searchLogs($("log-query").value.trim());
+});
+$("log-query").addEventListener("input", resetSearch);
+$("log-search-clear").addEventListener("click", () => {
+  resetSearch();
+  $("log-query").value = "";
+  $("log-query").focus();
+});
+$("service-environment").addEventListener("change", updateSearchScope);
+
 function renderService({regions, logs, missing, partial, instances = [], rules = [], deployments = [], error_percent, inventory_partial}) {
   const filter = $("service-region");
   const selected = filter.value;
@@ -1433,6 +1536,7 @@ async function refresh() {
         const names = new Set(services.map(s => s.environment));
         env.replaceChildren(new Option("All environments", ""), ...[...names].sort().map(n => new Option(n, n)));
         if (names.has(selected)) env.value = selected;
+        if (env.value !== selected) updateSearchScope();
         filterServices();
       }
       return;
@@ -1479,7 +1583,8 @@ function show() {
   $("view-fleet").classList.toggle("on", state.route.view === "fleet");
   $("view-service").classList.toggle("on", service);
   $("tables").hidden = service || directory;
-  $("time-controls").hidden = directory;
+  resetSearch();
+  $("log-query").value = "";
   $("view-detail").classList.toggle("on", detail);
   $("updated").textContent = "loading…";
   if (service) {
@@ -1494,6 +1599,10 @@ function show() {
     $("log-more").hidden = true;
   } else {
     $("subtitle").textContent = NS || "All namespaces";
+  }
+  if (service || directory) {
+    $(service ? "service-result" : "services").before($("log-search"));
+    updateSearchScope();
   }
   // A route that names a backend cannot pick it until the detail render has
   // built the selector, so the log load waits for that render instead of
@@ -1521,6 +1630,7 @@ function buildWindows(labels) {
 
 function setWindow(label) {
   state.window = label;
+  if (state.route.view === "services" || state.route.view === "service") updateSearchScope();
   if (state.route.view === "service") $("service-result").textContent = "Loading service…";
   for (const b of $("windows").children) {
     b.setAttribute("aria-pressed", String(b.dataset.w === label));
@@ -1583,6 +1693,7 @@ document.addEventListener("click", (ev) => {
 
 $("f-go").addEventListener("click", () => loadLogs(false));
 $("service-region").addEventListener("change", () => {
+  updateSearchScope();
   $("service-result").textContent = "Loading service…";
   refresh();
 });

@@ -9,6 +9,7 @@ chrono = "0.4.45"
 crc32fast = "1.5"
 datafusion = "54.1.0"
 futures-util = { version = "0.3.31", default-features = false }
+regex = "1"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
 rustix = { version = "1.1", features = ["fs"] }
 uuid = { version = "1", features = ["v4"] }

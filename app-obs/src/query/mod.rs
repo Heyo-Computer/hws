@@ -52,6 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+pub mod search;
 pub mod security;
 pub use security::{Cursor, FEED_SETTLE_MS, MAX_SECURITY_LIMIT, SecurityFilter};
 
@@ -676,26 +677,7 @@ impl Engine {
                 let Some(ts) = millis_at(batch, "ts", row) else {
                     continue;
                 };
-                rows.push(LogRow {
-                    namespace: string_at(batch, "namespace", row).map(str::to_owned),
-                    service: string_at(batch, "service", row).map(str::to_owned),
-                    environment: string_at(batch, "environment", row).map(str::to_owned),
-                    region: string_at(batch, "region", row).map(str::to_owned),
-                    correlation: crate::store::schema::Correlation {
-                        trace_id: string_at(batch, "trace_id", row).map(str::to_owned),
-                        span_id: string_at(batch, "span_id", row).map(str::to_owned),
-                        request_id: string_at(batch, "request_id", row).map(str::to_owned),
-                    },
-                    ts,
-                    level: string_at(batch, "level", row).map(str::to_string),
-                    source: string_at(batch, "source", row)
-                        .unwrap_or("stdout")
-                        .to_string(),
-                    message: string_at(batch, "message", row).unwrap_or("").to_string(),
-                    backend: string_at(batch, "backend", row).map(str::to_string),
-                    host: string_at(batch, "host", row).map(str::to_string),
-                    fields: string_at(batch, "fields", row).map(str::to_string),
-                });
+                rows.push(log_row(batch, row, ts));
             }
         }
         Ok(rows)
@@ -1009,6 +991,28 @@ fn millis_at(batch: &RecordBatch, name: &str, row: usize) -> Option<i64> {
         return Some(a.value(row).saturating_mul(1_000));
     }
     None
+}
+
+fn log_row(batch: &RecordBatch, row: usize, ts: i64) -> LogRow {
+    let text = |name| string_at(batch, name, row).map(str::to_owned);
+    LogRow {
+        namespace: text("namespace"),
+        service: text("service"),
+        environment: text("environment"),
+        region: text("region"),
+        correlation: crate::store::schema::Correlation {
+            trace_id: text("trace_id"),
+            span_id: text("span_id"),
+            request_id: text("request_id"),
+        },
+        ts,
+        level: text("level"),
+        source: text("source").unwrap_or_else(|| "stdout".into()),
+        message: text("message").unwrap_or_default(),
+        backend: text("backend"),
+        host: text("host"),
+        fields: text("fields"),
+    }
 }
 
 fn string_at<'a>(batch: &'a RecordBatch, name: &str, row: usize) -> Option<&'a str> {
@@ -1446,6 +1450,42 @@ mod tests {
         assert_eq!(rows[0].message, "retrying %50", "newest first");
         assert_eq!(rows[0].backend.as_deref(), Some("sb-abc"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn service_search_filters_before_limiting_and_respects_stored_ownership() {
+        use search::Search;
+        for bad in ["", "(a", "a OR", "invalid:x", "message:\"open", "a )", &"a ".repeat(33), &"(".repeat(20)] {
+            assert!(Search::parse(bad).is_err(), "{bad}");
+        }
+        let dir = tmpdir("service-search");
+        let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
+        let Record::Log(mut old) = stamped("web", Some("team-a"), "client timeout *") else { unreachable!() };
+        old.fields = Some(r#"{"account":{"id":123}}"#.into());
+        old.correlation.trace_id = Some("4bf92f3577b34da6a3ce929d0e0e4736".into());
+        writer.push(Record::Log(old.clone())).unwrap();
+        old.namespace = Some("team-b".into());
+        writer.push(Record::Log(old)).unwrap();
+        for i in 1..=110 {
+            let Record::Log(mut r) = log("web", TS+i, "warn", "cancelled") else { unreachable!() };
+            r.namespace = Some("team-a".into());
+            writer.push(Record::Log(r)).unwrap();
+        }
+        writer.flush_all().unwrap();
+        let engine = engine(&dir).await;
+        let window = Window::trailing(at(TS + 60_000), 3600);
+        let catalog = crate::namespaces::parse_catalog(r#"[{"namespace":"team-a","deployment":"web","service.name":"cloud","deployment.environment.name":"staging","region":"eu1"}]"#).unwrap();
+        let targets = [&catalog[0]];
+        for q in [r#"service:cl* AND level:(ERROR OR info) AND NOT message:cancel*"#,
+            r#"message:"*" AND fields.account.id:1?3"#, r"message:\* AND trace_id:4bf*",
+            "_exists_:trace_id AND _missing_:host", "absent timeout AND runtime_env:staging"] {
+            let (total, hits) = engine.search(window, None, &targets, &Search::parse(q).unwrap()).await.unwrap();
+            assert_eq!(total, 1, "{q}");
+            assert_eq!(hits[0].row.ts, TS);
+        }
+        let (total, hits) = engine.search(window, None, &targets, &Search::parse("*").unwrap()).await.unwrap();
+        assert_eq!((total, hits.len(), hits[99].row.ts), (111, 100, TS+11));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
