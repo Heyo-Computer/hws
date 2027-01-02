@@ -979,7 +979,11 @@ async fn prepare(
     };
     let run = d.store.get_run(owner).await?.ok_or_else(|| anyhow::anyhow!("queue owner is missing"))?;
     let repo = registration(d, owner, &run.namespace).await?;
-    let accepted = match d.submit_candidate(&req, repo.as_ref(), &id).await {
+    // A speculative candidate can be admitted by a new controller after restart.
+    // Restore the queue owner's trace without changing the serialized request.
+    use opentelemetry::trace::FutureExt as _;
+    let parent = crate::telemetry::run_context(&d.store, owner).await;
+    let accepted = match d.submit_candidate(&req, repo.as_ref(), &id).with_context(parent).await {
         Ok(accepted) => accepted,
         Err(crate::dispatch::DispatchError::BadPlan(error)) => {
             sqlx::query("UPDATE ci_submission_candidate SET error=$2 WHERE id=$1")

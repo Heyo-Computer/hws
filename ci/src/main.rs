@@ -66,6 +66,7 @@ mod service_rollout;
 mod store;
 mod submission;
 mod submission_queue;
+mod telemetry;
 mod tenancy;
 mod tenants;
 mod trigger;
@@ -273,6 +274,7 @@ async fn main() {
     }
 
     tracing_subscriber::fmt()
+        .json()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,ci=debug".into()),
@@ -287,6 +289,14 @@ async fn main() {
             eprintln!("ci: refusing to start — {e}");
             tracing::error!("refusing to start: {e}");
             std::process::exit(1);
+        }
+    };
+    let telemetry = match telemetry::init().await {
+        Ok(provider) => provider,
+        Err(_) => {
+            // Do not print exporter configuration, PEM material or raw errors.
+            tracing::warn!("CI tracing configuration rejected; continuing without export");
+            None
         }
     };
 
@@ -514,6 +524,9 @@ async fn main() {
     {
         tracing::error!("server stopped: {e}");
         std::process::exit(1);
+    }
+    if let Some(provider) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || provider.shutdown_with_timeout(std::time::Duration::from_secs(5))).await;
     }
     tracing::info!("shut down cleanly");
 }

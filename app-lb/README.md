@@ -5718,6 +5718,46 @@ Rollback is the reverse: remove it from DNS, drain it
 (`PUT /fleet-hosts/usN {"state": "draining"}`), then stop it or move
 `fleet.env` aside and restart in file mode.
 
+## Optional OpenTelemetry traces
+
+Tracing is independent of the existing logs, access logs and observation layer.
+It is disabled unless `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the complete OTLP
+HTTP/protobuf URL) or `OTEL_EXPORTER_OTLP_ENDPOINT` (base URL, with `/v1/traces`
+appended) is set. The traces-specific setting wins. Invalid configuration disables
+exporting with a generic warning rather than preventing the proxy from starting.
+
+TLS configuration uses separate settings, not exporter authorization headers:
+
+| Setting | Meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA certificate file |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | Client certificate PEM file |
+| `OTEL_EXPORTER_OTLP_CLIENT_KEY` | Client private key PEM file |
+| Each setting above with `_PEM` appended | Inline PEM instead of a file; takes precedence |
+| `OTEL_TRACES_SAMPLER_ARG` | Trace-ID sampling ratio, finite `0`–`1`, default `0.1` |
+| `APP_LB_ENVIRONMENT` | Trusted resource environment label, default `development` |
+
+Client certificate and key must be supplied together. Any custom TLS material
+requires HTTPS; redirects are disabled. Both manager and forwarding workers
+initialize their own exporter and shut it down after Pingora's graceful drain.
+Workers inherit the process environment; replace existing workers when changing
+exporter settings. Export uses a bounded 2,048-span queue and batches of at most
+256 spans, with a three-second transport timeout. Overload drops spans rather
+than blocking requests. Forced termination cannot guarantee a final flush.
+
+Each proxy request has one server span, including local answers and cold-start
+waits, and each upstream attempt has its own client span. W3C trace context is
+validated by the SDK, carried separately over worker control RPC, and injected
+into actual upstream requests. The namespace plugin proxy also injects context
+and keeps streaming spans open through EOF, body errors or cancellation. New
+completion events include trace and span IDs; existing logging remains intact.
+Span names are fixed and contain no raw paths, URLs, headers, bodies or error
+messages. Resource identity comes only from process configuration/build metadata.
+
+Trace context is untrusted correlation, never customer identity or authorization.
+This adds no query endpoint or customer trace access. Customer isolation and
+collector/query authorization remain an owner decision before customer exposure.
+
 ## Shipping logs to app-obs
 
 [app-obs](../app-obs) polls `/metrics` for numbers, but the *logs* it stores have

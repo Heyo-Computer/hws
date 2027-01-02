@@ -433,6 +433,13 @@ impl NsProxy {
     }
 
     pub async fn forward(&self, req: Request) -> Response {
+        let mut trace = crate::telemetry::RequestTrace::default();
+        trace.server = Some(crate::telemetry::Span::server(req.headers()));
+        let response = self.forward_traced(req, &mut trace).await;
+        crate::telemetry::response_body(response, trace)
+    }
+
+    async fn forward_traced(&self, req: Request, trace: &mut crate::telemetry::RequestTrace) -> Response {
         let Some(NamespaceScope(ns)) = req.extensions().get::<NamespaceScope>().cloned() else {
             return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -502,6 +509,10 @@ impl NsProxy {
             upstream = upstream.body(body);
         }
         let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        trace.start_attempt();
+        if let Some(attempt) = &trace.attempt {
+            upstream = upstream.headers(crate::telemetry::inject(&attempt.context));
+        }
         let resp = match tokio::time::timeout_at(deadline, upstream.send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
