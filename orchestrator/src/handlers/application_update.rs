@@ -450,19 +450,23 @@ async fn reconcile_regional(state: &AppState, service: &str, parent: &str) -> Re
         anyhow::ensure!(result["applicationRevision"]==request.release.target_revision
             && result["binarySha256"]==request.release.binary_sha256,"child result does not match parent release");
         live_healthy(state,binding,Some(result)).await?;
-        let now = chrono::Utc::now();
+        // Sample after the live probes. Transaction start predates the probes,
+        // and a controller VM's clock can lag the shared database clock.
+        let now: chrono::DateTime<chrono::Utc> = tx.query_one(Statement::from_string(
+            DbBackend::Postgres,"SELECT clock_timestamp() AS sampled_at"))
+            .await?.context("missing regional sample time")?.try_get("","sampled_at")?;
         let started = continuous_bake_start(row.try_get("","bake_started_at")?,row.try_get("","observed_at")?,now);
         if started.is_some_and(|time| now >= time + chrono::Duration::seconds(i64::from(bake_seconds))) {
             tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
-                "UPDATE regional_application_update_targets SET status='passed',observation=$3,observed_at=now(),error=NULL WHERE parent_operation_id=$1 AND ordinal=$2",
-                vec![parent.into(),ordinal.into(),observed.into()])).await?;
+                "UPDATE regional_application_update_targets SET status='passed',observation=$3,observed_at=$4,error=NULL WHERE parent_operation_id=$1 AND ordinal=$2",
+                vec![parent.into(),ordinal.into(),observed.into(),now.into()])).await?;
             tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
                 "UPDATE regional_application_updates SET current_target=CASE WHEN stop_requested OR current_target+1=jsonb_array_length(targets) THEN NULL ELSE current_target+1 END,status=CASE WHEN stop_requested THEN 'failed' WHEN current_target+1=jsonb_array_length(targets) THEN 'passed' ELSE 'running' END,updated_at=now(),error=CASE WHEN stop_requested THEN 'regional update cancelled after active child settled' ELSE NULL END WHERE operation_id=$1 AND current_target=$2",
                 vec![parent.into(),ordinal.into()])).await?;
         } else {
             tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
-                "UPDATE regional_application_update_targets SET status='baking',observation=$3,observed_at=now(),bake_started_at=$4,error=NULL WHERE parent_operation_id=$1 AND ordinal=$2",
-                vec![parent.into(),ordinal.into(),observed.into(),started.unwrap_or(now).into()])).await?;
+                "UPDATE regional_application_update_targets SET status='baking',observation=$3,observed_at=$5,bake_started_at=$4,error=NULL WHERE parent_operation_id=$1 AND ordinal=$2",
+                vec![parent.into(),ordinal.into(),observed.into(),started.unwrap_or(now).into(),now.into()])).await?;
         }
     } else {
         tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
@@ -759,6 +763,9 @@ pub(super) async fn test_regional_updates(state: &AppState) -> Result<()> {
     us.phase.store(3,Ordering::SeqCst);
     reconcile_regional(&restarted,"ci","regional-main").await?;
     assert_eq!(eu.activations.load(Ordering::SeqCst),0,"first target bake did not block peer");
+    assert!(database.query_one(Statement::from_string(DbBackend::Postgres,
+        "SELECT 1 FROM regional_application_update_targets WHERE parent_operation_id='regional-main' AND ordinal=0 AND status='baking' AND bake_started_at=observed_at"))
+        .await?.is_some(),"the first healthy observation must start the bake on the same clock");
     database.execute(Statement::from_string(DbBackend::Postgres,"UPDATE regional_application_update_targets SET bake_started_at=now()-interval '2 seconds',observed_at=now() WHERE parent_operation_id='regional-main' AND ordinal=0")).await?;
     reconcile_regional(&state,"ci","regional-main").await?;
     reconcile_regional(&state,"ci","regional-main").await?;
