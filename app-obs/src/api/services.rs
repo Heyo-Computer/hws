@@ -398,6 +398,7 @@ mod tests {
             directory: Arc::new(Directory::new(false)),
             shards: None,
             fleet_rules: None,
+            monitor: None,
         }
     }
 

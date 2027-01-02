@@ -131,7 +131,9 @@ IDs and malformed JSON at the source. Existing data is unchanged.
 
 No producer waits for queue space. HTTP `202` confirms a local write-ahead log
 (WAL) sync for the `accepted` records only. Check `dropped` and `rejected` even
-on success. `429` means overload with no accepted records. `503` means a write
+on success. `filtered` is the subset of `rejected` that the namespace install
+policy excluded from fleet writes. Only `accepted + dropped + rejected` sums
+to the batch size. `429` means overload with no accepted records. `503` means a write
 failed or the 10-second sync wait expired. Some rows may already be durable;
 retrying can duplicate them. Syslog and internal producers remain best effort
 until sync. A receipt covers process restarts on the same disk, not disk loss,
@@ -296,6 +298,60 @@ once per minute per collector. The built-in `_hmonitor` source is missing until
 first receipt and stale after five minutes. Alert externally on failed or missing
 checks. It does not test guest forwarding or send alerts.
 
+## Service alerts
+
+Open **Alerts** or start from a service log search. Pick a service and
+environment from `APP_OBS_SERVICE_TARGETS_FILE`. Include a namespace's
+deployments there before offering it service rules. Leave region and instance
+blank to aggregate across the service. Instance selection applies to logs and
+VM resource samples. Save a search expression in a rule to count matching
+events independently of the interactive results limit. Log rate is matches
+per second. Request and error deltas are combined before dividing. Ready is
+the time average of summed deployment readiness. CPU and memory are means of
+reported samples. Latency p99 uses the upper bound of the rank's histogram
+bucket after differencing and merging bins. Overflow means above 10 seconds;
+old Parquet without buckets cannot provide this signal.
+
+Preview replays one or seven days of settled minutes, warming the window and
+sustain timer before the range. It counts new firing transitions, excluding
+repeats and already-open incidents. Evaluation trails wall time by the flush
+interval, 15 seconds of slack and minute alignment. A 10-minute heartbeat
+therefore measures 10 minutes of event time, not a 10-minute delivery SLA.
+Missing collectors make previews fail and live results unknown. Unknown
+interrupts sustain and holds firing incidents without repeating or resolving.
+No logs is unknown for a count rule; logs with no matches is zero. Use a
+heartbeat for absent matches and missing telemetry for absent samples.
+
+The app-obs credential needs authenticated administrator access to app-lb's
+`POST /fleet/monitor`. The namespace proxy fixes the tenant; only receiver IDs
+from that namespace's alerting install are selectable. Leave the receiver
+empty for dashboard-only alerts. Configure Slack and signed webhooks in the
+alerting plugin. The collector lease schedules fleet scans. app-lb commits
+the incident, evaluated minute and notification together. Each rule delivers
+in order. A collector scan resumes pending sends after a restart or a two-minute
+claim expiry. A changed or removed receiver cannot inherit queued notifications.
+Each delivery uses the existing five-attempt retry policy. If a receiver accepts
+a request before the sender records completion, a retry can reach it again.
+Deduplicate by `X-Heyo-Delivery`; Slack incoming webhooks cannot guarantee
+exactly-once delivery. Existing `/api/alerts` rules remain independent.
+
+No operational rules are enabled by default:
+
+| Scenario | Signal and prerequisite |
+| --- | --- |
+| Billing sweep stops | Ten-minute heartbeat on `message:"billing_sweep_succeeded heyo-cloud:billing-reaper"` across all Cloud replicas. Check the producer and cadence first. The separate VM sweep defaults to ten minutes and needs a longer window. |
+| CI runner goes quiet | Five-minute heartbeat on `message:"ci_runner_online_heartbeat"` per configured `ci-runner` region. Exclude direct mode and retired hosts. |
+| Collector stalls | Missing metrics on an expected, continuously polled service per region, plus the independent ingest probe above. A stopped evaluator cannot page about itself. |
+| CI database clock drift | Count `message:"ci_database_clock_drift"` over two minutes with three minutes of sustain. [CI observations](../ci/OPERATIONAL_SIGNALS.md) distinguish unavailable samples from drift. |
+| HTTP errors increase | Error percentage over request deltas. No requests gives an unknown percentage. |
+| Replica loss | Healthy replicas below the required minimum. Unlike Ready, this excludes unhealthy and draining backends. Incomplete inventories and old files give no health sample. Exclude scale-to-zero workloads unless capacity is required. |
+
+For static deployments, `no_healthy_replicas` counts configured backends as
+wanted and checks for zero healthy, non-draining backends. `upstream_unhealthy`
+checks each unhealthy upstream. A single failed static endpoint can therefore
+trigger both. Verify its intended lifetime, health path and actual response
+before treating either incident as spurious. Neither legacy rule is muted.
+
 The JSON behind it:
 
 | Endpoint | |
@@ -305,6 +361,7 @@ The JSON behind it:
 | `GET /api/deployments/<id>?window=` | Bucketed series and summary figures |
 | `GET /api/deployments/<id>/logs?window=&from=&to=&level=&backend=&q=&limit=&before=` | Log lines, newest first |
 | `GET/POST /api/alerts`, `DELETE /api/alerts/<id>` | Webhook alert rules |
+| `GET/POST /api/monitor` | Service rules, receivers, previews and incidents. POST actions: `create`, `update`, `delete`, `preview`, `ack`, `silence`. |
 | `GET /api/security/events?window=&from=&to=&severity=&rule=&deployment=&class=&client=&limit=&before=` | app-lb's security findings, each once at its newest snapshot |
 | `GET /api/security/events?after=<cursor>&…` | Every finding snapshot since the cursor, in ingest order |
 | `GET /api/security/summary?window=&…` | Findings counted by severity, rule and client |

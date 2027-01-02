@@ -222,6 +222,17 @@ impl Dispatcher {
         repo: Option<&crate::store::Repo>,
         candidate: Option<&str>,
     ) -> Result<Submitted, DispatchError> {
+        crate::telemetry::operation("ci.submit", opentelemetry::trace::SpanKind::Internal,
+            opentelemetry::Context::current(), self.submit_admitted_inner(req, actor, repo, candidate)).await
+    }
+
+    async fn submit_admitted_inner(
+        &self,
+        req: &crate::trigger::SubmitRequest,
+        actor: Option<&crate::web::identity::Identity>,
+        repo: Option<&crate::store::Repo>,
+        candidate: Option<&str>,
+    ) -> Result<Submitted, DispatchError> {
         let run_seed = crate::vm::new_id();
         let workspace = crate::trigger::Workspace::for_run(&self.config, &run_seed);
         tokio::fs::create_dir_all(&self.config.workspace_dir)
@@ -1133,6 +1144,12 @@ impl Dispatcher {
     /// the job's own id (`Nats-Msg-Id`), and moving a job from `pending` to
     /// `queued` is conditional on it still being `pending`.
     pub async fn advance_run(&self, run_id: &str) -> Result<RunStatus, DispatchError> {
+        crate::telemetry::operation("ci.schedule", opentelemetry::trace::SpanKind::Producer,
+            crate::telemetry::run_context(&self.store, run_id).await,
+            self.advance_run_inner(run_id)).await
+    }
+
+    async fn advance_run_inner(&self, run_id: &str) -> Result<RunStatus, DispatchError> {
         let parent: Option<String> = sqlx::query_scalar("SELECT r.status FROM ci_run r
             JOIN ci_submission_queue q ON q.id=r.id WHERE r.id=$1")
             .bind(run_id).fetch_optional(self.store.pool()).await
@@ -1587,6 +1604,12 @@ impl Dispatcher {
         if placement.network.network_id.is_empty() {
             return Err(DispatchError::NoNetwork);
         }
+        // Only operator-admitted publication can use the reserved worker.
+        // A workflow naming its build "merge" must still wait for build capacity.
+        if plan.release_policy.is_some() && matches!(plan.steps.as_slice(),
+            [step] if step.run.is_none() && step.uses.as_deref() == Some("ci/merge-release")) {
+            return Ok(Route::Merge(placement.network.network_id.clone()));
+        }
         Ok(Route::Network(placement.network.network_id.clone()))
     }
 
@@ -1598,6 +1621,12 @@ impl Dispatcher {
         msg: &JobMessage,
         attempt: i32,
     ) -> Result<JobStatus, DispatchError> {
+        crate::telemetry::operation("ci.job.delivery", opentelemetry::trace::SpanKind::Consumer,
+            crate::telemetry::run_context(&self.store, &msg.run_id).await,
+            self.run_job_inner(msg, attempt)).await
+    }
+
+    async fn run_job_inner(&self, msg: &JobMessage, attempt: i32) -> Result<JobStatus, DispatchError> {
         let Some(row) = self.store.get_job(&msg.job_id).await? else {
             return Err(DispatchError::UnknownJob(msg.job_id.clone()));
         };
@@ -1664,6 +1693,21 @@ impl Dispatcher {
                 tracing::info!(job = %msg.job_key, "job already owned or no longer runnable; dropping duplicate delivery");
                 return Ok(JobStatus::Running);
             }
+        }
+        // Only a successful fenced claim earns an execution-attempt span.
+        // Completion is separate: this future can hand cleanup to another boot.
+        use opentelemetry::trace::FutureExt as _;
+        use tracing::Instrument as _;
+        let trace = crate::telemetry::Span::new("ci.job.attempt", opentelemetry::trace::SpanKind::Internal,
+            &crate::telemetry::run_context(&self.store, &msg.run_id).await);
+        trace.attribute("ci.run.id", msg.run_id.clone());
+        trace.attribute("ci.job.id", msg.job_id.clone());
+        trace.attribute("ci.attempt", i64::from(attempt));
+        let context = serde_json::to_value(crate::telemetry::carrier(&trace.context)).unwrap_or_default();
+        if sqlx::query("UPDATE ci_job SET trace_context=$4 WHERE id=$1 AND attempt=$2 AND executor_boot=$3")
+            .bind(&msg.job_id).bind(attempt).bind(self.executor.boot_id()).bind(context)
+            .execute(self.store.pool()).await.is_err() {
+            tracing::warn!("could not retain CI attempt trace context");
         }
         let mut preparation_quiescent = false;
         let result = async {
@@ -1818,13 +1862,7 @@ impl Dispatcher {
                         "message":format!("Runner {action} {sandbox} for run {}, job {}", msg.run_id, msg.job_key),
                         "fields":{"run_id":msg.run_id,"job_id":msg.job_id,"attempt":attempt,"sandbox_id":sandbox}
                     }]});
-                    let client = reqwest::Client::builder();
-                    let client = if url == crate::config::LOCAL_RUNNER_INGEST { client.no_proxy() } else { client };
-                    let reply: serde_json::Value = client
-                        .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()).build()?
-                        .post(url).bearer_auth(token).json(&batch).send().await?.error_for_status()?.json().await?;
-                    anyhow::ensure!(reply["accepted"].as_u64() == Some(1), "collector did not accept activity");
-                    Ok(())
+                    crate::operational_signals::ship(&url, &token, batch).await
                 }.await;
                 if let Err(error) = result { tracing::warn!(runner = %host, %error, "runner activity not shipped"); }
             });
@@ -1926,7 +1964,9 @@ impl Dispatcher {
                 self.executor.boot_id()).await?;
         }
         Ok(status)
-        }.await;
+        }.with_context(trace.context.clone()).instrument(trace.logging_span()).await;
+        if let Ok(status) = &result { trace.attribute("ci.execution.outcome", status.as_str()); }
+        if result.is_err() { trace.failed(); }
         // Only the delivery that actually acquired this claim may finalize it.
         // A dropped outer future retains ownership: it did not reach this point.
         if let Err(error) = &result {
@@ -4254,7 +4294,7 @@ where
 async fn consume(dispatcher: Arc<Dispatcher>, route: Route) {
     let label = format!("{route:?}");
     let slots = Arc::new(tokio::sync::Semaphore::new(match &route {
-        Route::Runner(_) => 1,
+        Route::Runner(_) | Route::Merge(_) => 1,
         Route::Network(_) => dispatcher.config.network_concurrency as usize,
     }));
     loop {
@@ -4297,9 +4337,9 @@ async fn consume(dispatcher: Arc<Dispatcher>, route: Route) {
             };
 
             match &route {
-                // A runner's own queue is strictly serial: one job on that
-                // host at a time, each getting its full budget from pickup.
-                Route::Runner(_) => {
+                // Pinned jobs serialize per host. Publication independently
+                // reserves one worker per network, never used by builds.
+                Route::Runner(_) | Route::Merge(_) => {
                     let _permit = permit;
                     let _admission = admission;
                     process_delivery(Arc::clone(&dispatcher), msg, job, attempt).await;
@@ -4494,8 +4534,8 @@ async fn process_delivery(
 }
 
 impl Dispatcher {
-    /// Keep one consumer task per online runner, plus one per served network's
-    /// unpinned queue.
+    /// Keep one consumer per online runner and separate build and merge
+    /// consumers for each served network.
     ///
     /// Reconciled on a ticker because the runner set changes underneath us: a
     /// host joins a network, or comes back after a reboot, and its queue needs
@@ -4528,6 +4568,7 @@ impl Dispatcher {
                     wanted.extend(set.dispatchable().map(|r| Route::Runner(r.id.clone())));
                     if !set.network_id.is_empty() {
                         wanted.push(Route::Network(set.network_id.clone()));
+                        wanted.push(Route::Merge(set.network_id.clone()));
                     }
                 }
                 // A host may be a member of two networks, which is legitimate —
@@ -6784,6 +6825,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL"]
+    async fn publication_bypasses_a_saturated_build_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(root.path()).await;
+        let wf = crate::workflow::Workflow::parse("release.yml",
+            "on: release\njobs:\n  publish:\n    steps: [{uses: ci/merge-release, with: {manifests: '[]'}}]\n").unwrap();
+        let mut plan = crate::plan::Plan::build(&wf).unwrap().jobs.remove(0);
+        let builds = d.route_for(&plan).await.unwrap();
+        assert_eq!(builds, Route::Network("local".into()), "no operator policy");
+        plan.release_policy = Some(serde_json::from_value(json!({
+            "digest":"fixture", "maintenance":{}, "hosts":{}, "token_expressions":[]
+        })).unwrap());
+        let merges = d.route_for(&plan).await.unwrap();
+        assert_eq!(merges, Route::Merge("local".into()));
+        let mut pinned = plan.clone();
+        pinned.target.node = Some("local".into());
+        assert_eq!(d.route_for(&pinned).await.unwrap(), Route::Runner("hd-local".into()));
+        plan.steps[0].uses = None;
+        plan.steps[0].run = Some("echo build".into());
+        plan.key = "merge".into();
+        assert_eq!(d.route_for(&plan).await.unwrap(), builds);
+
+        let build_consumer = d.bus.consumer_for(&builds).await.unwrap();
+        let merge_consumer = d.bus.consumer_for(&merges).await.unwrap();
+        let capacity = d.config.network_concurrency as usize;
+        let slots = Arc::new(tokio::sync::Semaphore::new(capacity));
+        let mut busy = Vec::new();
+        for i in 0..=capacity {
+            let job = JobMessage { run_id: "test".into(), job_id: format!("build-{i}"), job_key: "merge".into() };
+            d.bus.publish_job(&builds, &job).await.unwrap();
+            if i < capacity {
+                busy.push(pull_with_capacity(&build_consumer, slots.clone()).await.unwrap().unwrap());
+            }
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let job = JobMessage { run_id: "test".into(), job_id: "publish".into(), job_key: "publish".into() };
+        d.bus.publish_job(&merges, &job).await.unwrap();
+        let (delivery, _permit) = tokio::time::timeout(Duration::from_secs(5),
+            pull_with_capacity(&merge_consumer, Arc::new(tokio::sync::Semaphore::new(1))))
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<JobMessage>(&delivery.payload).unwrap(), job);
+        delivery.double_ack().await.unwrap();
+        assert_eq!(d.bus.depth(&builds).await.unwrap().unwrap().waiting, 1);
+        for (message, _) in busy { message.double_ack().await.unwrap(); }
+    }
+
+    #[tokio::test]
     #[ignore = "needs CI_TEST_NATS_URL; disposable JetStream"]
     async fn queued_jobs_are_not_delivered_before_capacity_or_prefetched() {
         let client = async_nats::connect(std::env::var("CI_TEST_NATS_URL").unwrap()).await.unwrap();
@@ -8349,6 +8437,8 @@ jobs:
     #[tokio::test]
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; no VM execution"]
     async fn active_submissions_coalesce_without_reusing_different_work_or_reruns() {
+        use opentelemetry::trace::{FutureExt as _, TraceContextExt as _};
+        let (_trace_guard, _exported, provider) = crate::telemetry::tests::capture().await;
         unsafe {
             std::env::set_var("CI_NATIVE_RUNNER_SECRET", "test-active-submissions");
             std::env::set_var("CI_NETWORK_CONCURRENCY", "8");
@@ -8373,11 +8463,22 @@ jobs:
             "source": {"format": "git-patch", "contentBase64": ""}
         })).unwrap();
         req.source.bytes = Some(serde_json::to_vec(&source).unwrap());
-        let (first, duplicate) = tokio::join!(d.submit(&req, None, None), other.submit(&req, None, None));
+        let first_parent = crate::telemetry::tests::parent("1234567890abcdef1234567890abcdef");
+        let second_parent = crate::telemetry::tests::parent("abcdef1234567890abcdef1234567890");
+        let (first, duplicate) = tokio::join!(
+            d.submit(&req, None, None).with_context(first_parent.clone()),
+            other.submit(&req, None, None).with_context(second_parent.clone()));
         let first = first.unwrap();
         let duplicate = duplicate.unwrap();
         assert_eq!(first.run_ids.len(), 2);
         assert_eq!(first.run_ids, duplicate.run_ids, "concurrent controllers must return the same complete admission");
+        let retained = crate::telemetry::run_context(&other.store, &first.run_ids[0]).await;
+        assert!([first_parent.span().span_context().trace_id(), second_parent.span().span_context().trace_id()]
+            .contains(&retained.span().span_context().trace_id()));
+        let followed = other.submit(&req, None, None).with_context(second_parent).await.unwrap();
+        assert_eq!(followed.run_ids, first.run_ids, "trace context must not change coalescing identity");
+        assert_eq!(crate::telemetry::carrier(&crate::telemetry::run_context(&other.store, &first.run_ids[0]).await),
+            crate::telemetry::carrier(&retained), "a duplicate cannot overwrite the original trace parent");
 
         let mut partial = req.clone();
         partial.only = vec!["one".into()];
@@ -8406,6 +8507,7 @@ jobs:
         assert_ne!(first.run_ids, next.run_ids, "completed submissions may run again");
         let rerun = d.rerun(&first.run_ids[0], false, None).await.unwrap();
         assert!(!next.run_ids.contains(&rerun.run_ids[0]), "an explicit rerun is a fresh execution");
+        provider.shutdown().unwrap();
     }
 
     #[tokio::test]
@@ -8590,6 +8692,10 @@ jobs:
     #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL; fake source builder"]
     async fn failed_preparation_does_not_block_ci_app_drain() {
         use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+        use opentelemetry::trace::{FutureExt as _, TraceContextExt as _};
+        let (_trace_guard, exported, provider) = crate::telemetry::tests::capture().await;
+        let parent = crate::telemetry::tests::parent("1234567890abcdef1234567890abcdef");
+        let mut attempt_spans = Vec::new();
         let terminal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mode = terminal.clone();
         let unexpected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8618,7 +8724,7 @@ jobs:
             let mut tx = d.store.pool().begin().await.unwrap();
             crate::store::Store::create_run_in(&mut tx, &run, &crate::store::RunRequest {
                 repo_url: "https://github.com/example/ci-test.git".into(), ..Default::default()
-            }, &plan).await.unwrap();
+            }, &plan).with_context(parent.clone()).await.unwrap();
             crate::store::Store::record_source_in(&mut tx, &run, &serde_json::to_vec(&json!({
                 "baseRevision":"a".repeat(40), "targetTree":"b".repeat(40),
                 "patchBase64":"", "workflows":{"prep.yml":yaml}
@@ -8628,6 +8734,14 @@ jobs:
             let msg = JobMessage { run_id: run.clone(), job_id: job.id.clone(), job_key: job.job_key.clone() };
             let status = d.run_claimed(&msg, 1, plan.jobs[0].clone(), "hd-local".into(), None).await.unwrap();
             assert_eq!(status, JobStatus::Failure);
+            let retained = crate::telemetry::job_context(&d.store, &job.id).await;
+            attempt_spans.push(retained.span().span_context().span_id());
+            assert_eq!(retained.span().span_context().trace_id(), parent.span().span_context().trace_id());
+            assert_eq!(d.run_claimed(&msg, 1, plan.jobs[0].clone(), "hd-local".into(), None).await.unwrap(), JobStatus::Running);
+            assert_eq!(exported.0.lock().unwrap().iter().filter(|s| s.name == "ci.job.attempt").count(), attempt_spans.len(),
+                "a duplicate without ownership cannot create an attempt span");
+            assert!(!exported.0.lock().unwrap().iter().any(|s| s.name == "ci.job.complete"),
+                "an attempt ending is not cleanup completion");
             let job = d.store.get_job(&job.id).await.unwrap().unwrap();
             assert_eq!(job.status, "failure");
             assert!(job.error.as_deref().unwrap().contains(if failed { "checkout rejected" } else { "prepared source expired" }));
@@ -8641,6 +8755,8 @@ jobs:
             sqlx::query("DELETE FROM ci_run WHERE id=$1").bind(&run).execute(d.store.pool()).await.unwrap();
             d.bus.js_delete_streams().await.unwrap();
         }
+        assert_ne!(attempt_spans[0], attempt_spans[1], "owned executions require distinct span identities");
+        provider.shutdown().unwrap();
         server.abort();
         unsafe { std::env::remove_var("CI_TEST_DAEMON"); }
     }
@@ -8746,6 +8862,8 @@ jobs:
     async fn durable_vm_cleanup_recovers_without_guessing_ownership() {
         use crate::vm_cleanup::{handoff, reconcile};
         use axum::{Json, Router, extract::{Path, State}, http::StatusCode, response::IntoResponse, routing::{get, post}};
+        let (_trace_guard, exported, _provider) = crate::telemetry::tests::capture().await;
+        let parent = crate::telemetry::tests::parent("1234567890abcdef1234567890abcdef");
         #[derive(Default)]
         struct Remote { stopped: bool, removed: bool, wrong: bool, lost: bool, ineffective: bool, stops: usize, deletes: usize, slow: bool }
         let remote = Arc::new(std::sync::Mutex::new(Remote::default()));
@@ -8776,6 +8894,7 @@ jobs:
         let workspace = tempfile::tempdir().unwrap();
         let d = test_dispatcher(workspace.path()).await;
         for scenario in ["lost-stop", "ineffective-stop", "wrong-id", "changed-owner", "changed-attempt", "cancel", "destroy-loss", "concurrent", "slow-removed", "operator-recovery"] {
+            exported.0.lock().unwrap().clear();
             *remote.lock().unwrap() = Remote::default();
             let workflow = crate::workflow::Workflow::parse("cleanup.yml", "jobs:\n  build:\n    steps: [{run: echo test}]\n").unwrap();
             let plan = crate::plan::Plan::build(&workflow).unwrap();
@@ -8784,6 +8903,9 @@ jobs:
             let job = d.store.jobs_of(&run).await.unwrap().remove(0);
             assert_eq!(d.store.claim_job_for_boot(&job.id, "hd-local", 1, d.executor.boot_id()).await.unwrap(), JobClaim::Claimed);
             d.store.start_job(&job.id, "hd-local", &sandbox, "fp", 1).await.unwrap();
+            sqlx::query("UPDATE ci_job SET trace_context=$2 WHERE id=$1").bind(&job.id)
+                .bind(serde_json::to_value(crate::telemetry::carrier(&parent)).unwrap())
+                .execute(d.store.pool()).await.unwrap();
             d.pool.register(&sandbox, "hd-local", "fp", "wf", None, &job.id, d.lease()).await.unwrap();
             // A bad handoff must not publish a terminal job or a cleanup intent.
             assert!(handoff(&d, &job.id, "hd-local", 2, &sandbox, JobStatus::Failure, None).await.is_err());
@@ -8795,6 +8917,8 @@ jobs:
                 assert_eq!(remote.lock().unwrap().stops, 0, "cancellation is not a handoff");
             }
             handoff(&d, &job.id, "hd-local", 1, &sandbox, JobStatus::Failure, Some("executor finished")).await.unwrap();
+            assert!(!exported.0.lock().unwrap().iter().any(|s| s.name == "ci.job.complete"),
+                "execution handoff must not claim cleanup completion");
             // An intent written by the prior controller requested a stopped
             // cache; after upgrade it must still be deleted, not repooled.
             sqlx::query("UPDATE ci_vm_cleanup SET destroy=false WHERE sandbox_id=$1").bind(&sandbox).execute(d.store.pool()).await.unwrap();
@@ -8841,6 +8965,8 @@ jobs:
                 assert_eq!(remote.lock().unwrap().stops, 1);
             } else { reconcile(&d).await.unwrap(); }
             if !matches!(scenario, "cancel" | "concurrent" | "slow-removed" | "operator-recovery") {
+                assert!(!exported.0.lock().unwrap().iter().any(|s| s.name == "ci.job.complete"),
+                    "failed cleanup cannot export job completion");
                 let error: Option<String> = sqlx::query_scalar("SELECT last_error FROM ci_vm_cleanup WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap();
                 assert!(error.is_some(), "retry must explain failure: {scenario}");
                 assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM ci_vm_pool WHERE sandbox_id=$1").bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), "claimed");
@@ -8859,6 +8985,13 @@ jobs:
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_host_work WHERE job_id=$1").bind(&job.id).fetch_one(d.store.pool()).await.unwrap(), 0);
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM ci_event_outbox WHERE job_id=$1 AND event_type='ci.vm.cleanup.v1' AND payload->>'sandbox_id'=$2")
                 .bind(&job.id).bind(&sandbox).fetch_one(d.store.pool()).await.unwrap(), 1);
+            {
+                let spans = exported.0.lock().unwrap();
+                let completed: Vec<_> = spans.iter().filter(|s| s.name == "ci.job.complete").collect();
+                assert_eq!(completed.len(), 1, "only the committed cleanup owner emits completion");
+                assert_eq!(completed[0].span_context.trace_id().to_string(), "1234567890abcdef1234567890abcdef");
+                assert_eq!(completed[0].parent_span_id.to_string(), "1122334455667788");
+            }
             let status: Option<String> = sqlx::query_scalar("SELECT status FROM ci_vm_pool WHERE sandbox_id=$1").bind(&sandbox).fetch_optional(d.store.pool()).await.unwrap();
             assert_eq!(status, None, "even legacy reuse handoffs must delete the VM");
             let report: serde_json::Value = sqlx::query_scalar("SELECT payload FROM ci_debug_report WHERE job_id=$1 AND sandbox_id=$2")

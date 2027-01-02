@@ -791,6 +791,12 @@ impl Vm {
         env: &HashMap<String, String>,
         timeout: Duration,
     ) -> Result<ExecOutput, VmError> {
+        crate::telemetry::operation("ci.vm.exec", opentelemetry::trace::SpanKind::Client,
+            opentelemetry::Context::current(), self.exec_inner(operation_id, command, env, timeout)).await
+    }
+
+    async fn exec_inner(&self, operation_id: &str, command: &str,
+        env: &HashMap<String, String>, timeout: Duration) -> Result<ExecOutput, VmError> {
         if !valid_operation_id(operation_id) {
             return Err(VmError::BadOperationId(operation_id.to_string()));
         }
@@ -899,19 +905,8 @@ impl Vm {
         let mut redial_delay = REDIAL_DELAY_MIN;
         let lands_in_time = |delay: Duration| deadline.is_none_or(|d| Instant::now() + delay < d);
         loop {
-            let result = self
-                .sandbox()
-                .client()
-                .request(
-                    method.clone(),
-                    path,
-                    body,
-                    RequestOptions {
-                        timeout: Some(Duration::from_secs(30)),
-                        query: Vec::new(),
-                    },
-                )
-                .await;
+            let result = crate::telemetry::daemon_request(self.sandbox().client(),
+                method.clone(), path, body).await;
             let e = match result {
                 Ok(v) => {
                     if let Some(since) = outage_since {

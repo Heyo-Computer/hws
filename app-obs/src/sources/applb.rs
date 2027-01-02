@@ -193,6 +193,8 @@ pub(crate) struct StatusCounts {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Histogram {
+    #[serde(default)]
+    pub buckets: Vec<LatencyBucket>,
     pub count: u64,
     /// Total of every sample, in the histogram's base unit. Cumulative like
     /// `count`, so the two together give a per-interval mean once differenced —
@@ -201,6 +203,22 @@ pub(crate) struct Histogram {
     pub p50: f64,
     pub p90: f64,
     pub p99: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct LatencyBucket {
+    le: Option<u64>,
+    count: u64,
+}
+
+impl Histogram {
+    fn counts(&self) -> Option<String> {
+        let bounds = crate::store::schema::LATENCY_BOUNDS_MS.iter().copied().map(Some).chain([None]);
+        if !self.buckets.iter().map(|b| b.le).eq(bounds) {
+            return None;
+        }
+        serde_json::to_string(&self.buckets.iter().map(|b| b.count).collect::<Vec<_>>()).ok()
+    }
 }
 
 /// The current topology and gauges behind the platform status API. Historical
@@ -576,6 +594,8 @@ fn flatten(snapshot: &MetricsResponse) -> Vec<Record> {
             memory_bytes: deployment.pool.memory_bytes,
             in_flight: Some(deployment.pool.total_in_flight),
             ready: Some(deployment.pool.ready),
+            healthy: (deployment.vms.len() == deployment.pool.ready as usize)
+                .then(|| deployment.vms.iter().filter(|vm| vm.healthy && !vm.draining).count() as u32),
             pending: Some(deployment.pool.pending),
             draining: Some(deployment.pool.draining),
             requests_total: Some(deployment.metrics.requests.total),
@@ -588,6 +608,7 @@ fn flatten(snapshot: &MetricsResponse) -> Vec<Record> {
             // the next sample's delta against it is the first honest interval.
             latency_count: Some(deployment.metrics.latency_ms.count),
             latency_sum: Some(deployment.metrics.latency_ms.sum),
+            latency_buckets: deployment.metrics.latency_ms.counts(),
             namespace: None,
         }));
 
@@ -827,10 +848,17 @@ mod tests {
 
     #[test]
     fn deployment_rows_carry_pool_and_traffic() {
-        let records = flatten(&parse());
+        let mut snapshot = parse();
+        snapshot.deployments[0].vms[0].healthy = false;
+        snapshot.deployments[0].vms[1].draining = true;
+        let records = flatten(&snapshot);
+        snapshot.deployments[0].vms.clear();
+        let Record::Metric(partial) = &flatten(&snapshot)[1] else { unreachable!() };
+        assert_eq!(partial.healthy, None);
         let Record::Metric(deployment) = &records[1] else {
             panic!("expected a metric");
         };
+        assert_eq!(deployment.healthy, Some(0));
         assert_eq!(deployment.deployment, "demo");
         assert_eq!(deployment.backend, None);
         assert_eq!(deployment.ready, Some(2));

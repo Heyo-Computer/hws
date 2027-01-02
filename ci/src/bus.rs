@@ -13,14 +13,15 @@
 //! sets. The constraint stops being a limit and starts being the partitioning
 //! scheme.
 //!
-//! Two disjoint subject spaces:
+//! Three disjoint subject spaces:
 //!
 //! ```text
 //! <prefix>.job.r.<runner_id>     pinned to one host
 //! <prefix>.job.n.<network_id>    any online host in that network
+//! <prefix>.job.m.<network_id>    reserved for merge publication
 //! ```
 //!
-//! The `r`/`n` segment is load-bearing. Without it a network happening to be
+//! The `r`/`n`/`m` segment is load-bearing. Without it a network happening to be
 //! named `hd-something` — or a runner named after a network — would produce
 //! overlapping filters, and under `WorkQueue` two consumers would silently
 //! consume each other's work. Both tokens are machine-generated ids
@@ -34,6 +35,10 @@
 //! **The job's plan.** A message carries ids only. The database is the source of
 //! truth, so a redelivery runs what the original delivery would have, even if
 //! the branch moved underneath it.
+//!
+//! **Trace context.** It is persisted beside the run and fenced job attempt in
+//! Postgres. Consumers restore it through these IDs, including old envelopes;
+//! context never changes message identity or JetStream deduplication keys.
 //!
 //! **heyvm's own stream.** `HEYO_MVM_CMD` / `mvm.cmd.<backend>.{create,delete}`
 //! carries VM lifecycle with its own retention and dispatcher. Sharing it would
@@ -123,6 +128,8 @@ pub enum Route {
     Runner(String),
     /// Any online host in a network.
     Network(String),
+    /// Same placement as Network, independent of its build backlog.
+    Merge(String),
 }
 
 /// A route's backlog, as JetStream sees it.
@@ -244,6 +251,10 @@ impl Bus {
                 check_token(id)?;
                 Ok(format!("{}.job.n.{id}", self.prefix))
             }
+            Route::Merge(id) => {
+                check_token(id)?;
+                Ok(format!("{}.job.m.{id}", self.prefix))
+            }
         }
     }
 
@@ -259,6 +270,10 @@ impl Bus {
             Route::Network(id) => {
                 check_token(id)?;
                 Ok(format!("{}-n-{id}", self.prefix))
+            }
+            Route::Merge(id) => {
+                check_token(id)?;
+                Ok(format!("{}-m-{id}", self.prefix))
             }
         }
     }

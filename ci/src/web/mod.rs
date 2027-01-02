@@ -178,6 +178,7 @@ pub fn router(
         // see [`ns`].
         .merge(ns::router(&state).unwrap_or_default())
         .layer(axum::middleware::from_fn_with_state(state.clone(), instance_http::route))
+        .layer(axum::middleware::from_fn(crate::telemetry::request))
         .with_state(state)
 }
 
@@ -1867,7 +1868,7 @@ fn not_found(
 
 /// Read every served route's backlog, concurrently.
 ///
-/// One round trip per network and per runner, so they go together and under one
+/// One round trip per route, so they go together and under one
 /// deadline — a dashboard must not hang because NATS is slow, and a page with no
 /// gauges beats a page that never renders.
 async fn queue_depths(state: &AppState) -> pages::QueueDepths {
@@ -1878,6 +1879,10 @@ async fn queue_depths(state: &AppState) -> pages::QueueDepths {
             routes.push((
                 set.network_id.clone(),
                 crate::bus::Route::Network(set.network_id.clone()),
+            ));
+            routes.push((
+                set.network_id.clone(),
+                crate::bus::Route::Merge(set.network_id.clone()),
             ));
         }
         // Every runner, not just the dispatchable ones. A queue on an offline
@@ -1908,7 +1913,14 @@ async fn queue_depths(state: &AppState) -> pages::QueueDepths {
     for (key, result) in results {
         match result {
             Ok(depth) => {
-                depths.by_route.insert(key, depth);
+                // The network gauge covers both consumers. Keep the missing
+                // consumer warning if either route has no listener.
+                depths.by_route.entry(key).and_modify(|current| {
+                    *current = current.zip(depth).map(|(a, b)| crate::bus::QueueDepth {
+                        waiting: a.waiting + b.waiting,
+                        in_flight: a.in_flight + b.in_flight,
+                    });
+                }).or_insert(depth);
             }
             // A stream-level failure is NATS being unreachable, not an idle
             // queue, and saying so once at the top beats a page of blanks.

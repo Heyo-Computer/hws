@@ -741,6 +741,7 @@ fn metrics_response_is_stable() {
                 queued: 12_004,
                 dropped: 3,
                 shipped: 11_998,
+                filtered: 2,
                 failed: 3,
                 healthy: true,
             }),

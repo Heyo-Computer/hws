@@ -54,6 +54,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+pub(crate) mod monitor;
 pub mod search;
 pub mod security;
 pub use security::{Cursor, FEED_SETTLE_MS, MAX_SECURITY_LIMIT, SecurityFilter};
@@ -1526,6 +1527,116 @@ mod tests {
         }
         let (total, hits) = engine.search(window, None, &targets, &Search::parse("*").unwrap()).await.unwrap();
         assert_eq!((total, hits.len(), hits[99].row.ts), (111, 100, TS+11));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn monitor_counts_every_scoped_log_in_a_half_open_minute() {
+        let dir = tmpdir("monitor-logs");
+        let mut writer = Writer::new(&dir, 500, Duration::from_secs(60));
+        let start = TS / 60_000 * 60_000;
+        let window = Window::trailing(at(start + 60_000), 60);
+        let index = crate::namespaces::target_index(Some("default"), "ci-us3").unwrap();
+        let target = &crate::namespaces::CATALOG[index];
+        let Record::Log(mut row) = stamped("ci-us3", Some("default"), "timeout") else {
+            unreachable!()
+        };
+        row.target = Some(std::borrow::Cow::Borrowed(target));
+        row.fields = Some(r#"{"http":{"status":503}}"#.into());
+        for i in 0..1001 {
+            row.ts_millis = start + i;
+            writer.push(Record::Log(row.clone())).unwrap();
+        }
+        row.ts_millis = start + 60_000;
+        writer.push(Record::Log(row.clone())).unwrap();
+        row.ts_millis -= 1;
+        row.fields = None;
+        writer.push(Record::Log(row.clone())).unwrap();
+        row.backend = Some("other".into());
+        writer.push(Record::Log(row.clone())).unwrap();
+        row.namespace = Some("other".into());
+        writer.push(Record::Log(row)).unwrap();
+        writer.flush_all().unwrap();
+        let engine = engine(&dir).await;
+        let search = search::Search::parse("message:time* AND fields.http.status:5??").unwrap();
+        let result = engine.monitor(window, target, "sb-abc", Some(&search), "log_count").await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!((result[&start].logs, result[&start].matches), (1002, 1001));
+        let all = engine.monitor(window, target, "", None, "heartbeat").await.unwrap();
+        assert_eq!((all[&start].logs, all[&start].matches), (1003, 1003));
+        let mut changed = target.clone();
+        changed.region.push_str("-new");
+        assert!(engine.monitor(window, &changed, "", None, "missing_logs").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn monitor_differences_consecutive_pool_samples_and_isolates_instances() {
+        use crate::store::schema::LATENCY_BOUNDS_MS;
+        let dir = tmpdir("monitor-metrics");
+        let mut writer = Writer::new(&dir, 3, Duration::from_secs(60));
+        let start = TS / 60_000 * 60_000;
+        let window = Window::trailing(at(start + 180_000), 180);
+        let index = crate::namespaces::target_index(Some("default"), "ci-us3").unwrap();
+        let target = &crate::namespaces::CATALOG[index];
+        let mut sample = MetricRecord {
+            deployment: target.deployment.clone(),
+            namespace: Some(target.namespace.clone()),
+            cpu_percent: Some(7.0),
+            memory_bytes: Some(42),
+            ..Default::default()
+        };
+        // Out of order across files. A reset, a broken histogram total, then a long gap.
+        for (sec, requests, errors, fast, slow, count, ready) in [
+            (10, 2, 0, 1, 1, 2, 3),
+            (-10, 100, 10, 90, 10, 100, 9),
+            (0, 110, 12, 98, 12, 110, 1),
+            (20, 7, 1, 4, 3, 7, 2),
+            (30, 8, 1, 3, 5, 8, 2),
+            (40, 9, 1, 4, 6, 9, 2),
+            (120, 200, 15, 180, 20, 200, 0),
+            (180, 201, 15, 181, 20, 201, 1),
+        ] {
+            let mut bins = vec![0u64; LATENCY_BOUNDS_MS.len() + 1];
+            bins[0] = fast;
+            *bins.last_mut().unwrap() = slow;
+            sample.ts_millis = start + sec * 1000;
+            sample.requests_total = Some(requests);
+            sample.errors_total = Some(errors);
+            sample.latency_buckets = Some(serde_json::to_string(&bins).unwrap());
+            sample.latency_count = Some(count);
+            sample.ready = Some(ready);
+            sample.healthy = (sec < 120).then_some(ready.saturating_sub(1));
+            writer.push(Record::Metric(sample.clone())).unwrap();
+        }
+        sample.ts_millis = start + 5000;
+        sample.cpu_percent = Some(99.0);
+        sample.backend = Some("vm".into());
+        writer.push(Record::Metric(sample.clone())).unwrap();
+        sample.backend = None;
+        sample.namespace = Some("other".into());
+        writer.push(Record::Metric(sample)).unwrap();
+        writer.flush_all().unwrap();
+        let engine = engine(&dir).await;
+        let traffic = engine.monitor(window, target, "", None, "error_percent").await.unwrap();
+        assert_eq!(traffic.len(), 2);
+        let first = &traffic[&start];
+        assert_eq!((first.metrics, first.requests, first.errors), (5, Some(17), Some(3)));
+        assert_eq!(traffic[&(start + 120_000)].requests, None);
+        let latency = engine.monitor(window, target, "", None, "latency_p99_ms").await.unwrap();
+        let bins = &latency[&start].histogram;
+        assert_eq!((bins[0], bins.last(), bins.iter().sum::<u64>()), (11, Some(&4), 15));
+        assert!(latency[&(start + 120_000)].histogram.is_empty());
+        let pool = engine.monitor(window, target, "", None, "cpu_percent").await.unwrap();
+        assert_eq!((pool[&start].cpu_sum, pool[&start].cpu_count), (35.0, 5));
+        let vm = engine.monitor(window, target, "vm", None, "cpu_percent").await.unwrap();
+        assert_eq!((vm[&start].cpu_sum, vm[&start].cpu_count), (99.0, 1));
+        let ready = engine.monitor(window, target, "", None, "ready").await.unwrap();
+        assert_eq!(ready[&start].ready, Some(2.0));
+        assert_eq!(ready[&(start + 120_000)].ready, Some(0.0));
+        let healthy = engine.monitor(window, target, "", None, "healthy").await.unwrap();
+        assert_eq!(healthy[&start].ready, Some(1.0));
+        assert_eq!(healthy[&(start + 120_000)].ready, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

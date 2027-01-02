@@ -121,9 +121,16 @@ pub struct MetricRecord {
     pub latency_count: Option<u64>,
     /// Milliseconds, matching `p50_ms` and friends.
     pub latency_sum: Option<u64>,
+    /// JSON array in LATENCY_BOUNDS_MS order, followed by overflow.
+    pub latency_buckets: Option<String>,
+    /// Healthy, non-draining backends from a complete deployment snapshot.
+    pub healthy: Option<u32>,
     /// See [`LogRecord::namespace`].
     pub namespace: Option<String>,
 }
+
+// Wire contract with app-lb. Never mix different histogram layouts.
+pub const LATENCY_BOUNDS_MS: &[u64] = &[1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 
 /// One snapshot of an app-lb security finding.
 ///
@@ -335,6 +342,8 @@ pub fn metrics_schema() -> Arc<Schema> {
         Field::new("latency_count", DataType::UInt64, true),
         Field::new("latency_sum", DataType::UInt64, true),
         Field::new("namespace", DataType::Utf8, true),
+        Field::new("latency_buckets", DataType::Utf8, true),
+        Field::new("healthy", DataType::UInt32, true),
     ]))
 }
 

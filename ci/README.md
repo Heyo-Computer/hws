@@ -68,6 +68,12 @@ original receipt completion order, not admission or reconciliation order.
 Carried-only retries retain the original deployment position. Ordinary evidence
 never grants promotion authority or changes source/artifact authorization.
 
+When explicit HeyVM maintenance recovery resumes a failed promotion, the
+reconciler revisits its history after the original run succeeds. It checks the
+recovery event against the service's declared job, revalidates the retained
+artifact and all deployment evidence, and orders the result by receipt time.
+This correction leaves automation holds and active runs unchanged.
+
 The panel reads current and previous deployment records independently of the
 candidate catalog. A verified revision remains visible without a retained
 artifact. Rollback is available only when that deployment matches a ready,
@@ -137,6 +143,51 @@ ci --check-workflows .ci/workflows/*.yml
 ```
 
 This is a static check, not evidence that build commands or deployments work.
+
+### Optional distributed tracing
+
+Export is off unless `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set to an OTLP/HTTP
+trace endpoint, or `OTEL_EXPORTER_OTLP_ENDPOINT` supplies a base URL (CI appends
+`/v1/traces`). For the managed collector use HTTPS and provision
+`OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and
+`OTEL_EXPORTER_OTLP_CLIENT_KEY` as file paths. Each also accepts a `_PEM` variable
+for secret-managed PEM contents. Client certificate and key must be paired;
+credentials are refused over HTTP and redirects are disabled. These settings
+belong to the controller, never customer workflow environments.
+
+`OTEL_TRACES_SAMPLER_ARG` is a finite ratio from 0 to 1 (default `0.1`). Sampling
+uses the trace ID, not the caller's sampled flag. Export has a 2,048-span queue,
+256-span batches, a three-second HTTP timeout and a five-second shutdown budget.
+Queue saturation drops telemetry rather than blocking execution. Unlike required
+service configuration, invalid optional tracing configuration logs a fixed
+warning and disables export without refusing CI startup.
+
+W3C `traceparent`/`tracestate` are validated with the OpenTelemetry SDK; baggage
+is never propagated. Migration `069_tracing.sql` retains context separately from
+submission identity in Postgres. Scheduling, redelivery, speculative admission
+and cleanup after controller restart recover that context from the database;
+the ID-only JetStream message and its deduplication keys do not change. A
+successful fenced VM claim gets a fresh `ci.job.attempt` span. `ci.vm.exec`
+forwards context using the existing **heyo-sdk 0.1.12** transport and its
+per-request `send_stream` headers, including on redial and polling.
+
+Execution, rollup, and completion are distinct. An execution span ending does
+not assert that cleanup finished. `ci.job.complete` is emitted only after a
+VM cleanup transaction commits, or a native completion report passes its lease
+and evidence checks and commits. Cleanup that requeues work emits
+`ci.cleanup.complete`, not job completion. Existing early failure/cancellation
+status semantics are unchanged. Export is best-effort, not an audit log: a crash
+between committing completion and exporting its span can lose that span.
+
+Span names and attributes exclude command, environment, output, workflow content,
+tokens, raw URLs and raw errors. Existing logs remain separate from OTLP; traced
+async scopes include trace/span IDs for correlation. The service emits JSON
+logs, with completion IDs under `fields.trace_id` and `fields.span_id` for
+collector extraction. Attempt and completion spans include the opaque
+`ci.run.id` and `ci.job.id` so operators can search by run or job.
+This adds no trace-query or
+customer-access interface. Enabling staging/production collection still requires
+operator-managed collector credentials and live acceptance verification.
 
 ### Building and releasing the public CI system
 
@@ -953,10 +1004,15 @@ run on different runners concurrently instead of queueing behind whichever one
 is mid-build. The run page shows the two clocks separately, as **Queued** (time
 on the queue) and **Duration** (time since pickup).
 
-`CI_NETWORK_CONCURRENCY` sets the positive number of unpinned jobs each
-controller may consume concurrently per network. Restart the controller to
-apply it. Pinned queues remain single-file, and host resource admission still
-applies. Size this against the CI runner fleet's available CPU and memory,
+`CI_NETWORK_CONCURRENCY` sets the number of ordinary unpinned jobs each
+controller may consume concurrently per network. A separate consumer reserves
+one additional slot per network for unpinned, operator-approved jobs whose only
+step is `ci/merge-release`. With the defaults, four builds and one merge can run
+at once. Builds cannot borrow the merge slot. Validation, publication order,
+host resource admission and pinned queues are unchanged. The network gauge
+counts both queues. Drain pending merges before rolling back to a controller
+without the merge consumer. Restart the controller to apply concurrency changes.
+Size this against the CI runner fleet's available CPU and memory,
 not the platform's total host count. Multiple controllers each have this limit;
 it is not a fleet-wide quota.
 
@@ -1909,11 +1965,12 @@ queue-fn documents itself as single-instance. Sharding the subject by runner
 sidesteps it: one durable consumer per runner, filters that never overlap, and
 several orchestrators can run at once as long as they own disjoint runner sets.
 
-Two disjoint spaces, and the `r`/`n` segment is load-bearing:
+Three disjoint spaces, and the `r`/`n`/`m` segment is load-bearing:
 
 ```
 <prefix>.job.r.<runner_id>     pinned to one host
 <prefix>.job.n.<network_id>    any online host in that network
+<prefix>.job.m.<network_id>    reserved merge worker in that network
 ```
 
 Without it, a network named like a runner would produce overlapping filters and

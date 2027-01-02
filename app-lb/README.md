@@ -5730,6 +5730,46 @@ Rollback is the reverse: remove it from DNS, drain it
 (`PUT /fleet-hosts/usN {"state": "draining"}`), then stop it or move
 `fleet.env` aside and restart in file mode.
 
+## Optional OpenTelemetry traces
+
+Tracing is independent of the existing logs, access logs and observation layer.
+It is disabled unless `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the complete OTLP
+HTTP/protobuf URL) or `OTEL_EXPORTER_OTLP_ENDPOINT` (base URL, with `/v1/traces`
+appended) is set. The traces-specific setting wins. Invalid configuration disables
+exporting with a generic warning rather than preventing the proxy from starting.
+
+TLS configuration uses separate settings, not exporter authorization headers:
+
+| Setting | Meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA certificate file |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` | Client certificate PEM file |
+| `OTEL_EXPORTER_OTLP_CLIENT_KEY` | Client private key PEM file |
+| Each setting above with `_PEM` appended | Inline PEM instead of a file; takes precedence |
+| `OTEL_TRACES_SAMPLER_ARG` | Trace-ID sampling ratio, finite `0`–`1`, default `0.1` |
+| `APP_LB_ENVIRONMENT` | Trusted resource environment label, default `development` |
+
+Client certificate and key must be supplied together. Any custom TLS material
+requires HTTPS; redirects are disabled. Both manager and forwarding workers
+initialize their own exporter and shut it down after Pingora's graceful drain.
+Workers inherit the process environment; replace existing workers when changing
+exporter settings. Export uses a bounded 2,048-span queue and batches of at most
+256 spans, with a three-second transport timeout. Overload drops spans rather
+than blocking requests. Forced termination cannot guarantee a final flush.
+
+Each proxy request has one server span, including local answers and cold-start
+waits, and each upstream attempt has its own client span. W3C trace context is
+validated by the SDK, carried separately over worker control RPC, and injected
+into actual upstream requests. The namespace plugin proxy also injects context
+and keeps streaming spans open through EOF, body errors or cancellation. New
+completion events include trace and span IDs; existing logging remains intact.
+Span names are fixed and contain no raw paths, URLs, headers, bodies or error
+messages. Resource identity comes only from process configuration/build metadata.
+
+Trace context is untrusted correlation, never customer identity or authorization.
+This adds no query endpoint or customer trace access. Customer isolation and
+collector/query authorization remain an owner decision before customer exposure.
+
 ## Shipping logs to app-obs
 
 [app-obs](../app-obs) polls `/metrics` for numbers, but the *logs* it stores have
@@ -5799,8 +5839,8 @@ INFO shipping logs to app-obs endpoint=… lb_deployment=lb-us2
 
 The token must match app-obs's `APP_OBS_INGEST_TOKEN`. app-obs leaves ingest open
 when *it* has none, so the failure worth anticipating is the other direction: an
-app-lb with no token against a collector that wants one loses every record to a
-401, which shows up as `failed` below rather than as anything app-obs can report.
+app-lb with no token against a collector that wants one keeps retrying a 401.
+Correct the credentials before the retry journal fills.
 
 ### What a request record carries
 
@@ -5834,10 +5874,10 @@ worth it.
 
 The forwarding worker queues access records without waiting for the collector.
 It keeps one outstanding batch across a manager restart, including requests
-that finish while the manager is gone. The manager still resolves the collector,
-authenticates and reports the POST outcome. A broken connection before that
-reply causes the worker to resend **only the access batch**. If the collector
-accepted it just before the manager died, that batch can appear twice.
+that finish while the manager is gone. The manager journals batches before
+replying, then resolves and authenticates to the collector on each attempt.
+The worker resends **only the access batch** if the reply is lost. A lost
+acknowledgment, partial overload or crash before removal can cause duplicates.
 
 This requires both processes to support worker batching and the worker to
 survive. Older peers and manager-local tunnel ingress use the manager queue.
@@ -5848,21 +5888,26 @@ queue persists across the loss of its owning process.
 - A **full queue drops** and counts what it dropped. Worker drops reach the
   manager with the next batch. A collector that has fallen
   behind must not turn into latency in somebody's application.
-- A **failed POST discards its batch** instead of retrying. A retry queue is a
-  memory leak with extra steps, and the records worth having are the ones still
-  arriving.
+- The manager stores pending batches in a private `<state stem>.obs-retry/`
+  directory beside its state, partitioned by destination and host. Each partition
+  holds up to 64 MiB or 4,096 batches. Changing either setting leaves the old
+  backlog in place until the original pair returns. Protect this disk like logs.
+- The oldest batch retries after 1, 2, 4, 8, 16 and then 30 seconds on connection
+  failures, missing backends, 5xx, 401/403, 408, 425, 429 or incomplete receipts.
+  Permanent rejections and new batches that cannot fit count as `failed`.
 - **app-obs being down is invisible to traffic.** It is logged once when shipping
   starts failing and once when it recovers — not once per batch — and the running
   count sits in `GET /metrics`:
 
 ```json
-"obs": {"queued": 41201, "dropped": 0, "shipped": 41180, "failed": 21, "healthy": true}
+"obs": {"queued": 41201, "dropped": 0, "shipped": 41180, "filtered": 20, "failed": 1, "healthy": true}
 ```
 
-`dropped` is the figure to watch, because it is the only trace those records
-leave anywhere: raise `APP_LB_OBS_QUEUE_CAPACITY` if it climbs. Asking app-obs
-instead cannot answer the question — nothing there can tell a quiet deployment
-from a full queue.
+Watch `dropped` for memory queue overflow and `failed` for permanent losses.
+`filtered` counts namespace exclusions separately. Older collectors omit that
+count, so their exclusions still appear in `failed`. The pending count
+`queued - shipped - filtered - failed` includes recovered batches. A growing backlog with
+`healthy: false` indicates shipping trouble even when no records have been lost.
 
 ### What is deliberately not shipped
 

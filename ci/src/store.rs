@@ -1031,8 +1031,8 @@ impl Store {
             "INSERT INTO ci_run (id, workflow_id, workflow_path, workflow_name, repo_url,
                                  git_ref, sha, before_sha, actor_subject, actor_email,
                                  source, status, repo_id, changes, rerun_of, default_branch, release_base_sha,
-                                 namespace)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17)",
+                                 namespace, trace_context)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12,$13,$14,$15,$16,$17,$18)",
         )
         .bind(run_id)
         .bind(&req.workflow_id)
@@ -1060,6 +1060,8 @@ impl Store {
         .bind(&req.default_branch)
         .bind(&req.release_base_sha)
         .bind(&req.namespace)
+        // Not in RunRequest: serialized requests participate in coalescing.
+        .bind(crate::telemetry::current_carrier())
         .execute(&mut **tx)
         .await
         .map_err(StoreError::sql)?;
@@ -1321,10 +1323,15 @@ impl Store {
     /// value, so the two cannot disagree — which is exactly what happens when
     /// a crash lands between "last job finished" and "mark the run done".
     pub async fn roll_up_run(&self, run_id: &str) -> Result<RunStatus, StoreError> {
+        // A rollup is not a completion signal: terminal failure can precede
+        // sibling execution and cleanup. Completion spans belong to owners.
+        crate::telemetry::operation("ci.run.rollup", opentelemetry::trace::SpanKind::Internal,
+            crate::telemetry::run_context(self, run_id).await, async {
         let mut tx = self.pool.begin().await.map_err(StoreError::sql)?;
         let status = Self::roll_up_run_in(&mut tx, run_id).await?;
         tx.commit().await.map_err(StoreError::sql)?;
         Ok(status)
+        }).await
     }
 
     pub(crate) async fn roll_up_run_in(
@@ -2933,6 +2940,39 @@ mod tests {
             .expect("connects");
         store.migrate().await.expect("migrations apply");
         store
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL"]
+    async fn trace_context_survives_restart_without_changing_request_identity() {
+        use opentelemetry::trace::{FutureExt as _, TraceContextExt as _};
+        let store = test_store().await;
+        let peer = test_store().await;
+        let request = RunRequest::default();
+        let identity = serde_json::to_value(&request).unwrap();
+        let parent = crate::telemetry::tests::parent("1234567890abcdef1234567890abcdef");
+        let run = crate::vm::new_id();
+        let mut tx = store.pool.begin().await.unwrap();
+        Store::create_run_in(&mut tx, &run, &request, &test_plan())
+            .with_context(parent.clone()).await.unwrap();
+        assert!(peer.get_run(&run).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let restored = crate::telemetry::run_context(&peer, &run).await;
+        assert_eq!(restored.span().span_context(), parent.span().span_context());
+        assert_eq!(serde_json::to_value(&request).unwrap(), identity);
+        let persisted: serde_json::Value = sqlx::query_scalar("SELECT trace_context FROM ci_run WHERE id=$1")
+            .bind(&run).fetch_one(peer.pool()).await.unwrap();
+        assert!(persisted.get("baggage").is_none());
+        let job = peer.jobs_of(&run).await.unwrap().remove(0);
+        // Old ID-only bus envelopes still recover the authoritative parent.
+        let message: crate::bus::JobMessage = serde_json::from_value(serde_json::json!({
+            "run_id": run, "job_id": job.id, "job_key": job.job_key,
+        })).unwrap();
+        assert_eq!(crate::telemetry::run_context(&peer, &message.run_id).await.span().span_context(),
+            parent.span().span_context());
+        assert_eq!(crate::telemetry::job_context(&peer, &message.job_id).await.span().span_context(),
+            parent.span().span_context());
+        sqlx::query("DELETE FROM ci_run WHERE id=$1").bind(&run).execute(store.pool()).await.unwrap();
     }
 
     #[tokio::test]

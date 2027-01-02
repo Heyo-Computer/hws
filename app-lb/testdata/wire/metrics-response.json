@@ -170,6 +170,7 @@
     "queued": 12004,
     "dropped": 3,
     "shipped": 11998,
+    "filtered": 2,
     "failed": 3,
     "healthy": true
   },

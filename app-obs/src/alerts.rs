@@ -529,6 +529,7 @@ pub async fn fleet_evaluator(
     rules: Arc<FleetRules>,
     cache: Arc<tokio::sync::RwLock<Vec<Alert>>>,
     flush: std::time::Duration,
+    monitor: tokio::sync::watch::Sender<i64>,
 ) {
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
     let mut tick = tokio::time::interval(TICK);
@@ -567,6 +568,9 @@ pub async fn fleet_evaluator(
         if done.is_some_and(|d| d >= minute) {
             continue;
         }
+        // Only the lease holder schedules service rules. A slow scan must
+        // never block lease renewal or the legacy webhook path.
+        monitor.send_replace(minute);
         let snapshot = cache.read().await.clone();
         let deadline = held.map(|(_, d)| d);
         let still_holding = || deadline.is_some_and(|d| tokio::time::Instant::now() < d);

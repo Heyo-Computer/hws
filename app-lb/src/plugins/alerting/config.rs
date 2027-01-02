@@ -129,6 +129,9 @@ impl Severity {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
+    /// Evaluated by app-obs, never accepted as a plugin install condition.
+    #[serde(skip)]
+    Monitor,
     /// The deployment has replicas to serve with and none is available.
     NoHealthyReplicas,
     /// Fewer than `n` replicas are available.
@@ -155,6 +158,7 @@ pub enum Condition {
 impl Condition {
     pub fn kind(&self) -> &'static str {
         match self {
+            Condition::Monitor => "monitor",
             Condition::NoHealthyReplicas => "no_healthy_replicas",
             Condition::HealthyReplicasBelow { .. } => "healthy_replicas_below",
             Condition::CreateFailures { .. } => "create_failures",

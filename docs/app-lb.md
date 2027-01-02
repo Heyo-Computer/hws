@@ -793,7 +793,7 @@ With `APP_LB_OBS_URL` set, app-lb pushes four record sources to app-obs, tagged 
 - `job`: every line of build and update output.
 - `security`: alerts.
 
-Records that name no deployment go under `APP_LB_OBS_DEPLOYMENT`. Queues drop records rather than block, so a slow or absent collector costs you telemetry, never traffic.
+Records that name no deployment go under `APP_LB_OBS_DEPLOYMENT`. The manager retries transient failures from a disk journal that survives restarts. Each destination and host pair gets up to 64 MiB or 4,096 batches. Lost acknowledgments can cause duplicates. Full memory queues (`dropped`), journal overflow and permanent rejections (`failed`) cost telemetry without blocking traffic. Namespace exclusions (`filtered`) do not count as failures or make the collector unhealthy.
 
 ## Disk management
 

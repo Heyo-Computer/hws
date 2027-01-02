@@ -35,6 +35,7 @@
 pub mod config;
 pub mod delivery;
 pub mod engine;
+pub mod monitor;
 pub mod operator;
 mod routes;
 #[cfg(test)]

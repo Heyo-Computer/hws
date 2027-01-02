@@ -6,7 +6,7 @@
 //! just wants to emit a line. Being strict here would mostly produce silently
 //! unshipped logs.
 
-use super::{Sink, token_matches};
+use super::{Admission, Sink, token_matches};
 use crate::store::schema::{LogRecord, Record, SecurityRecord, severity_rank};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -106,8 +106,10 @@ pub struct IngestResponse {
     pub accepted: usize,
     /// Queue was full. The sender may retry, but should not assume it will help.
     pub dropped: usize,
-    /// Rejected outright — no usable `deployment`. Retrying will not help.
+    /// All terminal refusals, including filtered rows for older shippers.
     pub rejected: usize,
+    /// Subset of rejected excluded by the fleet namespace install gate.
+    pub filtered: usize,
 }
 
 pub fn router(state: IngestState) -> Router {
@@ -159,12 +161,13 @@ fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
         accepted: 0,
         dropped: 0,
         rejected: 0,
+        filtered: 0,
     };
 
     let mut submit = |record| {
         let (ack, receipt) = tokio::sync::oneshot::channel();
         let result = state.sink.submit(record, scope.map(|k| k.namespace.as_str()), Some(ack));
-        if result == Some(true) { receipts.push(receipt); }
+        if matches!(result, Admission::Accepted) { receipts.push(receipt); }
         result
     };
     for mut incoming in batch.records {
@@ -199,7 +202,7 @@ fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
         if security {
             let finding = security_record(&incoming, &deployment, ts_millis, now, host.clone());
             let first_snapshot = finding.seq <= 1;
-            if submit(Record::Security(finding)) != Some(true) {
+            if !matches!(submit(Record::Security(finding)), Admission::Accepted) {
                 response.dropped += 1;
                 continue;
             }
@@ -228,12 +231,16 @@ fn admit(state: &IngestState, headers: HeaderMap, batch: Batch,
         });
 
         match submit(record) {
-            Some(true) => response.accepted += 1,
+            Admission::Accepted => response.accepted += 1,
             // The finding already has a receipt. A gated or overloaded
             // secondary log copy must not invite a retry of the finding.
             _ if security => response.accepted += 1,
-            Some(false) => response.dropped += 1,
-            None => response.rejected += 1,
+            Admission::Dropped => response.dropped += 1,
+            Admission::Filtered => {
+                response.filtered += 1;
+                response.rejected += 1;
+            }
+            Admission::Rejected => response.rejected += 1,
         }
     }
 
@@ -515,6 +522,26 @@ mod tests {
             parse_ts(Some(&json!(-99_999_999_999i64))),
             Some(-99_999_999_999_000),
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_receipt_distinguishes_namespace_filtering_from_invalid_records() {
+        let directory = Arc::new(crate::namespaces::Directory::new(true));
+        directory.set_namespaces([("web".into(), "shop".into())].into());
+        directory.set_gate(crate::namespaces::Gate::Installed(Default::default()));
+        let (sink, _rx) = Sink::new(8);
+        let state = platform(sink.with_directory(directory));
+        let batch = serde_json::from_value(json!({"records": [
+            {"deployment":"web", "message":"excluded"},
+            {"deployment":"bad/id", "message":"invalid"},
+            {"message":"missing"}
+        ]})).unwrap();
+        let response = ingest(State(state.clone()), auth(), Json(batch)).await.into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"accepted":0, "dropped":0, "rejected":3, "filtered":1}));
+        assert_eq!(state.sink.gated(), 1);
     }
 
     #[tokio::test]

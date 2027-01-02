@@ -241,17 +241,18 @@ async fn run(cfg: Config) {
 
     // A collector that holds only its own host's share answers fleet-wide
     // queries by asking the other members for theirs (see `shards`).
-    let shards = (cfg.scope == config::Scope::Host).then(|| {
-        let shards = Arc::new(shards::Shards::new(
-            &cfg.applb_url,
-            cfg.applb_user.clone(),
-            cfg.applb_password.clone(),
-            cfg.applb_token.clone(),
-            cfg.shard_timeout,
-        ));
-        tokio::spawn(shards.clone().run(cfg.poll_interval));
-        shards
+    let monitor = Arc::new(shards::Shards::new(
+        &cfg.applb_url,
+        cfg.applb_user.clone(),
+        cfg.applb_password.clone(),
+        cfg.applb_token.clone(),
+        cfg.shard_timeout,
+    ));
+    let shards = host_scope.then(|| {
+        tokio::spawn(monitor.clone().run(cfg.poll_interval));
+        monitor.clone()
     });
+    let (minutes, ticks) = tokio::sync::watch::channel(0i64);
     let fleet_rules = shards.as_ref().map(|shards| {
         let rules = Arc::new(alerts::FleetRules::new(shards.clone()));
         tokio::spawn(alerts::keep_fleet_rules(
@@ -265,6 +266,7 @@ async fn run(cfg: Config) {
             rules.clone(),
             alerts.clone(),
             cfg.flush_interval,
+            minutes,
         ));
         rules
     });
@@ -283,7 +285,9 @@ async fn run(cfg: Config) {
         directory,
         shards,
         fleet_rules,
+        monitor: Some(monitor),
     };
+    tokio::spawn(api::monitor::run(api_state.clone(), ticks));
     let api_addr = cfg.api_addr.clone();
     tokio::spawn(async move {
         match tokio::net::TcpListener::bind(&api_addr).await {

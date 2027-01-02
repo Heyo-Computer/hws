@@ -257,7 +257,8 @@ async fn finish(store: &Store, runners: &Runners, vms: &Vms, sandbox: &str, phas
                 })).await?;
         }
     }
-    let job_row = sqlx::query("SELECT run_id,job_key FROM ci_job WHERE id=$1")
+    // Operator recovery also supports schemas predating tracing migration 069.
+    let job_row = sqlx::query("SELECT * FROM ci_job WHERE id=$1")
         .bind(&job).fetch_one(&mut *tx).await?;
     let event = Store::add_event(&mut tx, &job_row.get::<String,_>("run_id"), Some(&job), Some(&job_row.get::<String,_>("job_key")),
         None, "ci.vm.cleanup.v1", "passed", None).await?;
@@ -265,5 +266,21 @@ async fn finish(store: &Store, runners: &Runners, vms: &Vms, sandbox: &str, phas
         .bind(event).bind(sandbox).bind(&runner).bind(attempt).execute(&mut *tx).await?;
     *phase = "commit cleanup";
     tx.commit().await?;
+    // Ending execution is not completion: publish this span only after the
+    // exact VM is gone and the durable ownership-release transaction commits.
+    // Read the context captured under the lock, not a subsequent retry's parent.
+    let trace = crate::telemetry::Span::new(if requeue { "ci.cleanup.complete" } else { "ci.job.complete" },
+        opentelemetry::trace::SpanKind::Internal,
+        &crate::telemetry::from_json(job_row.try_get("trace_context").unwrap_or_default()));
+    trace.attribute("ci.run.id", job_row.get::<String, _>("run_id"));
+    trace.attribute("ci.job.id", job.clone());
+    trace.attribute("ci.completion.source", "vm_cleanup");
+    trace.attribute("ci.attempt", i64::from(attempt));
+    trace.attribute("ci.requeue", requeue);
+    let outcome: String = job_row.get("status");
+    if let Some(status) = JobStatus::parse(&outcome) {
+        trace.attribute("ci.outcome", status.as_str());
+        if status == JobStatus::Failure { trace.failed(); }
+    }
     Ok(true)
 }

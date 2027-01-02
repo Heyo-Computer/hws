@@ -199,6 +199,13 @@ impl LogStats {
     }
 }
 
+enum Admission {
+    Accepted,
+    Dropped,
+    Filtered,
+    Rejected,
+}
+
 impl Sink {
     #[cfg(test)]
     pub fn new(capacity: usize) -> (Self, TestReceiver) {
@@ -238,15 +245,17 @@ impl Sink {
     /// A record the install gate refuses returns `true`: it was handled as
     /// intended, and a sender told otherwise would retry it forever.
     pub fn send(&self, record: Record) -> bool {
-        self.submit(record, None, None).unwrap_or(true)
+        !matches!(self.submit(record, None, None), Admission::Dropped)
     }
 
-    // None is a policy refusal, not a successful write. Internal producers
-    // must not retry it; HTTP can report it separately from overload.
-    fn submit(&self, mut record: Record, scope: Option<&str>, ack: Option<oneshot::Sender<()>>) -> Option<bool> {
+    fn submit(&self, mut record: Record, scope: Option<&str>, ack: Option<oneshot::Sender<()>>) -> Admission {
         if let Some(namespace) = scope {
-            let owner = self.directory.as_ref()?.admit(record.deployment())?;
-            if owner != namespace { return None; }
+            // Do not disclose the install state to a scoped token whose
+            // deployment may have changed owners.
+            let Some(owner) = self.directory.as_ref().and_then(|d| d.admit(record.deployment())) else {
+                return Admission::Rejected;
+            };
+            if owner != namespace { return Admission::Rejected; }
             record.set_namespace(owner);
         } else if record.deployment() == "syslog" {
             record.set_namespace(crate::store::schema::UNATTRIBUTED.into());
@@ -259,7 +268,7 @@ impl Sink {
                     Some(namespace) => record.set_namespace(namespace),
                     None => {
                         self.stats.gated.fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return Admission::Filtered;
                     }
                 }
             }
@@ -267,7 +276,7 @@ impl Sink {
         if crate::store::partition::check_deployment(record.deployment()).is_err()
             || chrono::DateTime::from_timestamp_millis(record.ts_millis()).is_none() {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Admission::Rejected;
         }
         let target = match &mut record {
             Record::Log(r) => {
@@ -298,7 +307,7 @@ impl Sink {
                 stats.dropped += 1;
             }
         }
-        Some(accepted)
+        if accepted { Admission::Accepted } else { Admission::Dropped }
     }
 
     pub fn durability(&self) -> serde_json::Value {

@@ -74,7 +74,16 @@ impl Client {
     /// budget for one. A manager that goes away mid-begin took whatever it
     /// started with it, so the next one is simply asked again.
     pub async fn begin(&self, head: RequestHead) -> Result<(RemoteRequest, RemoteDecision), BeginError> {
+        self.begin_traced(head, None).await
+    }
+
+    pub async fn begin_traced(&self, head: RequestHead, context: Option<&opentelemetry::Context>) -> Result<(RemoteRequest, RemoteDecision), BeginError> {
         let mut wire = WireHead::from_head(&head)?;
+        if let Some(context) = context {
+            let headers = crate::telemetry::inject(context);
+            wire.traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            wire.tracestate = headers.get("tracestate").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        }
         wire.worker_access = self.access.is_some();
         let begin = ClientMessage::Begin(wire);
         if serde_json::to_vec(&begin).map_err(|e| e.to_string())?.len() > MAX_FRAME {
@@ -206,8 +215,8 @@ impl AccessQueue {
     }
 
     // Exactly one outstanding batch per worker. Reconnect on a broken
-    // exchange, never on a completed POST. A crash after acceptance but
-    // before Ack can duplicate this batch; the collector has no dedup key.
+    // exchange. A crash between the journal write and Ack can duplicate
+    // this batch; the collector has no dedup key.
     async fn deliver(path: &std::path::Path, records: Vec<Record>, dropped: &AtomicU64) {
         let batch = ClientMessage::AccessBatch { records, dropped: dropped.swap(0, Ordering::Relaxed) };
         loop {
@@ -448,6 +457,12 @@ enum ServerMessage {
 struct WireHead {
     #[serde(default)]
     worker_access: bool,
+    // Correlation only, separate from the original request and never consumed
+    // by request-control authorization. Optional for rolling worker upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    traceparent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracestate: Option<String>,
     method: String,
     uri: String,
     headers: Vec<(String, Vec<u8>)>,
@@ -459,6 +474,8 @@ impl WireHead {
     fn from_head(head: &RequestHead) -> Result<Self, String> {
         Ok(Self {
             worker_access: false,
+            traceparent: None,
+            tracestate: None,
             method: head.method.to_string(), uri: head.uri.to_string(),
             headers: head.headers.iter().map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())).collect(),
             peer: head.peer.map(|p| p.to_string()), tls_terminated: head.tls_terminated,
@@ -583,10 +600,17 @@ pub async fn serve(
         }
         _ => return Err("request control protocol error: handshake required".into()),
     }
-    let (head, worker_access) = match read_frame::<ClientMessage>(&mut stream).await {
+    let (head, worker_access, mut trace) = match read_frame::<ClientMessage>(&mut stream).await {
         Ok(ClientMessage::Begin(head)) => {
             let worker_access = head.worker_access;
-            (head.into_head()?, worker_access)
+            let mut headers = http::HeaderMap::new();
+            for (name, value) in [("traceparent", &head.traceparent), ("tracestate", &head.tracestate)] {
+                if let Some(value) = value.as_ref().and_then(|v| v.parse::<http::HeaderValue>().ok()) {
+                    headers.insert(name, value);
+                }
+            }
+            let trace = crate::telemetry::Span::new("request control", opentelemetry::trace::SpanKind::Internal, &crate::telemetry::extract(&headers));
+            (head.into_head()?, worker_access, trace)
         }
         Ok(ClientMessage::AccessBatch { records, dropped }) => {
             access_log.as_ref().ok_or("access logging disabled")?.ship_access(records, dropped).await?;
@@ -604,6 +628,7 @@ pub async fn serve(
     });
     let local_access = access_log.as_ref().filter(|_| access.is_none());
     if let Err(error) = send_decision(&mut stream, decision, &state, access).await {
+        trace.finish(None, Some("control disconnected"));
         hold_until_exit(&mut worker_exited, state).await;
         return Err(error);
     }
@@ -614,6 +639,7 @@ pub async fn serve(
     macro_rules! send {
         ($message:expr) => {
             if let Err(error) = write_frame(&mut stream, &$message).await {
+                trace.finish(None, Some("control disconnected"));
                 hold_until_exit(&mut worker_exited, state).await;
                 return Err(error);
             }
@@ -624,6 +650,7 @@ pub async fn serve(
         let message = match read_frame::<ClientMessage>(&mut stream).await {
             Ok(message) => message,
             Err(error) => {
+                trace.finish(None, Some("control disconnected"));
                 hold_until_exit(&mut worker_exited, state).await;
                 return Err(error);
             }
@@ -632,6 +659,7 @@ pub async fn serve(
             ClientMessage::ContinueLogin { body } => {
                 let decision = control.continue_login(&mut state, &body).await;
                 if let Err(error) = send_decision(&mut stream, decision, &state, None).await {
+                    trace.finish(None, Some("control disconnected"));
                     hold_until_exit(&mut worker_exited, state).await;
                     return Err(error);
                 }
@@ -665,15 +693,18 @@ pub async fn serve(
                 }
             }
             ClientMessage::Complete(completion) => {
+                trace.finish(completion.status, completion.error.as_ref().map(|_| "proxy error"));
                 finish(&head, &mut state, &metrics, local_access, security.as_ref(), completion);
                 return write_frame(&mut stream, &ServerMessage::Ack).await;
             }
             ClientMessage::Cancel => {
+                trace.finish(None, Some("cancelled"));
                 state.complete();
                 return write_frame(&mut stream, &ServerMessage::Ack).await;
             }
             ClientMessage::Hello { .. } | ClientMessage::Begin(_) | ClientMessage::AccessBatch { .. } => {
                 let error = protocol_fail(&mut stream, "unexpected request-control message").await.unwrap_err();
+                trace.finish(None, Some("control protocol error"));
                 hold_until_exit(&mut worker_exited, state).await;
                 return Err(error);
             }
@@ -951,6 +982,23 @@ mod tests {
         assert_eq!(copy.headers["x-bytes"].as_bytes(), &[0xff]);
         assert_eq!(copy.peer, head.peer);
         assert_eq!(copy.uri, head.uri);
+    }
+
+    #[test]
+    fn trace_context_is_optional_and_not_request_authority() {
+        let original = head();
+        let wire = WireHead::from_head(&original).unwrap();
+        let old = serde_json::to_value(&wire).unwrap();
+        assert!(old.get("traceparent").is_none());
+        let mut decoded: WireHead = serde_json::from_value(old).unwrap();
+        assert!(decoded.traceparent.is_none());
+        decoded.traceparent = Some("00-1234567890abcdef1234567890abcdef-1122334455667788-01".into());
+        decoded.tracestate = Some("tenant=not-authority".into());
+        let copy = decoded.into_head().unwrap();
+        assert_eq!(copy.headers, original.headers);
+        assert_eq!(copy.uri, original.uri);
+        assert_eq!(copy.peer, original.peer);
+        assert_eq!(copy.tls_terminated, original.tls_terminated);
     }
 
     #[tokio::test]

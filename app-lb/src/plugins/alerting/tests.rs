@@ -151,6 +151,127 @@ async fn call(f: &Fixture, ns: &str, method: &str, uri: &str, body: Value) -> (S
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+fn monitor_rule(receiver: &str) -> Value {
+    json!({"name":"High errors", "service":"web", "environment":"prod", "enabled":true,
+        "severity":"critical", "sustain_minutes":1, "repeat_minutes":1, "receiver":receiver,
+        "query":{"metric":"errors", "threshold":42}})
+}
+
+#[tokio::test]
+async fn monitor_dashboard_only_survives_restart_and_fences_edits() {
+    use crate::fleet_store::FileCollection;
+    let f = fixture().await;
+    let open = || monitor::Monitor::new(
+        Arc::new(FileCollection::new(f.state_dir.join("monitor"), ".json", FileOptions::SYNCED)),
+        f.secrets.clone(),
+    );
+    let m = open();
+    let create = |rule| json!({"action":"create", "namespace":"a", "rule":rule});
+    assert_eq!(m.handle(&f.host, create(monitor_rule("ops"))).unwrap_err().0, StatusCode::BAD_REQUEST);
+    for (key, value) in [("severity", json!("info")), ("sustain_minutes", json!(1441)),
+        ("repeat_minutes", json!(0)), ("repeat_minutes", json!(10081)), ("receiver", json!(["ops"]))] {
+        let mut bad = monitor_rule("");
+        bad[key] = value;
+        assert_eq!(m.handle(&f.host, create(bad)).unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+    let mut rule = monitor_rule("");
+    let row = m.handle(&f.host, create(rule.clone())).unwrap();
+    let (id, rev) = (&row["id"], &row["revision"]);
+    assert_eq!(m.handle(&f.host, json!({"action":"all"})).unwrap(), json!({
+        "rules":[{"id":id, "revision":rev, "namespace":"a", "rule":rule}]
+    }));
+    let tick = |minute: u64, unknown: bool| json!({"action":"evaluate", "namespace":"a", "id":id,
+        "revision":rev, "minute":minute*60_000, "summary":"too many errors", "unknown":unknown});
+    let list = json!({"action":"list", "namespace":"a"});
+    assert_eq!(m.handle(&f.host, list.clone()).unwrap()["rules"][0]["unknown"], true);
+    m.handle(&f.host, tick(1, false)).unwrap();
+    m.handle(&f.host, tick(2, true)).unwrap();
+    drop(m);
+    let m = open();
+    let unknown = m.handle(&f.host, list.clone()).unwrap();
+    assert!(unknown["rules"][0]["incident"].is_null());
+    assert_eq!(unknown["rules"][0]["unknown"], true);
+    m.handle(&f.host, tick(3, false)).unwrap();
+    drop(m);
+    let m = open();
+    let call = |req| m.handle(&f.host, req).unwrap();
+    let pending = call(list.clone());
+    assert_eq!(pending["rules"][0]["rule"], rule);
+    assert_eq!(pending["rules"][0]["unknown"], false);
+    assert_eq!(pending["rules"][0]["incident"]["status"], "pending");
+    call(tick(4, false));
+    call(tick(5, true));
+    assert_eq!(call(tick(4, false))["applied"], false);
+    let firing = call(list.clone());
+    assert_eq!(firing["rules"][0]["unknown"], true);
+    assert_eq!(firing["rules"][0]["incident"]["status"], "firing");
+    let mut ack = json!({"namespace":"a", "action":"ack", "id":id, "revision":rev, "fingerprint":"wrong"});
+    assert_eq!(m.handle(&f.host, ack.clone()).unwrap_err().0, StatusCode::CONFLICT);
+    ack["fingerprint"] = firing["rules"][0]["incident"]["fingerprint"].clone();
+    call(ack);
+    call(tick(6, false));
+    assert_eq!(call(list.clone())["rules"][0]["incident"]["last_notified_at"], 240);
+    rule["enabled"] = json!(false);
+    let disabled = call(json!({"action":"update", "namespace":"a", "id":id, "revision":rev, "rule":rule}));
+    assert!(disabled["incident"].is_null());
+    assert_eq!(disabled["history"][0]["status"], "resolved");
+    assert_eq!(call(json!({"action":"all"}))["rules"], json!([]));
+    assert_eq!(m.handle(&f.host, tick(7, false)).unwrap_err().0, StatusCode::CONFLICT);
+    let mut delete = json!({"action":"delete", "namespace":"b", "id":id, "revision":disabled["revision"]});
+    assert_eq!(m.handle(&f.host, delete.clone()).unwrap_err().0, StatusCode::NOT_FOUND);
+    delete["namespace"] = json!("a");
+    call(delete);
+    assert_eq!(call(list)["rules"], json!([]));
+}
+
+#[tokio::test]
+async fn monitor_notifies_only_its_installed_receiver_once_across_evaluators() {
+    use crate::fleet_store::FileCollection;
+    let f = fixture().await;
+    let (rx, url) = receiver(vec![]).await;
+    f.secrets.put(SecretSpec {
+        id: "hook".into(), namespace: "a".into(), description: None,
+        data: [("key".into(), "signing-key".into())].into(), updated_at: 0,
+    });
+    f.host.install(PLUGIN_ID, "a", json!({"receivers":[{"id":"ops", "url":url, "format":"slack",
+        "secret":{"secret":"hook", "key":"key"}}]}), None).await.unwrap();
+    let store = Arc::new(FileCollection::new(f.state_dir.join("monitor"), ".json", FileOptions::SYNCED));
+    let a = monitor::Monitor::new(store.clone(), f.secrets.clone());
+    let b = monitor::Monitor::new(store.clone(), f.secrets.clone());
+    let mut rule = monitor_rule("ops");
+    rule["sustain_minutes"] = json!(0);
+    let create = |ns: &str| json!({"action":"create", "namespace":ns, "rule":rule});
+    assert_eq!(a.handle(&f.host, create("b")).unwrap_err().0, StatusCode::BAD_REQUEST);
+    let row = a.handle(&f.host, create("a")).unwrap();
+    let (id, rev) = (&row["id"], &row["revision"]);
+    let silence = |until: u64| json!({"action":"silence", "namespace":"a", "id":id, "revision":rev, "until":until});
+    let tick = |minute: u64| json!({"action":"evaluate", "namespace":"a", "id":id,
+        "revision":rev, "minute":minute*60_000, "summary":"too many errors", "unknown":false});
+    a.handle(&f.host, silence(now_secs()+3600)).unwrap();
+    a.handle(&f.host, tick(1)).unwrap();
+    assert_eq!(b.handle(&f.host, silence(0)).unwrap()["incident"]["notified"], false);
+    // Simulate the writer disappearing after the incident reached disk but
+    // before dispatch. A second evaluator sees both the minute and the job.
+    store.fail_after_rename.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(a.handle(&f.host, tick(2)).unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(a);
+    assert!(rx.seen.lock().unwrap().is_empty());
+    assert_eq!(b.handle(&f.host, tick(2)).unwrap()["applied"], false);
+    b.handle(&f.host, json!({"action":"all"})).unwrap();
+    let c = monitor::Monitor::new(store.clone(), f.secrets.clone());
+    c.handle(&f.host, json!({"action":"all"})).unwrap();
+    let mut recover = tick(3);
+    recover["summary"] = Value::Null;
+    b.handle(&f.host, recover).unwrap();
+    wait_for(|| rx.seen.lock().unwrap().len() >= 2).await;
+    let seen = rx.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0["x-heyo-event"], "alert.firing");
+    assert!(seen[0].0.contains_key("x-heyo-signature"));
+    assert!(seen[0].1["text"].as_str().unwrap().contains("High errors"));
+    assert_eq!(seen[1].0["x-heyo-event"], "alert.resolved");
+}
+
 #[tokio::test]
 async fn a_down_deployment_fires_a_signed_webhook_and_resolves() {
     let f = fixture().await;

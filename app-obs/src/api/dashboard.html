@@ -171,11 +171,33 @@
   .log-hit pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
   .log-hit summary { cursor: pointer; color: var(--text-2); }
   .controls[hidden], #tables[hidden] { display: none; }
-  @media (max-width: 740px) {
-    #log-query { flex-basis: 100%; font-size: 16px; }
+  #view-alerts [hidden] { display: none; }
+  #view-alerts { overflow-wrap: anywhere; }
+  #view-alerts .card { margin: 14px 0; font-size: 13px; }
+  #view-alerts .controls { margin: 12px 0; }
+  #view-alerts summary { cursor: pointer; }
+  #view-alerts button:disabled { opacity: .55; cursor: default; }
+  #view-alerts [role=alert]:not(:empty) { border-left: 3px solid var(--critical); padding: 10px; }
+  #alert-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+  .alert-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 12px; margin: 14px 0; }
+  .alert-grid label { display: grid; gap: 5px; min-width: 0; color: var(--text-2); }
+  .alert-grid .text { min-width: 0; width: 100%; }
+  #alert-expression { grid-column: 1 / -1; }
+  #alert-list [data-status=firing] { color: var(--critical); }
+  #alert-list [data-status=pending], #alert-list [data-status=unknown] { color: var(--warning); }
+  /* This dashboard has no menu toggle; keep the navigation reachable. */
+  @media (max-width: 860px) {
     .wrap .topbar { flex-wrap: wrap; height: auto; padding: 10px 0; }
+    .wrap .topbar-nav {
+      position: static; display: flex; flex: 1 1 auto; flex-direction: row; align-items: center;
+      overflow-x: auto; background: none; box-shadow: none; border: 0;
+    }
+    .wrap .topbar-nav a { border-top: 0; }
     .wrap .topbar-right { flex-wrap: wrap; }
     .wrap .topbar-user { display: none; }
+  }
+  @media (max-width: 740px) {
+    #log-query { flex-basis: 100%; font-size: 16px; }
     #windows { flex-wrap: wrap; }
   }
   .row {
@@ -293,6 +315,7 @@
        clock stopped would be a worse trade than a slightly fuller bar. -->
   <nav class="topbar-nav">
     <span class="sub" id="subtitle">logs and metrics</span>
+    <a href="#/alerts" id="alerts-tab">Alerts</a>
   </nav>
   <div class="topbar-right">
     <span class="pill"><span class="dot" id="livedot"></span><span id="updated">loading…</span></span>
@@ -334,6 +357,7 @@
         placeholder='message:"phrase" AND level:(error OR warn)' autocomplete="off" spellcheck="false" required>
       <button class="ghost" id="log-search-submit" type="submit">Search logs</button>
       <button class="ghost" id="log-search-clear" type="button">Clear</button>
+      <button class="ghost" id="log-create-alert" type="button">Create alert</button>
     </div>
     <div class="note" id="log-search-help">Lucene examples: <code>message:"phrase" AND level:(error OR warn)</code> ·
       <code>service:foo* AND NOT level:debug</code> · <code>fields.account_id:12?</code> · <code>trace_id:abc*</code>.
@@ -343,6 +367,55 @@
   </form>
   <nav id="services" aria-label="Services">Loading services…</nav>
   <p class="section-title"><a href="#/fleet">Browse infrastructure →</a></p>
+</section>
+
+<section class="view" id="view-alerts" aria-labelledby="alerts-title">
+  <h1 class="service-heading" id="alerts-title">Alerts</h1>
+  <form class="controls" id="alert-scope">
+    <label id="alert-operator" hidden>Namespace <input class="text" id="alert-namespace" required value="default" pattern=".*\S.*"></label>
+    <button class="ghost" type="submit" id="alert-refresh">Refresh</button>
+    <button class="ghost" type="button" id="alert-new" disabled>Create alert</button>
+  </form>
+  <div id="alert-status" role="status"></div>
+  <div id="alert-load-error" role="alert"></div>
+  <form class="card" id="alert-editor" hidden>
+    <fieldset id="alert-fields">
+      <legend id="alert-heading"></legend>
+      <div class="alert-grid">
+        <label>Service<select class="text" name="service" required></select></label>
+        <label>Environment<select class="text" name="environment" required></select></label>
+        <label>Region<select class="text" name="region"></select></label>
+        <label id="alert-instance">Instance (optional)<input class="text" name="instance" placeholder="Backend ID"></label>
+      </div>
+      <div class="alert-grid">
+        <label>Rule name<input class="text" name="name" required pattern=".*\S.*"></label>
+        <label>Signal<select class="text" name="metric"></select></label>
+        <label>Comparison<select class="text" name="comparison">
+          <option value="gt">Greater than</option><option value="gte">At least</option>
+          <option value="lt">Less than</option><option value="lte">At most</option>
+        </select></label>
+        <label>Threshold<input class="text" name="threshold" type="number" step="any" required value="0"></label>
+        <label id="alert-expression">Log search expression<input class="text" name="expression" placeholder="*" spellcheck="false"></label>
+      </div>
+      <div class="alert-grid">
+        <label>Window (minutes)<input class="text" name="window_minutes" type="number" required min="1" max="1440" value="5"></label>
+        <label>Sustain (minutes)<input class="text" name="sustain_minutes" type="number" required min="0" max="1440" value="0"></label>
+        <label>Repeat (minutes)<input class="text" name="repeat_minutes" type="number" required min="1" max="10080" value="60"></label>
+        <label>Severity<select class="text" name="severity"><option value="warning">Warning</option><option value="critical">Critical</option></select></label>
+        <label>Receiver<select class="text" name="receiver"></select></label>
+      </div>
+      <label><input type="checkbox" name="enabled" checked> Enabled</label>
+      <div class="controls">
+        <button class="ghost" type="submit" id="alert-save">Save alert</button>
+        <button class="ghost" type="submit" value="1">Preview 1 day</button>
+        <button class="ghost" type="submit" value="7">Preview 7 days</button>
+        <button class="ghost" type="button" id="alert-cancel">Cancel</button>
+      </div>
+      <div id="alert-preview" role="status"></div>
+    </fieldset>
+  </form>
+  <div id="alert-action-error" role="alert"></div>
+  <div id="alert-list"></div>
 </section>
 
 <section class="view" id="view-fleet">
@@ -826,8 +899,14 @@ function legend(series) {
 
 /* ---------- fetching ---------- */
 
-async function api(path) {
-  const r = await fetch(path, { headers: { accept: "application/json" }, cache: "no-store" });
+async function api(path, payload) {
+  const options = { headers: { accept: "application/json" }, cache: "no-store" };
+  if (payload) {
+    options.method = "POST";
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(payload);
+  }
+  const r = await fetch(path, options);
   if (!r.ok) {
     let detail = `HTTP ${r.status}`;
     try {
@@ -1495,13 +1574,254 @@ $("log-rows").addEventListener("click", async (e) => {
   if (pre) pre.hidden = !pre.hidden;
 });
 
+/* ---------- service alerts ---------- */
+
+const signals = {
+  log_count: "Matching log count", log_rate: "Matching log rate", heartbeat: "Heartbeat · no matching logs",
+  missing_logs: "No log telemetry", missing_metrics: "No metric telemetry",
+  requests_per_second: "Requests / second", error_percent: "Errors (%)", cpu_percent: "CPU (%)",
+  memory_bytes: "Memory (bytes)", ready: "Ready", healthy: "Healthy replicas", latency_p99_ms: "p99 latency (ms)",
+};
+const logSignal = metric => ["log_count", "log_rate", "heartbeat"].includes(metric);
+const absenceSignal = metric => ["heartbeat", "missing_logs", "missing_metrics"].includes(metric);
+const editor = $("alert-editor"), fields = editor.elements;
+const namespaceInput = $("alert-namespace"), alertList = $("alert-list");
+let alertNamespace = NS || "default", monitor = null, editing = null, searchDraft = null;
+let posting = false;
+$("alert-operator").hidden = !!NS;
+namespaceInput.value = alertNamespace;
+for (const [key, label] of Object.entries(signals)) fields.metric.add(new Option(label, key));
+
+function alertOptions(select, values, prompt, selected, keepMissing) {
+  const names = new Set(values.filter(Boolean));
+  if (keepMissing && selected) names.add(selected);
+  select.replaceChildren(new Option(prompt, ""), ...[...names].sort().map(n => new Option(n, n)));
+  select.value = names.has(selected) ? selected : "";
+}
+
+function alertTargets(seed = {}, keepMissing = false) {
+  const service = monitor.targets.filter(t => t.service === fields.service.value);
+  alertOptions(fields.environment, service.map(t => t.environment), "Choose environment", seed.environment, keepMissing);
+  const environment = service.filter(t => t.environment === fields.environment.value);
+  alertOptions(fields.region, environment.map(t => t.region), "All regions", seed.region, keepMissing);
+}
+
+function alertSignal() {
+  const metric = fields.metric.value;
+  $("alert-expression").hidden = !logSignal(metric);
+  $("alert-instance").hidden = !logSignal(metric) && !["cpu_percent", "memory_bytes"].includes(metric);
+  for (const field of [fields.threshold, fields.comparison]) {
+    field.disabled = field.parentElement.hidden = absenceSignal(metric);
+  }
+}
+fields.metric.onchange = alertSignal;
+fields.service.onchange = () => alertTargets({environment: searchDraft?.environment});
+fields.environment.onchange = () => alertTargets({environment: fields.environment.value});
+editor.oninput = () => { $("alert-preview").textContent = ""; };
+
+function openAlert(entry) {
+  // Keep the revision that supplied the form, even if a poll sees a newer one.
+  editing = entry ? {id: entry.id, revision: entry.revision} : null;
+  const seed = entry?.rule || searchDraft || {};
+  editor.reset();
+  alertOptions(fields.service, monitor.targets.map(t => t.service), "Choose service", seed.service, editing);
+  alertTargets(seed, editing);
+  alertOptions(fields.receiver, monitor.receivers, "Dashboard only", seed.receiver, editing);
+  for (const key of ["name", "metric", "comparison", "threshold", "expression", "instance",
+      "window_minutes", "sustain_minutes", "repeat_minutes", "severity"]) {
+    if (seed[key] != null) fields[key].value = seed[key];
+  }
+  fields.enabled.checked = seed.enabled ?? true;
+  alertSignal();
+  $("alert-heading").textContent = `${entry ? "Edit" : "Create"} alert · ${alertNamespace}`;
+  $("alert-preview").textContent = $("alert-action-error").textContent = "";
+  editor.hidden = false;
+  alertList.hidden = true;
+  $("alert-new").disabled = true;
+  fields.service.focus();
+}
+
+function closeAlert() {
+  editing = searchDraft = null;
+  editor.hidden = true;
+  alertList.hidden = false;
+  $("alert-new").disabled = !monitor?.targets.length;
+  $("alert-action-error").textContent = "";
+}
+
+$("alert-new").onclick = () => openAlert(null);
+$("alert-cancel").onclick = () => { closeAlert(); $("alert-new").focus(); };
+$("log-create-alert").onclick = () => {
+  searchDraft = {...searchScope(), expression: $("log-query").value.trim() || "*"};
+  location.hash = "/alerts";
+};
+
+function incidentInfo(a) {
+  const times = [["Pending", a.pending_since], ["Started", a.started_at], ["Resolved", a.resolved_at],
+    ["Last notified", a.last_notified_at], ["Acknowledged", a.acked_at]]
+    .filter(([, time]) => time != null).map(([label, time]) => `${label} ${fmtStamp(time * 1000)}`);
+  return `<p><strong>${esc(a.status)}</strong> · ${esc(a.summary || a.condition)}<br>
+    ${esc([...times, a.acked_by, a.ack_comment].filter(Boolean).join(" · "))}</p>`;
+}
+
+function alertCard({rule: r, incident, history, unknown, silenced_until}, index) {
+  const status = !r.enabled ? "disabled" : unknown ? "unknown" : incident?.status || "normal";
+  const silenced = silenced_until > Date.now() / 1000;
+  const scope = [r.service, r.environment, r.region || "All regions", r.instance].filter(Boolean).join(" · ");
+  const comparison = {gt: ">", gte: "≥", lt: "<", lte: "≤"}[r.comparison];
+  const condition = signals[r.metric] + (absenceSignal(r.metric) ? "" : ` ${comparison} ${r.threshold}`);
+  const params = new URLSearchParams({environment: r.environment, region: r.region});
+  const service = `#/s/${encodeURIComponent(r.service)}?`;
+  const metrics = service + params;
+  const clauses = [`(${r.expression || "*"})`];
+  if (!NS) clauses.push(`namespace:${JSON.stringify(alertNamespace)}`);
+  if (r.instance) clauses.push(`backend:${JSON.stringify(r.instance)}`);
+  params.set("q", clauses.join(" AND "));
+  const button = (action, label) => `<button class="ghost" data-action="${action}">${label}</button>`;
+  return `<article class="card" data-index="${index}">
+    <strong>${esc(r.name)}</strong> · <strong data-status="${esc(status)}">${esc(status)}</strong> · ${esc(r.severity)}
+    ${silenced ? ` · Silenced until ${esc(fmtStamp(silenced_until * 1000))}` : ""}
+    <p>${esc(scope)} · ${esc(condition)} over ${esc(r.window_minutes)} min
+      ${r.expression ? `<br><code>${esc(r.expression)}</code>` : ""}</p>
+    <div class="note">Sustain ${esc(r.sustain_minutes)} min · Repeat ${esc(r.repeat_minutes)} min · ${esc(r.receiver || "Dashboard only")}</div>
+    ${incident ? incidentInfo(incident) : ""}
+    <div class="controls">
+      ${incident?.status === "firing" && !incident.acked_at && !incident.acked_by ? button("ack", "Acknowledge") : ""}
+      ${silenced ? button("clear", "Clear silence") : button("silence", "Silence 1 hour")}
+      ${button("edit", "Edit")} ${button("update", r.enabled ? "Disable" : "Enable")} ${button("delete", "Delete")}
+      <a href="${esc(service + params)}">Logs</a><a href="${esc(metrics)}">Service metrics</a>
+    </div>
+    <details><summary>Incident history (${history.length})</summary>${history.map(incidentInfo).join("") || "No past incidents."}</details>
+  </article>`;
+}
+
+async function loadAlerts(current) {
+  if (posting) return;
+  try {
+    const data = await api(`api/monitor?${new URLSearchParams({namespace: alertNamespace})}`);
+    if (!current() || posting) return;
+    if (![data.rules, data.receivers, data.targets].every(Array.isArray)) throw new Error("Invalid monitor response");
+    // Don't replace focused controls or collapse history on every poll.
+    const expired = monitor?.rules.some(({silenced_until}, i) => silenced_until && silenced_until <= Date.now() / 1000
+      && alertList.children[i]?.querySelector('[data-action="clear"]'));
+    if (expired || JSON.stringify(data.rules) !== JSON.stringify(monitor?.rules)) {
+      const expanded = new Set([...alertList.querySelectorAll("details[open]")].map(d => monitor.rules[d.parentElement.dataset.index].id));
+      alertList.innerHTML = data.rules.map(alertCard).join("") || "No alert rules yet.";
+      alertList.querySelectorAll("details").forEach((d, i) => { d.open = expanded.has(data.rules[i].id); });
+    }
+    monitor = data;
+    $("alert-load-error").textContent = data.targets.length ? "" : "No service targets in this namespace. Creation unavailable.";
+    $("alert-new").disabled = !data.targets.length || !editor.hidden;
+    if (searchDraft && editor.hidden && data.targets.length) openAlert(null);
+    stamp(Date.now());
+  } catch (e) {
+    if (!current() || posting) return;
+    $("livedot").className = "dot dead";
+    $("alert-load-error").textContent = `Could not load alerts: ${e.message}. ${monitor ? "Showing the last refresh. " : ""}Use Refresh to retry.`;
+  }
+}
+
+function resetAlerts() {
+  monitor = null;
+  alertList.replaceChildren();
+  $("alert-load-error").textContent = "";
+  $("alert-status").textContent = `Namespace: ${alertNamespace}`;
+  $("alert-new").disabled = true;
+}
+
+$("alert-scope").onsubmit = e => {
+  e.preventDefault();
+  const next = NS || namespaceInput.value.trim();
+  if (next !== alertNamespace) {
+    if (!editor.hidden && !confirm("Switch namespace and discard unsaved changes?")) {
+      namespaceInput.value = alertNamespace;
+      return;
+    }
+    const draft = searchDraft;
+    closeAlert();
+    searchDraft = draft;
+    alertNamespace = next;
+    resetAlerts();
+  }
+  refresh();
+};
+
+async function alertAction(action, params) {
+  if (posting) return;
+  if (namespaceInput.value.trim() !== alertNamespace) {
+    $("alert-action-error").textContent = "Namespace changed. Use Refresh before continuing.";
+    return;
+  }
+  const route = state.route;
+  posting = true;
+  $("alert-action-error").textContent = "";
+  $("alert-status").textContent = `Working… · ${alertNamespace}`;
+  $("alert-fields").disabled = namespaceInput.disabled = $("alert-refresh").disabled = true;
+  $("alert-new").disabled = alertList.inert = true;
+  try {
+    const result = await api("api/monitor", {namespace: alertNamespace, action, ...params});
+    if (route !== state.route) return;
+    if (result?.error) throw new Error(result.error);
+    if (action === "preview") {
+      $("alert-preview").textContent = `Last ${params.days}d · Fires: ${result.fires} · Evaluated: ${result.evaluated_minutes} min · Unknown: ${result.unknown_minutes} min`;
+      $("alert-status").textContent = `Namespace: ${alertNamespace}`;
+    } else {
+      closeAlert();
+      $("alert-status").textContent = `Changes saved · ${alertNamespace}`;
+    }
+  } catch (e) {
+    if (route !== state.route) return;
+    $("alert-status").textContent = `Namespace: ${alertNamespace}`;
+    $("alert-action-error").textContent = `Could not confirm ${action}: ${e.message}. Refresh to check the latest rule before retrying.`;
+  } finally {
+    posting = false;
+    $("alert-fields").disabled = namespaceInput.disabled = $("alert-refresh").disabled = alertList.inert = false;
+    $("alert-new").disabled = !editor.hidden || !monitor?.targets.length;
+    if (state.route.view === "alerts") refresh();
+  }
+}
+
+editor.onsubmit = e => {
+  e.preventDefault();
+  const rule = Object.fromEntries(new FormData(editor));
+  rule.name = rule.name.trim();
+  rule.enabled = fields.enabled.checked;
+  rule.expression = logSignal(rule.metric) ? rule.expression.trim() : "";
+  rule.instance = $("alert-instance").hidden ? "" : rule.instance.trim();
+  rule.comparison = fields.comparison.value;
+  rule.threshold = Number(fields.threshold.value);
+  for (const key of ["window_minutes", "sustain_minutes", "repeat_minutes"]) rule[key] = Number(rule[key]);
+  const days = Number(e.submitter?.value);
+  if (days) alertAction("preview", {rule, days});
+  else alertAction(editing ? "update" : "create", {...editing, rule});
+};
+
+alertList.onclick = e => {
+  const action = e.target.dataset.action;
+  if (!action || posting) return;
+  const entry = monitor.rules[e.target.closest("article").dataset.index];
+  if (action === "edit") return openAlert(entry);
+  const {id, revision, rule, incident} = entry;
+  const params = {id, revision};
+  if (action === "delete" && !confirm(`Delete alert “${rule.name}” in ${alertNamespace}?`)) return;
+  if (action === "update") params.rule = {...rule, enabled: !rule.enabled};
+  if (action === "ack") params.fingerprint = incident.fingerprint;
+  if (action === "clear") return alertAction("silence", {...params, until: 0});
+  if (action === "silence") params.until = Math.floor(Date.now() / 1000) + 3600;
+  alertAction(action, params);
+};
+
 /* ---------- routing and polling ---------- */
 
 function parseRoute() {
   const hash = location.hash.replace(/^#/, "");
+  if (hash === "/alerts") return {view: "alerts"};
   const service = hash.match(/^\/s\/([^?]+)(?:\?(.*))?$/);
-  if (service) return { view: "service", id: decodeURIComponent(service[1]),
-    environment: new URLSearchParams(service[2]).get("environment") || "" };
+  if (service) {
+    const params = new URLSearchParams(service[2]);
+    return { view: "service", id: decodeURIComponent(service[1]), environment: params.get("environment") || "",
+      region: params.get("region"), q: params.get("q") };
+  }
   // `#/d/<id>` or `#/d/<id>?backend=<sandbox>` — the second form is how the
   // host-sandbox table lands on one sandbox's logs in one click.
   const detail = hash.match(/^\/d\/([^?]+)(?:\?(.*))?$/);
@@ -1520,6 +1840,7 @@ async function refresh() {
   const request = ++refreshRequest;
   const current = () => request === refreshRequest;
   const route = state.route;
+  if (route.view === "alerts") return loadAlerts(current);
   const view = $("view-" + route.view);
   view.classList.add("busy");
   try {
@@ -1579,18 +1900,29 @@ function show() {
   const detail = state.route.view === "detail";
   const service = state.route.view === "service";
   const directory = state.route.view === "services";
+  const alerts = state.route.view === "alerts";
+  $("view-alerts").classList.toggle("on", alerts);
+  $("alerts-tab").setAttribute("aria-current", alerts ? "page" : "false");
+  $("time-controls").hidden = alerts;
+  if (!alerts) closeAlert();
   $("view-services").classList.toggle("on", directory);
   $("view-fleet").classList.toggle("on", state.route.view === "fleet");
   $("view-service").classList.toggle("on", service);
-  $("tables").hidden = service || directory;
+  $("tables").hidden = service || directory || alerts;
   resetSearch();
   $("log-query").value = "";
   $("view-detail").classList.toggle("on", detail);
   $("updated").textContent = "loading…";
-  if (service) {
+  if (alerts) {
+    $("subtitle").innerHTML = `<a href="#/">← Services</a>`;
+    namespaceInput.value = alertNamespace;
+    resetAlerts();
+  } else if (service) {
     $("subtitle").innerHTML = `<a href="#/">← Services</a>`;
     $("service-title").textContent = `${state.route.id} · ${state.route.environment}`;
     $("service-region").innerHTML = `<option value="">All regions</option>`;
+    if (state.route.region) $("service-region").add(new Option(state.route.region, state.route.region, true, true));
+    if (state.route.q) $("log-query").value = submittedQuery = state.route.q;
     $("service-result").textContent = "Loading service…";
   } else if (detail) {
     $("subtitle").innerHTML = `<a href="#/">Services</a> › <a href="#/fleet">Infrastructure</a> › ${esc(state.route.id)}`;

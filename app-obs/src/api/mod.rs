@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(crate) mod monitor;
 mod security;
 mod services;
 
@@ -112,6 +113,7 @@ pub struct ApiState {
     /// The alert rules as fleet state, with per-host collectors. `None`
     /// keeps them in `alerts_file`.
     pub fleet_rules: Option<Arc<crate::alerts::FleetRules>>,
+    pub monitor: Option<Arc<Shards>>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -128,6 +130,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/deployments/{id}/logs", get(logs))
         .route("/api/deployments/{id}/errors", get(minute_errors))
         .route("/api/alerts", get(list_alerts).post(create_alert))
+        .route("/api/monitor", get(monitor::list).post(monitor::change))
+        .route("/api/monitor/part", get(monitor::part))
+        .route("/ns/{ns}/api/monitor", get(monitor::list).post(monitor::change))
         .route("/api/alerts/{id}", delete(delete_alert))
         .route("/api/security/events", get(security::events))
         .route("/api/security/summary", get(security::summary))
@@ -1744,6 +1749,7 @@ mod tests {
                         errors: 0,
                     },
                     latency_ms: Histogram {
+                        buckets: vec![],
                         count: 0,
                         sum: 0,
                         p50: 0.0,
@@ -1876,6 +1882,7 @@ mod tests {
                     errors: 0,
                 },
                 latency_ms: Histogram {
+                    buckets: vec![],
                     count: 0,
                     sum: 0,
                     p50: 0.0,
@@ -2141,6 +2148,7 @@ mod ns_tests {
             directory,
             shards: None,
             fleet_rules: None,
+            monitor: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2209,6 +2217,16 @@ mod ns_tests {
     async fn namespace_alerts_are_private_and_aim_only_outward() {
         let (base, dir) = serve("alerts").await;
         let client = reqwest::Client::new();
+        let monitor = format!("{base}/ns/team-a/api/monitor");
+        assert_eq!(client.get(&monitor).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&base, "/ns/team-a/api/monitor?namespace=team-b").await.0, 403);
+        for (action, ns, code) in [("all", "team-a", 400), ("evaluate", "team-a", 400),
+            ("preview", "team-b", 403), ("ack", "team-b", 403), ("create", "team-b", 403)] {
+            let r = client.post(&monitor).bearer_auth(TOKEN)
+                .json(&serde_json::json!({"action":action,"namespace":ns,"id":"id","revision":"rev"}))
+                .send().await.unwrap();
+            assert_eq!(r.status().as_u16(), code, "{action}");
+        }
         let post = |ns: &str, body: serde_json::Value| {
             client
                 .post(format!("{base}/ns/{ns}/api/alerts"))
@@ -2399,6 +2417,7 @@ mod shard_tests {
             directory,
             shards,
             fleet_rules: None,
+            monitor: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2958,6 +2977,7 @@ mod fleet_alert_tests {
             directory,
             shards: Some(shards.clone()),
             fleet_rules: Some(rules.clone()),
+            monitor: Some(shards.clone()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
