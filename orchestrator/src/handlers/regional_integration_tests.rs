@@ -1074,7 +1074,9 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             let generation=db.query_one(Statement::from_string(DbBackend::Postgres,
                 "SELECT generation FROM service_active_regional_policies WHERE service_id='smoke'")).await?.unwrap().try_get("","generation")?;
             let recovery=super::regional_recovery::Request {recovery_id:"gateway-recovery".into(),expected_generation:generation};
-            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery).await.is_err(),
+            // Recovery owns its network/transaction future separately from
+            // this large whole-lifecycle scenario's debug-mode stack frame.
+            assert!(Box::pin(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery)).await.is_err(),
                 "recovery cannot race a running application");
             let old_boot=participants[0].boot_id.clone();
             proxies.0[0].kill()?; proxies.0[0].wait()?;
@@ -1108,12 +1110,12 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             assert_eq!(early.status(),StatusCode::CONFLICT,"surviving old workers must block recovery even with zero new counters");
             assert!(early.text().await?.contains("predecessor forwarding worker"));
             let invalid=super::regional_recovery::Request {expected_generation:generation-1,..recovery.clone()};
-            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid).await.is_err());
+            assert!(Box::pin(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid)).await.is_err());
             let mut receipt=None;
             // The worker allows ten seconds to drain, then up to sixty for
             // shutdown. Recovery must observe exit, not shorten that contract.
             for _ in 0..450 {
-                match super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery).await {
+                match Box::pin(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery)).await {
                     Ok(value)=>{receipt=Some(value);break;},
                     Err(error)=>last_error=format!("{error:#}"),
                 }
@@ -1121,9 +1123,9 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             }
             let receipt=receipt.with_context(||format!("cold recovery failed: {last_error}"))?;
             assert_eq!(receipt["proofs"].as_array().unwrap().len(),1);
-            assert_eq!(receipt,super::regional_recovery::recover(&unavailable,&restarted,"smoke","full-forward",&recovery).await?,
+            assert_eq!(receipt,Box::pin(super::regional_recovery::recover(&unavailable,&restarted,"smoke","full-forward",&recovery)).await?,
                 "completed recovery retries must not repeat remote work");
-            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid).await.is_err());
+            assert!(Box::pin(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid)).await.is_err());
             assert!(service_discovery::read_regional_snapshot(&db,"smoke","eu1","eu1",&old_boot).await.is_err(),
                 "predecessor remains revoked after replacement authorization");
             participants[0].boot_id=new_boot;
