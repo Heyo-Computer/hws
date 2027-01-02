@@ -1580,7 +1580,7 @@ const signals = {
   log_count: "Matching log count", log_rate: "Matching log rate", heartbeat: "Heartbeat · no matching logs",
   missing_logs: "No log telemetry", missing_metrics: "No metric telemetry",
   requests_per_second: "Requests / second", error_percent: "Errors (%)", cpu_percent: "CPU (%)",
-  memory_bytes: "Memory (bytes)", ready: "Ready", latency_p99_ms: "p99 latency (ms)",
+  memory_bytes: "Memory (bytes)", ready: "Ready", healthy: "Healthy replicas", latency_p99_ms: "p99 latency (ms)",
 };
 const logSignal = metric => ["log_count", "log_rate", "heartbeat"].includes(metric);
 const absenceSignal = metric => ["heartbeat", "missing_logs", "missing_metrics"].includes(metric);

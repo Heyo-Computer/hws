@@ -36,7 +36,7 @@ impl Engine {
         let logs = match metric {
             "log_count" | "log_rate" | "heartbeat" | "missing_logs" => true,
             "missing_metrics" | "requests_per_second" | "error_percent" | "cpu_percent"
-            | "memory_bytes" | "ready" | "latency_p99_ms" => false,
+            | "memory_bytes" | "ready" | "healthy" | "latency_p99_ms" => false,
             _ => return Err(DataFusionError::Plan(format!("unknown monitor metric {metric}")).into()),
         };
         let counters = matches!(metric, "requests_per_second" | "error_percent" | "latency_p99_ms");
@@ -71,7 +71,7 @@ impl Engine {
                     "requests_per_second" => df.select_columns(&["ts", "requests_total"]),
                     _ => df.select_columns(&["ts", metric]),
                 }?;
-                if counters || metric == "ready" {
+                if counters || matches!(metric, "ready" | "healthy") {
                     df = df.sort(vec![col("ts").sort(true, true)])?;
                 }
             }
@@ -123,7 +123,7 @@ impl Engine {
                             minute.memory_sum += value;
                             minute.memory_count += 1;
                         }
-                        "ready" => {
+                        "ready" | "healthy" => {
                             if minute.ready.is_none() {
                                 ready_count = 0;
                             }

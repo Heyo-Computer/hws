@@ -594,6 +594,8 @@ fn flatten(snapshot: &MetricsResponse) -> Vec<Record> {
             memory_bytes: deployment.pool.memory_bytes,
             in_flight: Some(deployment.pool.total_in_flight),
             ready: Some(deployment.pool.ready),
+            healthy: (deployment.vms.len() == deployment.pool.ready as usize)
+                .then(|| deployment.vms.iter().filter(|vm| vm.healthy && !vm.draining).count() as u32),
             pending: Some(deployment.pool.pending),
             draining: Some(deployment.pool.draining),
             requests_total: Some(deployment.metrics.requests.total),
@@ -846,10 +848,17 @@ mod tests {
 
     #[test]
     fn deployment_rows_carry_pool_and_traffic() {
-        let records = flatten(&parse());
+        let mut snapshot = parse();
+        snapshot.deployments[0].vms[0].healthy = false;
+        snapshot.deployments[0].vms[1].draining = true;
+        let records = flatten(&snapshot);
+        snapshot.deployments[0].vms.clear();
+        let Record::Metric(partial) = &flatten(&snapshot)[1] else { unreachable!() };
+        assert_eq!(partial.healthy, None);
         let Record::Metric(deployment) = &records[1] else {
             panic!("expected a metric");
         };
+        assert_eq!(deployment.healthy, Some(0));
         assert_eq!(deployment.deployment, "demo");
         assert_eq!(deployment.backend, None);
         assert_eq!(deployment.ready, Some(2));
