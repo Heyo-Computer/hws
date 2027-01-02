@@ -308,7 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/orchestration/services/{service_id}/regional-rollouts/{operation_id}/gateway-recovery",
-            post(handlers::regional_recovery::create),
+            get(handlers::regional_recovery::inspect).post(handlers::regional_recovery::create),
         )
         .route(
             "/orchestration/threads/{thread_id}",

@@ -274,6 +274,9 @@ requires the internal API key and a JSON body containing `recoveryId` and
 `expectedGeneration`. It is limited to a blocked V3 application at a restored
 policy's `bake`, `verify`, or `verify_baseline` boundary. A withdrawal, unpublished
 proposal, changed placement/configuration, or competing operation is refused.
+An authenticated `GET` on the same URL returns `expectedGeneration` and pinned
+participants when that boundary is eligible. It makes no gateway calls and grants
+no authority; the POST rechecks eligibility and collects the exit proofs.
 
 The controller obtains a fresh authenticated exit proof from each changed gateway.
 The host-managed replacement must retain the same exclusive manager lock, worker

@@ -17,6 +17,31 @@ pub struct Request {
     pub expected_generation: i64,
 }
 
+/// Read the concurrency token through the managed API; operators must not
+/// guess a generation or read the coordination database directly.
+pub async fn inspect(State(state): State<AppState>, Path((service, operation)): Path<(String,String)>,
+    headers: HeaderMap) -> (StatusCode,Json<Value>) {
+    if let Err(code)=auth::require_internal_api_key(&headers,&state.config.internal_api_key) {
+        return (code,Json(json!({"error":"Unauthorized"})));
+    }
+    let result=async {
+        let tx=service_deploy::try_service_lifecycle_lock(db::get_db()?,&service).await?.context("service busy")?;
+        let row=tx.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT generation FROM service_active_regional_policies WHERE service_id=$1",
+            [service.clone().into()])).await?.context("active policy missing")?;
+        let generation:i64=row.try_get("","generation")?;
+        let (topology,_)=scope(&tx,&service,&operation,generation).await?;
+        tx.commit().await?;
+        Ok::<_,anyhow::Error>(json!({"serviceId":service,"operationId":operation,"expectedGeneration":generation,
+            "participants":serde_json::from_str::<Value>(&topology)?}))
+    }.await;
+    match result {
+        Ok(value)=>(StatusCode::OK,Json(value)),
+        Err(error)=>{tracing::warn!(%error,%service,%operation,"gateway recovery inspection refused");
+            (StatusCode::CONFLICT,Json(json!({"error":"gateway recovery unavailable; inspect controller diagnostics"})))}
+    }
+}
+
 pub async fn create(State(state): State<AppState>, Path((service, operation)): Path<(String,String)>,
     headers: HeaderMap, Json(request): Json<Request>) -> (StatusCode,Json<Value>) {
     if let Err(code)=auth::require_internal_api_key(&headers,&state.config.internal_api_key) {
