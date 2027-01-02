@@ -1127,6 +1127,10 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             assert!(service_discovery::read_regional_snapshot(&db,"smoke","eu1","eu1",&old_boot).await.is_err(),
                 "predecessor remains revoked after replacement authorization");
             participants[0].boot_id=new_boot;
+            let delayed=regional_reports::Report {gateway_id:"eu1".into(),boot_id:old_boot,sequence:1_000_000,
+                generation,prepared:true,adopted:true,outgoing_target:0,local_target:0,peer_admission_closed:true};
+            assert!(!regional_reports::record(&db,"smoke","full-forward",&delayed,0).await?,
+                "a delayed predecessor response cannot revoke its authorized replacement");
             assert!(service_discovery::read_regional_snapshot(&db,"smoke","eu1","eu1",&participants[0].boot_id).await.is_ok());
             db.execute_unprepared("UPDATE regional_service_rollouts SET status='running',last_observed_at=NULL WHERE operation_id='full-forward'").await?;
             for _ in 0..100 {
