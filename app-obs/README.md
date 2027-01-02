@@ -325,21 +325,24 @@ The app-obs credential needs authenticated administrator access to app-lb's
 from that namespace's alerting install are selectable. Leave the receiver
 empty for dashboard-only alerts. Configure Slack and signed webhooks in the
 alerting plugin. The collector lease schedules fleet scans. app-lb commits
-the incident and evaluated minute before queueing delivery, so a takeover
-cannot announce the same transition twice. A crash between commit and enqueue
-can lose a delivery. Receivers should deduplicate transport retries by delivery
-ID. Existing `/api/alerts` rules remain independent.
+the incident, evaluated minute and notification together. Each rule delivers
+in order. A collector scan resumes pending sends after a restart or a two-minute
+claim expiry. A changed or removed receiver cannot inherit queued notifications.
+Each delivery uses the existing five-attempt retry policy. If a receiver accepts
+a request before the sender records completion, a retry can reach it again.
+Deduplicate by `X-Heyo-Delivery`; Slack incoming webhooks cannot guarantee
+exactly-once delivery. Existing `/api/alerts` rules remain independent.
 
 No operational rules are enabled by default:
 
 | Scenario | Signal and prerequisite |
 | --- | --- |
-| Billing sweep stops | Heartbeat on a successful leader sweep. Emit an explicit success event even on idle ticks first; failure logs alone cannot prove success. |
-| CI runner goes quiet | Missing logs on `ci-runner`. Assignment logs are demand-driven; require a periodic heartbeat before paging for idle runners. |
+| Billing sweep stops | Ten-minute heartbeat on `message:"billing_sweep_succeeded heyo-cloud:billing-reaper"` across all Cloud replicas. Check the producer and cadence first. The separate VM sweep defaults to ten minutes and needs a longer window. |
+| CI runner goes quiet | Five-minute heartbeat on `message:"ci_runner_online_heartbeat"` per configured `ci-runner` region. Exclude direct mode and retired hosts. |
 | Collector stalls | Missing metrics on an expected, continuously polled service per region, plus the independent ingest probe above. A stopped evaluator cannot page about itself. |
-| CI database clock drift | Emit a periodic database versus application clock comparison and a structured skew violation. Do not infer drift from arrival lag. |
+| CI database clock drift | Count `message:"ci_database_clock_drift"` over two minutes with three minutes of sustain. [CI observations](../ci/OPERATIONAL_SIGNALS.md) distinguish unavailable samples from drift. |
 | HTTP errors increase | Error percentage over request deltas. No requests gives an unknown percentage. |
-| Replica loss | Ready below the service minimum. Exclude scale-to-zero workloads unless capacity is required. |
+| Replica loss | Healthy replicas below the required minimum. Unlike Ready, this excludes unhealthy and draining backends. Incomplete inventories and old files give no health sample. Exclude scale-to-zero workloads unless capacity is required. |
 
 For static deployments, `no_healthy_replicas` counts configured backends as
 wanted and checks for zero healthy, non-draining backends. `upstream_unhealthy`

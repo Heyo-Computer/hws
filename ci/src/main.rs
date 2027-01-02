@@ -45,6 +45,7 @@ mod managed_update;
 mod nats_auth;
 mod native;
 mod objects;
+mod operational_signals;
 mod paths;
 mod plan;
 mod pool;
@@ -406,6 +407,7 @@ async fn main() {
         "database ready ({} migrations applied)",
         store::EMBEDDED_MIGRATIONS.len()
     );
+    operational_signals::spawn(store.clone());
     match store.import_sources(&config.workspace_dir, config.max_source_bytes).await {
         Ok(count) => tracing::info!(count, "retained source descriptors verified in shared storage"),
         Err(e) => {

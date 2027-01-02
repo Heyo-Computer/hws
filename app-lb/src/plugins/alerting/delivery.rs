@@ -182,7 +182,7 @@ pub struct Deliverer {
     backoff: RwLock<Backoff>,
     queue: Mutex<VecDeque<Job>>,
     wake: tokio::sync::Notify,
-    permits: Arc<tokio::sync::Semaphore>,
+    pub(super) permits: Arc<tokio::sync::Semaphore>,
     dropped: AtomicU64,
     delivered: AtomicU64,
     failed: AtomicU64,
