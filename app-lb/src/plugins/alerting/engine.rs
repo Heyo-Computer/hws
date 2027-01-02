@@ -164,6 +164,7 @@ pub fn evaluate(
     now: u64,
 ) -> Option<String> {
     match cond {
+        Condition::Monitor => None, // app-obs supplies the summary to step directly
         Condition::NoHealthyReplicas => (obs.wanted > 0 && obs.available == 0).then(|| {
             format!("{deployment}: no healthy replicas (0 of {} available)", obs.wanted)
         }),

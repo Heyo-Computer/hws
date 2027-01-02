@@ -203,6 +203,7 @@ struct AdminState {
     /// In fleet mode: app-obs's alert rules and their send records, for
     /// `/fleet/obs-alerts` (`obs_alerts`).
     obs_alerts: Option<Arc<crate::obs_alerts::ObsAlerts>>,
+    monitor: Option<Arc<crate::plugins::alerting::monitor::Monitor>>,
     /// The last pull of the token authority's fleet tokens, if one is bound.
     token_sync: Arc<std::sync::Mutex<TokenSyncStatus>>,
     /// heyvm's image catalog as app-lb manages it; `None` in tests.
@@ -443,6 +444,7 @@ impl AdminApi {
                 tunnels_per_namespace: crate::tunnel_dialer::per_namespace_limit(),
                 fleet_store: None,
                 obs_alerts: None,
+                monitor: None,
                 fleet_admin: None,
                 token_sync: Default::default(),
                 images: None,
@@ -525,6 +527,13 @@ impl AdminApi {
 
     pub fn with_obs_alerts(mut self, alerts: Option<Arc<crate::obs_alerts::ObsAlerts>>) -> Self {
         self.state.obs_alerts = alerts;
+        self
+    }
+
+    pub fn with_monitor(mut self, store: Arc<dyn crate::fleet_store::Collection>) -> Self {
+        self.state.monitor = Some(Arc::new(crate::plugins::alerting::monitor::Monitor::new(
+            store, self.state.secrets.clone(),
+        )));
         self
     }
 
@@ -11542,7 +11551,7 @@ fn obs_shard_path(rest: &str) -> Option<String> {
             | ["api", "deployments", _]
             | ["api", "deployments", _, "logs" | "errors"]
             | ["api", "security", "events" | "summary"]
-    ) || (segs.first() != Some(&"ns") && matches!(api, ["api", "platform-status"] | ["healthz"]));
+    ) || matches!(segs.as_slice(), ["api", "monitor", "part"] | ["api", "platform-status"] | ["healthz"]);
     allowed.then(|| format!("/{}", segs.join("/")))
 }
 
@@ -12029,6 +12038,7 @@ fn router(state: AdminState) -> Router {
         .route("/fleet/obs-alerts/:id", put(put_obs_alert).delete(delete_obs_alert))
         .route("/fleet/obs-alerts/:id/fired", post(claim_obs_alert))
         .route("/fleet/obs-alerts-lease", post(obs_alerts_lease))
+        .route("/fleet/monitor", post(monitor_action))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_crud_auth));
 
     let fleet = Router::new()
@@ -12192,6 +12202,7 @@ fn mutates_fleet_state(method: &axum::http::Method, path: &str) -> bool {
         "/api/plugins",
         "/fleet-hosts",
         "/fleet/obs-alerts",
+        "/fleet/monitor",
     ];
     const HOST: &[&str] = &["/exec", "/shell", "/regional-probe", "/regional-active-probe"];
     // Routes that act on a VM on this host, matched by the segment after the
@@ -12217,6 +12228,24 @@ struct FleetHostState {
 }
 
 // ---- app-obs alert rules (`obs_alerts`) ------------------------------------
+
+async fn monitor_action(
+    State(state): State<AdminState>,
+    axum::Extension(caller): axum::Extension<Caller>,
+    Json(request): Json<serde_json::Value>,
+) -> Response {
+    if matches!(caller, Caller::Ungated) || !caller.covers_fleet() {
+        return forbidden("authenticated fleet admin required");
+    }
+    let Some(monitor) = state.monitor else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "monitor storage not configured").into_response();
+    };
+    match tokio::task::spawn_blocking(move || monitor.handle(&state.plugins, request)).await {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err((status, message))) => err(status, message).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "monitor worker failed").into_response(),
+    }
+}
 
 /// The rule store, for a fleet-wide caller in fleet mode.
 #[allow(clippy::result_large_err)]
@@ -16128,6 +16157,31 @@ mod tests {
 
             fn rule(id: &str) -> String {
                 serde_json::json!({"id": id, "deployment": "web", "metric": "errors", "threshold": 0}).to_string()
+            }
+
+            #[tokio::test]
+            async fn monitor_is_admin_only_even_outside_a_fleet() {
+                let mut f = gated(false).await;
+                f.state.monitor = Some(Arc::new(crate::plugins::alerting::monitor::Monitor::new(
+                    Arc::new(FileCollection::new(f.root.join("monitor"), ".json", FileOptions::SYNCED)),
+                    f.state.secrets.clone(),
+                )));
+                let path = "/fleet/monitor";
+                let body = r#"{"action":"all"}"#;
+                assert_eq!(send(&f, "POST", path, "", &[], body.into()).await.0, StatusCode::UNAUTHORIZED);
+                assert_eq!(send(&f, "POST", path, &namespace_token(&f), &[], body.into()).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(send(&f, "POST", path, &operator(), &[], body.into()).await.0, StatusCode::OK);
+                for (scope, expected) in [(AdminScope::Admin, StatusCode::OK), (AdminScope::View, StatusCode::FORBIDDEN)] {
+                    let (_, token) = f.state.tokens.mint(NewToken {
+                        name: format!("app-obs-{}", scope.as_str()), admin: scope,
+                        deployments: vec!["*".into()], ..Default::default()
+                    }, now_secs()).unwrap();
+                    assert_eq!(send(&f, "POST", path, &format!("Bearer {token}"), &[], body.into()).await.0, expected);
+                }
+                f.state.auth = None;
+                assert_eq!(send(&f, "POST", path, "", &[], body.into()).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(obs_shard_path("api/monitor/part").as_deref(), Some("/api/monitor/part"));
+                assert!(obs_shard_path("ns/team-a/api/monitor/part").is_none());
             }
 
             #[tokio::test]

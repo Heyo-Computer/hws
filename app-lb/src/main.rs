@@ -804,6 +804,12 @@ fn main() {
         external_tls.clone(),
         secrets.clone(),
     );
+    let monitor_store: Arc<dyn fleet_store::Collection> = match &fleet_stores {
+        Some(fs) => fs.monitor.clone(),
+        None => Arc::new(fleet_store::FileCollection::new(
+            plugin_store.dir().join("state/monitor"), ".json", fleet_store::FileOptions::SYNCED,
+        )),
+    };
     // Handed the metrics registry below, once it exists.
     let alerting_plugin = match &fleet_stores {
         Some(fs) => plugins::alerting::AlertingPlugin::with_state_document(
@@ -1635,6 +1641,7 @@ fn main() {
         .with_deletions(deletions)
         .with_fleet_store(fleet_stores.as_ref().map(|fs| fs.fleet.clone()))
         .with_fleet_admin(fleet_admin.clone())
+        .with_monitor(monitor_store)
         .with_obs_alerts(fleet_stores.as_ref().map(|fs| {
             Arc::new(obs_alerts::ObsAlerts::new(fs.obs_alerts.clone(), fs.obs_alert_fired.clone()))
         }))
