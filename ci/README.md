@@ -953,10 +953,15 @@ run on different runners concurrently instead of queueing behind whichever one
 is mid-build. The run page shows the two clocks separately, as **Queued** (time
 on the queue) and **Duration** (time since pickup).
 
-`CI_NETWORK_CONCURRENCY` sets the positive number of unpinned jobs each
-controller may consume concurrently per network. Restart the controller to
-apply it. Pinned queues remain single-file, and host resource admission still
-applies. Size this against the CI runner fleet's available CPU and memory,
+`CI_NETWORK_CONCURRENCY` sets the number of ordinary unpinned jobs each
+controller may consume concurrently per network. A separate consumer reserves
+one additional slot per network for unpinned, operator-approved jobs whose only
+step is `ci/merge-release`. With the defaults, four builds and one merge can run
+at once. Builds cannot borrow the merge slot. Validation, publication order,
+host resource admission and pinned queues are unchanged. The network gauge
+counts both queues. Drain pending merges before rolling back to a controller
+without the merge consumer. Restart the controller to apply concurrency changes.
+Size this against the CI runner fleet's available CPU and memory,
 not the platform's total host count. Multiple controllers each have this limit;
 it is not a fleet-wide quota.
 
@@ -1909,11 +1914,12 @@ queue-fn documents itself as single-instance. Sharding the subject by runner
 sidesteps it: one durable consumer per runner, filters that never overlap, and
 several orchestrators can run at once as long as they own disjoint runner sets.
 
-Two disjoint spaces, and the `r`/`n` segment is load-bearing:
+Three disjoint spaces, and the `r`/`n`/`m` segment is load-bearing:
 
 ```
 <prefix>.job.r.<runner_id>     pinned to one host
 <prefix>.job.n.<network_id>    any online host in that network
+<prefix>.job.m.<network_id>    reserved merge worker in that network
 ```
 
 Without it, a network named like a runner would produce overlapping filters and

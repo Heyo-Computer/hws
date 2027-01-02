@@ -1587,6 +1587,12 @@ impl Dispatcher {
         if placement.network.network_id.is_empty() {
             return Err(DispatchError::NoNetwork);
         }
+        // Only operator-admitted publication can use the reserved worker.
+        // A workflow naming its build "merge" must still wait for build capacity.
+        if plan.release_policy.is_some() && matches!(plan.steps.as_slice(),
+            [step] if step.run.is_none() && step.uses.as_deref() == Some("ci/merge-release")) {
+            return Ok(Route::Merge(placement.network.network_id.clone()));
+        }
         Ok(Route::Network(placement.network.network_id.clone()))
     }
 
@@ -4254,7 +4260,7 @@ where
 async fn consume(dispatcher: Arc<Dispatcher>, route: Route) {
     let label = format!("{route:?}");
     let slots = Arc::new(tokio::sync::Semaphore::new(match &route {
-        Route::Runner(_) => 1,
+        Route::Runner(_) | Route::Merge(_) => 1,
         Route::Network(_) => dispatcher.config.network_concurrency as usize,
     }));
     loop {
@@ -4297,9 +4303,9 @@ async fn consume(dispatcher: Arc<Dispatcher>, route: Route) {
             };
 
             match &route {
-                // A runner's own queue is strictly serial: one job on that
-                // host at a time, each getting its full budget from pickup.
-                Route::Runner(_) => {
+                // Pinned jobs serialize per host. Publication independently
+                // reserves one worker per network, never used by builds.
+                Route::Runner(_) | Route::Merge(_) => {
                     let _permit = permit;
                     let _admission = admission;
                     process_delivery(Arc::clone(&dispatcher), msg, job, attempt).await;
@@ -4494,8 +4500,8 @@ async fn process_delivery(
 }
 
 impl Dispatcher {
-    /// Keep one consumer task per online runner, plus one per served network's
-    /// unpinned queue.
+    /// Keep one consumer per online runner and separate build and merge
+    /// consumers for each served network.
     ///
     /// Reconciled on a ticker because the runner set changes underneath us: a
     /// host joins a network, or comes back after a reboot, and its queue needs
@@ -4528,6 +4534,7 @@ impl Dispatcher {
                     wanted.extend(set.dispatchable().map(|r| Route::Runner(r.id.clone())));
                     if !set.network_id.is_empty() {
                         wanted.push(Route::Network(set.network_id.clone()));
+                        wanted.push(Route::Merge(set.network_id.clone()));
                     }
                 }
                 // A host may be a member of two networks, which is legitimate —
@@ -6781,6 +6788,53 @@ pub(crate) mod tests {
             ..job
         };
         assert_eq!(never_queued.queue_wait(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable CI_TEST_DATABASE_URL and CI_TEST_NATS_URL"]
+    async fn publication_bypasses_a_saturated_build_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(root.path()).await;
+        let wf = crate::workflow::Workflow::parse("release.yml",
+            "on: release\njobs:\n  publish:\n    steps: [{uses: ci/merge-release, with: {manifests: '[]'}}]\n").unwrap();
+        let mut plan = crate::plan::Plan::build(&wf).unwrap().jobs.remove(0);
+        let builds = d.route_for(&plan).await.unwrap();
+        assert_eq!(builds, Route::Network("local".into()), "no operator policy");
+        plan.release_policy = Some(serde_json::from_value(json!({
+            "digest":"fixture", "maintenance":{}, "hosts":{}, "token_expressions":[]
+        })).unwrap());
+        let merges = d.route_for(&plan).await.unwrap();
+        assert_eq!(merges, Route::Merge("local".into()));
+        let mut pinned = plan.clone();
+        pinned.target.node = Some("local".into());
+        assert_eq!(d.route_for(&pinned).await.unwrap(), Route::Runner("hd-local".into()));
+        plan.steps[0].uses = None;
+        plan.steps[0].run = Some("echo build".into());
+        plan.key = "merge".into();
+        assert_eq!(d.route_for(&plan).await.unwrap(), builds);
+
+        let build_consumer = d.bus.consumer_for(&builds).await.unwrap();
+        let merge_consumer = d.bus.consumer_for(&merges).await.unwrap();
+        let capacity = d.config.network_concurrency as usize;
+        let slots = Arc::new(tokio::sync::Semaphore::new(capacity));
+        let mut busy = Vec::new();
+        for i in 0..=capacity {
+            let job = JobMessage { run_id: "test".into(), job_id: format!("build-{i}"), job_key: "merge".into() };
+            d.bus.publish_job(&builds, &job).await.unwrap();
+            if i < capacity {
+                busy.push(pull_with_capacity(&build_consumer, slots.clone()).await.unwrap().unwrap());
+            }
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let job = JobMessage { run_id: "test".into(), job_id: "publish".into(), job_key: "publish".into() };
+        d.bus.publish_job(&merges, &job).await.unwrap();
+        let (delivery, _permit) = tokio::time::timeout(Duration::from_secs(5),
+            pull_with_capacity(&merge_consumer, Arc::new(tokio::sync::Semaphore::new(1))))
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<JobMessage>(&delivery.payload).unwrap(), job);
+        delivery.double_ack().await.unwrap();
+        assert_eq!(d.bus.depth(&builds).await.unwrap().unwrap().waiting, 1);
+        for (message, _) in busy { message.double_ack().await.unwrap(); }
     }
 
     #[tokio::test]
