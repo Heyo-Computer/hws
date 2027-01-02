@@ -1818,13 +1818,7 @@ impl Dispatcher {
                         "message":format!("Runner {action} {sandbox} for run {}, job {}", msg.run_id, msg.job_key),
                         "fields":{"run_id":msg.run_id,"job_id":msg.job_id,"attempt":attempt,"sandbox_id":sandbox}
                     }]});
-                    let client = reqwest::Client::builder();
-                    let client = if url == crate::config::LOCAL_RUNNER_INGEST { client.no_proxy() } else { client };
-                    let reply: serde_json::Value = client
-                        .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()).build()?
-                        .post(url).bearer_auth(token).json(&batch).send().await?.error_for_status()?.json().await?;
-                    anyhow::ensure!(reply["accepted"].as_u64() == Some(1), "collector did not accept activity");
-                    Ok(())
+                    crate::operational_signals::ship(&url, &token, batch).await
                 }.await;
                 if let Err(error) = result { tracing::warn!(runner = %host, %error, "runner activity not shipped"); }
             });
