@@ -368,6 +368,15 @@ pub async fn complete(store: &Store, secrets:&crate::secrets::Secrets, c: Comple
     }
     sqlx::query("UPDATE ci_native_job SET state='completed',completed_at=now(),completion_hash=$3,advancement_pending=true WHERE job_id=$1 AND lease_token=$2").bind(&job_id).bind(c.lease_token).bind(completion_hash).execute(&mut *tx).await.map_err(|e|e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    // Duplicate reports return above: completion spans represent committed work,
+    // never an unvalidated report or an HTTP retry.
+    let trace = crate::telemetry::Span::new("ci.job.complete", opentelemetry::trace::SpanKind::Internal,
+        &crate::telemetry::job_context(store, &job_id).await);
+    trace.attribute("ci.run.id", run_id.clone());
+    trace.attribute("ci.job.id", job_id.clone());
+    trace.attribute("ci.completion.source", "native");
+    trace.attribute("ci.outcome", final_status);
+    if blocking_failure { trace.failed(); }
     Ok(Some(run_id))
 }
 
@@ -450,6 +459,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs CI_TEST_DATABASE_URL; disposable PostgreSQL only"]
     async fn native_leases_fence_concurrency_expiry_cancellation_and_completion_rollback() {
+        use opentelemetry::trace::FutureExt as _;
+        let (_trace_guard, exported, provider) = crate::telemetry::tests::capture().await;
         let store = Store::connect(&std::env::var("CI_TEST_DATABASE_URL").unwrap(),
             std::env::temp_dir().join(crate::vm::new_id()), std::time::Duration::from_secs(30)).await.unwrap();
         store.migrate().await.unwrap();
@@ -462,7 +473,8 @@ mod tests {
         let workflow = crate::workflow::Workflow::parse("native.yml", &format!("jobs:\n  native:\n    runs-on: [{label}]\n    steps:\n      - run: exit 0\n")).unwrap();
         let plan = crate::plan::Plan::build(&workflow).unwrap();
         let run = crate::vm::new_id();
-        store.create_run(&run,&crate::store::RunRequest::default(),&plan).await.unwrap();
+        store.create_run(&run,&crate::store::RunRequest::default(),&plan)
+            .with_context(crate::telemetry::tests::parent("1234567890abcdef1234567890abcdef")).await.unwrap();
         let job = store.jobs_of(&run).await.unwrap().remove(0);
         enqueue(&store,&job.id,&run,&[label.clone()]).await.unwrap();
         let request = || Poll{runner_id:runner.clone(),protocol_version:1};
@@ -503,10 +515,20 @@ mod tests {
         let step = store.steps_of(&job.id).await.unwrap().remove(0);
         assert_eq!(store.read_log(&step).await.unwrap(), None, "failed completion must roll back its log bytes");
         assert!(heartbeat(&store,&LeaseUpdate{runner_id:runner.clone(),lease_token:second.lease_token}).await.unwrap());
+        assert!(!exported.0.lock().unwrap().iter().any(|s| s.name == "ci.job.complete"),
+            "rejected reports and rolled-back completion cannot export job completion");
         sqlx::query(&format!("ALTER TABLE ci_event_outbox DROP CONSTRAINT \"{constraint}\""))
             .execute(store.pool()).await.unwrap();
         assert_eq!(complete(&store,&secrets,report(second.lease_token,"success","success",0)).await.unwrap(),Some(run.clone()));
         assert_eq!(complete(&store,&secrets,report(second.lease_token,"success","success",0)).await.unwrap(),Some(run.clone()),"identical completion retries must resume DAG advancement");
+        {
+            let spans = exported.0.lock().unwrap();
+            let completed: Vec<_> = spans.iter().filter(|s| s.name == "ci.job.complete").collect();
+            assert_eq!(completed.len(), 1, "retry must not export a second completion");
+            assert_eq!(completed[0].span_context.trace_id().to_string(), "1234567890abcdef1234567890abcdef");
+            assert_eq!(completed[0].parent_span_id.to_string(), "1122334455667788");
+            assert!(!format!("{spans:?}").contains("native test log"));
+        }
         assert_eq!(store.get_job(&job.id).await.unwrap().unwrap().status,"success");
         assert_eq!(store.read_log(&step).await.unwrap().as_deref(), Some("native test log"), "completion retry must not duplicate logs");
         let cancelled_run=crate::vm::new_id();
@@ -542,5 +564,6 @@ mod tests {
         assert!(sqlx::query_scalar::<_,Option<String>>("SELECT release_sha FROM ci_job WHERE id=$1").bind(&release_job.id).fetch_one(store.pool()).await.unwrap().is_none());
         assert_eq!(complete(&store,&secrets,completion(sha)).await.unwrap(),Some(release_run));
         assert_eq!(sqlx::query_scalar::<_,Option<String>>("SELECT release_sha FROM ci_job WHERE id=$1").bind(&release_job.id).fetch_one(store.pool()).await.unwrap().as_deref(),Some(sha));
+        provider.shutdown().unwrap();
     }
 }

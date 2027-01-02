@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Ctx {
+    trace: crate::telemetry::RequestTrace,
     request: Option<RemoteRequest>,
     /// The request as first read, kept so it can be begun again if the
     /// manager that began it is replaced before it is forwarded.
@@ -138,7 +139,7 @@ impl LbProxy {
             return Err("the manager that began this request still answers".into());
         }
         let head = ctx.head.clone().ok_or("the request head was not kept")?;
-        match self.control.begin(head).await {
+        match self.control.begin_traced(head, ctx.trace.server.as_ref().map(|s| &s.context)).await {
             Ok((request, RemoteDecision::Proxy)) => {
                 tracing::info!("began a request again with the manager that replaced the one that began it");
                 ctx.request = Some(request);
@@ -462,6 +463,7 @@ impl ProxyHttp for LbProxy {
         // Start the latency clock before anything else so the span reflects the
         // whole time app-lb held the request, cold-start wait included.
         ctx.started_at = Some(Instant::now());
+        ctx.trace.server = Some(crate::telemetry::Span::server(&session.req_header().headers));
 
         if let Some(answered) = self.tunnel_gate(session).await? {
             return Ok(answered);
@@ -478,7 +480,7 @@ impl ProxyHttp for LbProxy {
                 || session.digest().is_some_and(|d| d.ssl_digest.is_some()),
         };
         ctx.head = Some(head.clone());
-        let (request, mut decision) = match self.control.begin(head).await {
+        let (request, mut decision) = match self.control.begin_traced(head, ctx.trace.server.as_ref().map(|s| &s.context)).await {
             Ok(result) => result,
             Err(crate::worker_rpc::BeginError::HeadersTooLarge) => {
                 write_plain(session, 431, "request headers exceed control transport limit\n").await?;
@@ -580,6 +582,16 @@ impl ProxyHttp for LbProxy {
                 }
             }
         }
+        if let Some(attempt) = &ctx.trace.attempt {
+            let headers = crate::telemetry::inject(&attempt.context);
+            if !headers.is_empty() {
+                upstream.remove_header("traceparent");
+                upstream.remove_header("tracestate");
+                for (name, value) in &headers {
+                    upstream.insert_header(name.clone(), value.clone())?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -588,6 +600,7 @@ impl ProxyHttp for LbProxy {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
+        ctx.trace.start_attempt();
         let request = ctx.request.as_mut().expect("request admitted");
         let selected = match request.next_peer().await {
             Ok(selected) => selected,
@@ -655,6 +668,9 @@ impl ProxyHttp for LbProxy {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        if let Some(mut attempt) = ctx.trace.attempt.take() {
+            attempt.finish(None, Some("connect failed"));
+        }
         tracing::warn!(peer = %peer, "upstream connect failed");
         if ctx.request.as_mut().is_some_and(RemoteRequest::connection_failed) {
             e.set_retry(true);
@@ -665,6 +681,7 @@ impl ProxyHttp for LbProxy {
     /// Runs on every request, success or failure. If this ever misses a path,
     /// `in_flight` leaks upward and the deployment pins at max replicas.
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
+        ctx.trace.finish(session.response_written().map(|r| r.status.as_u16()), e.map(|_| "proxy error"));
         if let Some(request) = ctx.request.as_mut() {
             let completion = Completion {
                 status: session.response_written().map(|r| r.status.as_u16()),

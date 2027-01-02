@@ -83,6 +83,7 @@ mod topbar;
 mod site;
 mod store_gateway;
 mod tagging;
+mod telemetry;
 mod tls;
 mod tokens;
 mod transfers;
@@ -1813,7 +1814,9 @@ fn main() {
     // built the warm pool; otherwise the first requests all eat a cold start.
     proxy_handle.add_dependency(&autoscaler_handle);
 
-    server.run_forever();
+    let telemetry = telemetry::init();
+    server.run(pingora_core::server::RunArgs::default());
+    telemetry::shutdown(telemetry);
 }
 
 #[cfg(test)]
