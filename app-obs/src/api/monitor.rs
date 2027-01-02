@@ -75,7 +75,7 @@ impl Rule {
                 }
             }
             "missing_logs" | "cpu_percent" | "memory_bytes" => (),
-            "requests_per_second" | "error_percent" | "missing_metrics" | "ready" | "latency_p99_ms" => {
+            "requests_per_second" | "error_percent" | "missing_metrics" | "ready" | "healthy" | "latency_p99_ms" => {
                 if !self.instance.is_empty() {
                     return Err(invalid("This metric is only measured per deployment"));
                 }
@@ -98,7 +98,7 @@ impl Rule {
             "error_percent" if total.traffic > 0 && m.requests? > 0 => 100.0 * m.errors? as f64 / m.requests? as f64,
             "cpu_percent" if m.cpu_count > 0 => m.cpu_sum / m.cpu_count as f64,
             "memory_bytes" if m.memory_count > 0 => m.memory_sum / m.memory_count as f64,
-            "ready" if total.ready_minutes > 0 => m.ready? / total.ready_minutes as f64,
+            "ready" | "healthy" if total.ready_minutes > 0 => m.ready? / total.ready_minutes as f64,
             "latency_p99_ms" => {
                 let count: u64 = m.histogram.iter().sum();
                 if count == 0 { return None; }

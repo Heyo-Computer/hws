@@ -1606,6 +1606,7 @@ mod tests {
             sample.latency_buckets = Some(serde_json::to_string(&bins).unwrap());
             sample.latency_count = Some(count);
             sample.ready = Some(ready);
+            sample.healthy = (sec < 120).then_some(ready.saturating_sub(1));
             writer.push(Record::Metric(sample.clone())).unwrap();
         }
         sample.ts_millis = start + 5000;
@@ -1633,6 +1634,9 @@ mod tests {
         let ready = engine.monitor(window, target, "", None, "ready").await.unwrap();
         assert_eq!(ready[&start].ready, Some(2.0));
         assert_eq!(ready[&(start + 120_000)].ready, Some(0.0));
+        let healthy = engine.monitor(window, target, "", None, "healthy").await.unwrap();
+        assert_eq!(healthy[&start].ready, Some(1.0));
+        assert_eq!(healthy[&(start + 120_000)].ready, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

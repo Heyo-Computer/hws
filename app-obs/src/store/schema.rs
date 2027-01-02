@@ -123,6 +123,8 @@ pub struct MetricRecord {
     pub latency_sum: Option<u64>,
     /// JSON array in LATENCY_BOUNDS_MS order, followed by overflow.
     pub latency_buckets: Option<String>,
+    /// Healthy, non-draining backends from a complete deployment snapshot.
+    pub healthy: Option<u32>,
     /// See [`LogRecord::namespace`].
     pub namespace: Option<String>,
 }
@@ -341,6 +343,7 @@ pub fn metrics_schema() -> Arc<Schema> {
         Field::new("latency_sum", DataType::UInt64, true),
         Field::new("namespace", DataType::Utf8, true),
         Field::new("latency_buckets", DataType::Utf8, true),
+        Field::new("healthy", DataType::UInt32, true),
     ]))
 }
 

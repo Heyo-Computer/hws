@@ -459,6 +459,7 @@ fn build_metrics_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
     let mut latency_count = UInt64Builder::with_capacity(n);
     let mut latency_sum = UInt64Builder::with_capacity(n);
     let mut latency_buckets = StringBuilder::new();
+    let mut healthy = UInt32Builder::with_capacity(n);
     let mut namespace = StringBuilder::new();
 
     for record in records {
@@ -481,6 +482,7 @@ fn build_metrics_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         latency_count.append_option(r.latency_count);
         latency_sum.append_option(r.latency_sum);
         latency_buckets.append_option(r.latency_buckets.as_deref());
+        healthy.append_option(r.healthy);
         namespace.append_option(r.namespace.as_deref());
     }
 
@@ -503,6 +505,7 @@ fn build_metrics_batch(records: &[Record]) -> Result<RecordBatch, WriteError> {
         std::sync::Arc::new(latency_sum.finish()),
         std::sync::Arc::new(namespace.finish()),
         std::sync::Arc::new(latency_buckets.finish()),
+        std::sync::Arc::new(healthy.finish()),
     ];
     Ok(RecordBatch::try_new(schema, columns)?)
 }

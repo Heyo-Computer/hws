@@ -1352,10 +1352,57 @@ impl Runners {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_report: Option<std::time::Instant> = None;
             loop {
                 ticker.tick().await;
-                if let Err(e) = self.refresh().await {
+                let refreshed = self.refresh().await;
+                if let Err(e) = &refreshed {
                     tracing::warn!("runner refresh failed, keeping the last snapshot: {e}");
+                }
+                if last_report.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                    continue;
+                }
+                last_report = Some(std::time::Instant::now());
+                if refreshed.is_err() {
+                    // A cached pool is not a fresh heartbeat observation.
+                    tracing::warn!("ci_runner_heartbeat_unavailable");
+                    continue;
+                }
+                if self.config.heyvm.local_runner.is_some() {
+                    // Local discovery manufactures an Online row without any
+                    // heartbeat or reachability probe. Never call it healthy.
+                    tracing::info!("ci_runner_heartbeat_not_applicable");
+                    continue;
+                }
+                let pool = self.snapshot();
+                // A daemon can join multiple served networks. Count it once;
+                // exclude unserved networks and unjoined account daemons.
+                let unique: HashMap<_, _> = pool.all_runners().map(|r| (&r.id, r)).collect();
+                // Exercise the assignment log path even while idle. This is
+                // fleet discovery data, never a tenant's job or sandbox.
+                if let Some(token) = &self.config.runner_obs_token {
+                    for (host, (deployment, url)) in &self.config.runner_obs_targets {
+                        if !unique.get(host).is_some_and(|r| r.status == RunnerStatus::Online) { continue; }
+                        let batch = serde_json::json!({"deployment":deployment,"host":host,"records":[{
+                            "source":"runner", "level":"info", "ts":chrono::Utc::now().to_rfc3339(),
+                            "message":"ci_runner_online_heartbeat", "fields":{}
+                        }]});
+                        let (url, token) = (url.clone(), token.clone());
+                        tokio::spawn(async move {
+                            if crate::operational_signals::ship(&url, &token, batch).await.is_err() {
+                                tracing::warn!("ci_runner_heartbeat_delivery_failed");
+                            }
+                        });
+                    }
+                }
+                let online = unique.values().filter(|r| r.status == RunnerStatus::Online).count();
+                let stale = unique.values().filter(|r| r.status == RunnerStatus::Stale).count();
+                let offline = unique.values().filter(|r| r.status == RunnerStatus::Offline).count();
+                let orphaned = unique.values().filter(|r| r.status == RunnerStatus::Orphaned).count();
+                if stale > 0 {
+                    tracing::warn!(online, stale, offline, orphaned, "ci_runner_heartbeat_stale");
+                } else {
+                    tracing::info!(online, stale, offline, orphaned, "ci_runner_heartbeat_observed");
                 }
             }
         });
