@@ -354,6 +354,7 @@ pub struct Stats {
     queued: AtomicU64,
     dropped: AtomicU64,
     shipped: AtomicU64,
+    filtered: AtomicU64,
     failed: AtomicU64,
     healthy: AtomicBool,
 }
@@ -364,6 +365,7 @@ impl Default for Stats {
             queued: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             shipped: AtomicU64::new(0),
+            filtered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             // Optimistic until proven otherwise, so the first failure is a
             // transition worth logging.
@@ -378,14 +380,15 @@ impl Stats {
             queued: self.queued.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
             shipped: self.shipped.load(Ordering::Relaxed),
+            filtered: self.filtered.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             healthy: self.healthy.load(Ordering::Relaxed),
         }
     }
 }
 
-/// What `/metrics` reports about log shipping. `queued - shipped - failed` is
-/// what is still in the queue; `dropped` never reached it.
+/// `queued - shipped - filtered - failed` is still pending. `dropped` never
+/// reached the queue.
 #[derive(Debug, Clone, Serialize)]
 pub struct ObsSnapshot {
     /// Records accepted into the queue.
@@ -394,6 +397,8 @@ pub struct ObsSnapshot {
     pub dropped: u64,
     /// Records app-obs accepted.
     pub shipped: u64,
+    /// Records excluded by the collector's namespace install policy.
+    pub filtered: u64,
     /// Records lost to permanent rejection or unavailable spool space.
     pub failed: u64,
     /// Whether the last POST succeeded.
@@ -910,17 +915,28 @@ impl Shipper {
                         accepted: usize,
                         dropped: usize,
                         rejected: usize,
+                        // Older collectors only report the combined total.
+                        #[serde(default)]
+                        filtered: usize,
                     }
                     match response.json::<Receipt>().await {
-                        Ok(r) if r.accepted == count && r.dropped == 0 && r.rejected == 0 => {}
                         Ok(r)
                             if r.dropped == 0
+                                && r.filtered <= r.rejected
                                 && r.accepted.checked_add(r.rejected) == Some(count) =>
                         {
                             self.stats
-                                .shipped
-                                .fetch_add(r.accepted as u64, Ordering::Relaxed);
-                            self.mark(false, r.rejected, "collector rejected records");
+                                .filtered
+                                .fetch_add(r.filtered as u64, Ordering::Relaxed);
+                            let failed = r.rejected - r.filtered;
+                            if failed == 0 {
+                                self.mark(true, r.accepted, "");
+                            } else {
+                                self.stats
+                                    .shipped
+                                    .fetch_add(r.accepted as u64, Ordering::Relaxed);
+                                self.mark(false, failed, "collector rejected records");
+                            }
                             return true;
                         }
                         _ => {
@@ -1135,6 +1151,56 @@ mod tests {
 
     fn sink() -> (LogSink, mpsc::Receiver<Record>) {
         LogSink::new(64, Arc::from(LB_DEPLOYMENT))
+    }
+
+    #[tokio::test]
+    async fn only_terminal_receipts_count_filtered_records_and_real_losses() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut shipper, _, _) = managed_shipper(&dir);
+        let client = reqwest::Client::new();
+        let rows = vec![access(Some("retail"), Some(200)).into_record("gateway"); 3];
+        for (receipt, retire, expected) in [
+            (
+                json!({"accepted":1,"dropped":1,"rejected":1,"filtered":1}),
+                false,
+                (0, 0, 0, false),
+            ),
+            (
+                json!({"accepted":2,"dropped":0,"rejected":1,"filtered":2}),
+                false,
+                (0, 0, 0, false),
+            ),
+            (
+                json!({"accepted":1,"dropped":0,"rejected":2,"filtered":2}),
+                true,
+                (1, 2, 0, true),
+            ),
+            (
+                json!({"accepted":1,"dropped":0,"rejected":2,"filtered":1}),
+                true,
+                (2, 3, 1, false),
+            ),
+            (
+                json!({"accepted":2,"dropped":0,"rejected":1}),
+                true,
+                (4, 3, 2, false),
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            shipper.config.endpoint = format!("http://{}/ingest", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/ingest",
+                post(move || async move { (StatusCode::ACCEPTED, Json(receipt)) }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert_eq!(shipper.flush(&client, &rows).await, retire);
+            server.abort();
+            let s = shipper.stats.snapshot();
+            assert_eq!((s.shipped, s.filtered, s.failed, s.healthy), expected);
+        }
     }
 
     #[tokio::test]

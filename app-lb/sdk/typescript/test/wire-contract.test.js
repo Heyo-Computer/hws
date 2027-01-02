@@ -68,7 +68,7 @@ const KNOWN = {
     AutoscaleCounts: ["vms_created", "vms_drained", "vms_reaped", "scale_up_events", "scale_down_events", "cold_start_waits", "cold_start_hits", "cold_start_timeouts", "boot_timeouts", "boot_errors", "last_scheduling_failure_at", "create_failures", "last_create_error", "rollout_stalls"],
     HostUsage: ["available", "cpu_count", "cpu_percent", "memory_total_bytes", "memory_used_bytes", "sampled_at_ms"],
     FleetPool: ["deployments", "ready", "draining", "pending", "total_in_flight"],
-    ObsStats: ["queued", "dropped", "shipped", "failed", "healthy"],
+    ObsStats: ["queued", "dropped", "shipped", "filtered", "failed", "healthy"],
     DaemonSnapshot: ["reachable", "last_error"],
     MetricsResponse: ["generated_at", "uptime_secs", "host", "fleet", "global", "obs", "security", "daemon", "deployments", "matched", "tracked_deployments", "host_sandboxes"],
     HostSandboxView: ["sandbox_id", "name", "status", "image", "size_class", "guest_ip", "uptime_secs", "cpu_percent", "memory_bytes", "account_id", "created_at"],

@@ -1371,14 +1371,14 @@ pub struct SecuritySummary {
     pub extra: Extra,
 }
 
-/// Log-shipping counters. Worth surfacing because the pipeline drops rather than
-/// blocks by design, and `dropped` is the only trace a lost record leaves.
+/// Log-shipping counters. Older gateways omit `filtered`, which defaults to zero.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ObsStats {
     pub queued: u64,
     pub dropped: u64,
     pub shipped: u64,
+    pub filtered: u64,
     pub failed: u64,
     pub healthy: bool,
     #[serde(flatten)]
