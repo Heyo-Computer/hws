@@ -250,15 +250,17 @@ async fn monitor_notifies_only_its_installed_receiver_once_across_evaluators() {
     a.handle(&f.host, silence(now_secs()+3600)).unwrap();
     a.handle(&f.host, tick(1)).unwrap();
     assert_eq!(b.handle(&f.host, silence(0)).unwrap()["incident"]["notified"], false);
-    assert_eq!(a.handle(&f.host, tick(2)).unwrap()["applied"], true);
-    assert_eq!(b.handle(&f.host, tick(2)).unwrap()["applied"], false);
-    wait_for(|| !rx.seen.lock().unwrap().is_empty()).await;
-    // A repeat whose commit failed after rename must not enqueue, even if
-    // the next evaluator can already see the new minute on disk.
+    // Simulate the writer disappearing after the incident reached disk but
+    // before dispatch. A second evaluator sees both the minute and the job.
     store.fail_after_rename.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(a.handle(&f.host, tick(3)).unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(b.handle(&f.host, tick(3)).unwrap()["applied"], false);
-    let mut recover = tick(4);
+    assert_eq!(a.handle(&f.host, tick(2)).unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(a);
+    assert!(rx.seen.lock().unwrap().is_empty());
+    assert_eq!(b.handle(&f.host, tick(2)).unwrap()["applied"], false);
+    b.handle(&f.host, json!({"action":"all"})).unwrap();
+    let c = monitor::Monitor::new(store.clone(), f.secrets.clone());
+    c.handle(&f.host, json!({"action":"all"})).unwrap();
+    let mut recover = tick(3);
     recover["summary"] = Value::Null;
     b.handle(&f.host, recover).unwrap();
     wait_for(|| rx.seen.lock().unwrap().len() >= 2).await;

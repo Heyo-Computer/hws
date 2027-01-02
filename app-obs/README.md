@@ -325,10 +325,13 @@ The app-obs credential needs authenticated administrator access to app-lb's
 from that namespace's alerting install are selectable. Leave the receiver
 empty for dashboard-only alerts. Configure Slack and signed webhooks in the
 alerting plugin. The collector lease schedules fleet scans. app-lb commits
-the incident and evaluated minute before queueing delivery, so a takeover
-cannot announce the same transition twice. A crash between commit and enqueue
-can lose a delivery. Receivers should deduplicate transport retries by delivery
-ID. Existing `/api/alerts` rules remain independent.
+the incident, evaluated minute and notification together. Each rule delivers
+in order. A collector scan resumes pending sends after a restart or a two-minute
+claim expiry. A changed or removed receiver cannot inherit queued notifications.
+Each delivery uses the existing five-attempt retry policy. If a receiver accepts
+a request before the sender records completion, a retry can reach it again.
+Deduplicate by `X-Heyo-Delivery`; Slack incoming webhooks cannot guarantee
+exactly-once delivery. Existing `/api/alerts` rules remain independent.
 
 No operational rules are enabled by default:
 

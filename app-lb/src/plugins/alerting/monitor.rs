@@ -1,11 +1,11 @@
 //! app-obs owns the queries. Each namespace's rules, incidents and last
-//! evaluated minutes share a CAS record. Only the writer that committed the
-//! transition may enqueue it; a crash between commit and enqueue can lose a
-//! notification, never replay it. Rule revisions fence edits independently
+//! evaluated minutes share a CAS record with the notification outbox.
+//! Rule revisions fence edits independently
 //! of the store revision, which changes even on uneventful evaluations.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,20 @@ struct Record {
     last_minute: Option<u64>,
     #[serde(default)]
     unknown: bool,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pending: VecDeque<Pending>,
+}
+
+// Never persist a webhook URL, its headers or its signing secret here.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    delivery_id: String,
+    receiver_hash: [u8; 32],
+    event: String,
+    body: String,
+    lease_until: u64,
 }
 
 type Rules = BTreeMap<String, Record>;
@@ -136,33 +150,25 @@ impl Record {
     }
 }
 
+#[derive(Clone)]
 pub struct Monitor {
     store: Arc<dyn Collection>,
     // FileCollection revisions are process-local. Serialize the read with
     // the write here as well as using CAS against other fleet members.
-    writes: Mutex<()>,
+    writes: Arc<Mutex<()>>,
     deliverer: Arc<Deliverer>,
-    worker: OnceLock<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.abort();
-        }
-    }
 }
 
 impl Monitor {
     pub fn new(store: Arc<dyn Collection>, secrets: Arc<SecretStore>) -> Self {
-        Self { store, writes: Mutex::new(()), deliverer: Deliverer::new(secrets), worker: OnceLock::new() }
+        Self { store, writes: Arc::default(), deliverer: Deliverer::new(secrets) }
     }
 
     // The evaluator can fail over to a member other than the alerting
     // plugin's home. Read its actual installed configuration, not the local
     // running plugin's set of active namespaces or a caller-supplied URL.
-    fn install(&self, host: &PluginHost, ns: &str) -> Result<AlertingConfig, Error> {
-        let Some((bytes, _)) = host.store.backing.get_authoritative(super::PLUGIN_ID).map_err(|_| UNAVAILABLE)? else {
+    fn install(&self, plugins: &dyn Collection, ns: &str) -> Result<AlertingConfig, Error> {
+        let Some((bytes, _)) = plugins.get_authoritative(super::PLUGIN_ID).map_err(|_| UNAVAILABLE)? else {
             return Ok(AlertingConfig::default());
         };
         let plugin: PluginRecord = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
@@ -174,13 +180,80 @@ impl Monitor {
         Ok(config::parse_install(&install.config, policy).unwrap_or_default())
     }
 
-    fn all(&self) -> Result<Value, Error> {
+    fn commit(&self, ns: &str, rules: &Rules, expect: Expect) -> Result<(), Error> {
+        let result = if rules.is_empty() {
+            self.store.delete(ns, expect).map(|_| ())
+        } else {
+            let bytes = serde_json::to_vec(rules).map_err(|_| UNAVAILABLE)?;
+            self.store.put(ns, &bytes, expect).map(|_| ())
+        };
+        result.map_err(|e| match e {
+            StoreError::Conflict { .. } => STALE,
+            _ => UNAVAILABLE,
+        })
+    }
+
+    // Called on the blocking pool. Claim only the head so recovery cannot
+    // overtake firing. Completion and the next claim share one CAS.
+    fn drain(&self, plugins: Arc<dyn Collection>, ns: String, id: String, done: Option<(String, u64)>) -> Result<(), Error> {
+        let _guard = self.writes.lock().map_err(|_| UNAVAILABLE)?;
+        let Some((bytes, rev)) = self.store.get_authoritative(&ns).map_err(|_| UNAVAILABLE)? else { return Ok(()) };
+        let mut rules: Rules = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+        let Some(r) = rules.get_mut(&id) else { return Ok(()) };
+        if let Some((key, lease)) = done {
+            if !r.pending.front().is_some_and(|p| p.delivery_id == key && p.lease_until == lease) { return Ok(()); }
+            r.pending.pop_front();
+        } else if r.pending.front().is_none_or(|p| p.lease_until > now_secs()) {
+            return Ok(());
+        }
+        while let Some(p) = r.pending.front_mut() {
+            let install = self.install(plugins.as_ref(), &ns)?;
+            let Some(receiver) = install.receivers.into_iter().find(|receiver| {
+                openssl::sha::sha256(&serde_json::to_vec(receiver).unwrap()) == p.receiver_hash
+            }) else {
+                tracing::warn!(%ns, delivery = %p.delivery_id, "discarding notification for changed or removed receiver");
+                r.pending.pop_front();
+                continue;
+            };
+            let Ok(permit) = self.deliverer.permits.clone().try_acquire_owned() else { break };
+            let lease = now_secs() + 120;
+            p.lease_until = lease;
+            let job = Job {
+                namespace: ns.clone(), receiver, event: delivery::event_header(&p.event),
+                fingerprint: None, body: p.body.as_bytes().to_vec(), delivery_id: p.delivery_id.clone(),
+            };
+            self.commit(&ns, &rules, Expect::Revision(rev))?;
+            let me = self.clone();
+            tokio::spawn(async move {
+                let key = job.delivery_id.clone();
+                // Even a stalled DNS lookup must end before another member
+                // can take over the lease. The feed retries expired claims.
+                if tokio::time::timeout(Duration::from_secs(90), me.deliverer.deliver(job)).await.is_err() { return; }
+                drop(permit);
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = me.drain(plugins, ns, id, Some((key, lease))) {
+                        tracing::warn!(?e, "could not settle monitor notification");
+                    }
+                });
+            });
+            return Ok(());
+        }
+        if r.deleted && r.pending.is_empty() { rules.remove(&id); }
+        self.commit(&ns, &rules, Expect::Revision(rev))
+    }
+
+    fn all(&self, host: &PluginHost) -> Result<Value, Error> {
         let mut enabled = Vec::new();
         // The feed's local snapshot is enough for discovery. Every evaluation
         // checks the authoritative rule revision and enabled flag again.
         for entry in self.store.list().map_err(|_| UNAVAILABLE)? {
             let rules: Rules = serde_json::from_slice(&entry.body.map_err(|_| UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
             for (id, r) in rules {
+                if r.pending.front().is_some_and(|p| p.lease_until <= now_secs()) {
+                    if let Err(e) = self.drain(host.store.backing.clone(), entry.key.clone(), id.clone(), None) {
+                        tracing::warn!(?e, "could not recover monitor notification");
+                    }
+                }
                 if r.rule["enabled"] == true {
                     enabled.push(json!({"namespace":entry.key, "id":id, "revision":r.revision, "rule":r.rule}));
                 }
@@ -192,7 +265,7 @@ impl Monitor {
     pub fn handle(&self, host: &PluginHost, req: Value) -> Result<Value, Error> {
         let action = req["action"].as_str().ok_or(INVALID)?;
         match action {
-            "all" if req.get("namespace").is_none() => return self.all(),
+            "all" if req.get("namespace").is_none() => return self.all(host),
             "list" | "create" | "update" | "delete" | "ack" | "silence" | "evaluate" => {}
             _ => return Err(INVALID),
         }
@@ -202,9 +275,9 @@ impl Monitor {
             Some((bytes, rev)) => (serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?, Expect::Revision(rev)),
             None => (Rules::new(), Expect::Absent),
         };
-        let install = self.install(host, ns)?;
+        let install = self.install(host.store.backing.as_ref(), ns)?;
         if action == "list" {
-            let rules: Vec<_> = rules.iter().map(|(id, r)| r.view(id)).collect();
+            let rules: Vec<_> = rules.iter().filter(|(_, r)| !r.deleted).map(|(id, r)| r.view(id)).collect();
             let receivers: Vec<_> = install.receivers.iter().map(|r| &r.id).collect();
             return Ok(json!({"rules":rules, "receivers":receivers}));
         }
@@ -216,7 +289,7 @@ impl Monitor {
         } else {
             let id = req["id"].as_str().ok_or(INVALID)?;
             let revision = req["revision"].as_str().ok_or(INVALID)?;
-            let r = rules.get(id).ok_or((StatusCode::NOT_FOUND, "monitor not found"))?;
+            let r = rules.get(id).filter(|r| !r.deleted).ok_or((StatusCode::NOT_FOUND, "monitor not found"))?;
             if r.revision != revision {
                 return Err(STALE);
             }
@@ -234,7 +307,7 @@ impl Monitor {
                 }
                 let mut r = Record {
                     rule: rule.clone(), revision: token(), state: NsState::default(),
-                    last_minute: None, unknown: true,
+                    last_minute: None, unknown: true, pending: VecDeque::new(), deleted: false,
                 };
                 if let Some(old) = rules.get_mut(&id) {
                     if old.rule == *rule {
@@ -243,12 +316,15 @@ impl Monitor {
                     // Close the old definition with its original receiver.
                     notifications = old.step(ns, &id, None, now_secs())?;
                     r.state = std::mem::take(&mut old.state);
+                    r.pending = std::mem::take(&mut old.pending);
                 }
                 rules.insert(id.clone(), r);
             }
             "delete" => {
-                let mut old = rules.remove(&id).ok_or(STALE)?;
+                let old = rules.get_mut(&id).ok_or(STALE)?;
                 notifications = old.step(ns, &id, None, now_secs())?;
+                old.deleted = true;
+                old.rule["enabled"] = json!(false);
             }
             "ack" => {
                 let fp = req["fingerprint"].as_str().ok_or(INVALID)?;
@@ -280,28 +356,28 @@ impl Monitor {
             }
             _ => return Err(INVALID),
         }
-        let commit = if rules.is_empty() {
-            self.store.delete(ns, expect).map(|_| ())
-        } else {
-            let bytes = serde_json::to_vec(&rules).map_err(|_| UNAVAILABLE)?;
-            self.store.put(ns, &bytes, expect).map(|_| ())
-        };
-        commit.map_err(|e| match e {
-            StoreError::Conflict { .. } => STALE,
-            _ => UNAVAILABLE,
-        })?;
+        let record = rules.get_mut(&id).ok_or(STALE)?;
         for n in notifications {
             let Some(receiver) = install.receivers.iter().find(|r| n.receivers.contains(&r.id)) else { continue };
-            self.worker.get_or_init(|| tokio::spawn(self.deliverer.clone().run()));
+            if record.pending.len() >= 32 { return Err(UNAVAILABLE); }
             let delivery_id = delivery::new_delivery_id();
             let mut payload = AlertPayload::from(&n.alert);
             payload.rule = n.alert.labels["name"].clone();
-            self.deliverer.enqueue(Job {
-                namespace: ns.into(), receiver: receiver.clone(), event: delivery::event_header(n.event.as_str()),
-                fingerprint: Some(n.alert.fingerprint),
-                body: delivery::body(receiver.format, ns, n.event.as_str(), &payload, &delivery_id),
+            record.pending.push_back(Pending {
+                receiver_hash: openssl::sha::sha256(&serde_json::to_vec(receiver).map_err(|_| UNAVAILABLE)?),
+                event: n.event.as_str().into(), lease_until: 0,
+                body: String::from_utf8(delivery::body(receiver.format, ns, n.event.as_str(), &payload, &delivery_id)).map_err(|_| UNAVAILABLE)?,
                 delivery_id,
             });
+        }
+        let ready = record.pending.front().is_some_and(|p| p.lease_until <= now_secs());
+        if record.deleted && record.pending.is_empty() { rules.remove(&id); }
+        self.commit(ns, &rules, expect)?;
+        drop(_guard);
+        if ready {
+            if let Err(e) = self.drain(host.store.backing.clone(), ns.into(), id.clone(), None) {
+                tracing::warn!(?e, "deferring monitor delivery to next feed");
+            }
         }
         Ok(match action {
             "delete" => json!({"ok":true}),
