@@ -24,9 +24,10 @@
 //! await, no I/O on the request path. When the queue is full, records are dropped
 //! and counted — the same trade app-obs makes on its own ingest queue. A
 //! collector that has fallen behind must not become latency, and a collector that
-//! is *down* must not become errors. A failed POST discards its batch rather than
-//! retrying, because a retry queue is a memory leak with extra steps: the newest
-//! records are the ones worth keeping, and they are still arriving.
+//! is *down* must not become errors. The background shipper journals batches
+//! before acknowledging them and retries transient failures off the request path.
+
+mod spool;
 
 use async_trait::async_trait;
 use pingora_core::server::ShutdownWatch;
@@ -78,11 +79,6 @@ pub(crate) const MAX_MESSAGE: usize = 4096;
 /// queue and dropped records rather than as the stall it is.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Much tighter ceiling on the *last* flush. `supervisorctl restart app-lb` must
-/// not wait on a stalled collector — the records in hand are worth a moment, not
-/// a delayed restart.
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Shared with [`crate::siem`], which stamps its alerts on the same clock so an
 /// alert and the access record that triggered it sort together in app-obs.
@@ -398,7 +394,7 @@ pub struct ObsSnapshot {
     pub dropped: u64,
     /// Records app-obs accepted.
     pub shipped: u64,
-    /// Records lost to a failed POST.
+    /// Records lost to permanent rejection or unavailable spool space.
     pub failed: u64,
     /// Whether the last POST succeeded.
     pub healthy: bool,
@@ -451,16 +447,20 @@ impl LogSink {
     }
 
     /// Only the worker's background sender waits here. A closed receipt means
-    /// the manager stopped before finishing the POST, not a successful flush.
+    /// the manager stopped before acknowledging the journal write.
     pub async fn ship_access(&self, records: Vec<Record>, dropped: u64) -> Result<(), String> {
         if records.iter().any(|r| r.source != ACCESS_SOURCE) {
             return Err("non-access record from forwarding worker".into());
         }
         let (done, receipt) = tokio::sync::oneshot::channel();
         let tx = self.worker.as_ref().ok_or("access shipper unavailable")?;
-        self.stats.queued.fetch_add(records.len() as u64, Ordering::Relaxed);
+        self.stats
+            .queued
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
         self.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
-        tx.send((records, done)).await.map_err(|_| "access shipper stopped")?;
+        tx.send((records, done))
+            .await
+            .map_err(|_| "access shipper stopped")?;
         receipt.await.map_err(|_| "access flush interrupted".into())
     }
 
@@ -771,6 +771,38 @@ pub struct Shipper {
 }
 
 impl Shipper {
+    async fn persist(
+        &self,
+        journal: &mut spool::Spool,
+        rows: Vec<Record>,
+        shutdown: &mut ShutdownWatch,
+    ) -> bool {
+        let count = rows.len();
+        if count != 0 {
+            let before = journal.pending.len();
+            if let Err(e) = journal.append(rows).await {
+                // A rename can succeed even if the directory sync fails.
+                // The visible batch is still queued; don't count it as lost.
+                if journal.pending.len() == before {
+                    self.mark(false, count, &e.to_string());
+                } else {
+                    self.mark(false, 0, &e.to_string());
+                    while !*shutdown.borrow() {
+                        tokio::select! {
+                            _ = shutdown.changed() => return false,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                        if journal.sync().await.is_ok() {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Record the outcome of a POST, logging only the *transitions*. A collector
     /// that stays down for an hour is one warning, not one per flush; the running
     /// count is in `/metrics`.
@@ -791,44 +823,23 @@ impl Shipper {
             (false, true) => tracing::warn!(
                 endpoint = %self.config.endpoint,
                 error = reason,
-                dropped = records,
-                "app-obs ingest failed; discarding this batch rather than retrying \
-                 (app-lb never waits on the collector)",
+                lost = records,
+                "app-obs ingest failed; transient failures will be retried",
             ),
             _ => {}
         }
     }
 
-    /// Flush, unless shutdown arrives first — in which case the batch is left
-    /// intact for the final flush to retry. Returns whether it was interrupted.
-    ///
-    /// `select!` cannot preempt a future it is already awaiting, so without this
-    /// a POST to a collector that accepted the connection and then went quiet
-    /// would hold up a restart for the whole [`REQUEST_TIMEOUT`].
-    async fn flush_or_stop(
-        &self,
-        client: &reqwest::Client,
-        batch: &mut Vec<Record>,
-        shutdown: &mut ShutdownWatch,
-    ) -> bool {
-        tokio::select! {
-            _ = shutdown.changed() => true,
-            () = self.flush(client, batch) => false,
-        }
-    }
-
-    /// POST one batch and clear it, whatever happened to it.
-    async fn flush(&self, client: &reqwest::Client, batch: &mut Vec<Record>) {
-        if batch.is_empty() {
-            return;
-        }
+    /// True only when the journal can retire this batch. Never retain a
+    /// managed backend reservation or credential across the retry delay.
+    async fn flush(&self, client: &reqwest::Client, batch: &[Record]) -> bool {
         let count = batch.len();
         let body = Batch {
             host: self.config.host.as_deref(),
             records: batch,
         };
 
-        let mut backend_slot = None;
+        let mut _backend_slot = None;
         let request = if let Some(id) = self.config.endpoint.strip_prefix("deployment://") {
             let target = self.managed.as_ref().and_then(|(registry, secrets)| {
                 let dep = registry.get(id)?;
@@ -862,7 +873,7 @@ impl Shipper {
                     let mut authorization =
                         reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
                     authorization.set_sensitive(true);
-                    backend_slot = Some(backend.try_hold()?);
+                    _backend_slot = Some(backend.try_hold()?);
                     Some(
                         client
                             .post(format!("http://{}/ingest", backend.address))
@@ -873,11 +884,10 @@ impl Shipper {
             let Some(request) = target else {
                 self.mark(
                     false,
-                    count,
+                    0,
                     "managed collector unavailable or missing ingest credential",
                 );
-                batch.clear();
-                return;
+                return false;
             };
             request
         } else {
@@ -889,14 +899,55 @@ impl Shipper {
         }
         .json(&body);
 
-        match request.send().await {
-            // 202, in app-obs's case: queued, not yet on disk.
-            Ok(response) if response.status().is_success() => self.mark(true, count, ""),
-            Ok(response) => self.mark(false, count, &format!("HTTP {}", response.status())),
-            Err(e) => self.mark(false, count, &error_chain(&e)),
+        let result = request.send().await;
+        match result {
+            Ok(response) if response.status().is_success() => {
+                // app-obs can report partial overload in a 202. It supplies
+                // counts, not indices, so retrying can duplicate accepted rows.
+                if response.status() == 202 && response.content_length() != Some(0) {
+                    #[derive(Deserialize)]
+                    struct Receipt {
+                        accepted: usize,
+                        dropped: usize,
+                        rejected: usize,
+                    }
+                    match response.json::<Receipt>().await {
+                        Ok(r) if r.accepted == count && r.dropped == 0 && r.rejected == 0 => {}
+                        Ok(r)
+                            if r.dropped == 0
+                                && r.accepted.checked_add(r.rejected) == Some(count) =>
+                        {
+                            self.stats
+                                .shipped
+                                .fetch_add(r.accepted as u64, Ordering::Relaxed);
+                            self.mark(false, r.rejected, "collector rejected records");
+                            return true;
+                        }
+                        _ => {
+                            self.mark(false, 0, "incomplete collector receipt");
+                            return false;
+                        }
+                    }
+                }
+                self.mark(true, count, "");
+                true
+            }
+            Ok(response) => {
+                let status = response.status();
+                let permanent = status.is_client_error()
+                    && !matches!(status.as_u16(), 401 | 403 | 408 | 425 | 429);
+                self.mark(
+                    false,
+                    if permanent { count } else { 0 },
+                    &format!("HTTP {status}"),
+                );
+                permanent
+            }
+            Err(e) => {
+                self.mark(false, 0, &error_chain(&e));
+                false
+            }
         }
-        drop(backend_slot);
-        batch.clear();
     }
 }
 
@@ -931,7 +982,12 @@ impl BackgroundService for Shipper {
             return;
         };
 
-        let mut worker_rx = self.worker_rx.lock().expect("worker receiver lock").take().unwrap();
+        let mut worker_rx = self
+            .worker_rx
+            .lock()
+            .expect("worker receiver lock")
+            .take()
+            .unwrap();
 
         // Built here, not in `from_env`: `main` constructs the pipeline before
         // `run_forever`, which may fork to daemonize, and a client's connection
@@ -978,66 +1034,96 @@ impl BackgroundService for Shipper {
         // ticks trying to catch up.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
-            // Set by a shutdown signal, including one that arrives while a POST
-            // is in flight.
-            let stopping = tokio::select! {
-                _ = shutdown.changed() => true,
-                _ = ticker.tick() => self.flush_or_stop(&client, &mut batch, &mut shutdown).await,
-                Some((mut records, done)) = worker_rx.recv() => {
-                    let stopped = self.flush_or_stop(&client, &mut records, &mut shutdown).await;
-                    if !stopped {
-                        // A definitive collector failure still follows the normal
-                        // discard policy. Only interrupted exchanges are replayed.
-                        let _ = done.send(());
-                    }
-                    stopped
-                }
-                record = rx.recv() => {
-                    let Some(record) = record else {
-                        // Every sender dropped, which in practice means the
-                        // process is tearing down.
-                        break;
-                    };
-                    batch.push(record);
-                    // Sweep up whatever else is already waiting, so a burst
-                    // becomes one POST instead of one per record.
-                    while batch.len() < self.config.batch {
-                        match rx.try_recv() {
-                            Ok(record) => batch.push(record),
-                            Err(_) => break,
+        let (registry, _) = self.managed.as_ref().expect("shipper requires registry");
+        let root = registry.state_dir().with_extension("obs-retry");
+        let mut journal = loop {
+            match spool::Spool::open(
+                root.clone(),
+                &self.config.endpoint,
+                self.config.host.as_deref(),
+            ) {
+                Ok(journal) => break journal,
+                Err(e) => self.mark(false, 0, &e.to_string()),
+            }
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        };
+        self.stats.queued.fetch_add(
+            journal.pending.iter().map(|e| e.count as u64).sum(),
+            Ordering::Relaxed,
+        );
+        'running: loop {
+            // Keep polling the same POST/backoff while accepting new batches.
+            let head = journal.pending.front().cloned();
+            let delivery = async {
+                let Some(entry) = &head else {
+                    return std::future::pending::<()>().await;
+                };
+                let mut delay = 1;
+                loop {
+                    match entry.read().await {
+                        Ok(rows) => {
+                            if self.flush(&client, &rows).await {
+                                return;
+                            }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                            self.mark(false, entry.count, "invalid journal batch");
+                            return;
+                        }
+                        Err(e) => self.mark(false, 0, &e.to_string()),
                     }
-                    if batch.len() >= self.config.batch {
-                        self.flush_or_stop(&client, &mut batch, &mut shutdown).await
-                    } else {
-                        false
-                    }
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(30);
                 }
             };
-            if stopping {
-                break;
+            tokio::pin!(delivery);
+            loop {
+                let (rows, receipt) = tokio::select! {
+                    _ = shutdown.changed() => break 'running,
+                    _ = &mut delivery => {
+                        while let Err(e) = journal.retire().await {
+                            self.mark(false, 0, &e.to_string());
+                            tokio::select! {
+                                _ = shutdown.changed() => break 'running,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                        }
+                        break;
+                    }
+                    _ = ticker.tick() => (std::mem::take(&mut batch), None),
+                    Some((records, done)) = worker_rx.recv() => (records, Some(done)),
+                    record = rx.recv() => {
+                        let Some(record) = record else { break 'running };
+                        batch.push(record);
+                        if batch.len() < self.config.batch { continue; }
+                        (std::mem::take(&mut batch), None)
+                    }
+                };
+                if !self.persist(&mut journal, rows, &mut shutdown).await {
+                    break 'running;
+                }
+                // A capacity rejection is terminal and counted. Holding the
+                // worker here would block the very delivery that frees space.
+                if let Some(done) = receipt {
+                    let _ = done.send(());
+                }
+                if head.is_none() && !journal.pending.is_empty() {
+                    break;
+                }
             }
         }
-
-        // Take whatever is already queued — but don't wait for more, because
-        // shutdown is not the time to hold the process open for telemetry.
-        while batch.len() < self.config.batch {
-            match rx.try_recv() {
-                Ok(record) => batch.push(record),
-                Err(_) => break,
+        rx.close();
+        while let Ok(record) = rx.try_recv() {
+            batch.push(record);
+            if batch.len() >= self.config.batch {
+                self.persist(&mut journal, std::mem::take(&mut batch), &mut shutdown)
+                    .await;
             }
         }
-        let last = self.flush(&client, &mut batch);
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, last)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                records = batch.len(),
-                "app-obs did not answer the final flush in time; abandoning it",
-            );
-        }
+        self.persist(&mut journal, batch, &mut shutdown).await;
         tracing::info!("log shipper stopped");
     }
 }
@@ -1049,6 +1135,39 @@ mod tests {
 
     fn sink() -> (LogSink, mpsc::Receiver<Record>) {
         LogSink::new(64, Arc::from(LB_DEPLOYMENT))
+    }
+
+    #[tokio::test]
+    async fn full_journal_preserves_backlog_and_separates_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |endpoint, host| {
+            spool::Spool::open(dir.path().to_owned(), endpoint, Some(host)).unwrap()
+        };
+        let mut journal = open("deployment://collector", "us3");
+        let row = access(Some("retail"), Some(200)).into_record("gateway");
+        journal.append(vec![row.clone()]).await.unwrap();
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("00000000000000000001-1");
+        let padding = std::fs::File::create(&file).unwrap();
+        padding.set_len(64 * 1024 * 1024).unwrap();
+        drop(journal);
+        assert!(open("deployment://other", "us3").pending.is_empty());
+        assert!(open("deployment://collector", "eu1").pending.is_empty());
+        let mut journal = open("deployment://collector", "us3");
+        assert!(journal.append(vec![row.clone()]).await.is_err());
+        assert_eq!(
+            journal.pending[0].read().await.unwrap()[0].message,
+            row.message
+        );
+        journal.retire().await.unwrap();
+        journal.retire().await.unwrap();
+        journal.append(vec![row]).await.unwrap();
+        assert_eq!(journal.pending.len(), 1);
     }
 
     fn managed_shipper(
@@ -1306,17 +1425,19 @@ mod tests {
                         .unwrap(),
                     );
                 }
-                shipper
-                    .flush(
-                        &client,
-                        &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
-                    )
-                    .await;
+                assert!(
+                    !shipper
+                        .flush(
+                            &client,
+                            &mut vec![access(Some("retail"), Some(200)).into_record("gateway")],
+                        )
+                        .await
+                );
                 assert!(seen.try_recv().is_err(), "delivered while {unavailable}");
             }
         }
         assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 6);
-        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 8);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 0);
         for server in servers {
             server.abort();
         }
@@ -1417,7 +1538,7 @@ mod tests {
             );
         }
         assert_eq!(shipper.stats.shipped.load(Ordering::Relaxed), 1);
-        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 2);
+        assert_eq!(shipper.stats.failed.load(Ordering::Relaxed), 0);
         server.abort();
     }
 

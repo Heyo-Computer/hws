@@ -83,6 +83,14 @@ fn starts(extra: &[(&str, &str)]) {
             .env("APP_LB_OBS_EVENTS", "0").env("APP_LB_OBS_TOKEN", "test-only")
             .env("APP_LB_OBS_FLUSH_SECS", "4");
     }
+    // Don't leave a POST waiting on the debug binary's SHA calculation.
+    let sha = if crash_test {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_app-lb")).unwrap();
+        std::io::copy(&mut binary, &mut hash).unwrap();
+        format!("{:x}", hash.finalize())
+    } else { String::new() };
     let mut app = AppLb(command.spawn().unwrap(), dir);
     let report = |what: &str| -> ! {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -114,16 +122,11 @@ fn starts(extra: &[(&str, &str)]) {
         report("a part of app-lb panicked while starting");
     }
     if crash_test {
-        use sha2::{Digest, Sha256};
         let record = app.1.path().join("state-worker.d/worker.json");
         let worker = || -> serde_json::Value {
             serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap()
         };
         let old = worker();
-        let mut hash = Sha256::new();
-        let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_app-lb")).unwrap();
-        std::io::copy(&mut binary, &mut hash).unwrap();
-        let sha = format!("{:x}", hash.finalize());
         // Leave one POST unaccepted, six responses queued and one backend
         // still serving when the manager dies. None may depend on its RAM.
         collector.set_nonblocking(true).unwrap();
@@ -147,7 +150,10 @@ fn starts(extra: &[(&str, &str)]) {
             let records = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["records"].as_array().unwrap().clone();
             (stream, records)
         };
+        let (mut unavailable, first) = receive(false);
+        unavailable.get_mut().write_all(b"HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
         let (_unaccepted, interrupted) = receive(false);
+        assert_eq!(first, interrupted, "a transient outage must replay the original records");
         assert!(interrupted.iter().any(|r| r["fields"]["path"] == "/"));
         let held = std::thread::spawn(move || get(proxy, "/held?private=secret"));
         upstream.set_nonblocking(true).unwrap();
@@ -180,6 +186,13 @@ fn starts(extra: &[(&str, &str)]) {
             }
             let tag = format!("{}:{}:{expected}", old["pid"], old["start_time"]);
             app.0 = command.env("APP_LB_KEEP_WORKER", tag).spawn().unwrap();
+            // The journal replays independently of the worker handshake. Reply
+            // immediately, or waiting for the proxy can cause a second timeout.
+            let mut records = if expected == sha {
+                let replay = receive(true).1;
+                assert_eq!(replay, interrupted);
+                replay
+            } else { vec![] };
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if app.0.try_wait().unwrap().is_some() || Instant::now() > deadline {
@@ -195,7 +208,6 @@ fn starts(extra: &[(&str, &str)]) {
             }
             assert_eq!(worker() == old, expected == sha);
             if expected == sha {
-                let mut records = vec![];
                 for marker in ["/after", "/barrier"] {
                     assert!(get(proxy, marker).unwrap().starts_with("HTTP/1.1 404"));
                     let deadline = Instant::now() + Duration::from_secs(20);

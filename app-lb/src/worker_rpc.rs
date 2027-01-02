@@ -206,8 +206,8 @@ impl AccessQueue {
     }
 
     // Exactly one outstanding batch per worker. Reconnect on a broken
-    // exchange, never on a completed POST. A crash after acceptance but
-    // before Ack can duplicate this batch; the collector has no dedup key.
+    // exchange. A crash between the journal write and Ack can duplicate
+    // this batch; the collector has no dedup key.
     async fn deliver(path: &std::path::Path, records: Vec<Record>, dropped: &AtomicU64) {
         let batch = ClientMessage::AccessBatch { records, dropped: dropped.swap(0, Ordering::Relaxed) };
         loop {

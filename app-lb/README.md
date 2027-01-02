@@ -5787,8 +5787,8 @@ INFO shipping logs to app-obs endpoint=… lb_deployment=lb-us2
 
 The token must match app-obs's `APP_OBS_INGEST_TOKEN`. app-obs leaves ingest open
 when *it* has none, so the failure worth anticipating is the other direction: an
-app-lb with no token against a collector that wants one loses every record to a
-401, which shows up as `failed` below rather than as anything app-obs can report.
+app-lb with no token against a collector that wants one keeps retrying a 401.
+Correct the credentials before the retry journal fills.
 
 ### What a request record carries
 
@@ -5822,10 +5822,10 @@ worth it.
 
 The forwarding worker queues access records without waiting for the collector.
 It keeps one outstanding batch across a manager restart, including requests
-that finish while the manager is gone. The manager still resolves the collector,
-authenticates and reports the POST outcome. A broken connection before that
-reply causes the worker to resend **only the access batch**. If the collector
-accepted it just before the manager died, that batch can appear twice.
+that finish while the manager is gone. The manager journals batches before
+replying, then resolves and authenticates to the collector on each attempt.
+The worker resends **only the access batch** if the reply is lost. A lost
+acknowledgment, partial overload or crash before removal can cause duplicates.
 
 This requires both processes to support worker batching and the worker to
 survive. Older peers and manager-local tunnel ingress use the manager queue.
@@ -5836,9 +5836,13 @@ queue persists across the loss of its owning process.
 - A **full queue drops** and counts what it dropped. Worker drops reach the
   manager with the next batch. A collector that has fallen
   behind must not turn into latency in somebody's application.
-- A **failed POST discards its batch** instead of retrying. A retry queue is a
-  memory leak with extra steps, and the records worth having are the ones still
-  arriving.
+- The manager stores pending batches in a private `<state stem>.obs-retry/`
+  directory beside its state, partitioned by destination and host. Each partition
+  holds up to 64 MiB or 4,096 batches. Changing either setting leaves the old
+  backlog in place until the original pair returns. Protect this disk like logs.
+- The oldest batch retries after 1, 2, 4, 8, 16 and then 30 seconds on connection
+  failures, missing backends, 5xx, 401/403, 408, 425, 429 or incomplete receipts.
+  Permanent rejections and new batches that cannot fit count as `failed`.
 - **app-obs being down is invisible to traffic.** It is logged once when shipping
   starts failing and once when it recovers — not once per batch — and the running
   count sits in `GET /metrics`:
@@ -5847,10 +5851,9 @@ queue persists across the loss of its owning process.
 "obs": {"queued": 41201, "dropped": 0, "shipped": 41180, "failed": 21, "healthy": true}
 ```
 
-`dropped` is the figure to watch, because it is the only trace those records
-leave anywhere: raise `APP_LB_OBS_QUEUE_CAPACITY` if it climbs. Asking app-obs
-instead cannot answer the question — nothing there can tell a quiet deployment
-from a full queue.
+Watch `dropped` for memory queue overflow and `failed` for permanent losses.
+`queued - shipped - failed` includes recovered batches. A growing backlog with
+`healthy: false` indicates shipping trouble even when no records have been lost.
 
 ### What is deliberately not shipped
 
