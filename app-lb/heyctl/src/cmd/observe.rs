@@ -288,8 +288,8 @@ pub fn status(ctx: &Ctx) -> Result<()> {
         output::field(
             "Records",
             format!(
-                "{} shipped, {} dropped (queue full), {} lost (ingest failed)",
-                o.shipped, o.dropped, o.failed
+                "{} shipped, {} filtered (namespace policy), {} dropped (queue full), {} failed",
+                o.shipped, o.filtered, o.dropped, o.failed
             ),
         );
         output::field(
@@ -297,7 +297,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
             if o.healthy {
                 "reachable"
             } else {
-                "not answering — records are being discarded, traffic is unaffected"
+                "unhealthy; transient failures are retried"
             },
         );
     }

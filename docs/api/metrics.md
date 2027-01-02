@@ -52,7 +52,7 @@ Top-level fields:
 | `fleet` | Pool totals: `{deployments, ready, draining, pending, total_in_flight}`. |
 | `global` | Metrics across every deployment, in the per-deployment shape below. |
 | `daemon` | `{reachable, last_error}`. When app-lb cannot reach the VM daemon, nothing scales or boots and every other number is frozen. |
-| `obs` | Log shipping: `{queued, dropped, shipped, failed, healthy}`. Absent when app-lb does not ship logs. A non-zero `dropped` is the only trace of a lost record. |
+| `obs` | Log shipping: `{queued, dropped, shipped, filtered, failed, healthy}`. Absent when shipping is off. `filtered` counts namespace exclusions, `dropped` counts memory queue overflow, and `failed` counts permanent losses after queueing. Pending records = `queued - shipped - filtered - failed`. |
 | `security` | `{open, urgent, dropped, clients_at_capacity, rules, blocked}`. Absent when security monitoring is off. The alerts themselves are on `GET /security`. |
 | `deployments[]` | One entry per matched deployment, below. |
 | `matched` | Deployments that matched before `limit`/`offset`. |

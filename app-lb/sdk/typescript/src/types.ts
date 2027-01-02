@@ -900,6 +900,8 @@ export interface ObsStats {
   queued: number;
   dropped: number;
   shipped: number;
+  /** Excluded by namespace policy. Absent on older gateways. */
+  filtered?: number;
   failed: number;
   healthy: boolean;
 }
