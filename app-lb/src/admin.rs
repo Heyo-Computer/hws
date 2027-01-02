@@ -7887,6 +7887,39 @@ async fn discovery_status(State(state): State<AdminState>, Path(id): Path<String
     }
 }
 
+async fn regional_recovery_proof(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
+    Path(id): Path<String>, Json(request): Json<crate::regional_recovery::Request>) -> Response {
+    let _change = state.registry.change_guard().await;
+    let Some(deployment) = state.registry.get(&id) else {
+        return err(StatusCode::NOT_FOUND,"deployment not found").into_response();
+    };
+    if !recovery_authorized(&caller,&deployment.spec) {
+        return forbidden("authenticated namespace admin required");
+    }
+    let Some(router) = &deployment.regional else {
+        return err(StatusCode::CONFLICT,"regional gateway required").into_response();
+    };
+    // Check placement and route authority under the same registry guard as
+    // the exit proof. A preceding discovery-status response is not a lease.
+    let status = match discovery_status_locked(&state.registry,&id) {
+        Ok(status) => status,
+        Err(response) => return response,
+    };
+    let mut expected = request.admission.clone();
+    if expected.get("credentialsReady") != Some(&serde_json::json!(true)) {
+        return err(StatusCode::CONFLICT,"recovery requires ready admission credentials").into_response();
+    }
+    expected["credentialsReady"] = serde_json::json!(false);
+    if status.service_id != request.service_id
+        || status.regional.as_ref().and_then(|s|s.get("admission")) != Some(&expected) {
+        return err(StatusCode::CONFLICT,"recovery gateway binding changed").into_response();
+    }
+    match crate::regional_recovery::attest(router,&request) {
+        Ok(proof) => ([(header::CACHE_CONTROL,"no-store")],Json(proof)).into_response(),
+        Err(error) => err(StatusCode::CONFLICT,error).into_response(),
+    }
+}
+
 /// An authenticated control-plane request makes this gateway exercise the
 /// destination's HTTPS peer path. Peer credentials never leave the gateway.
 async fn regional_probe(State(state): State<AdminState>, axum::Extension(caller): axum::Extension<Caller>,
@@ -12014,6 +12047,7 @@ fn router(state: AdminState) -> Router {
     let regional = Router::new()
         .route("/deployments/:id/regional-probe",post(regional_probe))
         .route("/deployments/:id/regional-active-probe",post(regional_active_probe))
+        .route("/deployments/:id/regional-recovery-proof",post(regional_recovery_proof))
         .route("/deployments/:id/route-handoff",post(prepare_route_handoff).get(inspect_route_handoff))
         .route("/deployments/:id/route-handoff/cancel",post(cancel_route_handoff))
         .route("/deployments/:id/route-handoff/commit",post(commit_route_handoff))
@@ -12193,7 +12227,7 @@ fn mutates_fleet_state(method: &axum::http::Method, path: &str) -> bool {
         "/fleet-hosts",
         "/fleet/obs-alerts",
     ];
-    const HOST: &[&str] = &["/exec", "/shell", "/regional-probe", "/regional-active-probe"];
+    const HOST: &[&str] = &["/exec", "/shell", "/regional-probe", "/regional-active-probe", "/regional-recovery-proof"];
     // Routes that act on a VM on this host, matched by the segment after the
     // deployment id rather than by suffix: `DELETE …/operations/op_1` ends in
     // an id, not in `/operations`, and is no more a fleet write than its POST.

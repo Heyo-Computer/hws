@@ -313,6 +313,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             .env("APP_LB_PROXY_ADDR",format!("127.0.0.1:{proxy}")).env("APP_LB_ADMIN_ADDR",format!("127.0.0.1:{admin}"))
             .env("APP_LB_PROXY_TLS_ADDR",format!("[::1]:{tls}")).env("APP_LB_TLS_CERT",root.join("cert.pem")).env("APP_LB_TLS_KEY",root.join("key.pem"))
             .env("APP_LB_INSTANCE_LOCK",directory.join("instance.lock"))
+            .env("APP_LB_DRAIN_SECS","10")
             .env("SSL_CERT_FILE",root.join("ca.pem")).env("APP_LB_SIEM","0").env("APP_LB_DAEMON_URL","http://127.0.0.1:9")
             .env("APP_LB_ADMIN_AUTH","1").env("APP_LB_DASHBOARD_PASSWORD","unused-fixture-password").env("APP_LB_TOKENS_PATH",directory.join("tokens.json"));
         for (key, name) in [("MOUNTS","mounts"),("WORKSPACES","workspaces"),("IMAGES","images"),("BUILD","build")] {
@@ -1063,11 +1064,76 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         CREATE TRIGGER fail_completion_journal BEFORE INSERT ON regional_rollout_events FOR EACH ROW EXECUTE FUNCTION fail_completion_journal()").await?;
     let mut completion_rolled_back = false;
     let mut recovered = std::collections::HashSet::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let mut gateway_recovered = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     let mut ticks = 0;
     let mut last_error = String::new();
     while phase(&db,"full-forward").await? != "passed" && std::time::Instant::now() < deadline {
         let connection = if ticks % 2 == 0 {&db} else {&restarted};
+        if !gateway_recovered && phase(&db,"full-forward").await? == "bake" {
+            let generation=db.query_one(Statement::from_string(DbBackend::Postgres,
+                "SELECT generation FROM service_active_regional_policies WHERE service_id='smoke'")).await?.unwrap().try_get("","generation")?;
+            let recovery=super::regional_recovery::Request {recovery_id:"gateway-recovery".into(),expected_generation:generation};
+            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery).await.is_err(),
+                "recovery cannot race a running application");
+            let old_boot=participants[0].boot_id.clone();
+            proxies.0[0].kill()?; proxies.0[0].wait()?;
+            proxies.0[0]=commands[0].spawn()?;
+            let status_url=format!("{}/deployments/smoke/discovery-status",state.config.discovery_observers[0].base_url);
+            let mut new_boot=String::new();
+            let mut admission=Value::Null;
+            for _ in 0..100 {
+                if let Ok(response)=client.get(&status_url).bearer_auth(&token).send().await {
+                    if response.status().is_success() {
+                        let status:Value=response.json().await?;
+                        if let Some(boot)=status["regional"]["bootId"].as_str().filter(|b|*b!=old_boot) {
+                            new_boot=boot.into();admission=status["regional"]["admission"].clone();break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!new_boot.is_empty());
+            db.execute_unprepared("UPDATE regional_service_rollouts SET status='blocked' WHERE operation_id='full-forward'").await?;
+            let proof_url=format!("{}/deployments/smoke/regional-recovery-proof",state.config.discovery_observers[0].base_url);
+            let proof_request=json!({"operationId":"gateway-recovery","priorBootId":old_boot,"replacementBootId":new_boot,
+                "challenge":"ab".repeat(32),"serviceId":"smoke","admission":admission});
+            assert_eq!(client.post(&proof_url).json(&proof_request).send().await?.status(),StatusCode::UNAUTHORIZED);
+            let mut wrong_binding=proof_request.clone();
+            wrong_binding["admission"]["backendServerId"]=json!("another-host");
+            let refused=client.post(&proof_url).bearer_auth(&token).json(&wrong_binding).send().await?;
+            assert_eq!(refused.status(),StatusCode::CONFLICT);
+            assert!(refused.text().await?.contains("binding changed"));
+            let early=client.post(&proof_url).bearer_auth(&token).json(&proof_request).send().await?;
+            assert_eq!(early.status(),StatusCode::CONFLICT,"surviving old workers must block recovery even with zero new counters");
+            assert!(early.text().await?.contains("predecessor forwarding worker"));
+            let invalid=super::regional_recovery::Request {expected_generation:generation-1,..recovery.clone()};
+            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid).await.is_err());
+            let mut receipt=None;
+            for _ in 0..150 {
+                match super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery).await {
+                    Ok(value)=>{receipt=Some(value);break;},
+                    Err(error)=>last_error=format!("{error:#}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let receipt=receipt.with_context(||format!("cold recovery failed: {last_error}"))?;
+            assert_eq!(receipt["proofs"].as_array().unwrap().len(),1);
+            assert_eq!(receipt,super::regional_recovery::recover(&unavailable,&restarted,"smoke","full-forward",&recovery).await?,
+                "completed recovery retries must not repeat remote work");
+            assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid).await.is_err());
+            assert!(service_discovery::read_regional_snapshot(&db,"smoke","eu1","eu1",&old_boot).await.is_err(),
+                "predecessor remains revoked after replacement authorization");
+            participants[0].boot_id=new_boot;
+            assert!(service_discovery::read_regional_snapshot(&db,"smoke","eu1","eu1",&participants[0].boot_id).await.is_ok());
+            db.execute_unprepared("UPDATE regional_service_rollouts SET status='running',last_observed_at=NULL WHERE operation_id='full-forward'").await?;
+            for _ in 0..100 {
+                if super::regional_observers::observe_policy(&state,&db,"smoke","full-forward",generation,&participants).await.is_ok() {break;}
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            gateway_recovered=true;
+            println!("PASS: cold gateway recovery rejects surviving workers and stale generation, preserves old boot revocation, and survives controller retry");
+        }
         if phase(&db,"full-forward").await? == "create_candidate" {
             // Production ticks can arrive after the previous drain evidence
             // expires. Creation must re-observe the real gateways, not reuse
@@ -1110,6 +1176,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(phase(&db,"full-forward").await?,"passed","dispatcher failed: {last_error}");
+    assert!(gateway_recovered,"fixture must exercise fenced gateway recovery");
     assert!(completion_rolled_back,"fixture must exercise atomic terminal failure");
     assert_eq!(create_count.load(Ordering::SeqCst),3);
     assert_eq!(recovered.len(),2);
