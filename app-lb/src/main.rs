@@ -48,6 +48,7 @@ mod feed;
 mod gateway;
 mod guest_files;
 mod regional;
+mod regional_recovery;
 mod guard;
 mod health;
 mod host_bundle;
@@ -666,6 +667,7 @@ fn main() {
         tracing::error!(error=%e,"refusing controller startup with incomplete deployment state");
         std::process::exit(1);
     }
+    regional_recovery::initialize(&registry, worker_dir.clone(), _instance_lock.is_some());
 
     // Beside the deployment state, derived the same way: `app-lb-state.json`
     // gives `app-lb-workflows.d/`. One directory per object kind keeps a
