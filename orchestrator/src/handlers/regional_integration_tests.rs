@@ -906,7 +906,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     // A successful sample after an observation gap must start over even if the
     // old deadline has elapsed; a wrong revision must reset the window as well.
     db.execute_unprepared("UPDATE regional_service_rollouts SET deadline_at=clock_timestamp()-interval '1 second',
-        last_observed_at=clock_timestamp()-interval '6 seconds' WHERE operation_id='probe-owned'").await?;
+        last_observed_at=clock_timestamp()-interval '21 seconds' WHERE operation_id='probe-owned'").await?;
     assert!(!super::regional_application::verify_serving(&state,&db,"smoke","probe-owned").await?);
     candidate_mode.store(1,Ordering::SeqCst);
     assert!(super::regional_application::verify_serving(&state,&db,"smoke","probe-owned").await.is_err());
