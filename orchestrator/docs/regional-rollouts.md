@@ -151,6 +151,13 @@ resume preserves its cursor and invalidates outstanding probe work. Late health
 responses cannot stage membership across block/resume, even when discovery and
 the active policy have not changed.
 
+Serving verification separates preparation time from evidence age. Credential
+and policy reads share a fifteen-second work budget under a twenty-second
+epoch-fenced claim; actual health receipts must still be at most five seconds
+old when accepted. Bake samples may be twenty seconds apart, allowing the
+five-second scheduler interval plus bounded verification work. A failed sample,
+longer gap, changed membership, or abandoned claim resets the bake interval.
+
 The internal dispatcher persists an attempt start time independently of health
 samples. Each step has `drainTimeoutSeconds` to progress; bake additionally gets
 `bakeSeconds`. Expiry blocks the operation without restoring traffic or dropping

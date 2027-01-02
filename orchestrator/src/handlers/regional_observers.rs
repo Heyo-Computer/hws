@@ -320,7 +320,7 @@ pub(super) async fn probe_active_capacity(state: &AppState, db: &sea_orm::Databa
 /// new creation receipt. Serving checks require adopted policy and eligible
 /// membership; they cannot use the excluded-member withdrawal exception.
 pub(super) async fn probe_candidate(state: &AppState, db: &sea_orm::DatabaseConnection,
-    service: &str, operation: &str, candidate: &str, revision: &str) -> Result<Vec<serde_json::Value>> {
+    service: &str, operation: &str, candidate: &str, revision: &str) -> Result<(Vec<serde_json::Value>, std::time::Instant)> {
     use sea_orm::{ConnectionTrait,DbBackend,Statement};
     use super::{regional_policy::RegionalPolicy,regional_reports::{self,Participant,Gate}};
     let lock = super::service_deploy::try_service_lifecycle_lock(db,service).await?.context("service lifecycle busy")?;
@@ -396,8 +396,7 @@ pub(super) async fn probe_candidate(state: &AppState, db: &sea_orm::DatabaseConn
             state.config.internal_api_key.clone() } else { state.config.heyosecret_internal_api_key.clone() },timeout:Some(Duration::from_secs(10)),
     })?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(35)).redirect(reqwest::redirect::Policy::none()).build()?;
-    let started = std::time::Instant::now();
-    let mut receipts = Vec::new();
+    let mut sources = Vec::new();
     for observer in state.config.discovery_observers.iter().filter(|o| o.service_id == service) {
         let source = participants.iter().find(|p| Some(&p.gateway_id) == observer.gateway_id.as_ref()).context("source not pinned")?;
         let credential = secrets.read_active(&observer.token_secret_path).await?;
@@ -405,6 +404,13 @@ pub(super) async fn probe_candidate(state: &AppState, db: &sea_orm::DatabaseConn
         anyhow::ensure!(!token.trim().is_empty(), "observer credential is empty");
         let mut url = observer_url(observer)?;
         url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid observer URL"))?.pop().push("regional-probe");
+        sources.push((source, token, url));
+    }
+    // Credential lookup is preparation, not health evidence. Age the complete
+    // receipt set from the first request, including final policy revalidation.
+    let started = std::time::Instant::now();
+    let mut receipts = Vec::new();
+    for (source, token, url) in sources {
         for gateway in &gateways {
             let destination = participants.iter().find(|p| p.gateway_id == gateway.id).context("destination not pinned")?;
             let request = serde_json::json!({"operationId":operation,"generation":generation,"region":region,
@@ -432,7 +438,7 @@ pub(super) async fn probe_candidate(state: &AppState, db: &sea_orm::DatabaseConn
     anyhow::ensure!(regional_reports::ready(&lock,service,operation,generation,gate).await?, "probe policy evidence is no longer ready");
     anyhow::ensure!(started.elapsed() <= Duration::from_secs(5), "candidate probe evidence expired");
     lock.commit().await?;
-    Ok(receipts)
+    Ok((receipts, started))
 }
 
 fn observation_ready(o: &Observation, service: &str, version: u64, peers: &[String]) -> Result<bool> {

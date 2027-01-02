@@ -83,7 +83,7 @@ async fn probe_ready(state: &crate::AppState, db: &sea_orm::DatabaseConnection,
     let mut last = String::new();
     for _ in 0..100 {
         match super::regional_observers::probe_candidate(state,db,"smoke",operation,deployment,revision).await {
-            Ok(receipts) => return Ok(receipts),
+            Ok((receipts, _)) => return Ok(receipts),
             Err(error) => last=format!("{error:#}"),
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -170,6 +170,8 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     let drift_on_download = archive_drift.clone();
     let discovery_unavailable = Arc::new(AtomicUsize::new(0));
     let discovery_failure = discovery_unavailable.clone();
+    let secret_delay = Arc::new(AtomicUsize::new(0));
+    let delay_next_secret = secret_delay.clone();
     let control = Router::new().route("/snapshot", get(move |State(db): State<sea_orm::DatabaseConnection>, headers: HeaderMap,
         Query(query): Query<service_discovery::DiscoveryQuery>| {
         let discovery_failure = discovery_failure.clone();
@@ -187,8 +189,10 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         }
     })).route("/v1/secrets/read", post(move |headers: HeaderMap| {
         let token = secret_token.clone();
+        let delay = delay_next_secret.swap(0,Ordering::SeqCst);
         async move {
             use base64::Engine;
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
             assert_eq!(headers["authorization"], "Bearer secret-reader");
             Json(json!({"path":"test/observer","version":1,"status":"active","valueBase64":base64::engine::general_purpose::STANDARD.encode(token),
                 "createdAt":"2026-09-21T00:00:00Z","metadata":{}}))
@@ -678,7 +682,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     candidate_mode.store(1,Ordering::SeqCst);
     assert!(super::regional_observers::probe_candidate(&state,&db,"smoke","withdraw-eu","new-eu","fixture-v2").await.is_err(),"wrong revision cannot satisfy readiness");
     candidate_mode.store(2,Ordering::SeqCst);
-    let receipts = super::regional_observers::probe_candidate(&state,&db,"smoke","withdraw-eu","new-eu","fixture-v2").await?;
+    let (receipts, _) = super::regional_observers::probe_candidate(&state,&db,"smoke","withdraw-eu","new-eu","fixture-v2").await?;
     assert_eq!(receipts.len(),2);
     assert!(receipts.iter().all(|r| r["request"]["deploymentId"] == "new-eu" && r["request"]["revision"] == "fixture-v2"));
     assert!(super::regional_observers::probe_candidate(&state,&db,"smoke","withdraw-eu","eu1","fixture-v2").await.is_err());
@@ -821,7 +825,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     let mut owned_receipts = None;
     for _ in 0..100 {
         match super::regional_observers::probe_candidate(&state,&db,"smoke","probe-owned","new-eu-owned","fixture-v2").await {
-            Ok(receipts) => { owned_receipts=Some(receipts); break; }
+            Ok((receipts, _)) => { owned_receipts=Some(receipts); break; }
             Err(error) => last_probe=format!("{error:#}"),
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -866,7 +870,10 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
         let body = request(*port,"/restored-candidate").send().await?.error_for_status()?.text().await?;
         assert!(matches!(body.as_str(),"eu1:fixture-v2" | "us3:fixture-v1"),"unexpected restored response: {body}");
     }}
-    assert!(!super::regional_application::verify_serving(&state,&db,"smoke","probe-owned").await?,"first observation starts bake, never completes it");
+    secret_delay.store(5500,Ordering::SeqCst);
+    assert!(!super::regional_application::verify_serving(&state,&db,"smoke","probe-owned").await?,"slow preparation must still start bake with fresh health evidence");
+    assert!(db.query_one(Statement::from_string(DbBackend::Postgres,
+        "SELECT 1 FROM regional_service_rollouts WHERE operation_id='probe-owned' AND deadline_at IS NOT NULL AND error_message IS NULL")).await?.is_some());
     // Lose C1's isolated DB connection while its HTTP work is still running.
     // C2 must wait, then reset an expired claim even with a recent observation
     // and an already-expired old bake deadline. C1's late result cannot finish
@@ -917,7 +924,7 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     let mut retained_receipts = None;
     for _ in 0..100 {
         match super::regional_observers::probe_candidate(&state,&db,"smoke","probe-owned","eu1","fixture-v1").await {
-            Ok(receipts) => { retained_receipts=Some(receipts); break; }
+            Ok((receipts, _)) => { retained_receipts=Some(receipts); break; }
             Err(error) => last_probe=format!("{error:#}"),
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -369,14 +369,15 @@ pub(super) async fn probe_and_stage(state: &crate::AppState, db: &sea_orm::Datab
     let epoch: i64 = row.try_get("","probe_epoch")?;
     lock.commit().await?;
 
-    let started = Instant::now();
+    let mut oldest = None;
     for (deployment,revision) in &targets {
-        let receipts = regional_observers::probe_candidate(state,db,service,operation,deployment,revision).await?;
+        let (receipts, started) = regional_observers::probe_candidate(state,db,service,operation,deployment,revision).await?;
+        oldest.get_or_insert(started);
         anyhow::ensure!(!receipts.is_empty() && receipts.iter().all(|r| r["request"]["generation"] == generation),
             "probe receipts no longer belong to staging generation");
     }
     let lock = service_deploy::try_service_lifecycle_lock(db,service).await?.context("service lifecycle busy")?;
-    anyhow::ensure!(started.elapsed() <= Duration::from_secs(5), "regional probe set expired before staging");
+    anyhow::ensure!(oldest.is_some_and(|t| t.elapsed() <= Duration::from_secs(5)), "regional probe set expired before staging");
     anyhow::ensure!(lock.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT 1 FROM regional_service_rollouts r JOIN service_active_regional_policies a USING(service_id)
          WHERE r.service_id=$1 AND r.operation_id=$2 AND r.status='running' AND r.phase=$3
@@ -415,7 +416,14 @@ struct ServingProbe {
     version: i64,
     targets: Vec<(String,String)>,
     membership_ready: bool,
+    evidence_started: Instant,
 }
+
+// Preparation includes remote credentials and policy reads. It has a separate
+// budget from the five-second age limit on actual health evidence. The claim
+// leaves five seconds to commit after the fifteen-second HTTP work budget.
+// Sampling allows one scheduler interval plus that bounded work budget.
+const SERVING_SAMPLE_GAP_SECONDS: i64 = 20;
 
 /// Commit ownership before issuing HTTP. An expired/abandoned claim invalidates
 /// the old healthy window even if the last good observation is still recent.
@@ -467,16 +475,16 @@ async fn claim_serving_probe(db: &sea_orm::DatabaseConnection, service: &str,
         && e.health_status == "healthy" && !e.draining).all(|e| members.iter().any(|(id,revision,region)|
             id == &e.deployment_id && Some(revision) == e.revision.as_ref() && Some(region) == e.region.as_ref()));
     let last: Option<chrono::DateTime<chrono::Utc>> = row.try_get("","last_observed_at")?;
-    let reset = !same_scope || expires.is_some() || last.is_none_or(|t| t > now || now-t > chrono::Duration::seconds(5));
+    let reset = !same_scope || expires.is_some() || last.is_none_or(|t| t > now || now-t > chrono::Duration::seconds(SERVING_SAMPLE_GAP_SECONDS));
     let epoch: i64 = lock.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
         "UPDATE regional_service_rollouts SET probe_epoch=probe_epoch+1,probe_step_id=$2,probe_policy_generation=$3,
-         probe_discovery_version=$4,probe_expires_at=clock_timestamp()+interval '5 seconds',
+         probe_discovery_version=$4,probe_expires_at=clock_timestamp()+interval '20 seconds',
          deadline_at=CASE WHEN $5 THEN NULL ELSE deadline_at END,last_observed_at=CASE WHEN $5 THEN NULL ELSE last_observed_at END
          WHERE operation_id=$1 RETURNING probe_epoch",
         vec![operation.into(),step.id.clone().into(),generation.into(),version.into(),reset.into()])).await?
         .context("application disappeared")?.try_get("","probe_epoch")?;
     lock.commit().await?;
-    Ok(Some(ServingProbe {epoch,step,generation,version,targets:members.into_iter().map(|(id,revision,_)| (id,revision)).collect(),membership_ready}))
+    Ok(Some(ServingProbe {epoch,step,generation,version,targets:members.into_iter().map(|(id,revision,_)| (id,revision)).collect(),membership_ready,evidence_started:Instant::now()}))
 }
 
 /// Final service bookkeeping shares the verification/journal transaction. The
@@ -566,7 +574,8 @@ async fn finish_serving_probe(db: &sea_orm::DatabaseConnection, service: &str, o
     let now: chrono::DateTime<chrono::Utc> = row.try_get("","observed_now")?;
     let valid = healthy && claim.membership_ready && row.try_get::<chrono::DateTime<chrono::Utc>>("","probe_expires_at")? > now
         && row.try_get::<i64>("","generation")? == claim.generation && row.try_get::<i64>("","version")? == claim.version
-        && regional_reports::ready(&lock,service,operation,claim.generation,Gate::Adopted).await?;
+        && regional_reports::ready(&lock,service,operation,claim.generation,Gate::Adopted).await?
+        && claim.evidence_started.elapsed() <= Duration::from_secs(5);
     if !valid {
         lock.execute(Statement::from_sql_and_values(DbBackend::Postgres,
             "UPDATE regional_service_rollouts SET probe_expires_at=NULL,deadline_at=NULL,last_observed_at=NULL,
@@ -578,7 +587,7 @@ async fn finish_serving_probe(db: &sea_orm::DatabaseConnection, service: &str, o
     let plan: Plan = serde_json::from_value(row.try_get("","plan")?)?;
     let last: Option<chrono::DateTime<chrono::Utc>> = row.try_get("","last_observed_at")?;
     let deadline: Option<chrono::DateTime<chrono::Utc>> = row.try_get("","deadline_at")?;
-    let continuous = last.is_some_and(|t| t <= now && now-t <= chrono::Duration::seconds(5)) && deadline.is_some();
+    let continuous = last.is_some_and(|t| t <= now && now-t <= chrono::Duration::seconds(SERVING_SAMPLE_GAP_SECONDS)) && deadline.is_some();
     let advance = claim.step.phase != "bake" || (continuous && deadline.is_some_and(|t| now >= t));
     if advance {
         let next = plan.successor(&claim.step.id)?;
@@ -608,16 +617,19 @@ async fn finish_serving_probe(db: &sea_orm::DatabaseConnection, service: &str, o
 
 pub(super) async fn verify_serving(state: &crate::AppState, db: &sea_orm::DatabaseConnection,
     service: &str, operation: &str) -> Result<bool> {
-    let Some(claim) = claim_serving_probe(db,service,operation).await? else {return Ok(false)};
+    let Some(mut claim) = claim_serving_probe(db,service,operation).await? else {return Ok(false)};
     // This bounds the whole set, including credentials, report polls and DB
     // revalidation. Cancellation is not a fence; the durable epoch is.
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
         anyhow::ensure!(claim.membership_ready, "unexpected eligible members in verification scope");
+        let mut oldest = None;
         for (deployment,revision) in &claim.targets {
-            let receipts = regional_observers::probe_candidate(state,db,service,operation,deployment,revision).await?;
+            let (receipts, started) = regional_observers::probe_candidate(state,db,service,operation,deployment,revision).await?;
+            oldest.get_or_insert(started);
             anyhow::ensure!(!receipts.is_empty() && receipts.iter().all(|r| r["request"]["generation"] == claim.generation),
                 "serving receipts belong to another generation");
         }
+        claim.evidence_started = oldest.context("serving probe set is empty")?;
         Ok::<_,anyhow::Error>(())
     }).await.context("serving probe set timed out").and_then(|r| r);
     let advanced = finish_serving_probe(db,service,operation,&claim,result.is_ok()).await?;
@@ -786,10 +798,23 @@ mod tests {
         let expired = claim_serving_probe(&db,"bake-epoch","op").await?.unwrap();
         db.execute_unprepared("UPDATE regional_service_rollouts SET probe_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id='op'").await?;
         assert!(!finish_serving_probe(&db,"bake-epoch","op",&expired,true).await?,"expired healthy evidence cannot start a window");
+        let mut stale = claim_serving_probe(&db,"bake-epoch","op").await?.unwrap();
+        stale.evidence_started = Instant::now() - Duration::from_secs(6);
+        assert!(!finish_serving_probe(&db,"bake-epoch","op",&stale,true).await?,"live ownership cannot authorize stale receipts");
         let valid = claim_serving_probe(&db,"bake-epoch","op").await?.unwrap();
         assert!(!finish_serving_probe(&db,"bake-epoch","op",&valid,true).await?);
-        db.execute_unprepared("UPDATE regional_service_rollouts SET deadline_at=clock_timestamp()-interval '1 second',
+        db.execute_unprepared("UPDATE regional_service_rollouts SET deadline_at=clock_timestamp()+interval '10 seconds',
             last_observed_at=clock_timestamp()-interval '6 seconds' WHERE operation_id='op'").await?;
+        let scheduled_deadline = db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT deadline_at FROM regional_service_rollouts WHERE operation_id='op'")).await?.unwrap()
+            .try_get::<chrono::DateTime<chrono::Utc>>("","deadline_at")?;
+        let scheduled = claim_serving_probe(&db,"bake-epoch","op").await?.unwrap();
+        assert!(!finish_serving_probe(&db,"bake-epoch","op",&scheduled,true).await?);
+        assert_eq!(scheduled_deadline,db.query_one(Statement::from_string(DbBackend::Postgres,
+            "SELECT deadline_at FROM regional_service_rollouts WHERE operation_id='op'")).await?.unwrap()
+            .try_get::<chrono::DateTime<chrono::Utc>>("","deadline_at")?,"scheduler interval plus work must preserve bake");
+        db.execute_unprepared("UPDATE regional_service_rollouts SET deadline_at=clock_timestamp()-interval '1 second',
+            last_observed_at=clock_timestamp()-interval '21 seconds' WHERE operation_id='op'").await?;
         let gap = claim_serving_probe(&db,"bake-epoch","op").await?.unwrap();
         assert!(!finish_serving_probe(&db,"bake-epoch","op",&gap,true).await?,"unobserved time cannot finish bake");
         db.execute_unprepared("UPDATE regional_service_rollouts SET deadline_at=clock_timestamp()-interval '1 second',
