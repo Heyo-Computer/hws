@@ -2,6 +2,7 @@
 //! The controller lock excludes an old manager; surviving forwarding workers
 //! must also be gone. No signal, timeout, or empty counter is used as proof.
 use std::{collections::HashSet, path::PathBuf, sync::OnceLock};
+use std::os::unix::ffi::OsStrExt;
 use serde::{Deserialize, Serialize};
 
 struct Startup {
@@ -31,6 +32,7 @@ pub fn initialize(registry: &crate::registry::Registry, workers: PathBuf, exclus
         let (manager_start,false)=process(std::process::id())?.ok_or("manager identity missing")? else {
             return Err("manager is not alive".into());
         };
+        let workers=workers.canonicalize().map_err(|e|e.to_string())?;
         let mut predecessors=Vec::new();
         // The manager locks are already held: no predecessor can create more
         // workers. Capture all generations, not just worker.json's latest PID.
@@ -45,7 +47,17 @@ pub fn initialize(registry: &crate::registry::Registry, workers: PathBuf, exclus
                 Err(e)=>return Err(e.to_string()),
             };
             let args:Vec<_>=args.split(|b|*b==0).collect();
-            if args.contains(&&b"--forwarding-worker"[..]) && args.contains(&workers.as_os_str().as_encoded_bytes()) {
+            if args.get(1)==Some(&&b"--forwarding-worker"[..]) {
+                let directory=std::path::Path::new(std::ffi::OsStr::from_bytes(args.get(2).ok_or("worker directory missing")?));
+                // Relative paths belong to the worker's cwd, not this manager's.
+                // Resolve symlinks too: spelling differences cannot hide workers.
+                let directory=entry.path().join("cwd").join(directory).canonicalize();
+                let directory=match directory {
+                    Ok(directory)=>directory,
+                    Err(_) if process(pid)?.is_none_or(|(now,zombie)|now!=start || zombie)=>continue,
+                    Err(error)=>return Err(error.to_string()),
+                };
+                if directory!=workers {continue;}
                 predecessors.push((pid,start));
             }
         }

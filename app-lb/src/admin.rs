@@ -7911,6 +7911,8 @@ async fn regional_recovery_proof(State(state): State<AdminState>, axum::Extensio
     }
     expected["credentialsReady"] = serde_json::json!(false);
     if status.service_id != request.service_id
+        || state.fleet_admin.as_ref().is_some_and(|fleet|
+            expected["backendServerId"].as_str()!=Some(fleet.host()))
         || status.regional.as_ref().and_then(|s|s.get("admission")) != Some(&expected) {
         return err(StatusCode::CONFLICT,"recovery gateway binding changed").into_response();
     }

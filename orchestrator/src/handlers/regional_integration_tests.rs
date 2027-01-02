@@ -1110,7 +1110,9 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
             let invalid=super::regional_recovery::Request {expected_generation:generation-1,..recovery.clone()};
             assert!(super::regional_recovery::recover(&state,&db,"smoke","full-forward",&invalid).await.is_err());
             let mut receipt=None;
-            for _ in 0..150 {
+            // The worker allows ten seconds to drain, then up to sixty for
+            // shutdown. Recovery must observe exit, not shorten that contract.
+            for _ in 0..450 {
                 match super::regional_recovery::recover(&state,&db,"smoke","full-forward",&recovery).await {
                     Ok(value)=>{receipt=Some(value);break;},
                     Err(error)=>last_error=format!("{error:#}"),
