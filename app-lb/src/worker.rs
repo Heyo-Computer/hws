@@ -761,7 +761,10 @@ pub fn run(dir: PathBuf, takeover: bool) -> ! {
         CertificateWatch { dir, certs },
     ));
     server.add_service(proxy);
-    server.run_forever();
+    let telemetry = crate::telemetry::init();
+    server.run(pingora_core::server::RunArgs::default());
+    crate::telemetry::shutdown(telemetry);
+    std::process::exit(0)
 }
 
 /// The proxy, with pingora's shutdown cleanup deferred by [`LINGER`].

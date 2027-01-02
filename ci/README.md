@@ -138,6 +138,51 @@ ci --check-workflows .ci/workflows/*.yml
 
 This is a static check, not evidence that build commands or deployments work.
 
+### Optional distributed tracing
+
+Export is off unless `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set to an OTLP/HTTP
+trace endpoint, or `OTEL_EXPORTER_OTLP_ENDPOINT` supplies a base URL (CI appends
+`/v1/traces`). For the managed collector use HTTPS and provision
+`OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and
+`OTEL_EXPORTER_OTLP_CLIENT_KEY` as file paths. Each also accepts a `_PEM` variable
+for secret-managed PEM contents. Client certificate and key must be paired;
+credentials are refused over HTTP and redirects are disabled. These settings
+belong to the controller, never customer workflow environments.
+
+`OTEL_TRACES_SAMPLER_ARG` is a finite ratio from 0 to 1 (default `0.1`). Sampling
+uses the trace ID, not the caller's sampled flag. Export has a 2,048-span queue,
+256-span batches, a three-second HTTP timeout and a five-second shutdown budget.
+Queue saturation drops telemetry rather than blocking execution. Unlike required
+service configuration, invalid optional tracing configuration logs a fixed
+warning and disables export without refusing CI startup.
+
+W3C `traceparent`/`tracestate` are validated with the OpenTelemetry SDK; baggage
+is never propagated. Migration `069_tracing.sql` retains context separately from
+submission identity in Postgres. Scheduling, redelivery, speculative admission
+and cleanup after controller restart recover that context from the database;
+the ID-only JetStream message and its deduplication keys do not change. A
+successful fenced VM claim gets a fresh `ci.job.attempt` span. `ci.vm.exec`
+forwards context using the existing **heyo-sdk 0.1.12** transport and its
+per-request `send_stream` headers, including on redial and polling.
+
+Execution, rollup, and completion are distinct. An execution span ending does
+not assert that cleanup finished. `ci.job.complete` is emitted only after a
+VM cleanup transaction commits, or a native completion report passes its lease
+and evidence checks and commits. Cleanup that requeues work emits
+`ci.cleanup.complete`, not job completion. Existing early failure/cancellation
+status semantics are unchanged. Export is best-effort, not an audit log: a crash
+between committing completion and exporting its span can lose that span.
+
+Span names and attributes exclude command, environment, output, workflow content,
+tokens, raw URLs and raw errors. Existing logs remain separate from OTLP; traced
+async scopes include trace/span IDs for correlation. The service emits JSON
+logs, with completion IDs under `fields.trace_id` and `fields.span_id` for
+collector extraction. Attempt and completion spans include the opaque
+`ci.run.id` and `ci.job.id` so operators can search by run or job.
+This adds no trace-query or
+customer-access interface. Enabling staging/production collection still requires
+operator-managed collector credentials and live acceptance verification.
+
 ### Building and releasing the public CI system
 
 Register `ci/system.yml` as the repository workflow to build the Linux CI service

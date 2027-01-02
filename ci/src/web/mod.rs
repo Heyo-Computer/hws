@@ -178,6 +178,7 @@ pub fn router(
         // see [`ns`].
         .merge(ns::router(&state).unwrap_or_default())
         .layer(axum::middleware::from_fn_with_state(state.clone(), instance_http::route))
+        .layer(axum::middleware::from_fn(crate::telemetry::request))
         .with_state(state)
 }
 

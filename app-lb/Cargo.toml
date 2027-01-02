@@ -205,6 +205,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 # container that never appeared. Keeping connections alive is what makes an
 # accepted create actually happen.
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body = "1"
 http-body-util = "0.1"
 # The `Service` impl a custom hyper connector has to provide, so the pool can
 # dial a unix socket instead of a TCP address.
@@ -212,6 +213,9 @@ tower-service = "0.3"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 
 # The event model behind `src/siem.rs` — `SiemLog`, `SiemField`, the ECS field
 # dictionary, and the `LogParser`/`LogEnrichment` traits. The lib is `usiem`, not

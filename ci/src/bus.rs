@@ -35,6 +35,10 @@
 //! truth, so a redelivery runs what the original delivery would have, even if
 //! the branch moved underneath it.
 //!
+//! **Trace context.** It is persisted beside the run and fenced job attempt in
+//! Postgres. Consumers restore it through these IDs, including old envelopes;
+//! context never changes message identity or JetStream deduplication keys.
+//!
 //! **heyvm's own stream.** `HEYO_MVM_CMD` / `mvm.cmd.<backend>.{create,delete}`
 //! carries VM lifecycle with its own retention and dispatcher. Sharing it would
 //! mean a purge here destroying pending VM creates there.
