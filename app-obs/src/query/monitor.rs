@@ -23,6 +23,75 @@ pub struct Minute {
 }
 
 impl Engine {
+    /// Pool rows already sum usage across instances. Difference cumulative
+    /// counters here, before combining independent collectors or deployments.
+    pub(crate) async fn service_metrics(
+        &self, window: Window, target: &Target, instance: Option<&str>,
+    ) -> Result<BTreeMap<i64, Minute>, QueryError> {
+        let id = &target.deployment;
+        check_deployment(id).map_err(|_| QueryError::BadDeployment(id.clone()))?;
+        let _permit = self.permit()?;
+        self.deadline(async {
+            let step = i64::from(window.step_secs(180)) * 1000;
+            let mut scan = window;
+            if instance.is_none() {
+                scan.from = scan.from.checked_sub_signed(ChronoDuration::milliseconds(MINUTE)).unwrap_or(scan.from);
+            }
+            let scope = match instance {
+                Some(vm) => col("backend").eq(lit(vm.to_owned())),
+                None => col("backend").is_null(),
+            };
+            let mut stream = self.ctx.table(Table::Metrics.name()).await?
+                .filter(scan_filter(scan, Some(id), false).and(namespace_filter(&target.namespace)).and(scope))?
+                .select_columns(&["ts", "cpu_percent", "memory_bytes", "ready", "requests_total",
+                    "errors_total", "latency_count", "latency_buckets"])?
+                .sort(vec![col("ts").sort(true, true)])?.execute_stream().await?;
+            let mut buckets = BTreeMap::<i64, Minute>::new();
+            let mut previous: Option<Counters> = None;
+            let mut ready_count = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                for row in 0..batch.num_rows() {
+                    if row % 256 == 0 { tokio::task::yield_now().await; }
+                    let Some(ts) = millis_at(&batch, "ts", row) else { continue };
+                    if ts >= window.end_ms() { continue; }
+                    if ts < window.start_ms() {
+                        previous = Some(Counters::read(&batch, row, ts));
+                        continue;
+                    }
+                    let key = window.start_ms() + (ts - window.start_ms()) / step * step;
+                    let b = buckets.entry(key).or_default();
+                    b.metrics += 1;
+                    let gauge = |name: &str| number_at(&batch, name, row).filter(|v| v.is_finite());
+                    if let Some(v) = gauge("cpu_percent") { b.cpu_sum += v; b.cpu_count += 1; }
+                    if let Some(v) = gauge("memory_bytes") { b.memory_sum += v; b.memory_count += 1; }
+                    if instance.is_some() { continue; }
+                    if let Some(v) = gauge("ready") {
+                        if b.ready.is_none() { ready_count = 0; }
+                        ready_count += 1;
+                        let mean = b.ready.unwrap_or_default();
+                        b.ready = Some(mean + (v - mean) / ready_count as f64);
+                    }
+                    let curr = Counters::read(&batch, row, ts);
+                    if let Some(prev) = &previous {
+                        if (1..=MINUTE).contains(&(ts - prev.ts)) {
+                            // A restarted process contributes only its new count.
+                            for (total, before, after) in [(&mut b.requests, prev.requests, curr.requests),
+                                (&mut b.errors, prev.errors, curr.errors)] {
+                                if let Some((a, z)) = before.zip(after) {
+                                    *total = Some(total.unwrap_or_default().saturating_add(z.checked_sub(a).unwrap_or(z)));
+                                }
+                            }
+                            curr.accumulate(prev, b, "latency_p99_ms")?;
+                        }
+                    }
+                    previous = Some(curr);
+                }
+            }
+            Ok(buckets)
+        }).await
+    }
+
     pub(crate) async fn monitor(
         &self,
         window: Window,

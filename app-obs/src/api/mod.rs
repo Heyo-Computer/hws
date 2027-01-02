@@ -544,6 +544,8 @@ struct SearchParams {
     service: Option<String>,
     environment: Option<String>,
     region: Option<String>,
+    deployment: Option<String>,
+    instance: Option<String>,
     to: Option<i64>,
 }
 
@@ -551,6 +553,8 @@ struct SearchParams {
 struct SearchResponse {
     total: u64,
     hits: Vec<crate::query::search::Hit>,
+    deployment: Option<String>,
+    instance: Option<String>,
     #[serde(flatten)]
     coverage: Coverage,
 }
@@ -563,6 +567,7 @@ async fn search_logs(
     raw: Option<&str>,
 ) -> Result<Response, ApiError> {
     use crate::query::search::{Search, LIMIT};
+    services::validate_scope(params.deployment.as_deref(), params.instance.as_deref())?;
     let search = Search::parse(params.q.as_deref().unwrap_or_default())
         .map_err(|e| ApiError::BadRequest(e.into()))?;
     let targets: Vec<_> = crate::namespaces::CATALOG.iter().filter(|t| {
@@ -570,12 +575,14 @@ async fn search_logs(
             && params.service.as_ref().is_none_or(|v| v == &t.service)
             && params.environment.as_ref().is_none_or(|v| v == &t.environment)
             && params.region.as_ref().is_none_or(|v| v == &t.region)
+            && params.deployment.as_ref().is_none_or(|v| v == &t.deployment)
             && visible_in(state, &t.namespace, &t.deployment)
     }).collect();
     let (_, window) = resolve_window(window.window.as_deref());
     let window = resolve_range(window, None, params.to);
-    let (total, hits) = state.engine.search(window, ns, &targets, &search).await?;
-    let mine = SearchResponse { total, hits, coverage: Coverage::default() };
+    let (total, hits) = state.engine.search(window, ns, &targets, params.instance.as_deref(), &search).await?;
+    let mine = SearchResponse { total, hits, deployment: params.deployment.clone(),
+        instance: params.instance.clone(), coverage: Coverage::default() };
     let path = ns.map_or_else(|| "/api/fleet".into(), |n| format!("/ns/{n}/api/fleet"));
     let mut query = raw.unwrap_or_default().to_owned();
     if params.to.is_none() {
@@ -586,8 +593,10 @@ async fn search_logs(
         let mut total = 0u64;
         for (member, part) in parts {
             // Reject the whole contribution, including its count, on catalog drift.
-            if part.hits.iter().any(|hit| !targets.iter().any(|t| {
+            if part.instance != params.instance || part.deployment != params.deployment ||
+                part.hits.iter().any(|hit| !targets.iter().any(|t| {
                 hit.deployment == t.deployment && hit.row.namespace.as_ref() == Some(&t.namespace)
+                    && params.instance.as_ref().is_none_or(|id| hit.row.backend.as_ref() == Some(id))
                     && hit.row.service.as_ref() == Some(&t.service)
                     && hit.row.environment.as_ref() == Some(&t.environment)
                     && hit.row.region.as_ref() == Some(&t.region)
@@ -601,7 +610,7 @@ async fn search_logs(
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.row.ts));
         hits.truncate(LIMIT);
-        SearchResponse { total, hits, coverage }
+        SearchResponse { total, hits, coverage, deployment: params.deployment, instance: params.instance }
     }).await?;
     Ok(answer.into_response())
 }
@@ -926,7 +935,8 @@ async fn ns_detail(
         let window = resolve_range(window, None, part.to);
         let index = crate::namespaces::target_index(Some(ns), &id).ok_or(ApiError::NotFound)?;
         let target = &crate::namespaces::CATALOG[index];
-        return Ok(Json(services::local_part(&state, target, window).await?).into_response());
+        services::validate_scope(Some(&id), part.instance.as_deref())?;
+        return Ok(Json(services::local_part(&state, target, window, part.instance.as_deref()).await?).into_response());
     }
     let path = format!("/ns/{ns}/api/deployments/{id}");
     let mine = detail_view(&state, id, params, Some(ns)).await.map(|j| j.0);

@@ -115,13 +115,22 @@
   /* Stat tiles. Proportional figures on the values — tabular-nums makes a large
      standalone number look loose. */
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  #service-result .tiles { grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr)); }
+  #service-charts { grid-template-columns: repeat(auto-fit, minmax(min(410px, 100%), 1fr)); }
+  #service-charts .meta { white-space: nowrap; }
+  #view-service :is(.field, .note, .meta, .label, .section-title) { color: var(--text-2); }
+  #service-charts svg text { fill: var(--text-2); }
+  #service-charts svg text[font-size="11"] { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; }
+  @media (min-width: 741px) {
+    #service-result .logs :is(th, td):not(.msg) { white-space: nowrap; padding-right: 14px; }
+  }
   .tile .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .tile .value { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.1; }
   .tile .value .unit { font-size: 13px; font-weight: 500; color: var(--text-2); margin-left: 3px; }
   .tile .sub { font-size: 12px; color: var(--text-2); margin-top: 4px; }
   .tile.hero .value { font-size: 48px; }
 
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 14px; }
   .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 4px; }
   .chart-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
   .chart-head .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -432,7 +441,13 @@
 
 <section class="view" id="view-service">
   <h1 class="service-heading" id="service-title"></h1>
-  <label class="field">Region <select class="text" id="service-region"></select></label>
+  <p class="note">Service-wide by default. Narrowing the scope applies to every chart, latest logs and log search.</p>
+  <div class="controls">
+    <label class="field">Region <select class="text" id="service-region"></select></label>
+    <label class="field">Deployment <select class="text" id="service-deployment"></select></label>
+    <label class="field">Instance <select class="text" id="service-instance" disabled></select></label>
+    <a id="service-reset" href="#/">All service instances</a>
+  </div>
   <div id="service-result" aria-live="polite"></div>
 </section>
 
@@ -612,7 +627,6 @@ const plural = (n, one, many) => `${fmtCount(n)} ${n === 1 ? one : many}`;
    2px stroke is 2px, not 2px scaled by whatever the viewBox happened to be. */
 
 const PLOT_H = 168;
-const PAD = { top: 12, right: 14, bottom: 22, left: 46 };
 
 /// Round a value up to a clean axis maximum.
 ///
@@ -637,6 +651,7 @@ function niceMax(max) {
  * "measured as zero" would be wasted if the chart quietly closed the gap.
  */
 function chart(host, rows, series, opts = {}) {
+  const PAD = opts.padding || { top: 12, right: 14, bottom: 22, left: 46 };
   const fmtV = opts.format || ((v) => fmt(v, 1));
   const multi = series.length > 1;
 
@@ -758,7 +773,7 @@ function chart(host, rows, series, opts = {}) {
   }
 
   // x-axis: first, middle and last bucket only. More labels than that collide.
-  for (const i of [...new Set([0, Math.floor((n - 1) / 2), n - 1])]) {
+  for (const i of new Set(iw < 245 ? [0, n - 1] : [0, Math.floor((n - 1) / 2), n - 1])) {
     if (i < 0) continue;
     const anchor = i === 0 ? "start" : i === n - 1 ? "end" : "middle";
     svg += `<text x="${x(i).toFixed(1)}" y="${H - 6}" text-anchor="${anchor}"
@@ -806,12 +821,12 @@ function hover(host, rows, series, geom) {
     cross.setAttribute("x2", px);
     cross.setAttribute("opacity", "1");
 
-    let html = `<div class="when">${esc(fmtStamp(row.t))}</div>`;
+    let html = `<div class="when">${esc(fmtStamp(row.t))}${row.partial ? " · Partial coverage" : ""}</div>`;
     for (const s of series) {
       const v = row[s.key];
       html += `<div class="row"><i style="background:${s.color}"></i>
         <span>${esc(s.label)}</span>
-        <span style="margin-left:auto;padding-left:10px">${v == null ? "no data" : esc(geom.fmtV(v))}</span></div>`;
+        <span style="margin-left:auto;padding-left:10px">${row[s.key.replace(/_ms$/, "_overflow")] === true ? "above histogram range" : v == null ? "no data" : esc(geom.fmtV(v))}</span></div>`;
     }
     tip.innerHTML = html;
     tip.classList.add("on");
@@ -1135,6 +1150,19 @@ $("service-environment").addEventListener("change", filterServices);
    containers replaced by polling. Only submitted queries follow scope changes. */
 let searchRequest = 0, submittedQuery = "";
 
+function serviceHref(changes = {}) {
+  const scope = {...state.route, window: state.window, q: submittedQuery, ...changes};
+  const params = new URLSearchParams();
+  for (const key of ["environment", "region", "deployment", "instance", "window", "q"]) {
+    if (scope[key]) params.set(key, scope[key]);
+  }
+  return `#/s/${encodeURIComponent(scope.id)}?${params}`;
+}
+
+function saveServiceHash() {
+  if (state.route.view === "service") history.replaceState(null, "", serviceHref());
+}
+
 function resetSearch() {
   ++searchRequest;
   submittedQuery = "";
@@ -1147,14 +1175,17 @@ function searchScope() {
   return {
     environment: service ? state.route.environment : $("service-environment").value,
     service: service ? state.route.id : "",
-    region: service ? $("service-region").value : "",
+    region: service ? state.route.region || "" : "",
+    deployment: service ? state.route.deployment || "" : "",
+    instance: service ? state.route.instance || "" : "",
   };
 }
 
 function updateSearchScope() {
-  const {environment, service, region} = searchScope();
+  const {environment, service, region, deployment, instance} = searchScope();
   $("log-search-scope").textContent = [NS || "All namespaces", environment || "All environments",
-    service || "All services", region || "All regions", `Last ${state.window}`].join(" · ");
+    service || "All services", region || "All regions", deployment || "All deployments",
+    instance || "All instances", `Last ${state.window}`].join(" · ");
   if (submittedQuery) searchLogs(submittedQuery);
 }
 
@@ -1183,9 +1214,15 @@ async function searchLogs(q) {
   }
   status.textContent = "Searching logs…";
   try {
-    const {total, hits, partial, missing} = await api(`api/fleet?${params}`);
+    const {total, hits, partial, missing, deployment, instance} = await api(`api/fleet?${params}`);
     if (request !== searchRequest) return;
     if (!Array.isArray(hits)) throw new Error("This collector does not support log search");
+    const scope = searchScope();
+    if ((scope.deployment && deployment !== scope.deployment) || (scope.instance && instance !== scope.instance)
+        || hits.some(hit => (scope.deployment && hit.deployment !== scope.deployment)
+        || (scope.instance && hit.backend !== scope.instance))) {
+      throw new Error("This collector returned logs outside the requested scope; scoped search is unavailable");
+    }
     const warning = partial ? `<div class="banner">Partial results${missing?.length ? ` · Missing: ${esc(missing.join(", "))}` : ""}</div>` : "";
     status.innerHTML = warning + (total ? `Showing ${fmt(hits.length)} of ${fmt(total)} matching logs` : "No matching logs.");
     $("log-search-results").innerHTML = hits.map(renderSearchHit).join("");
@@ -1197,25 +1234,61 @@ async function searchLogs(q) {
 $("log-search").addEventListener("submit", e => {
   e.preventDefault();
   searchLogs($("log-query").value.trim());
+  saveServiceHash();
 });
 $("log-query").addEventListener("input", resetSearch);
 $("log-search-clear").addEventListener("click", () => {
   resetSearch();
+  saveServiceHash();
   $("log-query").value = "";
   $("log-query").focus();
 });
 $("service-environment").addEventListener("change", updateSearchScope);
 
-function renderService({regions, logs, missing, partial, instances = [], rules = [], deployments = [], error_percent, inventory_partial}) {
-  const filter = $("service-region");
-  const selected = filter.value;
-  const names = new Set([...(selected ? Array.from(filter.options, o => o.value) : []),
-    ...regions.map(r => r.region), ...logs.map(r => r.region)]);
-  names.delete("");
-  filter.innerHTML = `<option value="">All regions</option>` + [...names].sort().map(r =>
-    `<option value="${esc(r)}">${esc(r)}</option>`).join("");
-  filter.value = selected;
-
+function renderService(data) {
+  state.data = data;
+  const {regions = [], logs = [], missing = [], partial, instances = [], rules = [], deployments = [],
+    error_percent, inventory_partial, available_regions, available_deployments, series, step_secs} = data;
+  const scoped = !!state.route.instance;
+  // Retain a linked identity even when it has no telemetry in this window.
+  const options = (id, values, prompt, selected) => {
+    const names = new Set(values.filter(Boolean));
+    if (selected) names.add(selected);
+    const control = $(id);
+    control.replaceChildren(new Option(prompt, ""), ...[...names].sort().map(n => new Option(n, n)));
+    control.value = selected || "";
+  };
+  options("service-region", available_regions || regions.map(r => r.region), "All regions", state.route.region);
+  options("service-deployment", available_deployments || deployments, "All deployments", state.route.deployment);
+  options("service-instance", instances.filter(i => i.deployment === state.route.deployment).map(i => i.backend),
+    state.route.deployment ? "All instances" : "Choose a deployment first", state.route.instance);
+  $("service-instance").disabled = !state.route.deployment;
+  $("service-reset").href = serviceHref({region: "", deployment: "", instance: ""});
+  // Old collectors may ignore new scope parameters. Do not label their
+  // service-wide counts or logs as belonging to the selected deployment/VM.
+  if (state.route.deployment && !Array.isArray(available_deployments)) {
+    $("service-result").innerHTML = `<div class="banner bad">This collector does not support deployment and instance drill-down. Clear the scope or upgrade the collector.</div>`;
+    return;
+  }
+  const rowsOverTime = Array.isArray(series) ? series.map(row => ({...row, t: row.ts})) : [];
+  const measures = [
+    ...(!scoped ? [
+      {key: "requests_per_second", title: "Requests / sec", format: fmtRate, color: "var(--series-1)"},
+      {key: "error_percent", title: "Error rate", format: v => fmt(v, 2) + "%", color: "var(--critical)"},
+      {key: "p50_ms", title: "p50 latency upper bound", format: fmtMs, color: "var(--series-1)"},
+      {key: "p95_ms", title: "p95 latency upper bound", format: fmtMs, color: "var(--series-2)"},
+      {key: "p99_ms", title: "p99 latency upper bound", format: fmtMs, color: "var(--series-3)"},
+      {key: "ready", title: "Ready replicas", format: v => fmt(v, 1), color: "var(--series-2)"},
+    ] : []),
+    {key: "cpu_percent", title: "CPU", format: v => fmt(v, 1) + "%", color: "var(--series-1)"},
+    {key: "memory_bytes", title: "Memory", format: fmtBytes, color: "var(--series-2)"},
+  ];
+  const metricTiles = measures.map(m => {
+    const latest = rowsOverTime[rowsOverTime.length - 1];
+    const overflow = latest?.[m.key.replace(/_ms$/, "_overflow")] === true;
+    return tile(m.title, overflow ? "Above range" : latest?.[m.key] == null ? "—" : esc(m.format(latest[m.key])), "",
+      `Latest bucket${latest?.partial ? " · Partial coverage" : ""}`);
+  }).join("");
   const reporting = regions.filter(r => r.reporting);
   const incomplete = partial || missing.length || reporting.length < regions.length;
   const counts = ["requests", "errors"].map(key => {
@@ -1228,26 +1301,51 @@ function renderService({regions, logs, missing, partial, instances = [], rules =
     <td>${esc(r.backend || "—")}</td><td class="lvl ${levelClass(r.level)}">${esc(r.level)}</td><td class="msg">${esc(r.message)}</td>
     <td>${traceLink(r.trace_id)}</td></tr>`).join("");
   const unavailable = [...new Set([...missing, ...regions.filter(r => !r.reporting).map(r => r.region)])];
-  $("service-result").innerHTML = `<div class="section-title">Traffic in the selected window</div>
+  $("service-result").innerHTML = `<div class="section-title">${scoped ? "Instance resources" : "Service metrics"} · last ${esc(state.window)}</div>
     ${incomplete ? `<div class="banner bad">Partial coverage: counts and logs include only observed data.${unavailable.length ? ` Missing: ${esc(unavailable.join(", "))}.` : ""}</div>` : ""}
-    <div class="tiles">${counts}
+    ${!Array.isArray(series) ? `<div class="banner">Time-series metrics unavailable on this collector version. No zero values have been inferred.</div>` : ""}
+    ${scoped ? `<p class="note">Instance scope: CPU, memory and scoped logs only. Traffic, latency and ready replicas are measured at deployment level and are unavailable for an individual instance.</p>` : ""}
+    <div class="tiles">${metricTiles}</div>
+    <div class="section-title">Charts</div><div class="grid-2" id="service-charts">${measures.map(m => {
+      const gaps = rowsOverTime.filter(r => r[m.key] == null).length;
+      const partialBuckets = rowsOverTime.filter(r => r.partial).length;
+      const overflow = rowsOverTime.filter(r => r[m.key.replace(/_ms$/, "_overflow")] === true).length;
+      return `<div class="card">
+        <div class="chart-head"><h3>${esc(m.title)}</h3><span class="meta">${step_secs == null ? "Unknown resolution" : `${esc(step_secs)}s buckets`}</span></div>
+        <div class="plot" id="service-chart-${m.key}"></div>
+        <p class="note">${fmt(rowsOverTime.length)} buckets · ${fmt(gaps)} unavailable · ${fmt(partialBuckets)} partial${overflow ? ` · ${fmt(overflow)} above histogram range` : ""}</p></div>`;
+    }).join("")}</div>
+    <p class="note">Gaps mean unavailable data, not zero. Partial buckets show only observed coverage (see chart tooltips).
+      Latency percentiles are per-bucket histogram upper bounds, not exact values; overflow is above the histogram range and is not plotted.
+      CPU sums pool averages (100% per core); memory sums pool averages; ready sums average ready replicas.</p>
+    ${!scoped ? `<div class="section-title">Traffic in the selected window</div><div class="tiles">${counts}
       ${tile("Error rate", fmt(error_percent, 2), error_percent == null ? "" : "%", "Errors / requests across all selected regions")}
-      ${tile("Reporting instances", inventory_partial === false ? fmt(instances.filter(i => i.observed).length) : "Unknown", "", inventory_partial === false ? "With logs or metrics in this window" : "Incomplete instance inventory")}</div>
+      ${tile("Reporting instances", inventory_partial === false ? fmt(instances.filter(i => i.observed).length) : "Unknown", "", inventory_partial === false ? "With logs or metrics in this window" : "Incomplete instance inventory")}</div>` : ""}
     <div class="section-title">Instances</div>
     <div class="controls"><label class="field">Filter instances by host <select class="text" id="instance-host"><option value="">All hosts</option>
       ${[...new Set(instances.map(i => i.host))].sort().map(h => `<option value="${esc(h)}"${h === state.route.host ? " selected" : ""}>${esc(h)}</option>`).join("")}</select></label></div>
     <div class="card scroll-x"><table class="data" id="instance-list"><thead><tr><th>Instance</th><th>Region</th><th>Deployment</th><th>Host</th><th>Telemetry</th><th>Live inventory</th></tr></thead><tbody>
-    ${instances.map(i => `<tr><td><a href="#/d/${encodeURIComponent(i.deployment)}?backend=${encodeURIComponent(i.backend)}">${esc(i.backend)}</a></td><td>${esc(i.region)}</td><td>${esc(i.deployment)}</td><td>${esc(i.host)}</td><td>${i.observed ? "Observed" : "None in window"}</td><td>${i.listed_now ? "Listed" : "Not confirmed"}</td></tr>`).join("") || `<tr><td colspan="6">No instance identities available.</td></tr>`}
+    ${instances.map(i => `<tr><td><a href="${esc(serviceHref({deployment: i.deployment, instance: i.backend}))}"${i.backend === state.route.instance && i.deployment === state.route.deployment ? ` aria-current="true"` : ""}>${esc(i.backend)}</a></td><td>${esc(i.region)}</td><td><a href="${esc(serviceHref({deployment: i.deployment, instance: ""}))}">${esc(i.deployment)}</a></td><td>${esc(i.host)}</td><td>${i.observed ? "Observed" : "None in window"}</td><td>${i.listed_now ? "Listed" : "Not confirmed"}</td></tr>`).join("") || `<tr><td colspan="6">No instance identities available.</td></tr>`}
     </tbody></table></div>
-    <p class="note">Deployment dashboards: ${deployments.map(d => `<a href="#/d/${encodeURIComponent(d)}">${esc(d)}</a>`).join(" · ")}</p>
-    <div class="section-title">Regions</div><div class="card scroll-x"><table class="data">
+    <p class="note">Deployments: ${(available_deployments || deployments).map(d => `<a href="${esc(serviceHref({deployment: d, instance: ""}))}">${esc(d)}</a>`).join(" · ") || "None available in this scope."}</p>
+    ${!scoped ? `<div class="section-title">Regions</div><div class="card scroll-x"><table class="data">
     <thead><tr><th>Region</th><th>Coverage</th><th>Observed requests</th><th>Observed errors</th></tr></thead><tbody>
     ${regions.map(r => `<tr><td>${esc(r.region)}</td><td>${r.reporting ? "Reporting" : "Not reporting"}</td><td>${r.reporting ? fmt(r.requests) : "—"}</td><td>${r.reporting ? fmt(r.errors) : "—"}</td></tr>`).join("") || `<tr><td colspan="4">No regions in this selection.</td></tr>`}
-    </tbody></table></div>
+    </tbody></table></div>` : ""}
     <div class="section-title">Deployment alert rules</div><div class="card">${rules.map(a => `${esc(a.deployment)} · ${esc(a.metric)} per minute &gt; ${esc(a.threshold)}`).join("<br>") || "No namespace rules configured for these deployments."}</div>
     <div class="section-title">Latest 100 log lines · newest first</div><div class="card scroll-x"><table class="data logs">
     <thead><tr><th>Time</th><th>Region</th><th>Deployment</th><th>Instance</th><th>Level</th><th>Message</th><th>Trace ID</th></tr></thead>
     <tbody>${rows || `<tr><td colspan="7">No log lines observed in this selection.</td></tr>`}</tbody></table></div>`;
+  for (const m of measures) {
+    const plot = $("service-chart-" + m.key);
+    if (!rowsOverTime.some(row => row[m.key] != null && isFinite(row[m.key]))) {
+      plot.innerHTML = `<div class="empty">No plottable data in this range</div>`;
+      continue;
+    }
+    chart(plot, rowsOverTime, [{key: m.key, label: m.title, color: m.color}],
+      {format: m.format, stepSecs: step_secs, padding: {top: 24, right: 14, bottom: 22, left: 64},
+        label: `${m.title} in the selected service scope`});
+  }
   for (const table of $("service-result").querySelectorAll("table")) {
     const headers = table.tHead.rows[0].cells;
     for (const cell of table.querySelectorAll("tbody td")) cell.dataset.label = headers[cell.cellIndex].textContent;
@@ -1820,7 +1918,9 @@ function parseRoute() {
   if (service) {
     const params = new URLSearchParams(service[2]);
     return { view: "service", id: decodeURIComponent(service[1]), environment: params.get("environment") || "",
-      region: params.get("region"), q: params.get("q") };
+      region: params.get("region"), deployment: params.get("deployment"),
+      instance: params.get("deployment") ? params.get("instance") : null,
+      window: params.get("window"), q: params.get("q") };
   }
   // `#/d/<id>` or `#/d/<id>?backend=<sandbox>` — the second form is how the
   // host-sandbox table lands on one sandbox's logs in one click.
@@ -1863,7 +1963,9 @@ async function refresh() {
       return;
     } else if (route.view === "service") {
       query.set("environment", route.environment);
-      if ($("service-region").value) query.set("region", $("service-region").value);
+      for (const key of ["region", "deployment", "instance"]) {
+        if (route[key]) query.set(key, route[key]);
+      }
       data = await api(`api/services/${encodeURIComponent(route.id)}?${query}`);
     } else if (route.view === "detail") {
       data = await api(`api/deployments/${encodeURIComponent(route.id)}?${query}`);
@@ -1884,7 +1986,7 @@ async function refresh() {
       ? `${e.message} — showing the last successful refresh`
       : `could not refresh: ${e.message}`, !soft);
     $("livedot").className = "dot " + (soft ? "stale" : "dead");
-    if (route.view === "service") $("service-result").textContent = "Service data unavailable.";
+    if (route.view === "service" && !state.data) $("service-result").textContent = "Service data unavailable.";
     if (route.view === "services" && !catalog.length) $("services").textContent = "Service directory unavailable.";
   } finally {
     if (current()) view.classList.remove("busy");
@@ -1920,9 +2022,19 @@ function show() {
   } else if (service) {
     $("subtitle").innerHTML = `<a href="#/">← Services</a>`;
     $("service-title").textContent = `${state.route.id} · ${state.route.environment}`;
-    $("service-region").innerHTML = `<option value="">All regions</option>`;
-    if (state.route.region) $("service-region").add(new Option(state.route.region, state.route.region, true, true));
+    for (const [key, prompt] of [["region", "All regions"], ["deployment", "All deployments"], ["instance", "All instances"]]) {
+      const select = $("service-" + key), value = state.route[key];
+      select.replaceChildren(new Option(prompt, ""));
+      if (value) select.add(new Option(value, value, true, true));
+    }
+    $("service-instance").disabled = !state.route.deployment;
+    if (state.route.window && RELATIVE_WINDOW.test(state.route.window)) state.window = state.route.window;
+    const preset = [...$("windows").children].some(b => b.dataset.w === state.window);
+    $("w-custom").value = preset ? "" : state.window;
+    for (const b of $("windows").children) b.setAttribute("aria-pressed", String(b.dataset.w === state.window));
     if (state.route.q) $("log-query").value = submittedQuery = state.route.q;
+    saveServiceHash();
+    $("service-reset").href = serviceHref({region: "", deployment: "", instance: ""});
     $("service-result").textContent = "Loading service…";
   } else if (detail) {
     $("subtitle").innerHTML = `<a href="#/">Services</a> › <a href="#/fleet">Infrastructure</a> › ${esc(state.route.id)}`;
@@ -1962,8 +2074,12 @@ function buildWindows(labels) {
 
 function setWindow(label) {
   state.window = label;
+  saveServiceHash();
   if (state.route.view === "services" || state.route.view === "service") updateSearchScope();
-  if (state.route.view === "service") $("service-result").textContent = "Loading service…";
+  if (state.route.view === "service") {
+    state.data = null;
+    $("service-result").textContent = "Loading service…";
+  }
   for (const b of $("windows").children) {
     b.setAttribute("aria-pressed", String(b.dataset.w === label));
   }
@@ -2020,14 +2136,18 @@ $("tables").addEventListener("click", () => {
 // this page has to do is redraw: chart geometry is measured, not tokenised.
 document.addEventListener("click", (ev) => {
   if (!ev.target.closest || !ev.target.closest("[data-theme-toggle]")) return;
-  if (state.data) state.route.view === "detail" ? renderDetail(state.data) : renderFleet(state.data);
+  redraw();
 });
 
 $("f-go").addEventListener("click", () => loadLogs(false));
 $("service-region").addEventListener("change", () => {
-  updateSearchScope();
-  $("service-result").textContent = "Loading service…";
-  refresh();
+  location.hash = serviceHref({region: $("service-region").value, deployment: "", instance: ""});
+});
+$("service-deployment").addEventListener("change", () => {
+  location.hash = serviceHref({deployment: $("service-deployment").value, instance: ""});
+});
+$("service-instance").addEventListener("change", () => {
+  location.hash = serviceHref({instance: $("service-instance").value});
 });
 $("f-q").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs(false); });
 $("f-level").addEventListener("change", () => loadLogs(false));
@@ -2057,13 +2177,19 @@ $("f-range").addEventListener("click", () => {
 
 window.addEventListener("hashchange", show);
 
+function redraw() {
+  if (!state.data) return;
+  if (state.route.view === "service") renderService(state.data);
+  else if (state.route.view === "detail") renderDetail(state.data);
+  else if (state.route.view === "fleet") renderFleet(state.data);
+}
+
 // Charts are drawn at a measured pixel width, so a resize needs a redraw.
 let resizeTimer = null;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    if (!state.data) return;
-    state.route.view === "detail" ? renderDetail(state.data) : renderFleet(state.data);
+    redraw();
   }, 150);
 });
 

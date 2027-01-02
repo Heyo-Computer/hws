@@ -416,46 +416,6 @@ impl Engine {
             .any(|d| d == HOST_DEPLOYMENT)
     }
 
-    /// Observed deployment-wide traffic in this collector. Difference before
-    /// merging shards: independent app-lb processes reset independently.
-    pub async fn observed_counts(
-        &self,
-        window: Window,
-        id: &str,
-        ns: &str,
-    ) -> Result<(bool, Option<u64>, Option<u64>), QueryError> {
-        use futures_util::TryStreamExt;
-
-        check_deployment(id).map_err(|_| QueryError::BadDeployment(id.into()))?;
-        let _permit = self.permit()?;
-        self.deadline(async {
-            let mut stream = self.ctx.table(Table::Metrics.name()).await?
-                .filter(scan_filter(window, Some(id), false).and(namespace_filter(ns)))?
-                .filter(col("backend").is_null())?
-                .select_columns(&["ts", "requests_total", "errors_total"])?
-                .sort(vec![col("ts").sort(true, true)])?
-                .execute_stream().await?;
-            let mut seen = false;
-            let mut prev = [None; 2];
-            let mut totals = [None::<u64>; 2];
-            while let Some(batch) = stream.try_next().await? {
-                seen |= batch.num_rows() > 0;
-                for (i, name) in ["requests_total", "errors_total"].iter().enumerate() {
-                    let counters = batch.column(i + 1).as_any().downcast_ref::<UInt64Array>()
-                        .ok_or_else(|| DataFusionError::Execution(format!("expected UInt64 {name}")))?;
-                    for value in counters.iter().flatten() {
-                        if let Some(last) = prev[i].replace(value) {
-                            // After a reset, only the new process's count is observed.
-                            let delta = value.checked_sub(last).unwrap_or(value);
-                            totals[i] = Some(totals[i].unwrap_or_default().saturating_add(delta));
-                        }
-                    }
-                }
-            }
-            Ok((seen, totals[0], totals[1]))
-        }).await
-    }
-
     /// Bucketed metrics per deployment, already rate-differenced.
     ///
     /// `deployment` of `None` covers every one of them in a single scan, which
@@ -1504,6 +1464,7 @@ mod tests {
         let mut writer = Writer::new(&dir, 10_000, Duration::from_secs(3600));
         let Record::Log(mut old) = stamped("web", Some("team-a"), "client timeout *") else { unreachable!() };
         old.fields = Some(r#"{"account":{"id":123}}"#.into());
+        old.backend = Some("quiet".into());
         old.correlation.trace_id = Some("4bf92f3577b34da6a3ce929d0e0e4736".into());
         writer.push(Record::Log(old.clone())).unwrap();
         old.namespace = Some("team-b".into());
@@ -1521,12 +1482,14 @@ mod tests {
         for q in [r#"service:cl* AND level:(ERROR OR info) AND NOT message:cancel*"#,
             r#"message:"*" AND fields.account.id:1?3"#, r"message:\* AND trace_id:4bf*",
             "_exists_:trace_id AND _missing_:host", "absent timeout AND runtime_env:staging"] {
-            let (total, hits) = engine.search(window, None, &targets, &Search::parse(q).unwrap()).await.unwrap();
+            let (total, hits) = engine.search(window, None, &targets, None, &Search::parse(q).unwrap()).await.unwrap();
             assert_eq!(total, 1, "{q}");
             assert_eq!(hits[0].row.ts, TS);
         }
-        let (total, hits) = engine.search(window, None, &targets, &Search::parse("*").unwrap()).await.unwrap();
+        let (total, hits) = engine.search(window, None, &targets, None, &Search::parse("*").unwrap()).await.unwrap();
         assert_eq!((total, hits.len(), hits[99].row.ts), (111, 100, TS+11));
+        let (total, hits) = engine.search(window, None, &targets, Some("quiet"), &Search::parse("*").unwrap()).await.unwrap();
+        assert_eq!((total, hits[0].row.ts), (1, TS));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1708,7 +1671,7 @@ mod tests {
         assert_eq!(engine.logs(window, &filter).await.unwrap()[0].ts, TS + 1);
         let catalog = crate::namespaces::parse_catalog(r#"[{"namespace":"default","deployment":"web","service.name":"web","deployment.environment.name":"staging","region":"eu1"}]"#).unwrap();
         let query = search::Search::parse("level:debug").unwrap();
-        let (count, hits) = engine.search(window, Some("default"), &[&catalog[0]], &query).await.unwrap();
+        let (count, hits) = engine.search(window, Some("default"), &[&catalog[0]], None, &query).await.unwrap();
         assert_eq!(count, 1);
         assert_eq!(hits[0].row.level.as_deref(), Some("debug"));
         assert_eq!(hits[0].row.ts, TS + 3);

@@ -69,6 +69,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "datafusion",
+ "form_urlencoded",
  "futures-util",
  "regex",
  "reqwest",

@@ -212,7 +212,7 @@ impl Line<'_> {
 }
 
 impl Engine {
-    pub(crate) async fn search(&self, window: Window, ns: Option<&str>, targets: &[&Target], search: &Search)
+    pub(crate) async fn search(&self, window: Window, ns: Option<&str>, targets: &[&Target], instance: Option<&str>, search: &Search)
         -> Result<(u64, Vec<Hit>), QueryError>
     {
         if targets.is_empty() {
@@ -225,6 +225,9 @@ impl Engine {
                 .filter(scan_filter(window, None, true).and(col("deployment").in_list(ids, false)))?;
             if let Some(ns) = ns {
                 df = df.filter(namespace_filter(ns))?;
+            }
+            if let Some(id) = instance {
+                df = df.filter(col("backend").eq(lit(id.to_owned())))?;
             }
             let mut stream = df.with_column("level", effective_level())?.execute_stream().await?;
             let mut best = BTreeMap::new();

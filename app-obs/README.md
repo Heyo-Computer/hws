@@ -215,8 +215,17 @@ The directory lists the namespace's configured services, including those with
 no data. No regional endpoint or server selection is needed. `#/fleet` opens
 infrastructure, and `#/s/auth?environment=staging` opens the service directly.
 
+The service dashboard combines all regions by default. Region, deployment and
+instance filters narrow the charts and logs together. `GET api/services/{service}`
+accepts `environment`, `window`, `region`, `deployment` and `instance` (requires
+`deployment`). Each `series` point covers up to `step_secs` seconds. Collectors
+difference counters before aggregation. Error percentages use combined counts;
+p50, p95 and p99 use merged interval histograms, with overflow above 10 seconds.
+CPU, memory and ready replicas sum each pool's average. Gaps are not zeroes.
+Instance rows only measure resources, so they omit traffic and replica charts.
+
 **Search logs** searches the selected time window across all catalogued services
-and instances, or just the service and region selected on a service dashboard.
+and instances, or just the scope selected on a service dashboard.
 Try `service:cl* AND level:(error OR warn) AND NOT message:"user cancelled"`,
 `fields.account_id:abc?23`, or `trace_id:4bf92f3577b34da6a3ce929d0e0e4736`.
 Unquoted `*` matches any number of characters and `?` matches one. Quote or
@@ -225,8 +234,8 @@ substrings, metadata terms match whole values, and bare words search across
 fields. Adjacent terms imply OR. Use `_exists_:trace_id` or `_missing_:host`
 to check presence. Queries allow 2048 bytes, 32 terms and 12 nesting levels.
 
-`GET api/fleet?view=search&q=...` accepts `window`, `service`, `environment`
-and `region`. It counts matches before returning the newest 100 and flags
+`GET api/fleet?view=search&q=...` accepts `window`, `service`, `environment`,
+`region`, `deployment` and `instance`. It counts matches before returning the newest 100 and flags
 missing collectors as partial. Deployment log filters still treat `q` literally.
 
 The service view starts with all regions. Each collector differences its own
@@ -238,7 +247,7 @@ The alert list shows configured namespace rules, not firing state or webhook URL
 The instance list combines distinct backends from logs and per-VM metrics over
 the whole window with fresh load balancer inventory. An instance may be listed
 now without reporting, or have reported before disappearing. Select an instance
-to open its deployment with logs filtered to that backend. The latest 100 service
+to narrow the service dashboard to that backend. The latest 100 service
 log lines are a separate sample. Valid trace IDs link to the operator Jaeger UI
 on staging's default namespace; other installations show the ID as text.
 
