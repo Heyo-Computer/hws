@@ -243,10 +243,23 @@ async fn maintenance_artifact(
     Ok(artifact.digest)
 }
 
+// Maintenance recovery resumes the original run after settlement released its
+// fence. Only revisit that exact promotion, never a rollback or a new retry.
+const RECOVERED: &str = "h.status='failure' AND h.source='promotion' AND EXISTS (
+    SELECT 1 FROM ci_run r JOIN ci_release_service_promotion p ON p.run_id=r.id
+    JOIN ci_release_bundle b ON b.id=p.bundle_id
+    JOIN ci_event_outbox e ON e.run_id=r.id
+    JOIN ci_job j ON j.id=e.job_id AND j.run_id=r.id
+    WHERE r.id=h.run_id AND r.status='success' AND r.sha=b.manifest->>'revision'
+    AND p.environment=h.environment AND p.service=h.service AND p.bundle_id=h.bundle_id
+    AND e.event_type='ci.host.maintenance.recovered.v1' AND e.status='recovered'
+    AND EXISTS (SELECT 1 FROM jsonb_array_elements(h.obligations) o
+        WHERE o->>'job'=j.job_key AND j.plan->'steps'->((o->>'step')::int)->>'uses'='ci/host-heyvm-maintenance'))";
+
 pub(crate) async fn settle(store: &Store) -> Result<()> {
-    let ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT h.id FROM ci_release_service_deployment h
-        WHERE h.status='running' OR (
+        WHERE h.status='running' OR ({RECOVERED}) OR (
             h.status='failure' AND h.source='ordinary'
             AND EXISTS(SELECT 1 FROM ci_run r WHERE r.id=h.run_id AND r.status IN ('failure','cancelled'))
             AND NOT EXISTS(SELECT 1 FROM ci_job j WHERE j.run_id=h.run_id
@@ -255,7 +268,7 @@ pub(crate) async fn settle(store: &Store) -> Result<()> {
             AND NOT EXISTS(SELECT 1 FROM ci_step s JOIN ci_job j ON j.id=s.job_id WHERE j.run_id=h.run_id)
             AND NOT EXISTS(SELECT 1 FROM ci_service_deployment d WHERE d.run_id=h.run_id)
         ) ORDER BY h.created_at,h.id",
-    )
+    ))
     .fetch_all(store.pool())
     .await?;
     for id in ids {
@@ -287,18 +300,21 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    let attempt = sqlx::query("SELECT * FROM ci_release_service_deployment WHERE id=$1 FOR UPDATE")
+    let attempt = sqlx::query(&format!(
+        "SELECT h.*,({RECOVERED}) AS recovered FROM ci_release_service_deployment h WHERE h.id=$1 FOR UPDATE OF h"
+    ))
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
     let repairing = attempt.get::<&str, _>("status") == "failure"
         && attempt.get::<&str, _>("source") == "ordinary";
-    if attempt.get::<&str, _>("status") != "running" && !repairing {
+    let recovered: bool = attempt.get("recovered");
+    if attempt.get::<&str, _>("status") != "running" && !repairing && !recovered {
         return Ok(());
     }
     let run: &str = attempt.get("run_id");
     let promotion = attempt.get::<&str, _>("source") == "promotion";
-    if promotion {
+    if promotion && !recovered {
         ensure!(
             env.get::<Option<String>, _>("active_run").as_deref() == Some(run),
             "promotion history lost its active-run fence"
@@ -406,6 +422,9 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
         .collect();
     let revision = (revisions.len() == 1).then(|| revisions.first().unwrap().clone());
     let success = success && revision.is_some();
+    if recovered && (!success || !unknown.is_empty()) {
+        return Ok(());
+    }
     let status = if skipped {
         "skipped"
     } else if success {
@@ -577,8 +596,8 @@ async fn settle_in(mut tx: Transaction<'_, Postgres>, id: &str) -> Result<()> {
         active_run=CASE WHEN $3 AND active_run=$4 THEN NULL ELSE active_run END,
         automation_held=automation_held OR $5,updated_at=now() WHERE name=$1 AND service=$2")
         .bind(attempt.get::<&str,_>("environment")).bind(attempt.get::<&str,_>("service"))
-        .bind(promotion).bind(run).bind(status == "failure" && !supersedable).execute(&mut *tx).await?;
-    if promotion {
+        .bind(promotion && !recovered).bind(run).bind(status == "failure" && !supersedable).execute(&mut *tx).await?;
+    if promotion && !recovered {
         sqlx::query("UPDATE ci_release_service_promotion SET completed_at=now() WHERE run_id=$1")
             .bind(run)
             .execute(&mut *tx)
@@ -1156,6 +1175,39 @@ mod tests {
         assert_eq!(maintained["current_deployment"]["bundle_id"], "runtime");
         assert_eq!(maintained["previous_deployment"]["run_id"], "later");
         assert!(maintained["state"]["active_run"].is_null());
+
+        // A recovered host can finish the original promotion after its failure
+        // settled. Neither a green run alone nor a partial receipt set suffices.
+        sqlx::query("UPDATE ci_release_service_deployment SET status='failure',error='timeout' WHERE run_id='maintenance'")
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_release_service_environment SET current_deployment=previous_deployment,
+            current_bundle=previous_bundle,automation_held=true,active_run='later' WHERE name='stage' AND service='cloud'")
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE ci_run SET status='success' WHERE id='maintenance'")
+            .execute(store.pool()).await.unwrap();
+        settle(&store).await.unwrap();
+        assert_eq!(view(&store, "stage", "cloud").await.unwrap().unwrap()["current_deployment"]["run_id"], "later");
+        let mut tx = store.pool().begin().await.unwrap();
+        Store::add_event(&mut tx, "maintenance", Some("maintenance.west"), None, None,
+            "ci.host.maintenance.recovered.v1", "recovered", None).await.unwrap();
+        sqlx::query("UPDATE ci_service_deployment SET status='failed' WHERE id='maintenance.east'")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        settle(&store).await.unwrap();
+        assert_eq!(view(&store, "stage", "cloud").await.unwrap().unwrap()["current_deployment"]["run_id"], "later");
+        sqlx::query("UPDATE ci_service_deployment SET status='passed' WHERE id='maintenance.east'")
+            .execute(store.pool()).await.unwrap();
+        settle(&store).await.unwrap();
+        settle(&store).await.unwrap();
+        let repaired = view(&store, "stage", "cloud").await.unwrap().unwrap();
+        assert_eq!(repaired["current_deployment"]["run_id"], "maintenance");
+        assert_eq!(repaired["current_deployment"]["status"], "success");
+        assert!(repaired["current_deployment"]["error"].is_null());
+        assert_eq!(repaired["previous_deployment"]["run_id"], "later");
+        assert_eq!(repaired["state"]["active_run"], "later");
+        assert_eq!(repaired["state"]["automation_held"], true);
+        sqlx::query("UPDATE ci_release_service_environment SET active_run=NULL WHERE name='stage' AND service='cloud'")
+            .execute(store.pool()).await.unwrap();
 
         // A successful step is not verification evidence. Missing, stale and
         // differently configured receipts cannot advance the deployed version.
