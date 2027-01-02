@@ -51,7 +51,7 @@ fn creation_input(row:&sea_orm::QueryResult, step:&super::regional_plan::Step) -
 pub(super) async fn create_or_recover(state: &AppState, db: &sea_orm::DatabaseConnection,
     service: &str, operation: &str) -> Result<()> {
     let row = db.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT r.plan,r.phase,r.region_index,r.slot_index,r.deployment_request,r.target_revision,r.baseline_state,r.slots,c.intent
+        "SELECT r.plan,r.phase,r.region_index,r.slot_index,r.deployment_request,r.target_revision,r.baseline_state,r.slots,r.observer_topology,c.intent
          FROM regional_service_rollouts r LEFT JOIN regional_candidate_creations c
          ON c.operation_id=r.operation_id AND c.step_id=r.region_index || ':' || r.phase || ':' || r.slot_index
          WHERE r.service_id=$1 AND r.operation_id=$2 AND r.status='running' AND r.phase IN ('create_candidate','create_baseline')",
@@ -95,6 +95,12 @@ pub(super) async fn create_or_recover(state: &AppState, db: &sea_orm::DatabaseCo
         anyhow::ensure!(archive == expected_archive,"candidate archive changed from immutable recipe");
         prepared.allowed_backend_server_ids = Some(hosts);
         super::service_recipe::record(db,&recipe,&prepared).await?;
+        // A scheduler tick or archive preparation can outlive the drain report.
+        // Refresh after preparation; claim still rechecks freshness and ownership
+        // atomically before granting the one-use permission to create.
+        let (generation,_) = withdrawal(db,service,operation,&request.region).await?;
+        let participants: Vec<regional_reports::Participant> = serde_json::from_str(&row.try_get::<String>("","observer_topology")?)?;
+        super::regional_observers::observe_policy(state,db,service,operation,generation,&participants).await?;
         let (_,send) = claim(db,service,operation,&prepared,&archive,revision,port).await?;
         if send { cloud_client::create_deployment(state,&prepared).await?; }
     }

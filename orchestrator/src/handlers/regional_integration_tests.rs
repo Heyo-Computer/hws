@@ -1061,6 +1061,14 @@ async fn two_real_gateways_scenario(enrollment: bool) -> Result<()> {
     let mut last_error = String::new();
     while phase(&db,"full-forward").await? != "passed" && std::time::Instant::now() < deadline {
         let connection = if ticks % 2 == 0 {&db} else {&restarted};
+        if phase(&db,"full-forward").await? == "create_candidate" {
+            // Production ticks can arrive after the previous drain evidence
+            // expires. Creation must re-observe the real gateways, not reuse
+            // the completed journal entry as fresh authority.
+            db.execute_unprepared("UPDATE regional_gateway_reports
+                SET observed_at=clock_timestamp()-interval '1 minute'
+                WHERE service_id='smoke' AND operation_id='full-forward'").await?;
+        }
         if let Err(error) = super::regional_application::tick(&state,connection,"smoke","full-forward").await {
             last_error = format!("{error:#}");
             if last_error.contains("injected completion failure") {
