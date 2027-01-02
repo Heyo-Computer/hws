@@ -221,6 +221,18 @@ maintenance and credential readiness. This lets the controller pin a configured
 fleet without accepting caller-supplied boot identities. It does not establish the
 absence of unregistered external ingress or authorize a gateway replacement.
 
+`POST /deployments/:id/regional-recovery-proof` is a host-local, authenticated
+namespace-admin endpoint for a cold same-host manager replacement. The request
+binds an operation, challenge, predecessor/replacement boot IDs, service and exact
+admission configuration. Under the registry mutation guard, app-lb checks that
+binding and requires every predecessor forwarding worker captured at startup to
+have exited, using PID and kernel start time to distinguish PID reuse. It returns
+a non-cacheable receipt, without granting routing authority or stopping workers.
+Unavailable process inventory, disabled exclusive locking, surviving workers and
+an already-active replacement are refused. This assumes the same host, exclusive
+lock and worker directory; it is not a host-migration or external-fencing API.
+Orchestrator must validate and record the proof before authorizing the new boot.
+
 The authenticated deployments collection advertises
 `x-app-lb-regional-admission: 1`. Controllers must check this capability before
 create-only cold enrollment; older gateways must not interpret a regional spec as
