@@ -113,6 +113,11 @@ impl Router {
 
     pub fn fence(&self) { self.state.lock().unwrap().fenced = true; }
 
+    pub fn is_cold(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.snapshot.is_none() && !state.fenced
+    }
+
     /// Coherent preparation evidence used by the flat-to-regional handoff.
     /// The boot identity deliberately is runtime-only: a restart invalidates a
     /// prepare receipt instead of pretending the replacement was observed.

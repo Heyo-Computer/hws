@@ -12,6 +12,7 @@ mod regional_lifecycle;
 mod regional_observers;
 mod regional_plan;
 pub mod regional_policy;
+pub mod regional_recovery;
 mod regional_reports;
 #[cfg(test)]
 mod regional_integration_tests;
