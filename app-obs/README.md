@@ -131,7 +131,9 @@ IDs and malformed JSON at the source. Existing data is unchanged.
 
 No producer waits for queue space. HTTP `202` confirms a local write-ahead log
 (WAL) sync for the `accepted` records only. Check `dropped` and `rejected` even
-on success. `429` means overload with no accepted records. `503` means a write
+on success. `filtered` is the subset of `rejected` that the namespace install
+policy excluded from fleet writes. Only `accepted + dropped + rejected` sums
+to the batch size. `429` means overload with no accepted records. `503` means a write
 failed or the 10-second sync wait expired. Some rows may already be durable;
 retrying can duplicate them. Syslog and internal producers remain best effort
 until sync. A receipt covers process restarts on the same disk, not disk loss,

@@ -5888,11 +5888,13 @@ queue persists across the loss of its owning process.
   count sits in `GET /metrics`:
 
 ```json
-"obs": {"queued": 41201, "dropped": 0, "shipped": 41180, "failed": 21, "healthy": true}
+"obs": {"queued": 41201, "dropped": 0, "shipped": 41180, "filtered": 20, "failed": 1, "healthy": true}
 ```
 
 Watch `dropped` for memory queue overflow and `failed` for permanent losses.
-`queued - shipped - failed` includes recovered batches. A growing backlog with
+`filtered` counts namespace exclusions separately. Older collectors omit that
+count, so their exclusions still appear in `failed`. The pending count
+`queued - shipped - filtered - failed` includes recovered batches. A growing backlog with
 `healthy: false` indicates shipping trouble even when no records have been lost.
 
 ### What is deliberately not shipped

@@ -73,7 +73,7 @@ Record fields:
 | `source` | no | Defaults to `stdout` |
 | `deployment`, `backend` (`sandbox_id`), `host` | no | Override the batch defaults |
 
-The response is `202 Accepted` with `{"accepted": n, "dropped": n, "rejected": n}`. A record with no resolvable `deployment` is rejected; retrying it will not help. With `APP_OBS_INGEST_TOKEN` set, a request without the matching bearer token gets `401`.
+The response is `202 Accepted` with `{"accepted": n, "dropped": n, "rejected": n, "filtered": n}`. For fleet writes, `filtered` counts records excluded by namespace policy and is **already included in `rejected`**. A record with no resolvable `deployment` counts as rejected only. Neither case warrants a retry. With `APP_OBS_INGEST_TOKEN` set, a request without the matching bearer token gets `401`.
 
 If an application both prints to stdout and pushes the same lines, and native tailing is on, each line is stored twice under different `source` values. Pick one path per line.
 
