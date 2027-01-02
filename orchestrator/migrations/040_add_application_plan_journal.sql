@@ -10,6 +10,9 @@ DECLARE
     old_forward BOOLEAN;
     new_forward BOOLEAN;
     rollback_entry BOOLEAN := FALSE;
+    recovering_fleet BOOLEAN := FALSE;
+    recovery_key TEXT;
+    recovery JSONB;
 BEGIN
     IF NEW.plan->>'version' IS DISTINCT FROM '3' THEN
         RAISE EXCEPTION 'Unsupported regional plan version';
@@ -62,13 +65,65 @@ BEGIN
             SELECT NEW.operation_id,s->>'id','pending'
             FROM jsonb_array_elements((NEW.plan->'steps') || (NEW.plan->'rollbackSteps')) s;
     ELSE
+        -- Startup reapplies this function. Recovery may append one audited
+        -- boot replacement, never change the admitted program or fleet config.
+        IF OLD.status='blocked' AND NEW.status='blocked'
+            AND OLD.phase IN ('bake','verify','verify_baseline')
+            AND ROW(NEW.phase,NEW.region_index,NEW.slot_index) = ROW(OLD.phase,OLD.region_index,OLD.slot_index)
+            AND jsonb_typeof(NEW.baseline_state->'regionalRecoveries')='object'
+        THEN
+            SELECT key,value INTO recovery_key,recovery
+                FROM jsonb_each(NEW.baseline_state->'regionalRecoveries')
+                WHERE NOT COALESCE(OLD.baseline_state->'regionalRecoveries','{}'::jsonb) ? key;
+            recovering_fleet := recovery_key IS NOT NULL
+                AND (NEW.baseline_state->'regionalRecoveries') - recovery_key = COALESCE(OLD.baseline_state->'regionalRecoveries','{}'::jsonb)
+                AND NEW.baseline_state - ARRAY['regionalFleet','regionalRecoveries'] = OLD.baseline_state - ARRAY['regionalFleet','regionalRecoveries']
+                AND recovery->>'status'='authorized'
+                AND recovery->>'serviceId'=OLD.service_id AND recovery->>'operationId'=OLD.operation_id
+                AND recovery->'request'->>'recoveryId'=recovery_key
+                AND recovery->'priorTopology'=OLD.observer_topology::jsonb
+                AND recovery->'replacementTopology'=NEW.observer_topology::jsonb
+                AND NEW.observer_topology::jsonb IS DISTINCT FROM OLD.observer_topology::jsonb
+                AND jsonb_typeof(recovery->'proofs')='array' AND jsonb_array_length(recovery->'proofs')>0
+                AND jsonb_typeof(NEW.baseline_state->'regionalFleet')='array'
+                AND NEW.observer_topology::jsonb = (SELECT jsonb_agg(g->'participant') FROM jsonb_array_elements(NEW.baseline_state->'regionalFleet') g)
+                AND jsonb_array_length(NEW.baseline_state->'regionalFleet') = jsonb_array_length(OLD.baseline_state->'regionalFleet')
+                AND NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(OLD.baseline_state->'regionalFleet') WITH ORDINALITY o(g,n)
+                    JOIN jsonb_array_elements(NEW.baseline_state->'regionalFleet') WITH ORDINALITY v(g,n) USING(n)
+                    WHERE (o.g #- '{participant,bootId}') IS DISTINCT FROM (v.g #- '{participant,bootId}')
+                        OR v.g->'participant'->>'bootId' IS NULL
+                        OR (o.g->'participant'->>'bootId' IS DISTINCT FROM v.g->'participant'->>'bootId' AND NOT EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(recovery->'proofs') p
+                            JOIN regional_gateway_reports r ON r.service_id=OLD.service_id
+                                AND r.gateway_id=o.g->'participant'->>'gatewayId' AND r.boot_id=o.g->'participant'->>'bootId'
+                            WHERE r.invalidated AND p->>'gatewayId'=r.gateway_id
+                                AND p->'proof'->>'gatewayBootId'=v.g->'participant'->>'bootId'
+                                AND p->'proof'->'request'->>'priorBootId'=r.boot_id
+                                AND p->'proof'->'request'->'admission'=o.g->'admission'
+                                AND p->'proof'->'predecessorWorkersExited'='true'::jsonb
+                        ))
+                )
+                AND EXISTS (
+                    SELECT 1 FROM service_active_regional_policies a
+                    JOIN regional_policy_proposals p USING(service_id,generation)
+                    JOIN LATERAL jsonb_array_elements((OLD.plan->'steps') || (OLD.plan->'rollbackSteps')) s ON s->>'id'=p.step_id
+                    WHERE a.service_id=OLD.service_id AND p.operation_id=OLD.operation_id
+                        AND a.generation::text=recovery->'request'->>'expectedGeneration' AND s->'region'='null'::jsonb
+                        AND NOT EXISTS (SELECT 1 FROM regional_policy_proposals newer WHERE newer.service_id=a.service_id AND newer.generation>a.generation)
+                )
+                AND NOT EXISTS (SELECT 1 FROM regional_service_rollouts other WHERE other.service_id=OLD.service_id
+                    AND other.operation_id<>OLD.operation_id AND other.status IN ('running','blocked'));
+        END IF;
         IF ROW(NEW.operation_id,NEW.service_id,NEW.request_hash,NEW.deployment_request,
-            NEW.target_revision,NEW.observer_topology,NEW.baseline_state,NEW.regions,
+            NEW.target_revision,NEW.regions,
             NEW.slots,NEW.plan,NEW.minimum_serving_replicas,NEW.bake_seconds,NEW.drain_timeout_seconds)
             IS DISTINCT FROM
             ROW(OLD.operation_id,OLD.service_id,OLD.request_hash,OLD.deployment_request,
-            OLD.target_revision,OLD.observer_topology,OLD.baseline_state,OLD.regions,
+            OLD.target_revision,OLD.regions,
             OLD.slots,OLD.plan,OLD.minimum_serving_replicas,OLD.bake_seconds,OLD.drain_timeout_seconds)
+            OR (ROW(NEW.observer_topology,NEW.baseline_state) IS DISTINCT FROM ROW(OLD.observer_topology,OLD.baseline_state)
+                AND recovering_fleet IS NOT TRUE)
         THEN
             RAISE EXCEPTION 'An admitted regional rollout plan cannot be rewritten';
         END IF;

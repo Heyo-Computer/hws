@@ -295,6 +295,12 @@ resume the rollout or mark a journal step complete. Resume separately and requir
 fresh health and bake evidence. Repeating the same recovery identity and intent
 returns its stored receipt, including after resume; changing its intent is refused.
 
+The database guard permits only a boot-only fleet change with one appended recovery
+receipt at the same blocked cursor and active restored policy. It preserves the
+admitted program, retained baseline, observer configuration and prior recovery
+receipts. Orchestrator startup reapplies the migration functions, including this
+guard; gateway recovery requires that updated function as well as the API code.
+
 The local end-to-end fixture uses actual app-lb processes and authenticated polls
 against disposable PostgreSQL; storage tests also inject reports to discriminate
 stale/replayed/foreign evidence. Run the integrated fixture after building app-lb
