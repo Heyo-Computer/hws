@@ -353,6 +353,9 @@ async fn proxy(
     axum::extract::State(p): axum::extract::State<Arc<ObsPlugin>>,
     req: Request,
 ) -> Response {
+    if req.uri().path().starts_with("/api/monitor/") {
+        return super::ns_proxy::fail(axum::http::StatusCode::NOT_FOUND, "internal monitor route");
+    }
     p.proxy.forward(req).await
 }
 
@@ -758,6 +761,15 @@ mod tests {
         assert_eq!(body["method"], "POST");
         assert_eq!(body["path"], "/ns/team-a/api/alerts");
         assert_eq!(body["body"], r#"{"deployment":"web"}"#);
+
+        for method in ["GET", "POST"] {
+            let (code, body) = dispatch(&host, "team-a", method, "/api/monitor", "").await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body["path"], "/ns/team-a/api/monitor");
+            assert_eq!(body["method"], method);
+        }
+        let (code, _) = dispatch(&host, "team-a", "GET", "/api/monitor/part", "").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
 
         // Another namespace has not installed it.
         let (code, _) = dispatch(&host, "team-b", "GET", "/api/fleet", "").await;

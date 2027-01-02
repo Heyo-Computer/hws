@@ -193,6 +193,8 @@ pub(crate) struct StatusCounts {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Histogram {
+    #[serde(default)]
+    pub buckets: Vec<LatencyBucket>,
     pub count: u64,
     /// Total of every sample, in the histogram's base unit. Cumulative like
     /// `count`, so the two together give a per-interval mean once differenced —
@@ -201,6 +203,22 @@ pub(crate) struct Histogram {
     pub p50: f64,
     pub p90: f64,
     pub p99: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct LatencyBucket {
+    le: Option<u64>,
+    count: u64,
+}
+
+impl Histogram {
+    fn counts(&self) -> Option<String> {
+        let bounds = crate::store::schema::LATENCY_BOUNDS_MS.iter().copied().map(Some).chain([None]);
+        if !self.buckets.iter().map(|b| b.le).eq(bounds) {
+            return None;
+        }
+        serde_json::to_string(&self.buckets.iter().map(|b| b.count).collect::<Vec<_>>()).ok()
+    }
 }
 
 /// The current topology and gauges behind the platform status API. Historical
@@ -588,6 +606,7 @@ fn flatten(snapshot: &MetricsResponse) -> Vec<Record> {
             // the next sample's delta against it is the first honest interval.
             latency_count: Some(deployment.metrics.latency_ms.count),
             latency_sum: Some(deployment.metrics.latency_ms.sum),
+            latency_buckets: deployment.metrics.latency_ms.counts(),
             namespace: None,
         }));
 

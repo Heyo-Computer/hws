@@ -1249,6 +1249,8 @@ pub struct FleetStores {
     /// Per alert rule, the last minute a notification was claimed for, so
     /// one is sent at most once however many evaluators run (`obs_alerts`).
     pub obs_alert_fired: Arc<FleetCollection>,
+    /// One CAS record per namespace: monitor definitions and their incidents.
+    pub monitor: Arc<FleetCollection>,
 }
 
 impl FleetStores {
@@ -1390,6 +1392,11 @@ impl FleetStores {
             obs_alert_fired: fleet.collection(
                 "obs-alert-fired",
                 FileCollection::new(layout.obs_alerts_dir().join("fired"), ".json", FileOptions::PLAIN),
+                plain,
+            ),
+            monitor: fleet.collection(
+                "monitor",
+                FileCollection::new(layout.plugin_dir().join("state/monitor"), ".json", FileOptions::PLAIN),
                 plain,
             ),
             host: host.to_string(),

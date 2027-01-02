@@ -52,6 +52,10 @@ impl Search {
         Ok(result)
     }
 
+    pub(super) fn matches_row(&self, batch: &RecordBatch, index: usize, target: &Target) -> bool {
+        self.matches(&Line { batch, index, target, fields: OnceCell::new() })
+    }
+
     fn matches(&self, line: &Line<'_>) -> bool {
         match self {
             Self::Any(xs) => xs.iter().any(|x| x.matches(line)),
@@ -244,8 +248,7 @@ impl Engine {
                         continue;
                     }
                     let Some(ts) = millis_at(&batch, "ts", index) else { continue };
-                    let line = Line { batch: &batch, index, target, fields: OnceCell::new() };
-                    if !search.matches(&line) { continue; }
+                    if !search.matches_row(&batch, index, target) { continue; }
                     total += 1;
                     if best.len() == LIMIT {
                         if best.first_key_value().is_some_and(|(&(oldest, _), _)| oldest >= ts) { continue; }

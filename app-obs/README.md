@@ -296,6 +296,57 @@ once per minute per collector. The built-in `_hmonitor` source is missing until
 first receipt and stale after five minutes. Alert externally on failed or missing
 checks. It does not test guest forwarding or send alerts.
 
+## Service alerts
+
+Open **Alerts** or start from a service log search. Pick a service and
+environment from `APP_OBS_SERVICE_TARGETS_FILE`. Include a namespace's
+deployments there before offering it service rules. Leave region and instance
+blank to aggregate across the service. Instance selection applies to logs and
+VM resource samples. Save a search expression in a rule to count matching
+events independently of the interactive results limit. Log rate is matches
+per second. Request and error deltas are combined before dividing. Ready is
+the time average of summed deployment readiness. CPU and memory are means of
+reported samples. Latency p99 uses the upper bound of the rank's histogram
+bucket after differencing and merging bins. Overflow means above 10 seconds;
+old Parquet without buckets cannot provide this signal.
+
+Preview replays one or seven days of settled minutes, warming the window and
+sustain timer before the range. It counts new firing transitions, excluding
+repeats and already-open incidents. Evaluation trails wall time by the flush
+interval, 15 seconds of slack and minute alignment. A 10-minute heartbeat
+therefore measures 10 minutes of event time, not a 10-minute delivery SLA.
+Missing collectors make previews fail and live results unknown. Unknown
+interrupts sustain and holds firing incidents without repeating or resolving.
+No logs is unknown for a count rule; logs with no matches is zero. Use a
+heartbeat for absent matches and missing telemetry for absent samples.
+
+The app-obs credential needs authenticated administrator access to app-lb's
+`POST /fleet/monitor`. The namespace proxy fixes the tenant; only receiver IDs
+from that namespace's alerting install are selectable. Leave the receiver
+empty for dashboard-only alerts. Configure Slack and signed webhooks in the
+alerting plugin. The collector lease schedules fleet scans. app-lb commits
+the incident and evaluated minute before queueing delivery, so a takeover
+cannot announce the same transition twice. A crash between commit and enqueue
+can lose a delivery. Receivers should deduplicate transport retries by delivery
+ID. Existing `/api/alerts` rules remain independent.
+
+No operational rules are enabled by default:
+
+| Scenario | Signal and prerequisite |
+| --- | --- |
+| Billing sweep stops | Heartbeat on a successful leader sweep. Emit an explicit success event even on idle ticks first; failure logs alone cannot prove success. |
+| CI runner goes quiet | Missing logs on `ci-runner`. Assignment logs are demand-driven; require a periodic heartbeat before paging for idle runners. |
+| Collector stalls | Missing metrics on an expected, continuously polled service per region, plus the independent ingest probe above. A stopped evaluator cannot page about itself. |
+| CI database clock drift | Emit a periodic database versus application clock comparison and a structured skew violation. Do not infer drift from arrival lag. |
+| HTTP errors increase | Error percentage over request deltas. No requests gives an unknown percentage. |
+| Replica loss | Ready below the service minimum. Exclude scale-to-zero workloads unless capacity is required. |
+
+For static deployments, `no_healthy_replicas` counts configured backends as
+wanted and checks for zero healthy, non-draining backends. `upstream_unhealthy`
+checks each unhealthy upstream. A single failed static endpoint can therefore
+trigger both. Verify its intended lifetime, health path and actual response
+before treating either incident as spurious. Neither legacy rule is muted.
+
 The JSON behind it:
 
 | Endpoint | |
@@ -305,6 +356,7 @@ The JSON behind it:
 | `GET /api/deployments/<id>?window=` | Bucketed series and summary figures |
 | `GET /api/deployments/<id>/logs?window=&from=&to=&level=&backend=&q=&limit=&before=` | Log lines, newest first |
 | `GET/POST /api/alerts`, `DELETE /api/alerts/<id>` | Webhook alert rules |
+| `GET/POST /api/monitor` | Service rules, receivers, previews and incidents. POST actions: `create`, `update`, `delete`, `preview`, `ack`, `silence`. |
 | `GET /api/security/events?window=&from=&to=&severity=&rule=&deployment=&class=&client=&limit=&before=` | app-lb's security findings, each once at its newest snapshot |
 | `GET /api/security/events?after=<cursor>&…` | Every finding snapshot since the cursor, in ingest order |
 | `GET /api/security/summary?window=&…` | Findings counted by severity, rule and client |
