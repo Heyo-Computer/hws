@@ -267,6 +267,40 @@ HeyoSecret; redirects and cached reports are rejected. Scope is checked before r
 storage. An authenticated observation of a cold boot that has no routing authorization
 still invalidates its predecessor's evidence; it never proves predecessor drain.
 
+### Recover a cold replacement on the same gateway host
+
+`POST /orchestration/services/{service_id}/regional-rollouts/{operation_id}/gateway-recovery`
+requires the internal API key and a JSON body containing `recoveryId` and
+`expectedGeneration`. It is limited to a blocked V3 application at a restored
+policy's `bake`, `verify`, or `verify_baseline` boundary. A withdrawal, unpublished
+proposal, changed placement/configuration, or competing operation is refused.
+An authenticated `GET` on the same URL returns `expectedGeneration` and pinned
+participants when that boundary is eligible. It makes no gateway calls and grants
+no authority; the POST rechecks eligibility and collects the exit proofs.
+
+The controller obtains a fresh authenticated exit proof from each changed gateway.
+The host-managed replacement must retain the same exclusive manager lock, worker
+control directory, host placement and deployment binding. It inventories all
+predecessor forwarding-worker generations while holding the startup locks and
+refuses recovery until those processes have exited. An empty replacement counter
+or elapsed timeout is never proof. This protocol does not authorize host migration,
+copied state, changed lock/worker directories, or external ingress replacement.
+Those require fencing outside this same-host recovery protocol.
+
+The transaction rechecks operation ownership and generation, permanently revokes
+old boot reports, records the original/replacement topology and exit proofs under
+`baseline_state.regionalRecoveries`, and resets health/bake observations. This is
+an explicit audited exception to the normally immutable pinned fleet. It does not
+resume the rollout or mark a journal step complete. Resume separately and require
+fresh health and bake evidence. Repeating the same recovery identity and intent
+returns its stored receipt, including after resume; changing its intent is refused.
+
+The database guard permits only a boot-only fleet change with one appended recovery
+receipt at the same blocked cursor and active restored policy. It preserves the
+admitted program, retained baseline, observer configuration and prior recovery
+receipts. Orchestrator startup reapplies the migration functions, including this
+guard; gateway recovery requires that updated function as well as the API code.
+
 The local end-to-end fixture uses actual app-lb processes and authenticated polls
 against disposable PostgreSQL; storage tests also inject reports to discriminate
 stale/replayed/foreign evidence. Run the integrated fixture after building app-lb
