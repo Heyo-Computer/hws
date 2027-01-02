@@ -76,6 +76,14 @@ pub(super) async fn record(
     let pinned = participants.iter().find(|p| p.gateway_id == report.gateway_id)
         .context("gateway identity is not an operation participant")?;
     if pinned.boot_id != report.boot_id {
+        // A delayed response from a permanently revoked predecessor cannot
+        // invalidate the replacement authorized by managed recovery.
+        if tx.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT 1 FROM regional_gateway_reports WHERE service_id=$1 AND gateway_id=$2 AND boot_id=$3 AND invalidated",
+            [service.into(),report.gateway_id.clone().into(),report.boot_id.clone().into()])).await?.is_some() {
+            tx.commit().await?;
+            return Ok(false);
+        }
         // Retain the sequence high-water mark but permanently invalidate this
         // boot's evidence, even if an older in-flight poll completes afterward.
         tx.execute(Statement::from_sql_and_values(DbBackend::Postgres,
