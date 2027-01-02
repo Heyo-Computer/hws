@@ -68,6 +68,12 @@ original receipt completion order, not admission or reconciliation order.
 Carried-only retries retain the original deployment position. Ordinary evidence
 never grants promotion authority or changes source/artifact authorization.
 
+When explicit HeyVM maintenance recovery resumes a failed promotion, the
+reconciler revisits its history after the original run succeeds. It checks the
+recovery event against the service's declared job, revalidates the retained
+artifact and all deployment evidence, and orders the result by receipt time.
+This correction leaves automation holds and active runs unchanged.
+
 The panel reads current and previous deployment records independently of the
 candidate catalog. A verified revision remains visible without a retained
 artifact. Rollback is available only when that deployment matches a ready,
