@@ -337,12 +337,12 @@ No operational rules are enabled by default:
 
 | Scenario | Signal and prerequisite |
 | --- | --- |
-| Billing sweep stops | Heartbeat on a successful leader sweep. Emit an explicit success event even on idle ticks first; failure logs alone cannot prove success. |
-| CI runner goes quiet | Missing logs on `ci-runner`. Assignment logs are demand-driven; require a periodic heartbeat before paging for idle runners. |
+| Billing sweep stops | Ten-minute heartbeat on `message:"billing_sweep_succeeded heyo-cloud:billing-reaper"` across all Cloud replicas. Check the producer and cadence first. The separate VM sweep defaults to ten minutes and needs a longer window. |
+| CI runner goes quiet | Five-minute heartbeat on `message:"ci_runner_online_heartbeat"` per configured `ci-runner` region. Exclude direct mode and retired hosts. |
 | Collector stalls | Missing metrics on an expected, continuously polled service per region, plus the independent ingest probe above. A stopped evaluator cannot page about itself. |
-| CI database clock drift | Emit a periodic database versus application clock comparison and a structured skew violation. Do not infer drift from arrival lag. |
+| CI database clock drift | Count `message:"ci_database_clock_drift"` over two minutes with three minutes of sustain. [CI observations](../ci/OPERATIONAL_SIGNALS.md) distinguish unavailable samples from drift. |
 | HTTP errors increase | Error percentage over request deltas. No requests gives an unknown percentage. |
-| Replica loss | Ready below the service minimum. Exclude scale-to-zero workloads unless capacity is required. |
+| Replica loss | Healthy replicas below the required minimum. Unlike Ready, this excludes unhealthy and draining backends. Incomplete inventories and old files give no health sample. Exclude scale-to-zero workloads unless capacity is required. |
 
 For static deployments, `no_healthy_replicas` counts configured backends as
 wanted and checks for zero healthy, non-draining backends. `upstream_unhealthy`
